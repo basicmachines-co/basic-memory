@@ -378,6 +378,9 @@ class LocalMarkdownFileIndexer(IndexFileExecutor):
             # A hot note already has a newer coalesced write waiting. Returning
             # the last coherent snapshot prevents futile whole-job retries.
             content_superseded = True
+            # The checksum this pass stored may name bytes its derived rows never saw;
+            # clear it so the next index or reindex reparses the file (#2130).
+            await self.forget_indexed_checksum(synced.entity.id)
             logger.info(
                 "Finished markdown index with superseded derived state: {}",
                 file_path,
@@ -483,6 +486,11 @@ class LocalMarkdownFileIndexer(IndexFileExecutor):
             # A regular file has no links, so only its own response changes.
             identity_changed=previous_identity != (entity.title, entity.permalink),
         )
+
+    async def forget_indexed_checksum(self, entity_id: int) -> None:
+        """Clear the entity checksum so change detection treats the file as unindexed."""
+        async with db.scoped_session(self.session_maker) as session:
+            await self.entity_repository.update(session, entity_id, {"checksum": None})
 
     async def publish_relation_generation(
         self,
