@@ -109,6 +109,8 @@ class IndexCurrentMarkdownFileIndexer(Protocol):
         source: str,
     ) -> FileIndexResult: ...
 
+    async def forget_indexed_checksum(self, entity_id: int) -> None: ...
+
     async def publish_relation_generation(
         self,
         synced: SyncedMarkdownFile,
@@ -251,6 +253,13 @@ class FileIndexer:
             # retryable failure. Keep the last coherent snapshot and let the
             # already-coalesced newer write own the next derived-state pass.
             content_superseded = True
+            # Trigger: every attempt lost its relation generation to a newer write.
+            # Why: the last attempt stored the checksum of the bytes it read, but its
+            #   derived rows were never published, so that checksum can name bytes the
+            #   search and relation rows never saw. A matching checksum makes every later
+            #   index and reindex skip the file, and the rows stay stale for good (#2130).
+            # Outcome: clear the checksum so the next index or reindex reparses the file.
+            await self.markdown_indexer.forget_indexed_checksum(synced.entity.id)
             log.info(
                 "Finished markdown index with superseded derived state: {}",
                 file_path,

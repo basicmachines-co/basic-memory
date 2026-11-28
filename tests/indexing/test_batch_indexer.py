@@ -2035,3 +2035,64 @@ async def test_a_file_indexing_does_not_rewrite_has_no_sync_checksum(
     assert entity is not None
     assert entity.checksum == await file_service.compute_checksum(path)
     assert entity.sync_checksum is None
+
+
+@pytest.mark.asyncio
+async def test_forgotten_index_checksum_makes_scans_read_the_file_again(
+    app_config,
+    entity_service,
+    entity_repository,
+    relation_repository,
+    search_service,
+    file_service,
+    project_config,
+):
+    """An index that lost every relation generation must not leave a trusted checksum.
+
+    In production a note saved four times in eleven seconds finished its index pass with
+    superseded derived state, while the entity checksum already matched the newest object.
+    Every later scan and reindex then skipped the file and its search rows stayed stale
+    (#2130). Forgetting the checksum makes the next scan read the file again.
+    """
+    path = "notes/hot.md"
+    await _create_file(project_config.home / path, "# Hot\n\nstatus: done\n")
+    batch_indexer = _make_batch_indexer(
+        app_config,
+        entity_service,
+        entity_repository,
+        relation_repository,
+        search_service,
+        file_service,
+    )
+    indexer = build_local_markdown_file_indexer(
+        project_id=relation_repository.project_id,
+        file_service=file_service,
+        session_maker=search_service.session_maker,
+        entity_repository=entity_repository,
+        batch_indexer=batch_indexer,
+        search_service=search_service,
+    )
+    result = await indexer.index_file(path, source="index")
+    assert result.entity_id is not None
+    storage_checksum = await file_service.compute_checksum(path)
+
+    def plan(indexed):
+        return plan_file_changes(
+            storage_checksum_by_path={path: storage_checksum},
+            db_checksum_by_path=indexed,
+            all_db_paths=(path,),
+            move_candidates=(),
+        )
+
+    checksums = RepositoryIndexedFileChecksumSource(
+        session_maker=search_service.session_maker,
+        entity_repository=entity_repository,
+    )
+    assert plan(await checksums.load_indexed_file_checksums([path])).unchanged_files == [path]
+
+    await indexer.forget_indexed_checksum(result.entity_id)
+
+    scan = plan(await checksums.load_indexed_file_checksums([path]))
+    # A row without a checksum is incomplete, so the planner reads the file again.
+    assert scan.unchanged_files == []
+    assert scan.new_files == [path]
