@@ -28,7 +28,7 @@ from basic_memory.runtime.storage import (
     RUNTIME_MARKDOWN_CONTENT_TYPE,
     runtime_file_path_is_markdown_note,
 )
-from basic_memory.utils import file_path_conflict_keys
+from basic_memory.utils import ensure_timezone_aware, file_path_conflict_keys
 
 type EntityMetadata = dict[str, Any] | None
 
@@ -54,6 +54,14 @@ class AcceptedPendingEntityWrite:
     created_by: str | None
     last_updated_by: str | None
     external_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NoteVersion:
+    """One note as of one write: the same id with a newer ``updated_at`` is a new version."""
+
+    entity_id: int
+    updated_at: datetime
 
 
 class EntityRepository(Repository[Entity]):
@@ -345,6 +353,23 @@ class EntityRepository(Repository[Entity]):
 
         result = await self.execute_query(session, query, use_query_options=False)
         return list(result.scalars().all())
+
+    async def find_versions_updated_since(
+        self,
+        session: AsyncSession,
+        since: datetime,
+    ) -> list[NoteVersion]:
+        """Return the id and write time of every note updated at or after ``since``."""
+        # SQLite keeps local wall time without an offset (see Entity's timestamp
+        # validator), so compare in local time; PostgreSQL compares the instant.
+        query = self._add_project_filter(
+            select(Entity.id, Entity.updated_at).where(Entity.updated_at >= since.astimezone())
+        )
+        result = await self.execute_query(session, query, use_query_options=False)
+        return [
+            NoteVersion(entity_id=entity_id, updated_at=ensure_timezone_aware(updated_at))
+            for entity_id, updated_at in result.tuples().all()
+        ]
 
     async def get_permalink_to_file_path_map(self, session: AsyncSession) -> dict[str, str]:
         """Get a mapping of permalink -> file_path for all entities.
