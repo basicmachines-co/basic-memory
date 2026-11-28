@@ -67,6 +67,7 @@ from basic_memory.indexing.relation_resolution import (
 )
 from basic_memory.indexing.relation_persistence import RelationGenerationPublisher
 from basic_memory.models import Entity, Project, Relation
+from basic_memory.repository.entity_repository import NoteVersion
 from basic_memory.repository import (
     EntityRepository,
     MemoryTimeIndexRepository,
@@ -2701,6 +2702,11 @@ class RuntimeFactoryEntityRepository:
     async def find_by_id(self, session: AsyncSession, entity_id: int) -> Entity | None:
         return None
 
+    async def find_versions_updated_since(
+        self, session: AsyncSession, since: datetime
+    ) -> Sequence[NoteVersion]:
+        return ()
+
     async def get_all_file_paths(self, session: AsyncSession) -> Sequence[str]:
         return ()
 
@@ -2839,6 +2845,15 @@ class RuntimeFactoryLinkResolver:
     async def resolve_relation_targets(
         self,
         requests: Sequence[RelationTargetRequest],
+        *,
+        session: AsyncSession,
+    ) -> Mapping[RelationTargetRequest, ResolvedRelationTarget | None]:
+        return {request: None for request in requests}
+
+    async def resolve_relation_targets_among(
+        self,
+        requests: Sequence[RelationTargetRequest],
+        entities: Sequence[Entity],
         *,
         session: AsyncSession,
     ) -> Mapping[RelationTargetRequest, ResolvedRelationTarget | None]:

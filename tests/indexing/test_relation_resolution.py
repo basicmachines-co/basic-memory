@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import FrozenInstanceError, dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import override, cast
 
 import pytest
@@ -25,6 +25,7 @@ from basic_memory.indexing.relation_resolution import (
 )
 from basic_memory.indexing.models import IndexFileJobStatus, RelationTargetRequest
 from basic_memory.models import Entity
+from basic_memory.repository.entity_repository import NoteVersion
 from basic_memory.repository.relation_repository import (
     PendingRelationSearchRefresh,
     ResolvedRelationWrite,
@@ -205,6 +206,7 @@ class StubEntityRepository:
             10: cast(Entity, FakeResolvedEntity(id=10, title="Source A")),
             11: cast(Entity, FakeResolvedEntity(id=11, title="Source B")),
         }
+        self.updated_at: dict[int, datetime] = {}
 
     async def find_by_id(
         self,
@@ -221,6 +223,18 @@ class StubEntityRepository:
     ) -> list[Entity]:
         assert isinstance(session, FakeSession)
         return [self.entities[entity_id] for entity_id in ids if entity_id in self.entities]
+
+    async def find_versions_updated_since(
+        self,
+        session: AsyncSession,
+        since: datetime,
+    ) -> list[NoteVersion]:
+        assert isinstance(session, FakeSession)
+        return [
+            NoteVersion(entity_id=entity_id, updated_at=updated_at)
+            for entity_id, updated_at in self.updated_at.items()
+            if updated_at >= since
+        ]
 
 
 @dataclass(slots=True)
@@ -263,6 +277,22 @@ class StubLinkResolver:
         self.requests.extend(requests)
         self.calls.extend((request.link_text, True) for request in requests)
         return {request: self.targets.get(request.link_text) for request in requests}
+
+    async def resolve_relation_targets_among(
+        self,
+        requests: Sequence[RelationTargetRequest],
+        entities: Sequence[Entity],
+        *,
+        session: AsyncSession,
+    ) -> Mapping[RelationTargetRequest, FakeResolvedEntity | None]:
+        assert isinstance(session, FakeSession)
+        among_ids = {entity.id for entity in entities}
+        return {
+            request: target
+            if (target := self.targets.get(request.link_text)) and target.id in among_ids
+            else None
+            for request in requests
+        }
 
 
 class StubEntityIndexer:
@@ -419,16 +449,18 @@ async def test_project_index_completion_relation_resolution_runs_shared_pass() -
 
 
 def test_index_file_relation_resolution_plan_requires_incremental_processed_file() -> None:
-    assert plan_index_file_relation_resolution(
+    planned = plan_index_file_relation_resolution(
         IndexFileRelationResolutionContext(
             project_id=7,
             project_path="main",
             status=IndexFileJobStatus.processed,
         )
-    ) == ResolveRelationsJobRequest(
-        project_id=7,
-        project_path="main",
     )
+    assert planned is not None
+    # One file write checks only the notes written since; see
+    # test_changed_note_relation_resolution.py.
+    assert (planned.project_id, planned.project_path) == (7, "main")
+    assert planned.changed_since is not None
     assert (
         plan_index_file_relation_resolution(
             IndexFileRelationResolutionContext(

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 import logfire
@@ -17,6 +17,7 @@ from basic_memory.indexing.embedding_index_planning import EmbeddingBatchVectorS
 from basic_memory.indexing.models import IndexFileJobStatus, RelationTargetRequest
 from basic_memory.markdown.path_links import is_path_target
 from basic_memory.models import Entity
+from basic_memory.repository.entity_repository import NoteVersion
 from basic_memory.repository.relation_repository import (
     PendingRelationSearchRefresh,
     ResolvedRelationWrite,
@@ -27,6 +28,12 @@ type EntityId = int
 type AffectedEntityIds = set[EntityId]
 RESOLVE_RELATIONS_DEBOUNCE_SECONDS = 10
 RELATION_RESOLUTION_WRITE_BATCH_SIZE = 250
+# A note-write job looks back this far before it was queued. The note's
+# updated_at is stamped before its index job commits and queues this job, and
+# clocks differ a little between machines. A write that lands just after a
+# running job's last look is deduplicated into that job; the next write's job
+# looks back over it. Rechecking a few minutes of writes costs little.
+RESOLVE_RELATIONS_NOTE_WRITE_LOOKBACK = timedelta(minutes=5)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +83,19 @@ class RelationResolutionRuntime(Protocol):
 
     async def count_unresolved_relations(self) -> int:
         """Return the current unresolved relation count."""
+
+
+class ChangedNoteRelationResolutionRuntime(RelationResolutionRuntime, Protocol):
+    """Relation resolution that can limit itself to what recent note writes changed."""
+
+    async def changed_note_versions(self, since: datetime) -> frozenset[NoteVersion]:
+        """Return every note version written at or after ``since``."""
+
+    async def resolve_relations_for_changed_notes(
+        self,
+        changed_entity_ids: Collection[EntityId],
+    ) -> AffectedEntityIds:
+        """Resolve only relations the changed notes could satisfy or carry."""
 
 
 class UnresolvedRelation(Protocol):
@@ -166,6 +186,13 @@ class BatchRelationResolutionEntityRepository(Protocol):
     ) -> Sequence[Entity]:
         """Return source entities by database id."""
 
+    async def find_versions_updated_since(
+        self,
+        session: AsyncSession,
+        since: datetime,
+    ) -> Sequence[NoteVersion]:
+        """Return every note version written at or after ``since``."""
+
 
 class RelationResolutionNoteContent(Protocol):
     """Accepted note-content fields needed for a state-aware search refresh."""
@@ -201,6 +228,15 @@ class RelationTargetBatchResolver(Protocol):
         session: AsyncSession,
     ) -> Mapping[RelationTargetRequest, ResolvedRelationTarget | None]:
         """Resolve strict link targets without per-target database round-trips."""
+
+    async def resolve_relation_targets_among(
+        self,
+        requests: Sequence[RelationTargetRequest],
+        entities: Sequence[Entity],
+        *,
+        session: AsyncSession,
+    ) -> Mapping[RelationTargetRequest, ResolvedRelationTarget | None]:
+        """Resolve targets as if ``entities`` were the project's only notes."""
 
 
 class RelationResolutionEntityIndexer(Protocol):
@@ -293,28 +329,109 @@ class RepositoryRelationResolutionRuntime:
                     count=len(unresolved_relations),
                 )
 
-            # A path target (``./``, ``../``, ``/``) names a file relative to the note
-            # that carries it, so it is keyed by that note's path as well; identity
-            # targets stay keyed by text alone and resolve once for every source.
-            source_paths = (
-                await self._source_paths(session, unresolved_relations)
-                if any(is_path_target(relation.to_name) for relation in unresolved_relations)
-                else {}
-            )
-            requests = list(
-                dict.fromkeys(
-                    _target_request(relation, source_paths) for relation in unresolved_relations
-                )
-            )
-            resolved_targets_by_request = (
-                await self.target_resolver.resolve_relation_targets(
-                    requests,
-                    session=session,
-                )
-                if requests
-                else {}
+            source_paths = await self._path_target_source_paths(session, unresolved_relations)
+            resolved_targets_by_request = await self._resolve_targets(
+                session, unresolved_relations, source_paths
             )
 
+        await self._write_resolved_targets(
+            unresolved_relations, source_paths, resolved_targets_by_request
+        )
+        return await self._refresh_pending_sources(entity_id)
+
+    async def changed_note_versions(self, since: datetime) -> frozenset[NoteVersion]:
+        """Return every note version written at or after ``since``."""
+        async with db.scoped_session(self.session_maker) as session:
+            return frozenset(
+                await self.entity_repository.find_versions_updated_since(session, since)
+            )
+
+    async def resolve_relations_for_changed_notes(
+        self,
+        changed_entity_ids: Collection[EntityId],
+    ) -> AffectedEntityIds:
+        """Resolve only relations the changed notes could satisfy or carry.
+
+        A dangling link can only start resolving when a note it could name appears
+        or changes, or when the note that carries the link is rewritten. So a pass
+        after a few note writes checks the project's dangling links against just
+        those notes, and loads the whole project only for the links that match.
+        Pending search refreshes are published either way: accepted writes leave
+        them for this job.
+        """
+        if changed_entity_ids:
+            async with db.scoped_session(self.session_maker) as session:
+                changed_notes = await self.entity_repository.find_by_ids(
+                    session, sorted(changed_entity_ids)
+                )
+                unresolved_relations = await self.relation_repository.find_unresolved_relations(
+                    session
+                )
+                source_paths = await self._path_target_source_paths(session, unresolved_relations)
+                requests = list(
+                    dict.fromkeys(
+                        _target_request(relation, source_paths) for relation in unresolved_relations
+                    )
+                )
+                matches_among_changed = (
+                    await self.target_resolver.resolve_relation_targets_among(
+                        requests, changed_notes, session=session
+                    )
+                    if requests
+                    else {}
+                )
+                carried_by_changed = set(changed_entity_ids)
+                candidates = [
+                    relation
+                    for relation in unresolved_relations
+                    if relation.from_id in carried_by_changed
+                    or matches_among_changed[_target_request(relation, source_paths)] is not None
+                ]
+                logger.debug(
+                    "Resolving forward references for changed notes",
+                    changed_notes=len(changed_notes),
+                    unresolved=len(unresolved_relations),
+                    candidates=len(candidates),
+                )
+                resolved_targets_by_request = await self._resolve_targets(
+                    session, candidates, source_paths
+                )
+            await self._write_resolved_targets(
+                candidates, source_paths, resolved_targets_by_request
+            )
+        return await self._refresh_pending_sources(None)
+
+    async def _path_target_source_paths(
+        self,
+        session: AsyncSession,
+        relations: Sequence[UnresolvedRelation],
+    ) -> dict[EntityId, str]:
+        # A path target (``./``, ``../``, ``/``) names a file relative to the note
+        # that carries it, so it is keyed by that note's path as well; identity
+        # targets stay keyed by text alone and resolve once for every source.
+        if not any(is_path_target(relation.to_name) for relation in relations):
+            return {}
+        return await self._source_paths(session, relations)
+
+    async def _resolve_targets(
+        self,
+        session: AsyncSession,
+        relations: Sequence[UnresolvedRelation],
+        source_paths: Mapping[EntityId, str],
+    ) -> Mapping[RelationTargetRequest, ResolvedRelationTarget | None]:
+        requests = list(
+            dict.fromkeys(_target_request(relation, source_paths) for relation in relations)
+        )
+        if not requests:
+            return {}
+        return await self.target_resolver.resolve_relation_targets(requests, session=session)
+
+    async def _write_resolved_targets(
+        self,
+        unresolved_relations: Sequence[UnresolvedRelation],
+        source_paths: Mapping[EntityId, str],
+        resolved_targets_by_request: Mapping[RelationTargetRequest, ResolvedRelationTarget | None],
+    ) -> None:
         writes: list[ResolvedRelationWrite] = []
         for relation in unresolved_relations:
             logger.trace(
@@ -380,6 +497,8 @@ class RepositoryRelationResolutionRuntime:
                     relation_ids=stale_relation_ids,
                 )
 
+    async def _refresh_pending_sources(self, entity_id: EntityId | None) -> AffectedEntityIds:
+        """Publish search rows for every source note with a pending relation refresh."""
         async with db.scoped_session(self.session_maker) as session:
             pending_refreshes = await self.relation_repository.list_pending_search_refreshes(
                 session,
@@ -448,6 +567,18 @@ class ResolveRelationsJobRequest:
     project_id: int
     project_path: str
     debounce_seconds: int = RESOLVE_RELATIONS_DEBOUNCE_SECONDS
+    # Set for jobs queued by note writes: check only notes written since then.
+    # None checks every dangling link in the project (reindex, admin repair).
+    changed_since: datetime | None = None
+
+    @classmethod
+    def after_note_writes(cls, *, project_id: int, project_path: str) -> ResolveRelationsJobRequest:
+        """Plan the job a note write queues, looking back over recent writes."""
+        return cls(
+            project_id=project_id,
+            project_path=project_path,
+            changed_since=datetime.now(UTC) - RESOLVE_RELATIONS_NOTE_WRITE_LOOKBACK,
+        )
 
     @property
     def execute_after(self) -> timedelta:
@@ -455,8 +586,14 @@ class ResolveRelationsJobRequest:
         return timedelta(seconds=self.debounce_seconds)
 
     def dedupe_key(self) -> str:
-        """Return the per-project relation-resolution queue identity."""
-        return f"resolve-relations:{self.project_id}"
+        """Return the per-project relation-resolution queue identity.
+
+        The two kinds dedupe apart. A write-triggered job that is already queued
+        must not absorb a reindex's whole-project request.
+        """
+        if self.changed_since is None:
+            return f"resolve-relations:{self.project_id}"
+        return f"resolve-relations:{self.project_id}:note-writes"
 
     def routing_headers(self, headers: Mapping[str, str] | None = None) -> dict[str, str]:
         """Return queue routing headers for the relation-resolution job."""
@@ -536,7 +673,7 @@ def plan_index_file_relation_resolution(
     """
     if context.status != IndexFileJobStatus.processed:
         return None
-    return ResolveRelationsJobRequest(
+    return ResolveRelationsJobRequest.after_note_writes(
         project_id=context.project_id,
         project_path=context.project_path,
     )
@@ -600,6 +737,66 @@ async def resolve_project_relations(
         if not affected:
             break
 
+    return await _finish_relation_resolution(
+        runtime,
+        unresolved_before=unresolved_before,
+        passes=passes,
+        affected_entities=affected_entities,
+        vector_sync=vector_sync,
+    )
+
+
+async def resolve_changed_note_relations(
+    runtime: ChangedNoteRelationResolutionRuntime,
+    *,
+    changed_since: datetime,
+    max_passes: int = 3,
+    vector_sync: EmbeddingBatchVectorSync | None = None,
+) -> ResolveRelationsResult:
+    """Resolve the forward references that notes written since ``changed_since`` affect.
+
+    This is the per-write path. Its cost follows the number of notes written,
+    not the number of dangling links in the project, which can be thousands of
+    links to notes that do not exist yet.
+
+    Each pass handles the note versions the earlier passes have not seen. A
+    queued runtime folds writes that land while this job runs into the job
+    itself, so the loop looks again after every pass. It stops when a look finds
+    no new note version, or at ``max_passes``. The first pass always runs,
+    because it also publishes the search rows that accepted writes leave pending.
+    """
+    unresolved_before = await runtime.count_unresolved_relations()
+    affected_entities: AffectedEntityIds = set()
+    checked_versions: frozenset[NoteVersion] = frozenset()
+    passes = 0
+
+    while passes < max_passes:
+        unchecked_versions = await runtime.changed_note_versions(changed_since) - checked_versions
+        if passes > 0 and not unchecked_versions:
+            break
+        affected_entities |= await runtime.resolve_relations_for_changed_notes(
+            {version.entity_id for version in unchecked_versions}
+        )
+        checked_versions |= unchecked_versions
+        passes += 1
+
+    return await _finish_relation_resolution(
+        runtime,
+        unresolved_before=unresolved_before,
+        passes=passes,
+        affected_entities=affected_entities,
+        vector_sync=vector_sync,
+    )
+
+
+async def _finish_relation_resolution(
+    runtime: RelationResolutionRuntime,
+    *,
+    unresolved_before: int,
+    passes: int,
+    affected_entities: AffectedEntityIds,
+    vector_sync: EmbeddingBatchVectorSync | None,
+) -> ResolveRelationsResult:
     remaining = await runtime.count_unresolved_relations()
     failed_entity_ids: set[EntityId] = set()
     deferred_entity_ids: set[EntityId] = set()

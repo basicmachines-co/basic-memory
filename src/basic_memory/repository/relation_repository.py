@@ -729,7 +729,10 @@ class RelationRepository(Repository[Relation]):
                 generation=Relation.generation,
             ),
         )
-        result = await self.execute_query(session, query)
+        # Resolution passes read only the relation's own columns. Eager-loading each
+        # dangling link's source note made every pass load thousands of entities in a
+        # project with many forward references.
+        result = await self.execute_query(session, query, use_query_options=False)
         return result.scalars().all()
 
     async def find_unresolved_relations_for_entity(

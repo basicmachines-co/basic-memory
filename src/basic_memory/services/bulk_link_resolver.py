@@ -353,8 +353,14 @@ async def load_bulk_link_resolution_snapshot(
     project_repository: ProjectRepository,
     app_config: BasicMemoryConfig,
     session: AsyncSession,
+    only_entities: Sequence[Entity] | None = None,
 ) -> BulkLinkResolutionSnapshot:
-    """Load every project entity index needed by one target batch."""
+    """Load every project entity index needed by one target batch.
+
+    ``only_entities`` replaces the project's notes with just those notes, and
+    leaves other projects empty. Resolving against it answers "could one of these
+    notes be this link's target?" without loading the whole project.
+    """
     current_project_id = entity_repository.project_id
     if current_project_id is None:  # pragma: no cover
         raise RuntimeError("Bulk link resolution requires a project-scoped repository")
@@ -376,6 +382,12 @@ async def load_bulk_link_resolution_snapshot(
     entity_indexes: dict[int, ProjectEntityIdentityIndex] = {}
     for project_id in sorted(required_project_ids):
         project = project_index.projects_by_id[project_id]
+        if only_entities is not None:
+            # A narrowed snapshot never matches another project's notes. Relation
+            # writes only accept targets in the source note's own project.
+            narrowed = only_entities if project_id == current_project_id else ()
+            entity_indexes[project_id] = ProjectEntityIdentityIndex.from_entities(project, narrowed)
+            continue
         project_entity_repository = (
             entity_repository
             if project_id == current_project_id
@@ -417,6 +429,31 @@ class BulkLinkResolver:
         session: AsyncSession,
     ) -> dict[RelationTargetRequest, Entity | None]:
         """Resolve unique relation targets with I/O bounded by referenced projects."""
+        return await self._resolve(requests, session=session, only_entities=None)
+
+    async def resolve_relation_targets_among(
+        self,
+        requests: Sequence[RelationTargetRequest],
+        entities: Sequence[Entity],
+        *,
+        session: AsyncSession,
+    ) -> dict[RelationTargetRequest, Entity | None]:
+        """Resolve targets as if ``entities`` were the project's only notes.
+
+        More notes can only add title ties and slug collisions, never remove them.
+        So a link that the full project resolves to one of these notes also
+        resolves among these notes alone. A link that matches none of them here
+        was not made resolvable by them.
+        """
+        return await self._resolve(requests, session=session, only_entities=entities)
+
+    async def _resolve(
+        self,
+        requests: Sequence[RelationTargetRequest],
+        *,
+        session: AsyncSession,
+        only_entities: Sequence[Entity] | None,
+    ) -> dict[RelationTargetRequest, Entity | None]:
         unique_requests = tuple(dict.fromkeys(requests))
         targets = tuple(
             RelationTargetReference.from_request(request) for request in unique_requests
@@ -430,6 +467,7 @@ class BulkLinkResolver:
             project_repository=self.project_repository,
             app_config=self.app_config,
             session=session,
+            only_entities=only_entities,
         )
         return {
             request: snapshot.resolve(target)
