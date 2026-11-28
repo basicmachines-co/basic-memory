@@ -304,6 +304,13 @@ async def test_superseded_checksum_defers_without_authoritative_reader(
     stored = await load_note_content(session_maker, test_project, sample_entity)
     assert stored.db_version == 2
     assert stored.markdown_content == SECOND_ACCEPTED
+    # The refusal leaves a visible split instead of a row that still reads 'synced' (#2130).
+    assert stored.file_write_status == "external_change_detected"
+    assert stored.file_version == 2
+    assert stored.file_checksum == await checksum(FIRST_ACCEPTED)
+    assert stored.last_materialization_error == (
+        "Storage holds an older accepted version (v1); accepted v2 was kept"
+    )
 
     [record] = records
     assert record["level"].name == "WARNING"
@@ -322,6 +329,96 @@ async def test_superseded_checksum_defers_without_authoritative_reader(
         ("updated", 1, "api"),
         ("updated", 2, "api"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_refused_stale_read_settles_when_storage_serves_the_accepted_version(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_project: Project,
+    sample_entity: Entity,
+) -> None:
+    """The lag case heals itself: the next read of the accepted bytes marks the row synced."""
+    await record_accepted_versions(
+        session_maker, test_project, sample_entity, [FIRST_ACCEPTED, SECOND_ACCEPTED]
+    )
+    await store_synced_note_content(
+        session_maker, test_project, sample_entity, db_version=2, content=SECOND_ACCEPTED
+    )
+    refused, _ = await reconcile_observed(
+        session_maker, test_project, sample_entity, FIRST_ACCEPTED
+    )
+    assert refused.status == "deferred"
+
+    settled, records = await reconcile_observed(
+        session_maker, test_project, sample_entity, SECOND_ACCEPTED
+    )
+
+    assert settled.status == "current"
+    assert records == []
+    stored = await load_note_content(session_maker, test_project, sample_entity)
+    assert stored.db_version == 2
+    assert stored.file_write_status == "synced"
+    assert stored.file_checksum == await checksum(SECOND_ACCEPTED)
+    assert stored.last_materialization_error is None
+
+
+@pytest.mark.asyncio
+async def test_fresh_storage_edit_after_a_refusal_still_promotes(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_project: Project,
+    sample_entity: Entity,
+) -> None:
+    """One refused stale read must not strand the sync client's next real edit."""
+    await record_accepted_versions(
+        session_maker, test_project, sample_entity, [FIRST_ACCEPTED, SECOND_ACCEPTED]
+    )
+    await store_synced_note_content(
+        session_maker, test_project, sample_entity, db_version=2, content=SECOND_ACCEPTED
+    )
+    refused, _ = await reconcile_observed(
+        session_maker, test_project, sample_entity, FIRST_ACCEPTED
+    )
+    assert refused.status == "deferred"
+
+    promoted, records = await reconcile_observed(
+        session_maker, test_project, sample_entity, FRESH_EDIT
+    )
+
+    assert promoted.status == "current"
+    assert promoted.generation == 3
+    stored = await load_note_content(session_maker, test_project, sample_entity)
+    assert stored.db_version == 3
+    assert stored.markdown_content == FRESH_EDIT
+    assert stored.file_write_status == "synced"
+    [record] = records
+    assert record["extra"]["event"] == "note_content.promotion_applied"
+
+
+@pytest.mark.asyncio
+async def test_repeated_stale_read_after_a_refusal_is_still_refused(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_project: Project,
+    sample_entity: Entity,
+) -> None:
+    """Treating the drifted row as promotable must not let the same stale bytes through."""
+    await record_accepted_versions(
+        session_maker, test_project, sample_entity, [FIRST_ACCEPTED, SECOND_ACCEPTED]
+    )
+    await store_synced_note_content(
+        session_maker, test_project, sample_entity, db_version=2, content=SECOND_ACCEPTED
+    )
+    await reconcile_observed(session_maker, test_project, sample_entity, FIRST_ACCEPTED)
+
+    again, records = await reconcile_observed(
+        session_maker, test_project, sample_entity, FIRST_ACCEPTED
+    )
+
+    assert again.status == "deferred"
+    stored = await load_note_content(session_maker, test_project, sample_entity)
+    assert stored.db_version == 2
+    assert stored.markdown_content == SECOND_ACCEPTED
+    [record] = records
+    assert record["extra"]["event"] == "note_content.promotion_refused"
 
 
 @pytest.mark.asyncio
