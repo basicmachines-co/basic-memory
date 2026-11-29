@@ -8,7 +8,7 @@ from fastmcp.exceptions import ToolError
 
 from basic_memory.mcp.async_client import get_client
 from basic_memory.mcp.clients import ProjectClient
-from basic_memory.mcp.server import lifespan, mcp, set_project_delete_visibility
+from basic_memory.mcp.server import lifespan, mcp, set_tool_visibility
 from basic_memory.mcp.tools import (
     bm_project_create,
     bm_project_delete,
@@ -67,7 +67,7 @@ async def test_config_flag_lists_project_delete_through_lifespan(config_manager)
         async with lifespan(mcp):
             names = await _listed_names()
     finally:
-        set_project_delete_visibility(mcp, False)
+        set_tool_visibility(mcp, read_only=False, enable_project_delete=False)
 
     assert "bm_project_delete" in names
 
