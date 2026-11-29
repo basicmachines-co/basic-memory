@@ -206,6 +206,18 @@ export BASIC_MEMORY_SEMANTIC_EMBEDDING_BATCH_SIZE=64
 Stay within the provider's per-request size and rate limits — Cohere v3, for example,
 accepts up to 96 inputs per embedding request.
 
+**Upgrading from 1.0 or earlier.** Earlier releases wrote `2` for both batch sizes into
+`config.json`, and a saved value always wins over the provider default. If you use a remote
+provider and your config still has `2`, remove both settings to pick up the new defaults:
+
+```bash
+bm config unset semantic_embedding_batch_size
+bm config unset semantic_embedding_sync_batch_size
+```
+
+Batch size only changes how requests are grouped. Existing vectors stay valid, so nothing
+needs to be re-embedded.
+
 **Changing dimensions requires recreating the vector table.** Basic Memory dimensions the
 vector table on first index and refuses to mix sizes. Switching to a model with a
 different dimension (for example FastEmbed 384 → OpenAI 1536 → Cohere 1024) makes a plain
