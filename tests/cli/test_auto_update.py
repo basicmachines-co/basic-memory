@@ -540,7 +540,7 @@ def test_uv_tool_pypi_check_triggers_upgrade(monkeypatch, tmp_path):
     assert result.latest_version == "1.0.9"
     assert result.restart_recommended is True
     assert "updated to 1.0.9" in (result.message or "")
-    upgrade = ["uv", "tool", "upgrade", "basic-memory", "--prerelease=allow"]
+    upgrade = ["uv", "tool", "upgrade", "basic-memory", "--prerelease=if-necessary-or-explicit"]
     assert [command for command in calls if command[0] == "uv"] == [upgrade]
     # The tool's own interpreter reports the version before and after the upgrade.
     assert [command[0] for command in calls if command[0] != "uv"] == [UV_TOOL_PYTHON] * 2
