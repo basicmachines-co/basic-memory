@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from loguru import logger
+from opentelemetry import trace
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -566,12 +567,20 @@ class PgVectorIndex:
         # Outcome: count the admitted chunks, stopping at the limit. Few: rank them
         #     exactly. Many: force the HNSW scan, which then needs only a short
         #     iterative walk because most of what it visits passes.
+        # The chosen plan is recorded on the caller's vector query span before the
+        # ranking statement runs, so a search that times out still says which plan it
+        # took (#3365). Attributes, not a record of their own: Logfire bills per record.
+        search_span = trace.get_current_span()
         if admission is not None:
             counted = await session.execute(
                 text(admission_count_sql(chunks_in_scope, admission)),
                 {**params, "exact_cap": EXACT_ADMISSION_CHUNK_LIMIT + 1},
             )
-            if int(counted.scalar_one()) <= EXACT_ADMISSION_CHUNK_LIMIT:
+            admitted_count = int(counted.scalar_one())
+            # Capped just past the exact limit; the count only chooses the plan.
+            search_span.set_attribute("admitted_count", admitted_count)
+            if admitted_count <= EXACT_ADMISSION_CHUNK_LIMIT:
+                search_span.set_attribute("scan", "exact")
                 # No ORDER BY on the distance, so the HNSW index cannot serve this
                 # scan: Postgres computes every admitted chunk's distance, and the
                 # caller ranks them.
@@ -579,6 +588,7 @@ class PgVectorIndex:
                     cte=f"candidates AS MATERIALIZED (SELECT {columns})", chunk_limit=None
                 )
 
+        search_span.set_attribute("scan", "hnsw")
         # Both settings are transaction-local, so they last exactly as long as the
         # caller's scoped session. The scan is sized to the chunks it must read and
         # continues past that until the scope and manifest filters have admitted

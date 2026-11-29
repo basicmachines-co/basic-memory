@@ -667,7 +667,10 @@ class SemanticSearch:
                 chunk_matches=chunk_matches,
             )
         return RowWindow(
-            chunks=chunks, rounds=rounds, chunk_scan=chunk_scan, truncated=search.truncated
+            chunks=chunks,
+            rounds=rounds,
+            chunk_scan=chunk_scan,
+            truncated=search.truncated,
         )
 
     @logfire.instrument("search.vector_manifest_hydration", extract_args=False)
@@ -1294,6 +1297,7 @@ class SemanticSearch:
             candidate_limit=candidate_limit,
             row_target=row_target,
             has_filters=query.has_filters,
+            filter_kinds=query.filter_kinds,
             filtered_in_index=query.has_filters and not self.vector.external,
         ) as window_span:
             window = await self._candidate_window(

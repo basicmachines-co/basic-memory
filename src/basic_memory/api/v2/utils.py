@@ -5,6 +5,8 @@ from typing import Any, Protocol, Optional, List, Sequence
 
 import logfire
 from fastapi import HTTPException
+from loguru import logger
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from basic_memory.models import MemoryTimeIndex
 from basic_memory.repository.search_repository import SearchIndexRow
@@ -62,6 +64,32 @@ class TemporalAssertionLookup(Protocol):
 type TemporalMetadataBySource = Mapping[tuple[str, int], list[TemporalResultMetadata]]
 
 
+SEARCH_TIMEOUT_DETAIL = (
+    "Search took too long and was stopped. Narrow it with a folder, note type, "
+    "or a more specific query, or try again."
+)
+
+
+def is_search_statement_timeout(error: BaseException) -> bool:
+    """Whether a search query ran past its time limit, on the client or the server.
+
+    asyncpg's client-side command_timeout raises the builtin TimeoutError, which
+    SQLAlchemy passes through untranslated. Postgres's statement_timeout arrives as a
+    DBAPIError chained from asyncpg's QueryCanceledError (SQLSTATE 57014). Matching the
+    SQLSTATE rather than asyncpg's class keeps the API from importing the driver, which
+    SQLite installs must not load at startup (#2103).
+    """
+    if isinstance(error, TimeoutError):
+        return True
+    if not isinstance(error, DBAPIError) or error.orig is None:
+        return False
+    match error.orig.__cause__:
+        case object(sqlstate="57014"):  # query_canceled
+            return True
+        case _:
+            return False
+
+
 @contextmanager
 def search_error_boundary() -> Iterator[None]:
     """Map search failures onto HTTP statuses the same way on every search route."""
@@ -80,6 +108,15 @@ def search_error_boundary() -> Iterator[None]:
         # Upstream reranker returned a malformed response: an upstream fault, not a
         # client error and not a transient outage (those map to a retryable 503).
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except (TimeoutError, DBAPIError) as exc:
+        if not is_search_statement_timeout(exc):
+            raise
+        # Trigger: a search statement hit the database or client time limit (#3365).
+        # Why: left unhandled it became a 500 after 30+ seconds, which MCP clients
+        #     retried into the same timeout. The search cannot succeed by waiting.
+        # Outcome: a bounded 504 that says what happened and how to narrow the search.
+        logger.warning("Search timed out: {error_type}", error_type=type(exc).__name__)
+        raise HTTPException(status_code=504, detail=SEARCH_TIMEOUT_DETAIL) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

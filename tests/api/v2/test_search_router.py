@@ -2,11 +2,14 @@
 
 from datetime import datetime, timezone
 
+import asyncpg
 import pytest
 from httpx import AsyncClient
+from sqlalchemy.exc import DBAPIError
 from pathlib import Path
 
 from basic_memory import db
+from basic_memory.api.v2.utils import SEARCH_TIMEOUT_DETAIL
 from basic_memory.deps.services import get_search_service_v2_external
 from basic_memory.models import Project
 from basic_memory.repository.search_index_row import SearchIndexRow
@@ -16,6 +19,7 @@ from basic_memory.repository.semantic_errors import (
     SemanticDependenciesMissingError,
     SemanticSearchDisabledError,
 )
+from basic_memory.services.scoped_search_service import ScopedSearchService
 
 
 async def create_test_entity(
@@ -892,3 +896,83 @@ async def test_search_result_omits_matched_chunk_when_none(
     assert len(data["results"]) == 1
     result = data["results"][0]
     assert result["matched_chunk"] is None
+
+
+# --- Statement timeouts (#3365) ---
+
+
+def _statement_timeout_error() -> DBAPIError:
+    """The error SQLAlchemy raises when Postgres cancels a statement at its timeout."""
+    canceled = asyncpg.exceptions.QueryCanceledError("canceling statement due to statement timeout")
+    adapted = Exception("canceling statement due to statement timeout")
+    adapted.__cause__ = canceled
+    return DBAPIError("SELECT 1", {}, adapted)
+
+
+class _RaisingSearchService:
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+
+    async def search(self, *args, **kwargs):
+        raise self.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [TimeoutError(), _statement_timeout_error()],
+    ids=["client-command-timeout", "server-statement-timeout"],
+)
+async def test_search_router_returns_504_for_statement_timeout(
+    client: AsyncClient, app, v2_project_url, error
+):
+    """A search that runs out its time limit answers a bounded 504, not a 500."""
+    app.dependency_overrides[get_search_service_v2_external] = lambda: _RaisingSearchService(error)
+    try:
+        response = await client.request(
+            "QUERY",
+            f"{v2_project_url}/search/",
+            json={"text": "slow query", "retrieval_mode": "vector"},
+        )
+    finally:
+        app.dependency_overrides.pop(get_search_service_v2_external, None)
+
+    assert response.status_code == 504
+    assert response.json()["detail"] == SEARCH_TIMEOUT_DETAIL
+
+
+@pytest.mark.asyncio
+async def test_search_router_does_not_treat_other_database_errors_as_timeouts(
+    client: AsyncClient, app, v2_project_url
+):
+    """Only a timeout becomes a 504; any other database failure still fails loudly."""
+    adapted = Exception('relation "search_index" does not exist')
+    adapted.__cause__ = asyncpg.exceptions.UndefinedTableError(
+        'relation "search_index" does not exist'
+    )
+    other = DBAPIError("SELECT 1", {}, adapted)
+    app.dependency_overrides[get_search_service_v2_external] = lambda: _RaisingSearchService(other)
+    try:
+        with pytest.raises(DBAPIError):
+            await client.request("QUERY", f"{v2_project_url}/search/", json={"text": "anything"})
+    finally:
+        app.dependency_overrides.pop(get_search_service_v2_external, None)
+
+
+@pytest.mark.asyncio
+async def test_scoped_search_returns_504_for_statement_timeout(
+    client: AsyncClient, test_project: Project, monkeypatch
+):
+    """The database-scoped route, one query over many projects, maps timeouts the same way."""
+
+    async def timed_out(self, *args, **kwargs):
+        raise _statement_timeout_error()
+
+    monkeypatch.setattr(ScopedSearchService, "search", timed_out)
+
+    response = await client.request(
+        "QUERY", "/v2/search/", json={"text": "slow query", "project_ids": [test_project.id]}
+    )
+
+    assert response.status_code == 504
+    assert response.json()["detail"] == SEARCH_TIMEOUT_DETAIL
