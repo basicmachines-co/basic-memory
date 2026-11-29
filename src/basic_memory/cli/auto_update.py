@@ -223,9 +223,13 @@ def _check_pypi_update_available() -> tuple[bool, str]:
     return latest_version > current_version, latest
 
 
-def is_major_upgrade(current: str, latest: str) -> bool:
-    """Whether moving from ``current`` to ``latest`` crosses a major version."""
-    return Version(latest).major > Version(current).major
+def is_feature_upgrade(current: str, latest: str) -> bool:
+    """Whether moving from ``current`` to ``latest`` crosses a minor or major version."""
+    current_version, latest_version = Version(current), Version(latest)
+    return (latest_version.major, latest_version.minor) > (
+        current_version.major,
+        current_version.minor,
+    )
 
 
 def release_notes_url(version: str) -> str:
@@ -413,14 +417,16 @@ def run_auto_update(
             )
 
         # Trigger: a background check (MCP startup, the periodic CLI check) found a
-        #   release with a new major version. `bm update` passes force and installs it.
-        # Why: a major release can remove tools and settings the user relies on (1.0
-        #   removed the legacy tool names), so it should not land unannounced (#2000).
+        #   release with a new minor or major version. `bm update` passes force and
+        #   installs it. Patch releases still install automatically.
+        # Why: a minor or major release can remove or rename tools and settings the user
+        #   relies on (1.0 removed the legacy tool names; 1.1 split bm_project and
+        #   bm_schema), so it should not land unannounced (#2000, #2164).
         # Outcome: report the release and its notes; the user installs it on purpose.
         if (
             not force
             and latest_version is not None
-            and is_major_upgrade(basic_memory.__version__, latest_version)
+            and is_feature_upgrade(basic_memory.__version__, latest_version)
         ):
             return AutoUpdateResult(
                 status=AutoUpdateStatus.UPDATE_AVAILABLE,
@@ -430,7 +436,7 @@ def run_auto_update(
                 updated=False,
                 latest_version=latest_version,
                 message=(
-                    f"Basic Memory {latest_version} is a new major version, so it was not "
+                    f"Basic Memory {latest_version} is a new minor or major version, so it was not "
                     f"installed automatically. Read what changed: "
                     f"{release_notes_url(latest_version)} Then run `bm update` to install it."
                 ),
