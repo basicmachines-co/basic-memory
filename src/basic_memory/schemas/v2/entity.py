@@ -200,6 +200,10 @@ class EntityResponseV2(BaseModel):
     created_by: Optional[str] = Field(None, description="User profile ID of creator")
     last_updated_by: Optional[str] = Field(None, description="User profile ID of last editor")
 
+    # A file that is not a note has no note_content row, so its own checksum is the
+    # one a caller can verify. Notes carry `db_checksum` instead.
+    checksum: Optional[str] = Field(None, description="Checksum of a file that is not a note")
+
     # Accepted note_content state. These are present for markdown note routes that
     # use the accepted-note runtime and null for legacy indexed entity responses.
     db_version: Optional[int] = Field(None, description="Accepted note_content DB version")
