@@ -214,6 +214,47 @@ async def test_json_file_comes_back_as_text(client, test_project, non_note_files
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["png", "pdf", "json"])
+async def test_a_file_metadata_read_returns_its_checksum(
+    client, test_project, non_note_files, kind
+):
+    payload = await read_json(
+        non_note_files[kind], project=test_project.name, include_content=False
+    )
+
+    assert payload["checksum"]
+
+
+@pytest.mark.asyncio
+async def test_a_text_file_json_read_carries_its_checksum(client, test_project, non_note_files):
+    metadata = await read_json(
+        non_note_files["json"], project=test_project.name, include_content=False
+    )
+
+    payload = await read_json(non_note_files["json"], project=test_project.name)
+
+    assert payload["checksum"]
+    assert payload["checksum"] == metadata["checksum"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "output_format"), [("png", "json"), ("pdf", "json"), ("pdf", "text")]
+)
+async def test_a_binary_read_carries_its_path_and_checksum(
+    client, test_project, non_note_files, kind, output_format
+):
+    file_path = non_note_files[kind]
+    metadata = await read_json(file_path, project=test_project.name, include_content=False)
+
+    result = await bm_read(file_path, project=test_project.name, output_format=output_format)
+
+    assert isinstance(result, ImageContent | EmbeddedResource)
+    assert result.meta is not None and result.meta["checksum"]
+    assert result.meta == {"file_path": file_path, "checksum": metadata["checksum"]}
+
+
+@pytest.mark.asyncio
 async def test_gif_is_refused_as_unsupported(client, test_project, non_note_files):
     with pytest.raises(ToolError, match="^UNSUPPORTED:"):
         await bm_read(non_note_files["gif"], project=test_project.name)

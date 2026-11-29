@@ -157,7 +157,8 @@ checksum without the body. Graph traversal belongs in `bm_context`, not assumed
 
 The same tool reads non-Markdown files; images return as images and other binary
 files as documents. Reading content does not open a host UI or guarantee a rendered
-artifact.
+artifact. A file's checksum is its SHA-256 locally and the storage ETag in Cloud; a
+JSON read returns it as `checksum`, and an image or document carries it in `_meta`.
 
 ```python
 await bm_read(identifier="config/settings.json", project="main")

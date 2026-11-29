@@ -125,12 +125,13 @@ async def bm_read(
         # --- Metadata only ---
         if not include_content:
             entity = await knowledge_client.get_entity(note.external_id)
+            is_note = runtime_file_path_is_markdown_note(entity.file_path)
             metadata = target.paths.note(
                 {
                     "title": entity.title,
                     "permalink": entity.permalink,
                     "file_path": entity.file_path,
-                    "checksum": entity.db_checksum,
+                    "checksum": entity.db_checksum if is_note else entity.checksum,
                     "updated_at": entity.updated_at.isoformat(),
                 }
             )
@@ -179,9 +180,19 @@ async def bm_read(
                     target.paths,
                 )
             presented = _present_file(content, note.file_path, note.title, output_format)
+            if isinstance(presented, str):
+                return presented
+            # Trigger: a JSON read, or an image or document in either format.
+            # Why: callers verify the bytes they got against the stored checksum, the
+            #   same one a metadata-only read returns.
+            # Outcome: JSON gets `checksum` beside `file_path`; an image or document
+            #   carries both in the content block's `_meta`, so clients can still
+            #   display it.
+            entity = await knowledge_client.get_entity(note.external_id)
             if isinstance(presented, dict):
-                return target.paths.note(presented)
-            return presented
+                return target.paths.note({**presented, "checksum": entity.checksum})
+            meta = target.paths.note({"file_path": note.file_path, "checksum": entity.checksum})
+            return presented.model_copy(update={"meta": meta})
 
         # --- Markdown notes ---
         lines = f"{start_line or 1}-{'' if end_line is None else end_line}" if line_range else None
