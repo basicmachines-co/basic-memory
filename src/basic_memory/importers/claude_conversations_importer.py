@@ -7,7 +7,7 @@ from typing import override, Any, Dict, List, Optional
 from basic_memory.markdown.schemas import EntityFrontmatter, EntityMarkdown
 from basic_memory.importers.base import Importer
 from basic_memory.schemas.importer import ChatImportResult
-from basic_memory.importers.utils import clean_filename, format_timestamp
+from basic_memory.importers.utils import claim_import_path, clean_filename, format_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +53,9 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
             messages_imported = 0
             chats_imported = 0
             file_paths: list[str] = []
+            claimed_paths: dict[str, str] = {}
 
-            for chat in conversations:
+            for index, chat in enumerate(conversations):
                 # Get name, providing default for unnamed conversations
                 chat_name = chat.get("name") or f"Conversation {chat.get('uuid', 'untitled')}"
                 date_prefix = datetime.fromisoformat(
@@ -65,6 +66,10 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
                     f"{destination_folder}/{date_prefix}-{clean_title}"
                     if destination_folder
                     else f"{date_prefix}-{clean_title}"
+                )
+                # Conversations without a uuid fall back to their export position.
+                relative_path = claim_import_path(
+                    relative_path, chat.get("uuid") or f"export-{index}", claimed_paths
                 )
                 permalink, file_path = self.build_import_paths(relative_path)
 

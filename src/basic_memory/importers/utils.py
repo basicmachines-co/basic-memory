@@ -30,6 +30,28 @@ def clean_filename(name: str | None) -> str:  # pragma: no cover
     return name
 
 
+def claim_import_path(relative_path: str, conversation_id: str, claimed: dict[str, str]) -> str:
+    """Return a path for this conversation that no other conversation in the import uses.
+
+    Import paths are built from the date and title, so two conversations with the
+    same title on the same day resolve to one file, and the second write replaced
+    the first (#2140). The first conversation keeps the plain path; a later,
+    different conversation gets its id appended. The same conversation always
+    maps back to its path, so re-importing it updates its file.
+
+    Args:
+        relative_path: The date-and-title path, without extension.
+        conversation_id: A stable id for the conversation.
+        claimed: Paths already used in this import, mapped to their conversation id.
+    """
+    owner = claimed.setdefault(relative_path, conversation_id)
+    if owner == conversation_id:
+        return relative_path
+    unique_path = f"{relative_path}-{clean_filename(conversation_id)}"
+    claimed[unique_path] = conversation_id
+    return unique_path
+
+
 def format_timestamp(timestamp: Any) -> str:  # pragma: no cover
     """Format a timestamp for use in a filename or title.
 
