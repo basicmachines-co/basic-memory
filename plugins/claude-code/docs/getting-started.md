@@ -8,10 +8,8 @@ A ~5-minute walkthrough from zero to a working memory bridge. New to the idea? R
 - **Claude Code.**
 - **Basic Memory** with the 1.0 `bm_*` tool surface installed and connected as an MCP server:
   ```bash
-  uv tool install basic-memory --prerelease=allow
+  uv tool install basic-memory
   ```
-  (`--prerelease=allow` is required: Basic Memory depends on a FastMCP pre-release,
-  and without the flag uv silently installs an older release.)
   Then add it to Claude Code (`claude mcp add` or your MCP config). Confirm it's
   reachable — Claude should be able to call `bm_project_list()`.
 

@@ -46,7 +46,7 @@ explicit arguments:
   "mcpServers": {
     "basic-memory": {
       "command": "uvx",
-      "args": ["--prerelease=allow", "basic-memory", "mcp"]
+      "args": ["basic-memory", "mcp"]
     }
   }
 }

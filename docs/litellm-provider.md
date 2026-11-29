@@ -23,7 +23,7 @@ the direct OpenAI embedding provider work without it. To opt into LiteLLM
 embeddings or reranking, install the extra in the environment running Basic Memory:
 
 ```bash
-uv tool install --force "basic-memory[litellm]" --prerelease=allow --python 3.14
+uv tool install --force "basic-memory[litellm]" --python 3.14
 # Or, in a pip-managed environment:
 pip install "basic-memory[litellm]"
 ```
@@ -33,7 +33,7 @@ does not yet provide Python 3.15 wheels.
 
 When reinstalling with uv, include every extra you still use in the same
 specification. For example, users who also use Milvus need
-`uv tool install --force "basic-memory[litellm,milvus]" --prerelease=allow --python 3.14`.
+`uv tool install --force "basic-memory[litellm,milvus]" --python 3.14`.
 
 When upgrading an existing LiteLLM configuration, keep requesting this extra.
 Selecting `litellm` in config does not install packages automatically; without
@@ -47,7 +47,7 @@ pip or `uv tool install` does not modify that environment. Use an isolated uv
 process when opting into LiteLLM, rather than changing Homebrew-managed files:
 
 ```bash
-uvx --python 3.14 --prerelease=allow --from "basic-memory[litellm]" bm --help
+uvx --python 3.14 --from "basic-memory[litellm]" bm --help
 ```
 
 Pass the desired `bm` subcommand after `bm`. For an MCP client, use this launch
@@ -56,7 +56,7 @@ configuration so it starts the process that has the SDK:
 ```json
 {
   "command": "uvx",
-  "args": ["--python", "3.14", "--prerelease=allow", "--from", "basic-memory[litellm]", "bm", "mcp"]
+  "args": ["--python", "3.14", "--from", "basic-memory[litellm]", "bm", "mcp"]
 }
 ```
 

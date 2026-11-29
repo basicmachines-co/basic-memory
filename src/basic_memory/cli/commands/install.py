@@ -162,7 +162,6 @@ def install_claude_code(
                 "basic-memory",
                 "--",
                 "uvx",
-                "--prerelease=allow",
                 "basic-memory",
                 "mcp",
             ),

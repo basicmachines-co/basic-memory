@@ -237,10 +237,19 @@ def release_notes_url(version: str) -> str:
     return f"{RELEASES_URL}/tag/v{version}"
 
 
+# Installs before 1.1 were documented with --prerelease=allow, and uv saves that in
+# the tool receipt and reuses it on every plain `uv tool upgrade`. Allowing every
+# pre-release pulls unrelated alphas and release candidates (protobuf, redis,
+# sqlite-vec) into the tool environment, and no dependency needs it anymore: 1.0
+# pinned a stable FastMCP. Passing uv's default mode explicitly replaces the saved
+# setting, so each upgrade moves an old install back to the default (#2164).
+UV_PRERELEASE_FLAG = "--prerelease=if-necessary-or-explicit"
+
+
 def _manual_update_hint(source: InstallSource) -> str:
     """Return manager-appropriate manual update instructions."""
     if source == InstallSource.UV_TOOL:
-        return "Run `uv tool upgrade basic-memory --prerelease=allow`."
+        return f"Run `uv tool upgrade basic-memory {UV_PRERELEASE_FLAG}`."
     if source == InstallSource.HOMEBREW:
         return "Run `brew upgrade basic-memory`."
     return (
@@ -463,11 +472,8 @@ def run_auto_update(
             )
 
         # --- Automatic install ---
-        # uv refuses the FastMCP pre-release basic-memory pins unless asked;
-        # without the flag the upgrade silently resolves to the previous
-        # release that had no pre-release dependencies (#1338).
         command = (
-            ["uv", "tool", "upgrade", PACKAGE_NAME, "--prerelease=allow"]
+            ["uv", "tool", "upgrade", PACKAGE_NAME, UV_PRERELEASE_FLAG]
             if source == InstallSource.UV_TOOL
             else ["brew", "upgrade", PACKAGE_NAME]
         )
@@ -524,7 +530,7 @@ def run_auto_update(
                         f"uv tool upgrade finished, but basic-memory is still {version_after} "
                         f"(latest: {latest_version or 'unknown'}). The uv tool install "
                         "probably pins this version; reinstall to change it: "
-                        "uv tool install basic-memory --force --prerelease=allow"
+                        f"uv tool install basic-memory --force {UV_PRERELEASE_FLAG}"
                     ),
                 )
             updated_to = f" to {version_after}"

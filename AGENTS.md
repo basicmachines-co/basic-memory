@@ -377,7 +377,7 @@ The recipe runs `just lint` + `just typecheck`, then updates every release manif
 
 **Release dry run:** `just release-dry-run v0.21.4` previews the consolidated version update without writing files.
 
-**Development builds are not published to PyPI.** Documented installs pass `--prerelease=allow` (published releases through v0.23.2 pin a FastMCP pre-release), and uv applies that flag to basic-memory itself, so a `.devN` build on PyPI would outrank the stable release for every fresh install. To try unreleased `main`, install from git: `uv tool install "basic-memory @ git+https://github.com/basicmachines-co/basic-memory" --prerelease=allow`. Keep any old `.dev` versions on PyPI yanked.
+**Development builds are not published to PyPI.** Installs made with `--prerelease=allow` (documented through 1.0, and saved in older uv tool receipts) apply that flag to basic-memory itself, so a `.devN` build on PyPI would outrank the stable release for those installs. To try unreleased `main`, install from git: `uv tool install "basic-memory @ git+https://github.com/basicmachines-co/basic-memory"`. Keep any old `.dev` versions on PyPI yanked.
 
 **Do not tag releases by hand.** A bare `git tag vX.Y.Z` skips the in-code version bump. Package metadata is still correct (uv-dynamic-versioning derives it from the git tag) but `basic-memory --version` reports the previous release, which is what happened with v0.21.2 → v0.21.3.
 
