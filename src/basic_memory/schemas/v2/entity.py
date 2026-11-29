@@ -3,8 +3,9 @@
 from datetime import datetime
 from typing import Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, model_validator
 
+from basic_memory.runtime.storage import runtime_file_path_is_markdown_note
 from basic_memory.schemas.response import ObservationResponse, RelationResponse
 
 
@@ -252,6 +253,14 @@ class EntityResponseV2(BaseModel):
     )
 
     model_config = ConfigDict(from_attributes=True)
+
+    @model_validator(mode="after")
+    def keep_file_checksum_off_notes(self) -> "EntityResponseV2":
+        # from_attributes fills `checksum` from Entity.checksum on every ORM-built
+        # response, notes included; a note's revision is `db_checksum` (#1644).
+        if runtime_file_path_is_markdown_note(self.file_path):
+            self.checksum = None
+        return self
 
 
 class ProjectResolveRequest(BaseModel):
