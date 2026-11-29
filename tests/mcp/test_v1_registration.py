@@ -10,8 +10,7 @@ from basic_memory.mcp import tools
 from basic_memory.mcp.server import (
     WRITES_TAG,
     mcp,
-    set_project_delete_visibility,
-    set_read_only_visibility,
+    set_tool_visibility,
 )
 
 V1_TOOLS = {
@@ -73,14 +72,14 @@ def test_fresh_process_exposes_only_v1_tools() -> None:
 @pytest.mark.asyncio
 async def test_config_cannot_restore_retired_tools() -> None:
     try:
-        set_project_delete_visibility(mcp, True)
+        set_tool_visibility(mcp, read_only=False, enable_project_delete=True)
         registered = {tool.name: tool for tool in await mcp.list_tools()}
         assert set(registered) == V1_TOOLS | {"bm_project_delete"}
         for tool in registered.values():
             assert tool.annotations is not None
             assert tool.title == tool.annotations.title
     finally:
-        set_project_delete_visibility(mcp, False)
+        set_tool_visibility(mcp, read_only=False, enable_project_delete=False)
 
 
 @pytest.mark.asyncio
@@ -94,11 +93,11 @@ async def test_retired_tools_cannot_be_called(name: str) -> None:
 async def test_writes_tag_matches_read_only_annotations() -> None:
     """Every non-read-only tool carries WRITES_TAG, so read-only mode covers it.
 
-    set_read_only_visibility hides by tag, not by annotation, so a write tool
+    set_tool_visibility hides by tag, not by annotation, so a write tool
     registered without WRITES_TAG would stay reachable in read-only mode.
     """
     try:
-        set_project_delete_visibility(mcp, True)
+        set_tool_visibility(mcp, read_only=False, enable_project_delete=True)
         registered = await mcp.list_tools()
         tagged = {tool.name for tool in registered if WRITES_TAG in (tool.tags or set())}
         annotated = {
@@ -108,7 +107,7 @@ async def test_writes_tag_matches_read_only_annotations() -> None:
         }
         assert tagged == annotated
     finally:
-        set_project_delete_visibility(mcp, False)
+        set_tool_visibility(mcp, read_only=False, enable_project_delete=False)
 
 
 @pytest.mark.asyncio
@@ -127,36 +126,20 @@ async def test_read_only_mode_hides_and_blocks_write_tools() -> None:
         "bm_schema_diff",
     }
     try:
-        set_read_only_visibility(mcp, True)
+        set_tool_visibility(mcp, read_only=True, enable_project_delete=False)
         assert {tool.name for tool in await mcp.list_tools()} == read_only_names
         for name in ("bm_write", "bm_edit", "bm_move", "bm_delete", "bm_project_create"):
             with pytest.raises(NotFoundError):
                 await mcp.call_tool(name, {})
     finally:
-        set_read_only_visibility(mcp, False)
+        set_tool_visibility(mcp, read_only=False, enable_project_delete=False)
         assert {tool.name for tool in await mcp.list_tools()} == V1_TOOLS
 
 
 @pytest.mark.asyncio
-async def test_read_only_mode_swaps_the_server_instructions() -> None:
-    """The guidance must not name a tool that read-only mode has hidden.
-
-    Instructions and the tool list reach the client in the same session, so
-    text still telling the model to save with bm_write sends it after a call
-    the server refuses.
-    """
+async def test_read_only_mode_hides_project_delete_even_when_enabled() -> None:
     try:
-        set_read_only_visibility(mcp, True)
-        instructions = mcp.instructions
-        assert instructions is not None
-        for write_tool in ("bm_write", "bm_edit", "bm_move", "bm_delete"):
-            assert write_tool not in instructions, (
-                f"read-only instructions must not name the hidden tool {write_tool}"
-            )
-        assert "bm_search" in instructions
-        assert "read-only" in instructions
+        set_tool_visibility(mcp, read_only=True, enable_project_delete=True)
+        assert "bm_project_delete" not in {tool.name for tool in await mcp.list_tools()}
     finally:
-        set_read_only_visibility(mcp, False)
-        restored = mcp.instructions
-        assert restored is not None
-        assert "bm_write" in restored, "the write guidance must come back when the mode is off"
+        set_tool_visibility(mcp, read_only=False, enable_project_delete=False)

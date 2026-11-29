@@ -2,7 +2,7 @@
 
 One tool per operation, so each carries its own annotations and required
 parameters (#2030). bm_project_delete is hidden unless the enable_project_delete
-setting turns it on (see mcp.server.set_project_delete_visibility).
+setting turns it on (see mcp.server.set_tool_visibility).
 """
 
 from typing import Annotated, Any
@@ -14,7 +14,7 @@ from basic_memory.mcp.server import (
     PROJECT_DELETE_TAG,
     WRITES_TAG,
     mcp,
-    set_project_delete_visibility,
+    set_tool_visibility,
 )
 from basic_memory.mcp.tool_params import (
     Items,
@@ -206,4 +206,4 @@ async def bm_project_delete(
 
 
 # Hidden until the composition root reads enable_project_delete at startup.
-set_project_delete_visibility(mcp, False)
+set_tool_visibility(mcp, read_only=False, enable_project_delete=False)
