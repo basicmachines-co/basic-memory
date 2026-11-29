@@ -5,7 +5,7 @@ from typing import Any
 
 
 LEGACY_AUTO_PERSISTED_EMBEDDING_BATCH_SIZE = 2
-EXPLICIT_EMBEDDING_BATCH_SIZE_KEY = "semantic_embedding_batch_size_explicit"
+EMBEDDING_BATCH_SIZE_MIGRATED_KEY = "embedding_batch_sizes_migrated"
 _EMBEDDING_BATCH_SIZE_FIELDS = (
     "semantic_embedding_batch_size",
     "semantic_embedding_sync_batch_size",
@@ -17,15 +17,16 @@ def _is_legacy_batch_size_value(value: Any) -> bool:
 
 
 def has_legacy_embedding_batch_sizes(data: Any) -> bool:
-    """Return whether config data carries pre-#2156 auto-persisted batch size defaults.
+    """Return whether a loaded config.json carries pre-#2156 auto-persisted batch defaults.
 
     Before #2156, BasicMemoryConfig defaulted both semantic_embedding_batch_size and
     semantic_embedding_sync_batch_size to 2, and _file_config_dict() serialized both
-    defaults into config.json. Upgraded configs store None unless explicitly overridden.
+    defaults into config.json. Once migrated (marked by EMBEDDING_BATCH_SIZE_MIGRATED_KEY),
+    subsequent loads and manual config.json edits of (2, 2) are preserved.
     """
     if not isinstance(data, dict):
         return False
-    if data.get(EXPLICIT_EMBEDDING_BATCH_SIZE_KEY) is True:
+    if data.get(EMBEDDING_BATCH_SIZE_MIGRATED_KEY) is True:
         return False
     return all(
         _is_legacy_batch_size_value(data.get(field)) for field in _EMBEDDING_BATCH_SIZE_FIELDS
@@ -33,12 +34,13 @@ def has_legacy_embedding_batch_sizes(data: Any) -> bool:
 
 
 def migrate_legacy_embedding_batch_sizes(data: Any) -> Any:
-    """Clear pre-#2156 auto-persisted embedding batch defaults (2) to None."""
+    """One-time migration for pre-#2156 config.json files loaded by ConfigManager."""
     if not isinstance(data, dict):
         return data
     if has_legacy_embedding_batch_sizes(data):
         for field in _EMBEDDING_BATCH_SIZE_FIELDS:
             data[field] = None
+        data[EMBEDDING_BATCH_SIZE_MIGRATED_KEY] = True
     return data
 
 

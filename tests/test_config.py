@@ -1297,6 +1297,33 @@ class TestSemanticSearchConfig:
             assert reloaded_both.resolved_embedding_batch_size() == 2
             assert reloaded_both.resolved_embedding_sync_batch_size() == 2
 
+            # Manual edit of config.json after migration setting both to 2 must stick.
+            raw = json.loads(config_manager.config_file.read_text(encoding="utf-8"))
+            raw["semantic_embedding_batch_size"] = 2
+            raw["semantic_embedding_sync_batch_size"] = 2
+            config_manager.config_file.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+            basic_memory.config._CONFIG_CACHE = None
+            basic_memory.config._CONFIG_MTIME = None
+            basic_memory.config._CONFIG_SIZE = None
+            reloaded_manual = config_manager.load_config()
+            assert reloaded_manual.semantic_embedding_batch_size == 2
+            assert reloaded_manual.semantic_embedding_sync_batch_size == 2
+            assert reloaded_manual.resolved_embedding_batch_size() == 2
+            assert reloaded_manual.resolved_embedding_sync_batch_size() == 2
+
+    def test_direct_constructor_preserves_explicit_batch_size_2_for_remote_provider(self):
+        """Direct BasicMemoryConfig(..., batch_size=2, sync_batch_size=2) must not be
+        silently reset by legacy file migration."""
+        config = BasicMemoryConfig(
+            semantic_embedding_provider="litellm",
+            semantic_embedding_batch_size=2,
+            semantic_embedding_sync_batch_size=2,
+        )
+        assert config.semantic_embedding_batch_size == 2
+        assert config.semantic_embedding_sync_batch_size == 2
+        assert config.resolved_embedding_batch_size() == 2
+        assert config.resolved_embedding_sync_batch_size() == 2
+
     def test_semantic_postgres_prepare_concurrency_defaults_to_4(self):
         """Postgres prepare concurrency should default to a conservative window of 4."""
         config = BasicMemoryConfig()

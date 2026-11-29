@@ -14,7 +14,7 @@ from loguru import logger
 from basic_memory import __version__
 from basic_memory import config_logging as _config_logging
 from basic_memory.config_migrations import (
-    EXPLICIT_EMBEDDING_BATCH_SIZE_KEY,
+    EMBEDDING_BATCH_SIZE_MIGRATED_KEY,
     has_legacy_embedding_batch_sizes,
     migrate_legacy_embedding_batch_sizes,
 )
@@ -353,13 +353,7 @@ def _file_config_dict(
         else:
             config_dict.pop(field_name, None)
 
-    if (
-        type(config_dict.get("semantic_embedding_batch_size")) is int
-        and config_dict.get("semantic_embedding_batch_size") == 2
-        and type(config_dict.get("semantic_embedding_sync_batch_size")) is int
-        and config_dict.get("semantic_embedding_sync_batch_size") == 2
-    ):
-        config_dict[EXPLICIT_EMBEDDING_BATCH_SIZE_KEY] = True
+    config_dict[EMBEDDING_BATCH_SIZE_MIGRATED_KEY] = True
 
     return config_dict
 
