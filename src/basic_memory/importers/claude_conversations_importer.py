@@ -49,11 +49,8 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
 
             conversations = source_data
 
-            # Process each conversation
-            messages_imported = 0
-            chats_imported = 0
-            file_paths: list[str] = []
-
+            # Prepare metadata and resolve unique, order-independent paths
+            prepared: list[tuple[dict[str, Any], str, str, str | None]] = []
             for chat in conversations:
                 # Get name, providing default for unnamed conversations
                 chat_name = chat.get("name") or f"Conversation {chat.get('uuid', 'untitled')}"
@@ -66,8 +63,21 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
                     if destination_folder
                     else f"{date_prefix}-{clean_title}"
                 )
-                permalink, file_path = self.build_import_paths(relative_path)
+                disambiguator = clean_filename(chat["uuid"])[:32] if chat.get("uuid") else None
+                prepared.append((chat, chat_name, relative_path, disambiguator))
 
+            planned_paths = self.plan_unique_import_paths(
+                [(relative_path, disambiguator) for _, _, relative_path, disambiguator in prepared]
+            )
+
+            # Process each conversation
+            messages_imported = 0
+            chats_imported = 0
+            file_paths: list[str] = []
+
+            for (chat, chat_name, _, _), (permalink, file_path) in zip(
+                prepared, planned_paths, strict=True
+            ):
                 # Convert to entity
                 entity = self._format_chat_content(
                     name=chat_name,

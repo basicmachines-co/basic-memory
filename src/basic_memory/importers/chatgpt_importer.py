@@ -53,11 +53,8 @@ class ChatGPTImporter(Importer[ChatImportResult]):
             await self.ensure_folder_exists(destination_folder)
             conversations = source_data
 
-            # Process each conversation
-            messages_imported = 0
-            chats_imported = 0
-            file_paths: list[str] = []
-
+            # Prepare metadata and resolve unique, order-independent paths
+            prepared: list[tuple[dict[str, Any], float, float, str, str, str | None]] = []
             for chat in conversations:
                 created_at, modified_at = self._resolve_timestamps(chat)
                 date_prefix = datetime.fromtimestamp(created_at).astimezone().strftime("%Y%m%d")
@@ -68,8 +65,27 @@ class ChatGPTImporter(Importer[ChatImportResult]):
                     if destination_folder
                     else f"{date_prefix}-{clean_title}"
                 )
-                permalink, file_path = self.build_import_paths(relative_path)
+                stable_id = self._stable_id(chat)
+                disambiguator = clean_filename(stable_id)[:32] if stable_id else None
+                prepared.append(
+                    (chat, created_at, modified_at, title, relative_path, disambiguator)
+                )
 
+            planned_paths = self.plan_unique_import_paths(
+                [
+                    (relative_path, disambiguator)
+                    for _, _, _, _, relative_path, disambiguator in prepared
+                ]
+            )
+
+            # Process each conversation
+            messages_imported = 0
+            chats_imported = 0
+            file_paths: list[str] = []
+
+            for (chat, created_at, modified_at, title, _, _), (permalink, file_path) in zip(
+                prepared, planned_paths, strict=True
+            ):
                 # Convert to entity
                 entity = self._format_chat_content(chat, title, permalink, created_at, modified_at)
 
@@ -161,16 +177,20 @@ class ChatGPTImporter(Importer[ChatImportResult]):
         title = conversation.get("title")
         if isinstance(title, str) and title.strip():
             return title
-        stable_id = (
-            conversation.get("conversation_id")
-            or conversation.get("id")
-            or self._root_message_id(conversation)
-        )
+        stable_id = self._stable_id(conversation)
         if not stable_id:
             raise ValueError(
                 "ChatGPT conversation has no title, conversation id, or root message id"
             )
         return f"Untitled conversation {stable_id}"
+
+    def _stable_id(self, conversation: Dict[str, Any]) -> str | None:
+        """Return a stable export identifier for fallback titles and disambiguation."""
+        return (
+            conversation.get("conversation_id")
+            or conversation.get("id")
+            or self._root_message_id(conversation)
+        )
 
     def _root_message_id(self, conversation: Dict[str, Any]) -> str | None:
         """The id of the conversation's root node, which later messages never change."""

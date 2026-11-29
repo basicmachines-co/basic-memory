@@ -2,6 +2,8 @@
 
 import logging
 from abc import abstractmethod
+from collections import Counter
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,6 +124,69 @@ class Importer[T: ImportResult]:
         """Return (permalink, file_path) for an imported entity."""
         permalink = self.canonical_permalink(path)
         return permalink, f"{path}.md"
+
+    def resolve_unique_import_paths(
+        self,
+        path: str,
+        seen_paths: set[str],
+        disambiguator: str | None = None,
+        *,
+        prefer_disambiguator: bool = False,
+    ) -> tuple[str, str]:
+        """Return a (permalink, file_path) that does not collide with seen_paths."""
+        if prefer_disambiguator and disambiguator:
+            candidates = [f"{path}-{disambiguator}"]
+        else:
+            candidates = [path]
+            if disambiguator:
+                candidates.append(f"{path}-{disambiguator}")
+
+        for candidate in candidates:
+            permalink, file_path = self.build_import_paths(candidate)
+            key = file_path.casefold()
+            if key not in seen_paths:
+                seen_paths.add(key)
+                return permalink, file_path
+
+        base = f"{path}-{disambiguator}" if disambiguator else path
+        suffix = 2
+        while True:
+            permalink, file_path = self.build_import_paths(f"{base}-{suffix}")
+            key = file_path.casefold()
+            if key not in seen_paths:
+                seen_paths.add(key)
+                return permalink, file_path
+            suffix += 1
+
+    def plan_unique_import_paths(
+        self,
+        entries: Sequence[tuple[str, str | None]],
+    ) -> list[tuple[str, str]]:
+        """Plan collision-free import paths without depending on batch order."""
+        base_paths = [self.build_import_paths(path) for path, _ in entries]
+        base_counts = Counter(file_path.casefold() for _, file_path in base_paths)
+        seen_paths: set[str] = set()
+        planned: list[tuple[str, str] | None] = [None] * len(entries)
+
+        # Reserve unique base paths first so colliding entries do not claim them.
+        for idx, ((_, _), (permalink, file_path)) in enumerate(
+            zip(entries, base_paths, strict=True)
+        ):
+            key = file_path.casefold()
+            if base_counts[key] == 1:
+                seen_paths.add(key)
+                planned[idx] = (permalink, file_path)
+
+        for idx, (path, disambiguator) in enumerate(entries):
+            if planned[idx] is None:
+                planned[idx] = self.resolve_unique_import_paths(
+                    path,
+                    seen_paths,
+                    disambiguator=disambiguator,
+                    prefer_disambiguator=True,
+                )
+
+        return [item for item in planned if item is not None]
 
     async def ensure_folder_exists(self, folder: str) -> None:
         """Ensure folder exists using FileService.
