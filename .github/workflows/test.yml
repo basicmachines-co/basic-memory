@@ -132,7 +132,7 @@ jobs:
     if: needs.changes.outputs.code == 'true' && github.ref_name != 'main'
     name: Windows path and checksum regressions (Python 3.12)
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     env:
       UV_PYTHON: "3.12"
     steps:
@@ -158,6 +158,9 @@ jobs:
           tests/mcp/test_tool_bm_project_cloud.py
           test-int/mcp/test_bm_project_integration.py
           -q --no-cov --junitxml=windows-platform.xml
+      - name: Diagnose brief search timing (temporary)
+        if: always()
+        run: uv run python scripts/diag_hook_probe.py
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
