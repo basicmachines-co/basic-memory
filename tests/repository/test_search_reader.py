@@ -213,8 +213,6 @@ class RowIndex:
         return VectorRowSearch(
             matches=reached[:limit],
             truncated=chunk_scan < len(self.rows) * self.chunks_per_row,
-            scan="hnsw",
-            admitted_count=None,
         )
 
 

@@ -3,7 +3,6 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any, Protocol, Optional, List, Sequence
 
-import asyncpg
 import logfire
 from fastapi import HTTPException
 from loguru import logger
@@ -75,15 +74,20 @@ def is_search_statement_timeout(error: BaseException) -> bool:
     """Whether a search query ran past its time limit, on the client or the server.
 
     asyncpg's client-side command_timeout raises the builtin TimeoutError, which
-    SQLAlchemy passes through untranslated. Postgres's statement_timeout (SQLSTATE
-    57014) arrives as a DBAPIError chained from asyncpg's QueryCanceledError.
+    SQLAlchemy passes through untranslated. Postgres's statement_timeout arrives as a
+    DBAPIError chained from asyncpg's QueryCanceledError (SQLSTATE 57014). Matching the
+    SQLSTATE rather than asyncpg's class keeps the API from importing the driver, which
+    SQLite installs must not load at startup (#2103).
     """
     if isinstance(error, TimeoutError):
         return True
-    return isinstance(error, DBAPIError) and isinstance(
-        error.orig.__cause__ if error.orig is not None else None,
-        asyncpg.exceptions.QueryCanceledError,
-    )
+    if not isinstance(error, DBAPIError) or error.orig is None:
+        return False
+    match error.orig.__cause__:
+        case object(sqlstate="57014"):  # query_canceled
+            return True
+        case _:
+            return False
 
 
 @contextmanager

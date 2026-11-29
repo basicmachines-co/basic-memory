@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 from sqlalchemy import RowMapping
 
@@ -143,16 +143,6 @@ class VectorRowSearch:
 
     matches: list[VectorRowMatch]
     truncated: bool
-    # Which plan read the chunks, and how many chunks the filter admitted when the
-    # index counted them to choose that plan (None when it did not count). Both ride
-    # on the search span so a slow filtered search shows which plan it took (#3365).
-    scan: VectorScan
-    admitted_count: int | None
-
-
-# "exact" ranks every admitted chunk; "hnsw" walks pgvector's approximate index;
-# "vec0" is sqlite-vec's per-partition k-nearest scan.
-type VectorScan = Literal["exact", "hnsw", "vec0"]
 
 
 @runtime_checkable
@@ -196,8 +186,6 @@ def read_row_search(
     *,
     similarity: Callable[[float], float],
     chunk_limit: int | None,
-    scan: VectorScan,
-    admitted_count: int | None,
 ) -> VectorRowSearch:
     """Read ``collapse_to_rows_sql`` results into a row search.
 
@@ -219,8 +207,6 @@ def read_row_search(
     return VectorRowSearch(
         matches=matches,
         truncated=chunk_limit is not None and chunks_scanned >= chunk_limit,
-        scan=scan,
-        admitted_count=admitted_count,
     )
 
 
