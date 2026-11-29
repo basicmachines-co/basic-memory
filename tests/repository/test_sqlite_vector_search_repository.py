@@ -902,7 +902,7 @@ async def test_search_rows_collapses_chunks_to_their_nearest_rows(search_reposit
         await session.commit()
 
     scope = ProjectScope.single(project)
-    nothing = VectorRowSearch(matches=[], truncated=False)
+    nothing = VectorRowSearch(matches=[], truncated=False, scan="vec0", admitted_count=None)
     assert await index.search_rows([], limit=2, chunk_scan=7, projects=scope) == nothing
     assert await index.search_rows([1.0, 0, 0, 0], limit=0, chunk_scan=7, projects=scope) == nothing
 

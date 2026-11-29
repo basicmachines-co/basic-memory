@@ -529,7 +529,7 @@ async def test_search_rows_ranks_few_admitted_chunks_exactly_and_collapses_them(
     _install_session(monkeypatch, session)
     index = PgVectorIndex(MagicMock(), _scope())
 
-    nothing = VectorRowSearch(matches=[], truncated=False)
+    nothing = VectorRowSearch(matches=[], truncated=False, scan="hnsw", admitted_count=None)
     assert await index.search_rows([], limit=2, chunk_scan=20, projects=PROJECTS) == nothing
     assert (
         await index.search_rows([1.0, 0, 0, 0], limit=0, chunk_scan=20, projects=PROJECTS)
@@ -549,6 +549,8 @@ async def test_search_rows_ranks_few_admitted_chunks_exactly_and_collapses_them(
 
     # An exact ranking read every admitted chunk, so nothing was cut off.
     assert not search.truncated
+    # The plan and the count that chose it ride out to the search span (#3365).
+    assert (search.scan, search.admitted_count) == ("exact", 12)
     assert [(m.source_type, m.source_row_id, m.key.chunk_key) for m in matches] == [
         ("entity", 30, "entity:3:0"),
         ("entity", 40, "entity:4:2"),
@@ -602,3 +604,4 @@ async def test_search_rows_scans_hnsw_when_many_chunks_are_admitted(monkeypatch)
     assert "LIMIT :chunk_scan" in rows_sql
     # The scan read all 300 chunks it was allowed, so more rows may sit past it.
     assert search.truncated
+    assert (search.scan, search.admitted_count) == ("hnsw", EXACT_ADMISSION_CHUNK_LIMIT + 1)

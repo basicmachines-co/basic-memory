@@ -22,6 +22,7 @@ from basic_memory.repository.semantic_vector_index import (
     VectorMatch,
     VectorRecord,
     VectorRowSearch,
+    VectorScan,
     collapse_to_rows_sql,
     read_row_search,
     validate_query_dimensions,
@@ -49,6 +50,9 @@ class CandidateScan:
 
     cte: str
     chunk_limit: int | None
+    scan: VectorScan
+    # Admitted chunks counted up to the exact-ranking cap; None when unfiltered.
+    admitted_count: int | None
 
 
 _PGVECTOR_VERSION = re.compile(r"^(\d+)\.(\d+)")
@@ -488,7 +492,7 @@ class PgVectorIndex:
         chunks_per_row: int = 1,
     ) -> VectorRowSearch:
         if not query or limit <= 0 or projects.is_empty:
-            return VectorRowSearch(matches=[], truncated=False)
+            return VectorRowSearch(matches=[], truncated=False, scan="hnsw", admitted_count=None)
         params: dict[str, object] = {"row_limit": limit, "chunks_per_row": chunks_per_row}
         async with db.scoped_session(self._session_maker) as session:
             scan = await self._candidates(
@@ -504,6 +508,8 @@ class PgVectorIndex:
             result.mappings().all(),
             similarity=lambda distance: max(0.0, min(1.0, 1.0 - distance)),
             chunk_limit=scan.chunk_limit,
+            scan=scan.scan,
+            admitted_count=scan.admitted_count,
         )
 
     async def _candidates(
@@ -566,17 +572,22 @@ class PgVectorIndex:
         # Outcome: count the admitted chunks, stopping at the limit. Few: rank them
         #     exactly. Many: force the HNSW scan, which then needs only a short
         #     iterative walk because most of what it visits passes.
+        admitted_count: int | None = None
         if admission is not None:
             counted = await session.execute(
                 text(admission_count_sql(chunks_in_scope, admission)),
                 {**params, "exact_cap": EXACT_ADMISSION_CHUNK_LIMIT + 1},
             )
-            if int(counted.scalar_one()) <= EXACT_ADMISSION_CHUNK_LIMIT:
+            admitted_count = int(counted.scalar_one())
+            if admitted_count <= EXACT_ADMISSION_CHUNK_LIMIT:
                 # No ORDER BY on the distance, so the HNSW index cannot serve this
                 # scan: Postgres computes every admitted chunk's distance, and the
                 # caller ranks them.
                 return CandidateScan(
-                    cte=f"candidates AS MATERIALIZED (SELECT {columns})", chunk_limit=None
+                    cte=f"candidates AS MATERIALIZED (SELECT {columns})",
+                    chunk_limit=None,
+                    scan="exact",
+                    admitted_count=admitted_count,
                 )
 
         # Both settings are transaction-local, so they last exactly as long as the
@@ -602,4 +613,6 @@ class PgVectorIndex:
                 "ORDER BY e.embedding <=> CAST(:query AS vector) LIMIT :chunk_scan)"
             ),
             chunk_limit=chunk_scan,
+            scan="hnsw",
+            admitted_count=admitted_count,
         )

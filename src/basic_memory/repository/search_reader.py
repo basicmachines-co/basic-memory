@@ -58,6 +58,7 @@ from basic_memory.repository.semantic_vector_index import (
     VectorAdmission,
     VectorKey,
     VectorMatch,
+    VectorScan,
     prefixed_binds,
 )
 from basic_memory.schemas.search import SearchRetrievalMode
@@ -208,6 +209,8 @@ class RowWindow:
     rounds: int
     chunk_scan: int
     truncated: bool
+    scan: VectorScan
+    admitted_count: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -519,8 +522,14 @@ class SemanticSearch:
                     "rows": len(rows.chunks),
                     "row_target": row_target,
                     "truncated": rows.truncated,
+                    "scan": rows.scan,
                 }
             )
+            # A filtered pgvector search counts its admitted chunks, capped just past
+            # the exact-ranking limit, to choose ``scan``. Other searches count nothing,
+            # and Logfire would export a None attribute as the string "null".
+            if rows.admitted_count is not None:
+                span.set_attribute("admitted_count", rows.admitted_count)
             return rows.chunks
 
     async def _run_external_query(
@@ -667,7 +676,12 @@ class SemanticSearch:
                 chunk_matches=chunk_matches,
             )
         return RowWindow(
-            chunks=chunks, rounds=rounds, chunk_scan=chunk_scan, truncated=search.truncated
+            chunks=chunks,
+            rounds=rounds,
+            chunk_scan=chunk_scan,
+            truncated=search.truncated,
+            scan=search.scan,
+            admitted_count=search.admitted_count,
         )
 
     @logfire.instrument("search.vector_manifest_hydration", extract_args=False)
@@ -1294,6 +1308,7 @@ class SemanticSearch:
             candidate_limit=candidate_limit,
             row_target=row_target,
             has_filters=query.has_filters,
+            filter_kinds=query.filter_kinds,
             filtered_in_index=query.has_filters and not self.vector.external,
         ) as window_span:
             window = await self._candidate_window(

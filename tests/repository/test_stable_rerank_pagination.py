@@ -5,6 +5,7 @@ and the prefix must still be the one every shallower page reranked. These tests 
 through real SQLite and Postgres retrieval and count the retrieval spans per request.
 """
 
+import json
 import math
 import zlib
 from collections import Counter
@@ -326,3 +327,39 @@ async def test_fixed_prefix_keeps_the_passages_the_fixed_window_read(
     assert reranker.document_batches[0] == reranker.document_batches[1]
     assert any("ORIGINAL PASSAGE" in doc for doc in reranker.document_batches[0])
     assert all("LATER PASSAGE" not in doc for batch in reranker.document_batches for doc in batch)
+
+
+@pytest.mark.asyncio
+async def test_filtered_vector_search_records_its_plan_on_the_search_spans(
+    pagination_repository: BackendSearchRepository, capfire: CaptureLogfire
+) -> None:
+    """A slow filtered search shows which filter, which plan, and what count chose it (#3365).
+
+    Production timeouts carried only ``has_filters=true``, which could not say whether
+    the exact ranking or the HNSW walk ran. The attributes ride on existing spans:
+    Logfire bills per record.
+    """
+    repo = pagination_repository
+    await repo._ensure_vector_tables()
+    capfire.exporter.clear()
+
+    await repo.search(
+        search_text=QUERY_TEXT,
+        retrieval_mode=SearchRetrievalMode.VECTOR,
+        file_path_prefix="notes",
+        min_similarity=0.5,
+        limit=5,
+        offset=0,
+    )
+
+    spans = {span["name"]: span["attributes"] for span in capfire.exporter.exported_spans_as_dict()}
+    # Logfire exports a list attribute as JSON.
+    assert json.loads(spans["search.vector_window"]["filter_kinds"]) == ["file_path_prefix"]
+    query_span = spans["search.vector_query"]
+    if repo._semantic_search().vector.index_name == "pgvector":
+        # 31 admitted chunks sit far under the exact limit, so every one is ranked.
+        assert query_span["scan"] == "exact"
+        assert query_span["admitted_count"] > 0
+    else:
+        assert query_span["scan"] == "vec0"
+        assert "admitted_count" not in query_span

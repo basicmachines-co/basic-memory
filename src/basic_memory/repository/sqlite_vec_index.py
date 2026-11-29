@@ -424,7 +424,7 @@ class SQLiteVecIndex:
         chunks_per_row: int = 1,
     ) -> VectorRowSearch:
         if not query or limit <= 0 or projects.is_empty:
-            return VectorRowSearch(matches=[], truncated=False)
+            return VectorRowSearch(matches=[], truncated=False, scan="vec0", admitted_count=None)
         await self.initialize()
         params: dict[str, object] = {"row_limit": limit, "chunks_per_row": chunks_per_row}
         vector_k = min(chunk_scan, SQLITE_VEC_MAX_K)
@@ -438,6 +438,8 @@ class SQLiteVecIndex:
             # vec0 returns k neighbours per partition, so reaching k in total means the
             # scan may have stopped short (with several partitions, conservatively).
             chunk_limit=vector_k,
+            scan="vec0",
+            admitted_count=None,
         )
 
     def _candidates(
