@@ -523,7 +523,12 @@ class FileService:
                 content = await f.read()
 
             # Parse current frontmatter with proper error handling for malformed YAML
+            # The body is canonical note content: only the frontmatter block is rewritten.
+            # A note that already has frontmatter keeps the exact bytes after its closing
+            # fence, blank-line separator included; a note without one gets the
+            # conventional blank line before its untouched body (#2125).
             current_fm = {}
+            body_separator = "\n"
             if file_utils.has_frontmatter(content):
                 try:
                     current_fm = file_utils.parse_frontmatter(content)
@@ -535,7 +540,8 @@ class FileService:
                     raise FileOperationError(
                         f"Refusing to update malformed frontmatter in {full_path}: {e}"
                     ) from e
-                content = file_utils.remove_frontmatter(content)
+                content = file_utils.remove_frontmatter(content, strip=False)
+                body_separator = ""
 
             # Update frontmatter
             new_fm = {**current_fm, **updates}
@@ -544,7 +550,7 @@ class FileService:
             yaml_fm = yaml.dump(
                 new_fm, Dumper=SimpleSafeDumper, sort_keys=False, allow_unicode=True
             )
-            final_content = f"---\n{yaml_fm}---\n\n{content.strip()}"
+            final_content = f"---\n{yaml_fm}---\n{body_separator}{content}"
 
             logger.debug(
                 "Updating frontmatter", path=str(full_path), update_keys=list(updates.keys())
