@@ -86,3 +86,35 @@ test("buildCaptureDraft keeps branch identity when session IDs are long", () => 
   assert.match(branchB.title, /^Pi session [a-f0-9]{64}$/);
   assert.notEqual(branchA.title, branchB.title);
 });
+
+test("buildCaptureDraft keeps a skill session's request instead of the skill body", () => {
+  const body = "x".repeat(14_412);
+  const prompt = `<skill name="investigate" location="/skills/investigate/SKILL.md">\n${body}\n</skill>\n\nNUM-8080`;
+  const draft = buildCaptureDraft({
+    turns: [
+      { role: "user", text: prompt },
+      { role: "assistant", text: "Looking into NUM-8080" },
+    ],
+    cwd: "/repo",
+    sessionId: "s1",
+    branchId: "b1",
+  });
+
+  assert.ok(draft);
+  assert.match(draft.content, /- Opening request: \/investigate NUM-8080/);
+  assert.match(draft.content, /- \*\*user:\*\* \/investigate NUM-8080/);
+  assert.ok(!draft.content.includes(body.slice(0, 64)));
+});
+
+test("buildCaptureDraft keeps a long ordinary first prompt in full", () => {
+  const prompt = `${"l".repeat(6_000)}\nEND-OF-LOG`;
+  const draft = buildCaptureDraft({
+    turns: [{ role: "user", text: prompt }],
+    cwd: "/repo",
+    sessionId: "s1",
+    branchId: "b1",
+  });
+
+  assert.ok(draft);
+  assert.ok(draft.content.includes(prompt), "the full prompt is stored in the thread");
+});
