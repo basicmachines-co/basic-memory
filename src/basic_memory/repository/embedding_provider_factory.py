@@ -23,8 +23,8 @@ from typing import Any
 # Cache key fields are limited to values that change the *identity* of the loaded
 # provider instance (provider, model_name, explicit LiteLLM endpoint/key routing,
 # dimensions, semantic role/input-type/prefix settings, batch/request knobs,
-# and the resolved cache dir). Thread/parallel knobs are deliberately excluded -
-# they change ONNX *execution* only, not the loaded weights. Including them caused #872: in a
+# the request timeout, and the resolved cache dir). Thread/parallel knobs are
+# deliberately excluded - they change ONNX *execution* only, not the loaded weights. Including them caused #872: in a
 # container/cgroup the CPU-derived thread count can drift between calls, producing
 # a fresh cache key and reloading the ~2.3GB model into a CPU arena that never
 # returns memory to the OS.
@@ -41,6 +41,7 @@ type ProviderCacheKey = tuple[
     str | None,
     str | None,
     str | None,
+    float | None,
     str,
 ]
 
@@ -122,9 +123,11 @@ def _provider_cache_key(app_config: BasicMemoryConfig) -> ProviderCacheKey:
     provider_name = app_config.semantic_embedding_provider.strip().lower()
     api_base_digest = None
     api_key_digest = None
+    timeout = None
     if provider_name in {"openai", "litellm"}:
         api_base_digest = _sensitive_value_digest(app_config.semantic_embedding_api_base)
         api_key_digest = _sensitive_value_digest(app_config.semantic_embedding_api_key)
+        timeout = app_config.semantic_embedding_timeout
 
     return (
         provider_name,
@@ -139,6 +142,7 @@ def _provider_cache_key(app_config: BasicMemoryConfig) -> ProviderCacheKey:
         app_config.semantic_embedding_query_input_type,
         embedding_prefix_digest(app_config.semantic_embedding_document_prefix),
         embedding_prefix_digest(app_config.semantic_embedding_query_prefix),
+        timeout,
         _resolve_cache_dir(app_config),
     )
 
@@ -278,6 +282,7 @@ def create_embedding_provider(app_config: BasicMemoryConfig) -> EmbeddingProvide
             base_url=app_config.semantic_embedding_api_base,
             batch_size=app_config.semantic_embedding_batch_size,
             request_concurrency=app_config.semantic_embedding_request_concurrency,
+            timeout=app_config.semantic_embedding_timeout,
             **extra_kwargs,
         )
     elif provider_name == "litellm":
@@ -304,6 +309,7 @@ def create_embedding_provider(app_config: BasicMemoryConfig) -> EmbeddingProvide
             document_input_type=app_config.semantic_embedding_document_input_type,
             query_input_type=app_config.semantic_embedding_query_input_type,
             forward_dimensions=app_config.semantic_embedding_forward_dimensions,
+            timeout=app_config.semantic_embedding_timeout,
             **extra_kwargs,
         )
     else:

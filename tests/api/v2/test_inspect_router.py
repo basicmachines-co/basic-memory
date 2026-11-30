@@ -15,6 +15,7 @@ from basic_memory.models import Project
 from basic_memory.repository.semantic_errors import (
     RerankProviderContractError,
     RerankTransientError,
+    SemanticEmbeddingTransientError,
     SemanticSearchDisabledError,
 )
 from basic_memory.repository.semantic_chunking import (
@@ -385,6 +386,7 @@ async def test_inspect_query_batch_enriches_all_known_external_ids(monkeypatch):
     ("error", "status_code"),
     [
         (RerankTransientError("reranker unavailable"), 503),
+        (SemanticEmbeddingTransientError("embedding provider unavailable"), 503),
         (RerankProviderContractError("malformed reranker response"), 502),
         # Semantic search becomes unavailable when sqlite-vec fails to load (#711).
         (SemanticSearchDisabledError("Semantic search is unavailable"), 400),

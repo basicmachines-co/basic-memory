@@ -24,3 +24,7 @@ class RerankProviderContractError(RuntimeError):
 
 class RerankTransientError(RuntimeError):
     """Raised when a reranker is temporarily unavailable and the request should be retried."""
+
+
+class SemanticEmbeddingTransientError(RuntimeError):
+    """Raised when an embedding provider is temporarily unavailable and the call can be retried."""
