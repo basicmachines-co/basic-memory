@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -194,7 +195,12 @@ class ConfigManager:
             _CONFIG_MTIME = None
             _CONFIG_SIZE = None
             try:
-                config = self.load_config()
+                # Copy and clear cache before mutating so concurrent in-process readers
+                # cannot observe an uncommitted BasicMemoryConfig instance.
+                config = self.load_config().model_copy(deep=True)
+                _CONFIG_CACHE = None
+                _CONFIG_MTIME = None
+                _CONFIG_SIZE = None
                 mutate(config)
                 return self.save_config(config, persist_env_keys=persist_env_keys)
             finally:
@@ -434,6 +440,23 @@ def _config_write_lock(file_path: Path) -> Iterator[None]:
                 held.discard(lock_path)
 
 
+def _replace_with_windows_retry(src: Path, dst: Path) -> None:
+    """Replace `dst` with `src`, retrying briefly on transient Windows reader sharing locks."""
+    if os.name != "nt":
+        os.replace(src, dst)
+        return
+    delay = 0.002
+    for attempt in range(8):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.05)
+
+
 def _write_config_locked(
     file_path: Path,
     config: BasicMemoryConfig,
@@ -444,7 +467,7 @@ def _write_config_locked(
     try:
         temp_path.write_text(json.dumps(config_dict, indent=2), encoding="utf-8")
         _secure_config_file(temp_path)
-        os.replace(temp_path, file_path)
+        _replace_with_windows_retry(temp_path, file_path)
     finally:
         temp_path.unlink(missing_ok=True)
 

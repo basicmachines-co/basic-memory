@@ -8,7 +8,7 @@ from rich.panel import Panel
 
 import basic_memory
 from basic_memory.cli.analytics import track, EVENT_PROMO_SHOWN
-from basic_memory.config import ConfigManager
+from basic_memory.config import BasicMemoryConfig, ConfigManager
 
 OSS_DISCOUNT_CODE = "BMFOSS"
 CLOUD_LEARN_MORE_URL = (
@@ -124,6 +124,16 @@ def maybe_show_cloud_promo(
 
     trigger = "first_run" if show_first_run else "version_bump"
     track(EVENT_PROMO_SHOWN, {"trigger": trigger})
+
+    update_config = getattr(manager, "update_config", None)
+    if callable(update_config):
+
+        def _stamp_promo(cfg: BasicMemoryConfig) -> None:
+            cfg.cloud_promo_first_run_shown = True
+            cfg.cloud_promo_last_version_shown = basic_memory.__version__
+
+        update_config(_stamp_promo)
+        return
 
     config.cloud_promo_first_run_shown = True
     config.cloud_promo_last_version_shown = basic_memory.__version__

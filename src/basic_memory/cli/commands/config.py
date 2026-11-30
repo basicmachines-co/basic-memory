@@ -209,45 +209,52 @@ def config_set(
     _require_known_key(key)
 
     config_manager = ConfigManager()
-    config = config_manager.load_config()
+    saved_value: list[Any] = []
 
-    # Trigger: the setting is default_project
-    # Why: the model's load-time validator replaces an unknown default with the
-    #      first project so stale config files still load. An explicit `set` must
-    #      not get that silent substitution (#1635). A display name such as
-    #      "My Project" names the same project as its key `my-project`, as in
-    #      `bm project default`.
-    # Outcome: the value is stored as the canonical config key, or the command
-    #          exits nonzero with the known projects and config.json is untouched
-    if key == "default_project":
-        project_key, _ = config_manager.get_project(value)
-        if project_key is None:
-            console.print(f"[red]Error: '{literal(value)}' is not a configured project.[/red]")
-            console.print(
-                f"[dim]Known projects: {literal(', '.join(sorted(config.projects)))}[/dim]"
-            )
+    def _apply(config: BasicMemoryConfig) -> None:
+        target_value = value
+        # Trigger: the setting is default_project
+        # Why: the model's load-time validator replaces an unknown default with the
+        #      first project so stale config files still load. An explicit `set` must
+        #      not get that silent substitution (#1635). A display name such as
+        #      "My Project" names the same project as its key `my-project`, as in
+        #      `bm project default`.
+        # Outcome: the value is stored as the canonical config key, or the command
+        #          exits nonzero with the known projects and config.json is untouched
+        if key == "default_project":
+            project_key, _ = config_manager._find_project_in_config(config, target_value)
+            if project_key is None:
+                console.print(
+                    f"[red]Error: '{literal(target_value)}' is not a configured project.[/red]"
+                )
+                console.print(
+                    f"[dim]Known projects: {literal(', '.join(sorted(config.projects)))}[/dim]"
+                )
+                raise typer.Exit(1)
+            target_value = project_key
+
+        # Validate the whole config with the candidate applied, so `value` is coerced and
+        # constrained by the same rules that guard a hand-edited config.json.
+        candidate = config.model_dump(mode="json")
+        candidate[key] = target_value
+        try:
+            validated = BasicMemoryConfig.model_validate(candidate)
+        except ValidationError as e:
+            console.print(f"[red]Error: invalid value for '{literal(key)}':[/red]")
+            console.print(f"[red]{literal(e)}[/red]")
             raise typer.Exit(1)
-        value = project_key
 
-    # Validate the whole config with the candidate applied, so `value` is coerced and
-    # constrained by the same rules that guard a hand-edited config.json.
-    candidate = config.model_dump(mode="json")
-    candidate[key] = value
-    try:
-        validated = BasicMemoryConfig.model_validate(candidate)
-    except ValidationError as e:
-        console.print(f"[red]Error: invalid value for '{literal(key)}':[/red]")
-        console.print(f"[red]{literal(e)}[/red]")
-        raise typer.Exit(1)
+        setattr(config, key, getattr(validated, key))
+        saved_value.append(getattr(config, key))
 
-    setattr(config, key, getattr(validated, key))
     # The named key is written even when its env var overrides it; every other
     # env-overridden setting keeps its on-disk value (#1631).
-    config_manager.save_config(config, persist_env_keys={key})
+    result_err = config_manager.update_config(_apply, persist_env_keys={key})
+    if isinstance(result_err, typer.Exit):
+        raise result_err
 
-    console.print(
-        f"[green]{literal(key)} = {literal(_render_value(key, getattr(config, key)))}[/green]"
-    )
+    rendered_value = saved_value[0] if saved_value else getattr(config_manager.config, key)
+    console.print(f"[green]{literal(key)} = {literal(_render_value(key, rendered_value))}[/green]")
 
     env_var = _env_var_name(key)
     if env_var in os.environ:
@@ -265,11 +272,11 @@ def config_unset(
     _require_known_key(key)
 
     config_manager = ConfigManager()
-    config = config_manager.load_config()
-
     default_value = BasicMemoryConfig.model_fields[key].get_default(call_default_factory=True)
-    setattr(config, key, default_value)
-    config_manager.save_config(config, persist_env_keys={key})
+    config_manager.update_config(
+        lambda config: setattr(config, key, default_value),
+        persist_env_keys={key},
+    )
 
     console.print(
         f"[green]{literal(key)} reverted to default: {literal(_render_value(key, default_value))}[/green]"
