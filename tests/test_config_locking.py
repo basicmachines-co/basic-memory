@@ -171,10 +171,33 @@ def test_replace_with_windows_retry_recovers_from_permission_error(tmp_path: Pat
     assert dst.read_text(encoding="utf-8") == '{"new": true}'
 
 
+def test_read_text_with_windows_retry_recovers_from_permission_error(tmp_path: Path, monkeypatch):
+    """Windows read helper retries transient PermissionError from concurrent os.replace."""
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text('{"log_level": "INFO"}', encoding="utf-8")
+
+    attempts = 0
+    real_read_text = Path.read_text
+
+    def flaky_read_text(self: Path, *args, **kwargs) -> str:
+        nonlocal attempts
+        if self == cfg_file:
+            attempts += 1
+            if attempts < 3:
+                raise PermissionError(13, "Permission denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(config_module.os, "name", "nt")
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    monkeypatch.setattr(config_module.time, "sleep", lambda _: None)
+
+    assert config_module._read_text_with_windows_retry(cfg_file) == '{"log_level": "INFO"}'
+    assert attempts == 3
+
+
 def test_locked_writes_survive_concurrent_unlocked_readers(tmp_path: Path, monkeypatch):
-    """Concurrent unlocked readers do not cause update_config writes to fail."""
+    """Concurrent unlocked load_config() readers and update_config() writers both succeed."""
     config_dir = tmp_path / ".basic-memory"
-    config_file = config_dir / "config.json"
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("BASIC_MEMORY_CONFIG_DIR", str(config_dir))
     config_module._CONFIG_CACHE = None
@@ -185,22 +208,22 @@ def test_locked_writes_survive_concurrent_unlocked_readers(tmp_path: Path, monke
     mgr.save_config(BasicMemoryConfig())
 
     env = os.environ.copy()
+    env["HOME"] = str(tmp_path)
+    env["BASIC_MEMORY_CONFIG_DIR"] = str(config_dir)
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     reader_script = """
-from pathlib import Path
-import sys
+from basic_memory import config as config_module
+from basic_memory.config import ConfigManager
 
-p = Path(sys.argv[1])
+mgr = ConfigManager()
 for _ in range(100):
-    try:
-        p.read_text(encoding="utf-8")
-    except OSError:
-        pass
+    config_module._CONFIG_CACHE = None
+    config_module._CONFIG_MTIME = None
+    config_module._CONFIG_SIZE = None
+    cfg = mgr.load_config()
+    assert cfg.log_level in ("INFO", "DEBUG")
 """
-    readers = [
-        subprocess.Popen([sys.executable, "-c", reader_script, str(config_file)], env=env)
-        for _ in range(3)
-    ]
+    readers = [subprocess.Popen([sys.executable, "-c", reader_script], env=env) for _ in range(3)]
     try:
         for i in range(15):
             err = mgr.update_config(
@@ -209,7 +232,7 @@ for _ in range(100):
             assert err is None, err
     finally:
         for proc in readers:
-            proc.wait(timeout=15)
+            assert proc.wait(timeout=15) == 0
 
 
 def test_mutate_config_locked_does_not_leak_uncommitted_cache(tmp_path: Path, monkeypatch):

@@ -210,8 +210,10 @@ def config_set(
 
     config_manager = ConfigManager()
     saved_value: list[Any] = []
+    validation_failed = False
 
-    def _apply(config: BasicMemoryConfig) -> None:
+    def _apply(config: BasicMemoryConfig) -> bool:
+        nonlocal validation_failed
         target_value = value
         # Trigger: the setting is default_project
         # Why: the model's load-time validator replaces an unknown default with the
@@ -230,7 +232,8 @@ def config_set(
                 console.print(
                     f"[dim]Known projects: {literal(', '.join(sorted(config.projects)))}[/dim]"
                 )
-                raise typer.Exit(1)
+                validation_failed = True
+                return False
             target_value = project_key
 
         # Validate the whole config with the candidate applied, so `value` is coerced and
@@ -242,16 +245,21 @@ def config_set(
         except ValidationError as e:
             console.print(f"[red]Error: invalid value for '{literal(key)}':[/red]")
             console.print(f"[red]{literal(e)}[/red]")
-            raise typer.Exit(1)
+            validation_failed = True
+            return False
 
         setattr(config, key, getattr(validated, key))
         saved_value.append(getattr(config, key))
+        return True
 
     # The named key is written even when its env var overrides it; every other
     # env-overridden setting keeps its on-disk value (#1631).
     result_err = config_manager.update_config(_apply, persist_env_keys={key})
-    if isinstance(result_err, typer.Exit):
-        raise result_err
+    if validation_failed:
+        raise typer.Exit(1)
+    if result_err is not None:
+        console.print(f"[red]Error: could not save config: {literal(str(result_err))}[/red]")
+        raise typer.Exit(1)
 
     rendered_value = saved_value[0] if saved_value else getattr(config_manager.config, key)
     console.print(f"[green]{literal(key)} = {literal(_render_value(key, rendered_value))}[/green]")
@@ -273,10 +281,13 @@ def config_unset(
 
     config_manager = ConfigManager()
     default_value = BasicMemoryConfig.model_fields[key].get_default(call_default_factory=True)
-    config_manager.update_config(
+    result_err = config_manager.update_config(
         lambda config: setattr(config, key, default_value),
         persist_env_keys={key},
     )
+    if result_err is not None:
+        console.print(f"[red]Error: could not save config: {literal(str(result_err))}[/red]")
+        raise typer.Exit(1)
 
     console.print(
         f"[green]{literal(key)} reverted to default: {literal(_render_value(key, default_value))}[/green]"

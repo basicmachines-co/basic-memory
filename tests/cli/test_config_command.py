@@ -537,3 +537,36 @@ def test_config_unset_writes_the_default_for_an_env_overridden_key(
 
     assert result.exit_code == 0, result.output
     assert json.loads(config_file.read_text())["cli_output_style"] == "rich"
+
+
+def test_config_set_validation_failure_does_not_log_update_error(runner, write_config, monkeypatch):
+    write_config(_base_config(log_level="INFO"))
+    logged_errors: list[str] = []
+    monkeypatch.setattr(
+        "basic_memory.config.logger.error", lambda msg: logged_errors.append(str(msg))
+    )
+
+    result = runner.invoke(app, ["config", "set", "cli_output_style", "invalid"])
+
+    assert result.exit_code == 1
+    assert logged_errors == []
+
+
+def test_config_set_and_unset_exit_nonzero_when_update_config_fails(
+    runner, write_config, monkeypatch
+):
+    write_config(_base_config(log_level="INFO"))
+    monkeypatch.setattr(
+        "basic_memory.config.ConfigManager.update_config",
+        lambda self, *args, **kwargs: PermissionError("Access is denied"),
+    )
+
+    set_res = runner.invoke(app, ["config", "set", "log_level", "DEBUG"])
+    assert set_res.exit_code == 1
+    assert "could not save config" in set_res.output
+    assert "log_level = DEBUG" not in set_res.output
+
+    unset_res = runner.invoke(app, ["config", "unset", "log_level"])
+    assert unset_res.exit_code == 1
+    assert "could not save config" in unset_res.output
+    assert "reverted to default" not in unset_res.output

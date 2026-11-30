@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import AbstractSet, Any, Dict, Mapping, Optional, Tuple
+from typing import AbstractSet, Any, Dict, Mapping, Optional, Tuple, TypeVar
 
 from filelock import FileLock
 from loguru import logger
@@ -39,6 +39,8 @@ from basic_memory.config_models import (
 )
 from basic_memory.telemetry import configure_telemetry
 from basic_memory.utils import generate_permalink, setup_logging
+
+_T = TypeVar("_T")
 
 
 # Cache state remains on the public module because long-lived callers and test
@@ -88,7 +90,7 @@ class ConfigManager:
 
         if self.config_file.exists():
             try:
-                file_data = json.loads(self.config_file.read_text(encoding="utf-8"))
+                file_data = json.loads(_read_text_with_windows_retry(self.config_file))
                 stale_keys = {
                     "default_project_mode",
                     "project_modes",
@@ -184,7 +186,7 @@ class ConfigManager:
 
     def _mutate_config_locked(
         self,
-        mutate: Callable[[BasicMemoryConfig], None],
+        mutate: Callable[[BasicMemoryConfig], bool | None],
         *,
         persist_env_keys: AbstractSet[str] = frozenset(),
     ) -> Exception | None:
@@ -201,7 +203,8 @@ class ConfigManager:
                 _CONFIG_CACHE = None
                 _CONFIG_MTIME = None
                 _CONFIG_SIZE = None
-                mutate(config)
+                if mutate(config) is False:
+                    return None
                 return self.save_config(config, persist_env_keys=persist_env_keys)
             finally:
                 _CONFIG_CACHE = None
@@ -210,7 +213,7 @@ class ConfigManager:
 
     def update_config(
         self,
-        mutate: Callable[[BasicMemoryConfig], None],
+        mutate: Callable[[BasicMemoryConfig], bool | None],
         *,
         persist_env_keys: AbstractSet[str] = frozenset(),
     ) -> Exception | None:
@@ -440,21 +443,29 @@ def _config_write_lock(file_path: Path) -> Iterator[None]:
                 held.discard(lock_path)
 
 
-def _replace_with_windows_retry(src: Path, dst: Path) -> None:
-    """Replace `dst` with `src`, retrying briefly on transient Windows reader sharing locks."""
+def _retry_windows_permission_error(operation: Callable[[], _T]) -> _T:
+    """Retry transient Windows sharing-violation PermissionError across concurrent readers/writers."""
     if os.name != "nt":
-        os.replace(src, dst)
-        return
+        return operation()
     delay = 0.002
     for attempt in range(8):
         try:
-            os.replace(src, dst)
-            return
+            return operation()
         except PermissionError:
             if attempt == 7:
                 raise
             time.sleep(delay)
             delay = min(delay * 2, 0.05)
+
+
+def _read_text_with_windows_retry(file_path: Path) -> str:
+    """Read UTF-8 text from `file_path`, retrying briefly on Windows sharing locks."""
+    return _retry_windows_permission_error(lambda: file_path.read_text(encoding="utf-8"))
+
+
+def _replace_with_windows_retry(src: Path, dst: Path) -> None:
+    """Replace `dst` with `src`, retrying briefly on transient Windows reader sharing locks."""
+    _retry_windows_permission_error(lambda: os.replace(src, dst))
 
 
 def _write_config_locked(
