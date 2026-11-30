@@ -634,6 +634,70 @@ async def test_sqlite_relaxed_search_keeps_word_and_script_channels_distinct(
 
 
 @pytest.mark.asyncio
+async def test_relaxed_search_ors_user_delimited_script_phrases(search_repository) -> None:
+    now = datetime.now(timezone.utc)
+    rows = [
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1313,
+            type="entity",
+            file_path="notes/first-script-phrase.md",
+            title="First script phrase",
+            content_stems="適者",
+            content_snippet="適者",
+            permalink="notes/first-script-phrase",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1314,
+            type="entity",
+            file_path="notes/second-script-phrase.md",
+            title="Second script phrase",
+            content_stems="生存",
+            content_snippet="生存",
+            permalink="notes/second-script-phrase",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1315,
+            type="entity",
+            file_path="notes/mixed-script-phrase.md",
+            title="Mixed script phrase",
+            content_stems="OpenAI 適者",
+            content_snippet="OpenAI 適者",
+            permalink="notes/mixed-script-phrase",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1316,
+            type="entity",
+            file_path="notes/third-script-phrase.md",
+            title="Third script phrase",
+            content_stems="不存在",
+            content_snippet="不存在",
+            permalink="notes/third-script-phrase",
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+    await search_repository.bulk_index_items(rows)
+
+    strict_results = await search_repository.search("適者 生存 不存在", allow_relaxed=False)
+    pure_script_results = await search_repository.search("適者 生存 不存在", allow_relaxed=True)
+    mixed_results = await search_repository.search("OpenAI 適者 生存", allow_relaxed=True)
+
+    assert strict_results == []
+    assert {result.id for result in pure_script_results} == {1313, 1314, 1315, 1316}
+    assert [result.id for result in mixed_results] == [1315]
+
+
+@pytest.mark.asyncio
 async def test_search_ranking_includes_every_script_run(search_repository) -> None:
     now = datetime.now(timezone.utc)
     row = SearchIndexRow(

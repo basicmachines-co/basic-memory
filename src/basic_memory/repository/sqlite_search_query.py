@@ -241,6 +241,18 @@ def relaxed_fts_text(search_text: str | None) -> str | None:
     return " OR ".join(_relaxed_fts_term(word) for word in words)
 
 
+def relaxed_script_fts_text(search_text: str | None) -> str | None:
+    """OR-relaxed FTS5 expression for user-delimited script phrases, or None."""
+    if not search_text:
+        return None
+    script_query = analyze_script_query(search_text.strip())
+    if len(script_query.gram_phrases) < 2:
+        return None
+    phrases = " OR ".join(f'"{" ".join(phrase)}"' for phrase in script_query.gram_phrases)
+    script_clause = f"script_ngrams: ({phrases})"
+    return f" AND ({script_clause})" if script_query.word_text else script_clause
+
+
 def is_fts5_syntax_error(exc: Exception) -> bool:
     return "fts5: syntax error" in str(exc).lower()
 
@@ -614,6 +626,9 @@ class SQLiteFts:
             result = await active_session.execute(text(sql), params)
             rows = result.fetchall()
             relaxed_fallback_used = False
+            relaxed_script = (
+                relaxed_script_fts_text(search_text) if allow_relaxed and not rows else None
+            )
             # Trigger: multi-word natural-language query matched nothing under the
             # default all-terms-AND semantics.
             # Why: questions ("when did X do Y") rarely have every word in one
@@ -622,11 +637,16 @@ class SQLiteFts:
             # Outcome: one retry with OR-joined prefix terms; bm25 still ranks
             # multi-term matches first.
             relaxed = relaxed_fts_text(relaxed_search_text) if allow_relaxed and not rows else None
-            if relaxed and params.get("text"):
+            if (relaxed and params.get("text")) or relaxed_script:
                 relaxed_fallback_used = True
-                params["text"] = (
-                    f"{SQLITE_WORD_COLUMNS}: ({relaxed})" if "script_text" in params else relaxed
-                )
+                if relaxed and params.get("text"):
+                    params["text"] = (
+                        f"{SQLITE_WORD_COLUMNS}: ({relaxed})"
+                        if "script_text" in params
+                        else relaxed
+                    )
+                if relaxed_script:
+                    params["script_text"] = relaxed_script
                 logger.debug(
                     "Strict SQLite FTS returned 0 results; retrying relaxed FTS query "
                     f"strict='{search_text}' relaxed='{relaxed}'"

@@ -626,7 +626,7 @@ def compile_fts_filter(
                 f"({script_tsquery})" for script_tsquery in script_tsqueries
             )
             from_clause = _script_candidate_from_clause(scope, params)
-            conditions.extend(
+            script_conditions = [
                 "(search_index.script_ngrams_index_col "
                 f"@@ to_tsquery('simple', :script_text_{index}) OR EXISTS ("
                 "SELECT 1 FROM search_index_fts_chunks AS script_chunk "
@@ -636,7 +636,25 @@ def compile_fts_filter(
                 "AND script_chunk.script_ngrams_index_col "
                 f"@@ to_tsquery('simple', :script_text_{index})))"
                 for index in range(len(script_tsqueries))
-            )
+            ]
+            if allow_relaxed and len(script_conditions) >= 2:
+                # Trigger: strict AND matching found no rows for multiple user-delimited
+                #          script phrases.
+                # Why: explicit whitespace separates phrases, but each phrase's grams
+                #      still need ordered adjacency. Requiring every phrase in one note
+                #      made mixed CJK/English hybrid searches lose their lexical recall.
+                # Outcome: the default remains strict AND; the search runner can switch
+                #          this one predicate to OR for its empty-result retry.
+                params["relaxed_script"] = False
+                strict_script = " AND ".join(script_conditions)
+                relaxed_script = " OR ".join(script_conditions)
+                conditions.append(
+                    "((CAST(:relaxed_script AS boolean) = FALSE AND "
+                    f"({strict_script})) OR (CAST(:relaxed_script AS boolean) = TRUE AND "
+                    f"({relaxed_script})))"
+                )
+            else:
+                conditions.extend(script_conditions)
 
     # --- Fence the text candidates (#1791) ---
     # Trigger: a GIN candidate join narrows the rows text conditions must check.
@@ -973,13 +991,20 @@ class PostgresFts:
             )
 
         async def run_search(active_session: AsyncSession):
-            relaxed = relaxed_tsquery_text(search_text) if allow_relaxed else None
+            relaxed_search_text = (
+                analyze_script_query(search_text.strip()).word_text
+                if search_text and "script_text_0" in params
+                else search_text
+            )
+            relaxed = relaxed_tsquery_text(relaxed_search_text) if allow_relaxed else None
+            relaxed_script = "relaxed_script" in params
+            fallback_available = bool((relaxed and params.get("text")) or relaxed_script)
             strict_syntax_error = False
             relaxed_fallback_used = False
             try:
                 rows = await execute_rows(active_session, params)
             except Exception as exc:
-                if not (is_tsquery_syntax_error(exc) and relaxed and params.get("text")):
+                if not (is_tsquery_syntax_error(exc) and fallback_available):
                     raise
                 strict_syntax_error = True
                 rows = []
@@ -992,7 +1017,7 @@ class PostgresFts:
             # The relaxed renderer also tokenizes punctuation safely.
             # Outcome: one retry with OR-joined prefix lexemes; ts_rank still ranks
             # multi-term matches first.
-            if relaxed and not rows and params.get("text"):
+            if fallback_available and not rows:
                 relaxed_fallback_used = True
                 retry_reason = "invalid syntax" if strict_syntax_error else "0 results"
                 logger.debug(
@@ -1003,14 +1028,17 @@ class PostgresFts:
                     "search.relaxed_fts_retry",
                     backend="postgres",
                     reason="syntax_error" if strict_syntax_error else "empty_result",
-                    token_count=len(relaxed_query_words(search_text) or ()),
+                    token_count=len(relaxed_query_words(relaxed_search_text) or ()),
                     limit=limit,
                     offset=offset,
                 ):
-                    rows = await execute_rows(
-                        active_session,
-                        {**params, "text": relaxed, "text_exact": exact_tsquery_text(relaxed)},
-                    )
+                    retry_params = dict(params)
+                    if relaxed and params.get("text"):
+                        retry_params["text"] = relaxed
+                        retry_params["text_exact"] = exact_tsquery_text(relaxed)
+                    if relaxed_script:
+                        retry_params["relaxed_script"] = True
+                    rows = await execute_rows(active_session, retry_params)
             return rows, relaxed_fallback_used
 
         try:
