@@ -4,8 +4,13 @@ import sqlite3
 
 import pytest
 
-from basic_memory.repository.postgres_search_query import relaxed_tsquery_text
-from basic_memory.repository.sqlite_search_query import relaxed_fts_text
+from basic_memory.repository.postgres_search_query import (
+    compile_fts_filter,
+    relaxed_tsquery_text,
+)
+from basic_memory.repository.search_query import PreparedSearchQuery
+from basic_memory.repository.search_scope import ProjectScope
+from basic_memory.repository.sqlite_search_query import relaxed_fts_text, relaxed_script_fts_text
 
 CREATE_FTS = (
     "CREATE VIRTUAL TABLE t USING fts5("
@@ -140,3 +145,35 @@ def test_orthographic_joiners_are_not_duplicated_into_a_second_variant() -> None
     """
     relaxed = relaxed_fts_text("نمی‌خواهم دسترسی را لغو")
     assert relaxed == "نمی‌خواهم* OR دسترسی* OR را* OR لغو*"
+
+
+def test_sqlite_relaxed_script_text_ors_user_delimited_phrases() -> None:
+    assert relaxed_script_fts_text("適者 生存") == 'script_ngrams: ("適者" OR "生存")'
+    assert relaxed_script_fts_text("OpenAI 適者 生存") == (
+        ' AND (script_ngrams: ("適者" OR "生存"))'
+    )
+    assert relaxed_script_fts_text("適者生存") is None
+
+
+def test_postgres_compiles_strict_and_relaxed_script_predicates() -> None:
+    compiled = compile_fts_filter(
+        ProjectScope.single(1),
+        PreparedSearchQuery(search_text="適者 生存"),
+        allow_relaxed=True,
+    )
+
+    assert compiled.params["relaxed_script"] is False
+    assert "CAST(:relaxed_script AS boolean)" in compiled.where_clause
+    assert " AND " in compiled.where_clause
+    assert " OR " in compiled.where_clause
+
+
+def test_postgres_keeps_script_matching_strict_when_relaxation_is_disabled() -> None:
+    compiled = compile_fts_filter(
+        ProjectScope.single(1),
+        PreparedSearchQuery(search_text="適者 生存"),
+        allow_relaxed=False,
+    )
+
+    assert "relaxed_script" not in compiled.params
+    assert "relaxed_script" not in compiled.where_clause
