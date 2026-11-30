@@ -652,29 +652,11 @@ async def test_create_with_content(entity_service: EntityService, file_service: 
     file_path = file_service.get_entity_path(entity)
     file_content, _ = await file_service.read_file(file_path)
 
-    # assert file
-    # note the permalink value is corrected
-    expected = dedent("""
-        ---
-        title: Git Workflow Guide
-        type: test
-        permalink: git-workflow-guide
-        ---
-        
-        # Git Workflow Guide
-                
-        A guide to our [[Git]] workflow. This uses some ideas from [[Trunk Based Development]].
-        
-        ## Best Practices
-        Use branches effectively:
-        - [design] Keep feature branches short-lived #git #workflow (Reduces merge conflicts)
-        - implements [[Branch Strategy]] (Our standard workflow)
-        
-        ## Common Commands
-        See the [[Git Cheat Sheet]] for reference.
-
-        """).strip()
-    assert expected == file_content
+    expected_frontmatter = (
+        "---\ntitle: Git Workflow Guide\ntype: test\npermalink: git-workflow-guide\n---\n"
+    )
+    _, _, body = content.lstrip("\n").partition("\n---\n")
+    assert file_content == expected_frontmatter + body
 
 
 @pytest.mark.asyncio
