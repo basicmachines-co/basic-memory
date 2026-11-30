@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 
 from basic_memory.deps.services import get_note_content_mutation_service
+from basic_memory.file_utils import remove_frontmatter
 from basic_memory.markdown.note_lock import (
     AGENT_WRITER,
     NoteLockAuthority,
@@ -58,10 +59,12 @@ def lock_resolver(app: FastAPI) -> LockAuthorityResolver:
     return resolver
 
 
-async def _create_locked(client: AsyncClient, v2_project_url: str) -> str:
+async def _create_locked(
+    client: AsyncClient, v2_project_url: str, *, content: str = LOCKED_CONTENT
+) -> str:
     response = await client.post(
         f"{v2_project_url}/knowledge/entities",
-        json={"title": "Runbook", "directory": "protected", "content": LOCKED_CONTENT},
+        json={"title": "Runbook", "directory": "protected", "content": content},
         params={"fast": False},
     )
     assert response.status_code == 202, response.text
@@ -111,6 +114,30 @@ async def test_person_can_unlock_and_then_edit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("separator", ["\n", "", "\r\n"], ids=["blank", "none", "crlf"])
+async def test_person_can_unlock_with_body_whitespace(
+    client: AsyncClient,
+    v2_project_url: str,
+    lock_resolver: LockAuthorityResolver,
+    separator: str,
+) -> None:
+    lock_resolver.lock_authority = PersonInWebApp()
+    lock_resolver.author = "Alice"
+    body = separator + "    indented code\r\n    more\r\n\r\n"
+    note_url = await _create_locked(
+        client, v2_project_url, content="---\nlocked: true\n---\n" + body
+    )
+    locked = await _stored(client, note_url)
+
+    response = await _put(client, note_url, _without_lock(locked))
+
+    assert response.status_code == 202, response.text
+    unlocked = await _stored(client, note_url)
+    assert not note_is_locked(unlocked)
+    assert remove_frontmatter(unlocked, strip=False) == body
+
+
+@pytest.mark.asyncio
 async def test_person_can_unlock_by_setting_locked_false(
     client: AsyncClient, v2_project_url: str, lock_resolver: LockAuthorityResolver
 ) -> None:
@@ -129,6 +156,7 @@ async def test_person_can_unlock_by_setting_locked_false(
     "change",
     [
         pytest.param(lambda c: _without_lock(c).replace("Keep", "Changed"), id="unlock-and-edit"),
+        pytest.param(lambda c: _without_lock(c) + "\n", id="unlock-and-change-whitespace"),
         pytest.param(lambda c: c.replace("Keep", "Changed"), id="edit-while-locked"),
         pytest.param(
             lambda c: _without_lock(c).replace("---\n\n", "status: draft\n---\n\n", 1),
