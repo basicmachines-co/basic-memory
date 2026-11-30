@@ -16,7 +16,7 @@ from packaging.version import InvalidVersion, Version
 from rich.console import Console
 
 import basic_memory
-from basic_memory.config import ConfigManager
+from basic_memory.config import BasicMemoryConfig, ConfigManager
 from basic_memory.cli.markup import literal
 
 PACKAGE_NAME = "basic-memory"
@@ -293,6 +293,15 @@ def print_update_status(console: Console, text: str, style: str) -> None:
 
 def _save_last_checked_timestamp(config_manager: ConfigManager, checked_at: datetime) -> None:
     """Persist the timestamp for the most recent attempted update check."""
+    update_config = getattr(config_manager, "update_config", None)
+    if callable(update_config):
+
+        def _set_checked_at(config: BasicMemoryConfig) -> None:
+            config.auto_update_last_checked_at = checked_at
+
+        update_config(_set_checked_at)
+        return
+
     config = config_manager.load_config()
     config.auto_update_last_checked_at = checked_at
     config_manager.save_config(config)

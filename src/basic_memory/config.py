@@ -6,9 +6,12 @@ import json
 import os
 import shutil
 import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import AbstractSet, Any, Dict, Mapping, Optional, Tuple
 
+from filelock import FileLock
 from loguru import logger
 
 from basic_memory import __version__
@@ -178,6 +181,40 @@ class ConfigManager:
         _CONFIG_SIZE = None
         return write_error
 
+    def _mutate_config_locked(
+        self,
+        mutate: Callable[[BasicMemoryConfig], None],
+        *,
+        persist_env_keys: AbstractSet[str] = frozenset(),
+    ) -> Exception | None:
+        """Reload, mutate, and write config while holding the inter-process lock."""
+        global _CONFIG_CACHE, _CONFIG_MTIME, _CONFIG_SIZE
+        with _config_write_lock(self.config_file):
+            _CONFIG_CACHE = None
+            _CONFIG_MTIME = None
+            _CONFIG_SIZE = None
+            try:
+                config = self.load_config()
+                mutate(config)
+                return self.save_config(config, persist_env_keys=persist_env_keys)
+            finally:
+                _CONFIG_CACHE = None
+                _CONFIG_MTIME = None
+                _CONFIG_SIZE = None
+
+    def update_config(
+        self,
+        mutate: Callable[[BasicMemoryConfig], None],
+        *,
+        persist_env_keys: AbstractSet[str] = frozenset(),
+    ) -> Exception | None:
+        """Reload, mutate, and persist configuration under the inter-process lock."""
+        try:
+            return self._mutate_config_locked(mutate, persist_env_keys=persist_env_keys)
+        except Exception as error:
+            logger.error(f"Failed to update config: {error}")
+            return error
+
     @property
     def projects(self) -> Dict[str, str]:
         """Return the legacy name-to-path project mapping."""
@@ -188,44 +225,50 @@ class ConfigManager:
         return self.config.default_project
 
     def add_project(self, name: str, path: str) -> ProjectConfig:
-        project_name, _ = self.get_project(name)
-        if project_name:  # pragma: no cover
-            raise ValueError(f"Project '{name}' already exists")
-
         project_path = Path(path)
-        config = self.load_config()
-        config.projects[name] = ProjectEntry(path=str(project_path))
-        self.save_config(config)
+
+        def _mutate(config: BasicMemoryConfig) -> None:
+            project_name, _ = self._find_project_in_config(config, name)
+            if project_name:  # pragma: no cover
+                raise ValueError(f"Project '{name}' already exists")
+            config.projects[name] = ProjectEntry(path=str(project_path))
+
+        self._mutate_config_locked(_mutate)
         return ProjectConfig(name=name, home=project_path)
 
     def remove_project(self, name: str) -> None:
-        project_name, _ = self.get_project(name)
-        if not project_name:  # pragma: no cover
-            raise ValueError(f"Project '{name}' not found")
+        def _mutate(config: BasicMemoryConfig) -> None:
+            project_name, _ = self._find_project_in_config(config, name)
+            if not project_name:  # pragma: no cover
+                raise ValueError(f"Project '{name}' not found")
+            if project_name == config.default_project:  # pragma: no cover
+                raise ValueError(f"Cannot remove the default project '{name}'")
+            del config.projects[project_name]
 
-        config = self.load_config()
-        if project_name == config.default_project:  # pragma: no cover
-            raise ValueError(f"Cannot remove the default project '{name}'")
-
-        del config.projects[project_name]
-        self.save_config(config)
+        self._mutate_config_locked(_mutate)
 
     def set_default_project(self, name: str) -> None:
-        project_name, _ = self.get_project(name)
-        if not project_name:  # pragma: no cover
-            raise ValueError(f"Project '{name}' not found")
+        def _mutate(config: BasicMemoryConfig) -> None:
+            project_name, _ = self._find_project_in_config(config, name)
+            if not project_name:  # pragma: no cover
+                raise ValueError(f"Project '{name}' not found")
+            config.default_project = project_name
 
-        config = self.load_config()
-        config.default_project = project_name
-        self.save_config(config, persist_env_keys={"default_project"})
+        self._mutate_config_locked(_mutate, persist_env_keys={"default_project"})
 
-    def get_project(self, name: str) -> Tuple[str, str] | Tuple[None, None]:
-        """Look up a project by display name or permalink."""
+    @staticmethod
+    def _find_project_in_config(
+        config: BasicMemoryConfig, name: str
+    ) -> Tuple[str, str] | Tuple[None, None]:
         project_permalink = generate_permalink(name)
-        for project_name, entry in self.config.projects.items():
+        for project_name, entry in config.projects.items():
             if project_permalink == generate_permalink(project_name):
                 return project_name, entry.path
         return None, None
+
+    def get_project(self, name: str) -> Tuple[str, str] | Tuple[None, None]:
+        """Look up a project by display name or permalink."""
+        return self._find_project_in_config(self.config, name)
 
 
 def get_project_config(project_name: Optional[str] = None) -> ProjectConfig:
@@ -345,6 +388,67 @@ def _file_config_dict(
     return config_dict
 
 
+CONFIG_LOCK_TIMEOUT_SECONDS = 10.0
+
+_THREAD_LOCKS_GUARD = threading.Lock()
+_THREAD_LOCKS: dict[Path, threading.RLock] = {}
+_HELD_LOCKS = threading.local()
+
+
+def _config_lock_path(file_path: Path) -> Path:
+    return file_path.with_name(f"{file_path.name}.lock")
+
+
+def _get_thread_lock(resolved_lock_path: Path) -> threading.RLock:
+    with _THREAD_LOCKS_GUARD:
+        lock = _THREAD_LOCKS.get(resolved_lock_path)
+        if lock is None:
+            lock = threading.RLock()
+            _THREAD_LOCKS[resolved_lock_path] = lock
+        return lock
+
+
+@contextmanager
+def _config_write_lock(file_path: Path) -> Iterator[None]:
+    """Serialize config read-modify-replace across threads and OS processes."""
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    _secure_config_dir(file_path.parent)
+    lock_path = _config_lock_path(file_path).resolve()
+    thread_lock = _get_thread_lock(lock_path)
+    held: set[Path] | None = getattr(_HELD_LOCKS, "paths", None)
+    if held is None:
+        held = set()
+        _HELD_LOCKS.paths = held
+
+    with thread_lock:
+        if lock_path in held:
+            # Avoid opening a second FileLock on the same path within the same call stack
+            # (for example, when update_config invokes load_config on first run/migration).
+            yield
+            return
+        with FileLock(str(lock_path), timeout=CONFIG_LOCK_TIMEOUT_SECONDS):
+            held.add(lock_path)
+            try:
+                yield
+            finally:
+                held.discard(lock_path)
+
+
+def _write_config_locked(
+    file_path: Path,
+    config: BasicMemoryConfig,
+    persist_env_keys: AbstractSet[str],
+) -> None:
+    config_dict = _file_config_dict(file_path, config, persist_env_keys)
+    temp_path = file_path.parent / f"{file_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        temp_path.write_text(json.dumps(config_dict, indent=2), encoding="utf-8")
+        _secure_config_file(temp_path)
+        os.replace(temp_path, file_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
 def save_basic_memory_config(
     file_path: Path,
     config: BasicMemoryConfig,
@@ -367,16 +471,8 @@ def save_basic_memory_config(
     cares finds out, without changing what happens to the ones that do not.
     """
     try:
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        _secure_config_dir(file_path.parent)
-        config_dict = _file_config_dict(file_path, config, persist_env_keys)
-        temp_path = file_path.parent / f"{file_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-        try:
-            temp_path.write_text(json.dumps(config_dict, indent=2))
-            _secure_config_file(temp_path)
-            os.replace(temp_path, file_path)
-        finally:
-            temp_path.unlink(missing_ok=True)
+        with _config_write_lock(file_path):
+            _write_config_locked(file_path, config, persist_env_keys)
         return None
     except Exception as error:
         logger.error(f"Failed to save config: {error}")
