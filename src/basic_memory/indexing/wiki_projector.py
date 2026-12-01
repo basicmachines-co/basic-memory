@@ -192,10 +192,15 @@ class WikiSkippedSource:
     example `Claude Ideas ` with a trailing space or `Notes: 2024` with a colon. Its
     index.md and log.md could not be written on every sync target, so the note (or the
     history entry that mentions it) is left out and reported, like a scope collision.
+
+    Its permalink is still the user's: the planner keeps it reserved so no generated
+    index.md or log.md can take the same identity. A deleted history entry and a
+    reserved document have none.
     """
 
     path: str
     reason: str
+    permalink: str | None = None
 
     @property
     def message(self) -> str:
@@ -480,6 +485,11 @@ def _plan_wiki_projection(
         portable_path_key(change.permalink)
         for change in changes
         if change.operation is not WikiChangeOperation.deleted
+    )
+    source_permalink_keys.update(
+        portable_path_key(source.permalink)
+        for source in snapshot.skipped_sources
+        if source.permalink is not None
     )
     identity_collisions = tuple(
         WikiProjectionConflict(

@@ -310,12 +310,16 @@ async def _load_local_wiki_snapshot(
     for relative_path in scan.file_paths:
         if not runtime_file_path_is_markdown_note(relative_path):
             continue
-        if (problem := wiki_source_path_problem(relative_path)) is not None:
+        # Reserved documents in an unportable folder are skipped unparsed: the
+        # projector never writes there, and their identity is the projector's own.
+        problem = wiki_source_path_problem(relative_path)
+        is_reserved = PurePosixPath(relative_path).name.casefold() in RESERVED_WIKI_FILENAMES
+        if problem is not None and is_reserved:
             skipped_sources.append(WikiSkippedSource(path=relative_path, reason=problem))
             continue
         path = project_root / relative_path
         content = path.read_bytes()
-        if PurePosixPath(relative_path).name.casefold() in RESERVED_WIKI_FILENAMES:
+        if is_reserved:
             reserved_documents.append(
                 WikiReservedDocument(
                     path=relative_path,
@@ -332,6 +336,11 @@ async def _load_local_wiki_snapshot(
             relative_path,
             include_project=include_project_permalinks,
         )
+        if problem is not None:
+            skipped_sources.append(
+                WikiSkippedSource(path=relative_path, reason=problem, permalink=permalink)
+            )
+            continue
         source_notes.append(
             WikiSourceNote(
                 path=relative_path,
@@ -374,7 +383,17 @@ async def _load_local_wiki_snapshot(
         # leaves that entry out of the logs; it still counts toward the watermark.
         problem = wiki_source_path_problem(change.file_path, change.previous_file_path)
         if problem is not None:
-            skipped_sources.append(WikiSkippedSource(path=change.file_path, reason=problem))
+            skipped_sources.append(
+                WikiSkippedSource(
+                    path=change.file_path,
+                    reason=problem,
+                    permalink=(
+                        None
+                        if WikiChangeOperation(change.operation) is WikiChangeOperation.deleted
+                        else change.permalink
+                    ),
+                )
+            )
             continue
         changes.append(
             WikiSourceChange(

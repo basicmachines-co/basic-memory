@@ -2053,3 +2053,19 @@ def test_skipped_sources_are_reported_while_projection_waits() -> None:
 
     assert plan.result.pending_materialization == (3,)
     assert plan.result.warnings[1:] == (skipped.message,)
+
+
+def test_skipped_source_keeps_its_permalink_reserved() -> None:
+    # A note in an unportable folder whose permalink is `guides/index` still owns
+    # that identity, so the generated guides/index.md must not claim it.
+    skipped = WikiSkippedSource(
+        path="Claude Ideas /hub.md",
+        reason="Wiki path must not contain boundary whitespace: Claude Ideas ",
+        permalink="guides/index",
+    )
+    snapshot = replace(_snapshot(), skipped_sources=(skipped,))
+
+    plan = plan_wiki_projection(_request(), snapshot)
+
+    assert [conflict.path for conflict in plan.result.identity_collisions] == ["guides/index.md"]
+    assert "guides/index.md" not in {write.path for write in plan.writes}
