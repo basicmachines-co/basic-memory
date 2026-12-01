@@ -69,6 +69,9 @@ class LocalWikiSourceState:
     notes: tuple[WikiSourceNote, ...]
     changes: tuple[WikiSourceChange, ...]
     reserved_documents: tuple[WikiReservedDocument, ...]
+    # Skipped notes still reserve their permalinks, so a change to one must
+    # invalidate a plan that decided which generated pages may be written.
+    skipped_sources: tuple[WikiSkippedSource, ...]
     ignore_patterns: tuple[str, ...]
 
 
@@ -279,6 +282,7 @@ def _source_state(
         notes=snapshot.notes,
         changes=snapshot.changes,
         reserved_documents=snapshot.reserved_documents,
+        skipped_sources=snapshot.skipped_sources,
         ignore_patterns=tuple(sorted(ignore_patterns)),
     )
 

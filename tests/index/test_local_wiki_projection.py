@@ -515,3 +515,25 @@ async def test_local_wiki_skips_unportable_paths_instead_of_failing(
     )
     await apply_local_wiki_projection(inspection, session_maker=session_maker)
     assert (config_home / "archive" / "claude-ideas" / "index.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_local_wiki_refuses_skipped_note_permalink_changed_after_planning(
+    config_home,
+    session_maker,
+    test_project,
+):
+    # A skipped note still reserves its permalink. If it changes to `log` between
+    # planning and writing, the stale plan could let log.md take that identity.
+    (config_home / "note.md").write_text("# Note\n", encoding="utf-8")
+    unportable = config_home / "Claude Ideas "
+    unportable.mkdir()
+    hub = unportable / "hub.md"
+    hub.write_text("---\ntitle: Hub\npermalink: ideas/hub\n---\n\n# Hub\n", encoding="utf-8")
+    inspection = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+    hub.write_text("---\ntitle: Hub\npermalink: log\n---\n\n# Hub\n", encoding="utf-8")
+
+    with pytest.raises(LocalWikiWriteConflict, match="projection inputs changed"):
+        await apply_local_wiki_projection(inspection, session_maker=session_maker)
+
+    assert not (config_home / "log.md").exists()
