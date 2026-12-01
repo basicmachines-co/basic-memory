@@ -149,7 +149,7 @@ PROFILES: dict[Harness, HarnessProfile] = {
         checkpoint_tags=("session", "auto-capture"),
         setup_nudge=(
             "_Basic Memory isn't set up for this project yet. Run "
-            "`/basic-memory:bm-setup` (~2 min) to configure session briefings "
+            "`/basic-memory:bm-claude-code-setup` (~2 min) to configure session briefings "
             "and checkpoints._"
         ),
         status_hint="Run `/basic-memory:bm-status` to check.",
@@ -1065,7 +1065,10 @@ def _pull_request_context(directory: str) -> PullRequestContext | None:
 def _coding_context(cfg: dict[str, Any], directory: str) -> CodingContext:
     repository = cfg.get("repository")
     if not isinstance(repository, str) or not repository.strip():
-        raise RuntimeError("coding session profile requires basicMemory.repository; rerun bm-setup")
+        raise RuntimeError(
+            "coding session profile requires basicMemory.repository; rerun the plugin setup "
+            "(/basic-memory:bm-claude-code-setup in Claude Code, $bm-setup in Codex)"
+        )
     return CodingContext(
         repository=repository.strip(),
         # as_posix keeps repo_root in the forward-slash form git already emits on

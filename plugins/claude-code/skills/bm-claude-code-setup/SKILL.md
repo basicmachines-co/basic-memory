@@ -1,6 +1,6 @@
 ---
-name: bm-setup
-description: Set up the Basic Memory plugin for this project — a short guided interview that configures the project mapping, seeds note schemas, learns or suggests placement conventions, and enables capture reflexes. Use when the user runs /basic-memory:bm-setup, says "set up basic memory", or asks to configure/bootstrap the plugin.
+name: bm-claude-code-setup
+description: Configure the Basic Memory Claude Code plugin for this repository — a short guided interview that maps the repo to a Basic Memory project, seeds note schemas, learns or suggests placement conventions, and enables capture reflexes. Use when the user runs /basic-memory:bm-claude-code-setup or asks to configure the Basic Memory plugin for this project. Not for setting up a Basic Memory account or connector; the connector serves its own setup.
 argument-hint: (no arguments — runs an interactive interview)
 ---
 
@@ -139,7 +139,7 @@ Ask only what you can't infer. Cover:
 ### 1. Seed the schemas
 The plugin ships seed schemas at `<plugin>/schemas/` — that's **two directories up
 from this skill's directory, then `schemas/`** (this skill is at
-`<plugin>/skills/bm-setup/`). Read `coding-session.md` for a coding profile or
+`<plugin>/skills/bm-claude-code-setup/`). Read `coding-session.md` for a coding profile or
 `session.md` for a general profile, then read `decision.md` and `task.md`.
 
 These schemas cover notes the Claude integration writes directly. Lifecycle

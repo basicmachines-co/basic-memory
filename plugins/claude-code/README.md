@@ -57,7 +57,7 @@ Plugin skills are namespaced under the plugin name:
 
 | Command | What it does |
 |---------|--------------|
-| `/basic-memory:bm-setup` | One-time guided setup — maps the project to a Basic Memory project, seeds the note schemas, installs the shared `memory-*` skills, optionally learns your conventions, and turns on the capture reflexes. Run this first. |
+| `/basic-memory:bm-claude-code-setup` | One-time guided setup — maps the project to a Basic Memory project, seeds the note schemas, installs the shared `memory-*` skills, optionally learns your conventions, and turns on the capture reflexes. Run this first. |
 | `/basic-memory:bm-orient` | Deliberate orientation — reads active tasks, open decisions, and recent checkpoints from the graph and summarizes where things stand, with permalinks. The mid-session counterpart to the SessionStart brief. |
 | `/basic-memory:bm-checkpoint` | Deliberate checkpoint — writes a durable handoff note (story, verification, decisions, next action). Coding setups get schema-backed `coding_session` notes with required Git identity. Also fires when you say "checkpoint this" or "wrap up". |
 | `/basic-memory:bm-decide` | Capture a durable decision — rationale, alternatives, consequences, affected work — as a `type: decision` note findable by structured recall. Also fires when you say "record this decision". |
@@ -134,7 +134,7 @@ claude plugin install basic-memory@basicmachines-co
 
 ## Configuration
 
-The fastest path is **`/basic-memory:bm-setup`** — a ~2-minute interview that writes
+The fastest path is **`/basic-memory:bm-claude-code-setup`** — a ~2-minute interview that writes
 the config, seeds the schemas, and turns on the capture reflexes. The SessionStart
 hook nudges you toward it on first run.
 
@@ -215,7 +215,7 @@ ever auto-writing to the shared graph.**
   path to a shared write.
 
 Because project names repeat across workspaces, team refs must be **workspace-qualified**
-(`my-team/notes`) or `external_id` UUIDs — `/basic-memory:bm-setup` fills these in for you
+(`my-team/notes`) or `external_id` UUIDs — `/basic-memory:bm-claude-code-setup` fills these in for you
 from `bm_project_list()`.
 
 ## Documentation

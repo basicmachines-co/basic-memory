@@ -76,7 +76,7 @@ people; sharing a decision to the team in one gesture (`/basic-memory:bm-share`)
 
 ## What you actually get
 
-Once installed and set up (`/basic-memory:bm-setup`):
+Once installed and set up (`/basic-memory:bm-claude-code-setup`):
 
 - **Session briefings** — start each session knowing your active tasks, open decisions,
   and (if on a team) recent team context.
