@@ -1,15 +1,24 @@
 """Relaxed-fallback rendering must survive the tokens the eligibility helper emits."""
 
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 
+from basic_memory.repository import sqlite_search_query
+from basic_memory.repository import postgres_search_query
 from basic_memory.repository.postgres_search_query import (
+    PostgresFts,
     compile_fts_filter,
     relaxed_tsquery_text,
 )
+from basic_memory.repository.script_ngrams import script_query_token_groups
 from basic_memory.repository.search_query import PreparedSearchQuery
 from basic_memory.repository.search_scope import ProjectScope
+from basic_memory.repository.search_index_row import SearchIndexRow
 from basic_memory.repository.sqlite_search_query import relaxed_fts_text, relaxed_script_fts_text
 
 CREATE_FTS = (
@@ -153,6 +162,184 @@ def test_sqlite_relaxed_script_text_ors_user_delimited_phrases() -> None:
         ' AND (script_ngrams: ("適者" OR "生存"))'
     )
     assert relaxed_script_fts_text("適者生存") is None
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "適者/生存",
+        "SPEC 16 顯示器 邊緣",
+        "OpenAI GPT 適者/生存",
+        "OpenAI 適者 適者",
+    ],
+)
+def test_sqlite_script_relaxation_requires_eligible_distinct_token_groups(query: str) -> None:
+    assert relaxed_script_fts_text(query) is None
+
+
+def test_script_token_groups_keep_punctuation_runs_together_and_deduplicate() -> None:
+    assert script_query_token_groups("顯示器 邊緣/面板 磁感測") == (
+        (("顯示", "示器"),),
+        (("邊緣",), ("面板",)),
+        (("磁感", "感測"),),
+    )
+    assert script_query_token_groups("OpenAI 適者 適者") == ((("適者",),),)
+
+
+def test_sqlite_relaxed_script_text_keeps_each_token_group_intact() -> None:
+    assert relaxed_script_fts_text("顯示器 邊緣/面板 磁感測") == (
+        'script_ngrams: ("顯示 示器" OR ("邊緣" AND "面板") OR "磁感 感測")'
+    )
+
+
+def test_sqlite_relaxed_script_text_does_not_match_only_one_punctuation_run() -> None:
+    expression = relaxed_script_fts_text("顯示器 邊緣/面板 磁感測")
+    assert expression is not None
+
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.execute("CREATE VIRTUAL TABLE t USING fts5(script_ngrams)")
+        connection.execute("INSERT INTO t VALUES (?)", ("面板",))
+        assert (
+            connection.execute("SELECT rowid FROM t WHERE t MATCH ?", (expression,)).fetchall()
+            == []
+        )
+
+        connection.execute("INSERT INTO t VALUES (?)", ("邊緣 面板",))
+        assert connection.execute(
+            "SELECT rowid FROM t WHERE t MATCH ?", (expression,)
+        ).fetchall() == [(2,)]
+
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "適者/生存",
+        "SPEC 16 顯示器 邊緣",
+        "OpenAI GPT 適者/生存",
+        "OpenAI 適者 適者",
+    ],
+)
+def test_postgres_does_not_compile_ineligible_or_duplicate_script_fallback(query: str) -> None:
+    compiled = compile_fts_filter(
+        ProjectScope.single(1),
+        PreparedSearchQuery(search_text=query),
+        allow_relaxed=True,
+    )
+
+    assert "relaxed_script" not in compiled.params
+
+
+@pytest.mark.asyncio
+async def test_postgres_script_only_syntax_error_does_not_repeat_the_bad_word_query(
+    session_maker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    execute = AsyncMock(side_effect=RuntimeError("syntax error in tsquery"))
+    monkeypatch.setattr(postgres_search_query, "execute_fts_statement", execute)
+
+    async with session_maker() as session:
+        results = await PostgresFts(session_maker).search(
+            ProjectScope.single(1),
+            PreparedSearchQuery(search_text="foo<bar 適者 生存"),
+            limit=10,
+            offset=0,
+            allow_relaxed=True,
+            session=session,
+        )
+
+    assert results == []
+    assert execute.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_script_only_retry_telemetry_uses_query_words_and_logs_script_fallback(
+    search_repository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spans: list[dict[str, object]] = []
+    debug_messages: list[str] = []
+
+    @contextmanager
+    def record_span(_name: str, **attributes: object) -> Iterator[None]:
+        spans.append(attributes)
+        yield
+
+    def record_debug(message: str, *_args: object) -> None:
+        debug_messages.append(message)
+
+    monkeypatch.setattr(sqlite_search_query.logfire, "span", record_span)
+    monkeypatch.setattr(sqlite_search_query.logger, "debug", record_debug)
+    monkeypatch.setattr(postgres_search_query.logger, "debug", record_debug)
+
+    now = datetime.now(timezone.utc)
+    await search_repository.index_item(
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=2201,
+            type="entity",
+            file_path="notes/script-telemetry.md",
+            title="Script telemetry",
+            content_stems="顯示器",
+            content_snippet="顯示器",
+            permalink="notes/script-telemetry",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    spans.clear()
+    debug_messages.clear()
+
+    results = await search_repository.search("顯示器 邊緣 磁感測", allow_relaxed=True)
+
+    assert results
+    retry_spans = [span for span in spans if span.get("token_count") is not None]
+    assert len(retry_spans) == 1
+    assert retry_spans[0]["token_count"] == 3
+    assert any("relaxed_script=" in message for message in debug_messages)
+
+
+@pytest.mark.asyncio
+async def test_postgres_script_only_retry_telemetry_uses_query_words_and_logs_fallback(
+    session_maker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spans: list[dict[str, object]] = []
+    debug_messages: list[str] = []
+
+    @contextmanager
+    def record_span(_name: str, **attributes: object) -> Iterator[None]:
+        spans.append(attributes)
+        yield
+
+    def record_debug(message: str, *_args: object) -> None:
+        debug_messages.append(message)
+
+    execute = AsyncMock(side_effect=[[], []])
+    monkeypatch.setattr(postgres_search_query.logfire, "span", record_span)
+    monkeypatch.setattr(postgres_search_query, "execute_fts_statement", execute)
+    monkeypatch.setattr(postgres_search_query.logger, "debug", record_debug)
+
+    async with session_maker() as session:
+        results = await PostgresFts(session_maker).search(
+            ProjectScope.single(1),
+            PreparedSearchQuery(search_text="顯示器 邊緣 磁感測"),
+            limit=10,
+            offset=0,
+            allow_relaxed=True,
+            session=session,
+        )
+
+    assert results == []
+    assert execute.await_count == 2
+    retry_spans = [span for span in spans if span.get("token_count") is not None]
+    assert len(retry_spans) == 1
+    assert retry_spans[0]["token_count"] == 3
+    assert execute.await_args_list[1].args[2]["relaxed_script"] is True
+    assert any("relaxed_script='True'" in message for message in debug_messages)
 
 
 def test_postgres_compiles_strict_and_relaxed_script_predicates() -> None:

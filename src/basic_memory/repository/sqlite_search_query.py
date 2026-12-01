@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.repository.metadata_filters import build_sqlite_json_path, parse_metadata_filters
-from basic_memory.repository.script_ngrams import analyze_script_query
+from basic_memory.repository.script_ngrams import analyze_script_query, script_query_token_groups
 from basic_memory.repository.search_filters import (
     AFTER_DATE_ORDER_BY,
     SQLITE_FILTER_DIALECT,
@@ -243,12 +243,20 @@ def relaxed_fts_text(search_text: str | None) -> str | None:
 
 def relaxed_script_fts_text(search_text: str | None) -> str | None:
     """OR-relaxed FTS5 expression for user-delimited script phrases, or None."""
-    if not search_text:
+    if not search_text or relaxed_query_words(search_text) is None:
         return None
     script_query = analyze_script_query(search_text.strip())
-    if len(script_query.gram_phrases) < 2:
+    token_groups = script_query_token_groups(search_text.strip())
+    if len(token_groups) < 2:
         return None
-    phrases = " OR ".join(f'"{" ".join(phrase)}"' for phrase in script_query.gram_phrases)
+
+    rendered_groups = []
+    for group in token_groups:
+        phrases = [f'"{" ".join(phrase)}"' for phrase in group]
+        group_expression = " AND ".join(phrases)
+        rendered_groups.append(f"({group_expression})" if len(phrases) > 1 else group_expression)
+
+    phrases = " OR ".join(rendered_groups)
     script_clause = f"script_ngrams: ({phrases})"
     return f" AND ({script_clause})" if script_query.word_text else script_clause
 
@@ -649,12 +657,12 @@ class SQLiteFts:
                     params["script_text"] = relaxed_script
                 logger.debug(
                     "Strict SQLite FTS returned 0 results; retrying relaxed FTS query "
-                    f"strict='{search_text}' relaxed='{relaxed}'"
+                    f"strict='{search_text}' relaxed='{relaxed}' relaxed_script='{relaxed_script}'"
                 )
                 with logfire.span(
                     "search.relaxed_fts_retry",
                     backend="sqlite",
-                    token_count=len(relaxed_query_words(relaxed_search_text) or ()),
+                    token_count=len(relaxed_query_words(search_text) or ()),
                     limit=limit,
                     offset=offset,
                 ):

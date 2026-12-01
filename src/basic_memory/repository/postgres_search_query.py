@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.repository.metadata_filters import parse_metadata_filters
-from basic_memory.repository.script_ngrams import analyze_script_query
+from basic_memory.repository.script_ngrams import analyze_script_query, script_query_token_groups
 from basic_memory.repository.search_filters import (
     AFTER_DATE_ORDER_BY,
     POSTGRES_FILTER_DIALECT,
@@ -617,6 +617,7 @@ def compile_fts_filter(
             conditions.append(word_condition)
 
         if script_query.gram_phrases:
+            script_token_groups = script_query_token_groups(search_text.strip())
             script_tsqueries = [
                 " <-> ".join(f"'{gram}'" for gram in phrase) for phrase in script_query.gram_phrases
             ]
@@ -637,17 +638,31 @@ def compile_fts_filter(
                 f"@@ to_tsquery('simple', :script_text_{index})))"
                 for index in range(len(script_tsqueries))
             ]
-            if allow_relaxed and len(script_conditions) >= 2:
-                # Trigger: strict AND matching found no rows for multiple user-delimited
-                #          script phrases.
-                # Why: explicit whitespace separates phrases, but each phrase's grams
-                #      still need ordered adjacency. Requiring every phrase in one note
-                #      made mixed CJK/English hybrid searches lose their lexical recall.
+            if (
+                allow_relaxed
+                and relaxed_query_words(search_text) is not None
+                and len(script_token_groups) >= 2
+            ):
+                # Trigger: strict AND matching found no rows for multiple eligible,
+                #          distinct whitespace-delimited script token groups.
+                # Why: runs split by punctuation inside one token remain conjunctive,
+                #      while separate user-delimited tokens can widen recall.
                 # Outcome: the default remains strict AND; the search runner can switch
                 #          this one predicate to OR for its empty-result retry.
                 params["relaxed_script"] = False
                 strict_script = " AND ".join(script_conditions)
-                relaxed_script = " OR ".join(script_conditions)
+                condition_by_phrase = {
+                    phrase: script_conditions[index]
+                    for index, phrase in enumerate(script_query.gram_phrases)
+                }
+                relaxed_groups = []
+                for group in script_token_groups:
+                    group_conditions = [condition_by_phrase[phrase] for phrase in group]
+                    group_expression = " AND ".join(group_conditions)
+                    relaxed_groups.append(
+                        f"({group_expression})" if len(group_conditions) > 1 else group_expression
+                    )
+                relaxed_script = " OR ".join(relaxed_groups)
                 conditions.append(
                     "((CAST(:relaxed_script AS boolean) = FALSE AND "
                     f"({strict_script})) OR (CAST(:relaxed_script AS boolean) = TRUE AND "
@@ -1004,7 +1019,7 @@ class PostgresFts:
             try:
                 rows = await execute_rows(active_session, params)
             except Exception as exc:
-                if not (is_tsquery_syntax_error(exc) and fallback_available):
+                if not (is_tsquery_syntax_error(exc) and relaxed and params.get("text")):
                     raise
                 strict_syntax_error = True
                 rows = []
@@ -1022,13 +1037,13 @@ class PostgresFts:
                 retry_reason = "invalid syntax" if strict_syntax_error else "0 results"
                 logger.debug(
                     f"Strict Postgres FTS returned {retry_reason}; retrying relaxed FTS query "
-                    f"strict='{search_text}' relaxed='{relaxed}'"
+                    f"strict='{search_text}' relaxed='{relaxed}' relaxed_script='{relaxed_script}'"
                 )
                 with logfire.span(
                     "search.relaxed_fts_retry",
                     backend="postgres",
                     reason="syntax_error" if strict_syntax_error else "empty_result",
-                    token_count=len(relaxed_query_words(relaxed_search_text) or ()),
+                    token_count=len(relaxed_query_words(search_text) or ()),
                     limit=limit,
                     offset=offset,
                 ):
