@@ -448,9 +448,11 @@ class BatchIndexer:
             existing_permalink=existing_permalink,
         )
 
-        # Trigger: markdown file has no frontmatter and sync enforcement is enabled.
+        # Trigger: markdown file has no frontmatter.
         # Why: downstream indexing relies on normalized metadata and stable permalinks.
-        # Outcome: write derived metadata back through the storage-agnostic writer.
+        # Outcome: with sync enforcement enabled, derived metadata is written back through
+        #   the storage-agnostic writer; with it disabled the resolved permalink stays an
+        #   indexing-only value, so indexing never writes to the file.
         #   A "malformed" file matches neither branch: its fenced block is not YAML,
         #   so no rewrite can know which bytes were metadata; it is indexed as-is.
         if prepared.frontmatter_state == "absent":
@@ -460,31 +462,34 @@ class BatchIndexer:
                     title=prepared.markdown.frontmatter.title,
                     type=prepared.markdown.frontmatter.type,
                 )
-            write_result = await self.file_writer.write_frontmatter(
-                IndexFrontmatterUpdate(path=prepared.file.path, metadata=frontmatter_updates)
-            )
-            sync_checksum = sync_checksum or final_checksum
-            final_checksum = write_result.checksum
-            final_content = write_result.content
+                write_result = await self.file_writer.write_frontmatter(
+                    IndexFrontmatterUpdate(path=prepared.file.path, metadata=frontmatter_updates)
+                )
+                sync_checksum = sync_checksum or final_checksum
+                final_checksum = write_result.checksum
+                final_content = write_result.content
             prepared.markdown.frontmatter.metadata.update(frontmatter_updates)
 
         # Trigger: existing markdown frontmatter may lack the canonical permalink.
         # Why: batch sync keeps permalinks stable without forcing a full rewrite when unchanged.
-        # Outcome: only the permalink field is updated when it actually differs.
+        # Outcome: only the permalink field is updated when it actually differs and sync
+        #   enforcement is enabled; with it disabled the resolved permalink stays an
+        #   indexing-only value and the file is left untouched.
         elif (
             prepared.frontmatter_state == "present"
             and final_permalink != prepared.markdown.frontmatter.permalink
         ):
             prepared.markdown.frontmatter.metadata["permalink"] = final_permalink
-            write_result = await self.file_writer.write_frontmatter(
-                IndexFrontmatterUpdate(
-                    path=prepared.file.path,
-                    metadata={"permalink": final_permalink},
+            if self.app_config.ensure_frontmatter_on_sync:
+                write_result = await self.file_writer.write_frontmatter(
+                    IndexFrontmatterUpdate(
+                        path=prepared.file.path,
+                        metadata={"permalink": final_permalink},
+                    )
                 )
-            )
-            sync_checksum = sync_checksum or final_checksum
-            final_checksum = write_result.checksum
-            final_content = write_result.content
+                sync_checksum = sync_checksum or final_checksum
+                final_checksum = write_result.checksum
+                final_content = write_result.content
         elif prepared.frontmatter_state == "malformed":
             # A leading non-YAML fence is authored body content (#1451), so it is
             # never rewritten. Its indexed Markdown identity is still mandatory.
@@ -1097,8 +1102,10 @@ class BatchIndexer:
         entity: Entity,
     ) -> _PreparedMarkdownFile:
         # Malformed frontmatter cannot be rewritten safely because the leading fence may be
-        # authored body content. Valid and absent frontmatter have already accepted canonical
-        # permalink management, so conflict suffixes must be reconciled back to the file.
+        # authored body content. Valid and absent frontmatter accept canonical permalink
+        # management, so conflict suffixes are reconciled back to the file when sync
+        # enforcement is enabled; with it disabled the reconciled permalink stays an
+        # indexing-only value.
         if (
             prepared.frontmatter_state == "malformed"
             or entity.permalink is None
@@ -1113,6 +1120,8 @@ class BatchIndexer:
             new_permalink=entity.permalink,
         )
         prepared.markdown.frontmatter.metadata["permalink"] = entity.permalink
+        if not self.app_config.ensure_frontmatter_on_sync:
+            return prepared
         write_result = await self.file_writer.write_frontmatter(
             IndexFrontmatterUpdate(
                 path=prepared.file.path,

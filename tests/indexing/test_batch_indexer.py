@@ -1704,7 +1704,7 @@ async def test_batch_indexer_strips_frontmatter_from_search_content_when_body_is
 
 
 @pytest.mark.asyncio
-async def test_batch_indexer_repairs_missing_permalink_when_optional_frontmatter_is_disabled(
+async def test_batch_indexer_resolves_permalink_without_writing_when_frontmatter_is_absent(
     app_config,
     entity_service,
     entity_repository,
@@ -1749,17 +1749,59 @@ async def test_batch_indexer_repairs_missing_permalink_when_optional_frontmatter
         index_search=False,
     )
 
-    persisted_content = (project_config.home / path).read_bytes().decode("utf-8")
     async with db.scoped_session(search_service.session_maker) as session:
         entity = await entity_repository.get_by_file_path(session, path)
     assert entity is not None
     assert entity.permalink == existing_permalink
-    assert frontmatter_writer.await_count == 1
-    assert f"permalink: {existing_permalink}" in persisted_content
-    assert "title:" not in persisted_content
-    assert "type:" not in persisted_content
-    assert indexed.markdown_content == persisted_content
-    assert (await file_service.read_file_bytes(path)).decode("utf-8") == persisted_content
+    assert entity.sync_checksum is None
+    assert frontmatter_writer.await_count == 0
+    assert (project_config.home / path).read_bytes().decode("utf-8") == original_content
+    assert indexed.markdown_content == original_content
+
+
+@pytest.mark.asyncio
+async def test_batch_indexer_leaves_existing_frontmatter_untouched_when_permalink_differs(
+    app_config,
+    entity_service,
+    entity_repository,
+    relation_repository,
+    search_service,
+    file_service,
+    project_config,
+    monkeypatch,
+):
+    app_config.ensure_frontmatter_on_sync = False
+
+    path = "notes/flow_style.md"
+    original_content = '---\ntitle: "Flow Style"\ntags: [decision, memory]\n---\n\n# Flow Style\n'
+    await _create_file(project_config.home / path, original_content)
+
+    original_writer = file_service.update_frontmatter_with_result
+    frontmatter_writer = AsyncMock(side_effect=original_writer)
+    monkeypatch.setattr(file_service, "update_frontmatter_with_result", frontmatter_writer)
+
+    batch_indexer = _make_batch_indexer(
+        app_config,
+        entity_service,
+        entity_repository,
+        relation_repository,
+        search_service,
+        file_service,
+    )
+
+    indexed = await batch_indexer.index_markdown_file(
+        await _load_input(file_service, path),
+        index_search=False,
+    )
+
+    async with db.scoped_session(search_service.session_maker) as session:
+        entity = await entity_repository.get_by_file_path(session, path)
+    assert entity is not None
+    assert entity.permalink == "test-project/notes/flow-style"
+    assert entity.sync_checksum is None
+    assert frontmatter_writer.await_count == 0
+    assert (project_config.home / path).read_bytes().decode("utf-8") == original_content
+    assert indexed.markdown_content == original_content
 
 
 @pytest.mark.asyncio

@@ -638,7 +638,7 @@ class BasicMemoryConfig(BaseSettings):
 
     ensure_frontmatter_on_sync: bool = Field(
         default=True,
-        description="Ensure markdown files have complete frontmatter during sync by adding derived title and type when missing. Canonical permalinks are always added.",
+        description="Ensure markdown files have complete frontmatter during sync by adding derived title, type, and the canonical permalink. When disabled, sync never writes to note files; permalinks are resolved for indexing only.",
     )
 
     permalinks_include_project: bool = Field(

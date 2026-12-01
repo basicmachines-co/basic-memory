@@ -2561,19 +2561,22 @@ This file has hyphens in the name.
     assert f"permalink: {hyphen_entity.permalink}" in hyphen_note_content.markdown_content
 
 
-async def test_local_project_index_adds_required_permalink_when_optional_fields_disabled(
+async def test_local_project_index_resolves_permalink_without_writing_when_optional_fields_disabled(
     test_project: Project,
     project_config,
     app_config,
     config_manager,
+    entity_repository,
+    session_maker: async_sessionmaker[AsyncSession],
     monkeypatch,
 ) -> None:
-    """The opt-out suppresses optional fields, not canonical note identity."""
+    """The opt-out suppresses optional fields and every note-file write."""
     app_config.ensure_frontmatter_on_sync = False
     config_manager.save_config(app_config)
 
     plain_path = project_config.home / "plain.md"
-    plain_path.write_text("# Plain\n\nNo frontmatter should be created.\n", encoding="utf-8")
+    original_content = "# Plain\n\nNo frontmatter should be created.\n"
+    plain_path.write_text(original_content, encoding="utf-8")
 
     result = await run_local_project_index_for_project(
         test_project,
@@ -2582,13 +2585,15 @@ async def test_local_project_index_adds_required_permalink_when_optional_fields_
     )
 
     assert result.enqueued_files == 1
-    indexed_content = plain_path.read_text(encoding="utf-8")
-    assert f"permalink: {test_project.permalink}/plain" in indexed_content
-    assert "title:" not in indexed_content
-    assert "type:" not in indexed_content
+    assert plain_path.read_text(encoding="utf-8") == original_content
+
+    async with db.scoped_session(session_maker) as session:
+        entity = await entity_repository.get_by_file_path(session, "plain.md")
+    assert entity is not None
+    assert entity.permalink == f"{test_project.permalink}/plain"
 
 
-async def test_local_project_index_preserves_thematic_break_body_after_permalink_injection(
+async def test_local_project_index_preserves_thematic_break_body_when_writes_disabled(
     test_project: Project,
     project_config,
     entity_repository,
@@ -2598,7 +2603,7 @@ async def test_local_project_index_preserves_thematic_break_body_after_permalink
     config_manager,
     monkeypatch,
 ) -> None:
-    """A leading thematic break remains body content after required identity is added."""
+    """A leading thematic break remains body content, and the file is left untouched."""
     app_config.ensure_frontmatter_on_sync = False
     config_manager.save_config(app_config)
 
@@ -2615,9 +2620,7 @@ async def test_local_project_index_preserves_thematic_break_body_after_permalink
 
     assert result.enqueued_files == 1
     persisted_content = thematic_path.read_bytes().decode("utf-8")
-    normalized_content = persisted_content.replace("\r\n", "\n")
-    assert f"permalink: {test_project.permalink}/notes/thematic-break" in persisted_content
-    assert normalized_content.endswith(original_content.rstrip())
+    assert persisted_content == original_content
 
     async with db.scoped_session(session_maker) as session:
         entity = await entity_repository.get_by_file_path(session, "notes/thematic-break.md")
@@ -2628,7 +2631,7 @@ async def test_local_project_index_preserves_thematic_break_body_after_permalink
 
     assert entity is not None
     assert note_content is not None
-    assert note_content.markdown_content == persisted_content
+    assert note_content.markdown_content == original_content
 
     results = await search_service.search(SearchQuery(text="Body content after a thematic break"))
     assert len(results) == 1
