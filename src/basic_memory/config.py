@@ -448,14 +448,13 @@ def _retry_windows_permission_error(operation: Callable[[], _T]) -> _T:
     if os.name != "nt":
         return operation()
     delay = 0.002
-    for attempt in range(8):
+    for _ in range(7):
         try:
             return operation()
         except PermissionError:
-            if attempt == 7:
-                raise
             time.sleep(delay)
             delay = min(delay * 2, 0.05)
+    return operation()
 
 
 def _read_text_with_windows_retry(file_path: Path) -> str:
