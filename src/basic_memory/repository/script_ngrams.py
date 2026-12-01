@@ -153,3 +153,18 @@ def analyze_script_query(text: str) -> ScriptQuery:
         word_text=word_text,
         gram_phrases=gram_phrases,
     )
+
+
+def script_query_token_groups(text: str) -> tuple[tuple[tuple[str, ...], ...], ...]:
+    """Group script runs by whitespace token and remove duplicate token groups."""
+    if not analyze_script_query(text).gram_phrases:
+        return ()
+
+    groups: list[tuple[tuple[str, ...], ...]] = []
+    seen_groups: set[tuple[tuple[str, ...], ...]] = set()
+    for token in text.split():
+        group = tuple(script_run_grams(run) for run in script_runs(token))
+        if group and group not in seen_groups:
+            groups.append(group)
+            seen_groups.add(group)
+    return tuple(groups)
