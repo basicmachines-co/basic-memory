@@ -21,12 +21,14 @@ from basic_memory.indexing.wiki_projector import (
     WIKI_PROJECTOR_VERSION,
     WikiReservedDocument,
     WikiScopeCollision,
+    WikiSkippedSource,
     WikiSourceChange,
     WikiSourceNote,
     WIKI_LOG_ENTRY_LIMIT,
     affected_wiki_scopes,
     plan_wiki_folder_creation,
     plan_wiki_projection,
+    wiki_source_path_problem,
 )
 from basic_memory.markdown.entity_parser import EntityParser
 
@@ -2005,3 +2007,65 @@ def test_a_stamp_only_difference_never_rewrites_a_page() -> None:
     assert {"index.md", "team/index.md", "team/notes/index.md"} <= set(plan.unchanged_paths)
     stored_root_index = project.documents["index.md"].content.decode()
     assert 'source_watermark: "2"' in stored_root_index
+
+
+@pytest.mark.parametrize(
+    ("paths", "problem"),
+    [
+        (("guides/setup.md",), None),
+        (("guides/setup.md", None), None),
+        (("archive/Claude Ideas / Priorities.md",), "boundary whitespace: archive/Claude Ideas "),
+        (("Notes: 2024/today.md",), "Windows-invalid character"),
+        (("archive/ok.md", "archive/Claude Ideas / Priorities.md"), "boundary whitespace"),
+    ],
+)
+def test_wiki_source_path_problem_names_the_unportable_path(
+    paths: tuple[str | None, ...], problem: str | None
+) -> None:
+    result = wiki_source_path_problem(*paths)
+    if problem is None:
+        assert result is None
+    else:
+        assert result is not None and problem in result
+
+
+def test_skipped_sources_are_reported_once_and_the_rest_still_projects() -> None:
+    skipped = WikiSkippedSource(
+        path="archive/Claude Ideas / Priorities.md",
+        reason="Wiki path must not contain boundary whitespace: archive/Claude Ideas ",
+    )
+    # The current note and its old move entry share one path: one warning.
+    snapshot = replace(_snapshot(), skipped_sources=(skipped, skipped))
+
+    plan = plan_wiki_projection(_request(), snapshot)
+
+    assert plan.result.warnings == (skipped.message,)
+    assert plan.result.state is WikiProjectionState.current
+    assert plan.result.output_watermark == 3
+    assert "guides/log.md" in {write.path for write in plan.writes}
+
+
+def test_skipped_sources_are_reported_while_projection_waits() -> None:
+    skipped = WikiSkippedSource(path="Notes: 2024/today.md", reason="Windows-invalid character")
+    snapshot = replace(_snapshot(materialized=False), skipped_sources=(skipped,))
+
+    plan = plan_wiki_projection(_request(), snapshot)
+
+    assert plan.result.pending_materialization == (3,)
+    assert plan.result.warnings[1:] == (skipped.message,)
+
+
+def test_skipped_source_keeps_its_permalink_reserved() -> None:
+    # A note in an unportable folder whose permalink is `guides/index` still owns
+    # that identity, so the generated guides/index.md must not claim it.
+    skipped = WikiSkippedSource(
+        path="Claude Ideas /hub.md",
+        reason="Wiki path must not contain boundary whitespace: Claude Ideas ",
+        permalink="guides/index",
+    )
+    snapshot = replace(_snapshot(), skipped_sources=(skipped,))
+
+    plan = plan_wiki_projection(_request(), snapshot)
+
+    assert [conflict.path for conflict in plan.result.identity_collisions] == ["guides/index.md"]
+    assert "guides/index.md" not in {write.path for write in plan.writes}

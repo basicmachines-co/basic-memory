@@ -185,6 +185,46 @@ class WikiReservedDocument:
 
 
 @dataclass(frozen=True, slots=True)
+class WikiSkippedSource:
+    """Accepted note or history entry whose path the Wiki cannot project portably.
+
+    A folder name can be legal on the user's machine and still not be portable, for
+    example `Claude Ideas ` with a trailing space or `Notes: 2024` with a colon. Its
+    index.md and log.md could not be written on every sync target, so the note (or the
+    history entry that mentions it) is left out and reported, like a scope collision.
+
+    Its permalink is still the user's: the planner keeps it reserved so no generated
+    index.md or log.md can take the same identity. A deleted history entry and a
+    reserved document have none.
+    """
+
+    path: str
+    reason: str
+    permalink: str | None = None
+
+    @property
+    def message(self) -> str:
+        return f"Wiki skipped {self.path}: {self.reason}"
+
+
+def wiki_source_path_problem(*paths: str | None) -> str | None:
+    """Return why the Wiki cannot project a note at these paths, or None when it can.
+
+    Adapters call this before building a WikiSourceNote, WikiSourceChange or
+    WikiReservedDocument, so one unportable path becomes a WikiSkippedSource instead
+    of an exception that fails every run for the project.
+    """
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            _normalize_note_path(path)
+        except ValueError as error:
+            return str(error)
+    return None
+
+
+@dataclass(frozen=True, slots=True)
 class WikiProjectionSnapshot:
     """Complete deterministic input needed to plan one projector run."""
 
@@ -196,6 +236,7 @@ class WikiProjectionSnapshot:
     notes: tuple[WikiSourceNote, ...]
     changes: tuple[WikiSourceChange, ...]
     reserved_documents: tuple[WikiReservedDocument, ...] = ()
+    skipped_sources: tuple[WikiSkippedSource, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.project_id.strip():
@@ -372,7 +413,7 @@ def _plan_wiki_projection(
                 updated=0,
                 unchanged=0,
                 conflicts=(),
-                warnings=(warning,),
+                warnings=(warning, *_skipped_source_warnings(snapshot)),
                 pending_materialization=pending,
             ),
         )
@@ -445,6 +486,11 @@ def _plan_wiki_projection(
         for change in changes
         if change.operation is not WikiChangeOperation.deleted
     )
+    source_permalink_keys.update(
+        portable_path_key(source.permalink)
+        for source in snapshot.skipped_sources
+        if source.permalink is not None
+    )
     identity_collisions = tuple(
         WikiProjectionConflict(
             path=reserved_paths_by_permalink[key],
@@ -476,8 +522,12 @@ def _plan_wiki_projection(
     existing_by_path = {
         portable_path_key(document.path): document for document in snapshot.reserved_documents
     }
-    collision_warnings = tuple(collision.message for collision in scope_collisions) + tuple(
-        f"Wiki skipped {conflict.path}: {conflict.reason}" for conflict in identity_collisions
+    collision_warnings = (
+        tuple(collision.message for collision in scope_collisions)
+        + tuple(
+            f"Wiki skipped {conflict.path}: {conflict.reason}" for conflict in identity_collisions
+        )
+        + _skipped_source_warnings(snapshot)
     )
     projected_scopes = tuple(
         scope
@@ -619,6 +669,13 @@ def _projection_scopes(
             current_scopes.add(scope.as_posix())
             scope = scope.parent
     return tuple(sorted(scopes & current_scopes))
+
+
+def _skipped_source_warnings(snapshot: WikiProjectionSnapshot) -> tuple[str, ...]:
+    # A note and the history entries that mention it share one path, so one
+    # unportable folder is reported once per path, not once per entry.
+    by_path = {source.path: source for source in snapshot.skipped_sources}
+    return tuple(by_path[path].message for path in sorted(by_path))
 
 
 def _scope_collisions(scopes: Iterable[str]) -> tuple[WikiScopeCollision, ...]:
