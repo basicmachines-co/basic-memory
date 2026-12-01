@@ -462,3 +462,56 @@ async def test_local_wiki_projects_existing_filename_without_rewriting_source(
     replay = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
     assert replay.state is LocalWikiState.current
     assert replay.plan.writes == ()
+
+
+@pytest.mark.asyncio
+async def test_local_wiki_skips_unportable_paths_instead_of_failing(
+    config_home,
+    session_maker,
+    test_project,
+):
+    # A folder name with a trailing space is legal on macOS and Linux but cannot be
+    # written on Windows, so neither the note in it nor the old move that mentions it
+    # may stop the rest of the project from projecting.
+    unportable = config_home / "Claude Ideas "
+    unportable.mkdir()
+    (unportable / "wishlist.md").write_text("# Wishlist\n", encoding="utf-8")
+    kept = config_home / "archive" / "claude-ideas"
+    kept.mkdir(parents=True)
+    (kept / "priorities.md").write_text("# Priorities\n", encoding="utf-8")
+    async with db.scoped_session(session_maker) as session:
+        project = await session.get(Project, test_project.id)
+        assert project is not None
+        project.partition_position = 1
+        session.add(
+            AcceptedProjectNoteChange(
+                project_id=test_project.id,
+                project_external_id=test_project.external_id,
+                partition_position=1,
+                entity_id=1,
+                note_external_id="note-1",
+                permalink="archive/claude-ideas/priorities",
+                title="Priorities",
+                operation="moved",
+                file_path="archive/claude-ideas/priorities.md",
+                previous_file_path="archive/Claude Ideas /priorities.md",
+                accepted_at=datetime.now(UTC),
+                materialized_at=datetime.now(UTC),
+                source="move_note",
+            )
+        )
+
+    inspection = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+
+    written = {write.path for write in inspection.plan.writes}
+    assert "archive/claude-ideas/index.md" in written
+    assert not any(path.startswith("Claude Ideas ") for path in written)
+    assert inspection.plan.result.source_watermark == 1
+    assert inspection.plan.result.warnings == (
+        "Wiki skipped Claude Ideas /wishlist.md: "
+        "Wiki path must not contain boundary whitespace: Claude Ideas ",
+        "Wiki skipped archive/claude-ideas/priorities.md: "
+        "Wiki path must not contain boundary whitespace: archive/Claude Ideas ",
+    )
+    await apply_local_wiki_projection(inspection, session_maker=session_maker)
+    assert (config_home / "archive" / "claude-ideas" / "index.md").exists()
