@@ -58,7 +58,7 @@ async def test_reindex_reserves_existing_malformed_identity_before_new_colliding
 
 
 @pytest.mark.asyncio
-async def test_project_index_adds_permalink_when_optional_frontmatter_is_disabled(
+async def test_project_index_resolves_permalink_without_writing_when_optional_frontmatter_is_disabled(
     test_project: Project,
     project_config,
     engine_factory,
@@ -66,7 +66,7 @@ async def test_project_index_adds_permalink_when_optional_frontmatter_is_disable
     config_manager,
     monkeypatch,
 ) -> None:
-    """Legacy opt-outs cannot disable identity or block the real config/index flow."""
+    """Legacy opt-outs cannot disable identity, but indexing must not write the file."""
     app_config.ensure_frontmatter_on_sync = False
     config_manager.save_config(app_config)
     legacy_config = json.loads(config_manager.config_file.read_text(encoding="utf-8"))
@@ -77,7 +77,8 @@ async def test_project_index_adds_permalink_when_optional_frontmatter_is_disable
     assert "disable_permalinks" not in loaded_config.model_dump()
 
     note_path = project_config.home / "legacy-note.md"
-    note_path.write_text("# Legacy Note\n\nExisting body.\n", encoding="utf-8")
+    original_content = "# Legacy Note\n\nExisting body.\n"
+    note_path.write_text(original_content, encoding="utf-8")
 
     result = await run_local_project_index_for_project(
         test_project,
@@ -87,10 +88,7 @@ async def test_project_index_adds_permalink_when_optional_frontmatter_is_disable
 
     expected_permalink = f"{test_project.permalink}/legacy-note"
     assert result.enqueued_files == 1
-    indexed_content = note_path.read_text(encoding="utf-8")
-    assert f"permalink: {expected_permalink}" in indexed_content
-    assert "title:" not in indexed_content
-    assert "type:" not in indexed_content
+    assert note_path.read_text(encoding="utf-8") == original_content
 
     _, session_maker = engine_factory
     entity_repository = EntityRepository(project_id=test_project.id)
@@ -102,7 +100,7 @@ async def test_project_index_adds_permalink_when_optional_frontmatter_is_disable
 
 
 @pytest.mark.asyncio
-async def test_project_index_reconciles_permalink_collisions_when_optional_frontmatter_is_disabled(
+async def test_project_index_resolves_permalink_collisions_without_writing_note_files(
     test_project: Project,
     project_config,
     engine_factory,
@@ -141,18 +139,12 @@ async def test_project_index_reconciles_permalink_collisions_when_optional_front
         f"{test_project.permalink}/same-note",
         f"{test_project.permalink}/same-note-1",
     }
-    assert (
-        f"permalink: {spaced_entity.permalink}"
-        in spaced_path.read_text(encoding="utf-8").splitlines()
-    )
-    assert (
-        f"permalink: {hyphen_entity.permalink}"
-        in hyphen_path.read_text(encoding="utf-8").splitlines()
-    )
+    assert spaced_path.read_text(encoding="utf-8") == "# Spaced Note\n"
+    assert hyphen_path.read_text(encoding="utf-8") == "# Hyphen Note\n"
 
 
 @pytest.mark.asyncio
-async def test_normal_project_index_backfills_an_unchanged_legacy_note(
+async def test_normal_project_index_backfills_legacy_identity_without_writing(
     test_project: Project,
     project_config,
     engine_factory,
@@ -188,7 +180,7 @@ async def test_normal_project_index_backfills_an_unchanged_legacy_note(
 
     assert result.enqueued_files == 1
     expected_permalink = f"{test_project.permalink}/legacy-null"
-    assert f"permalink: {expected_permalink}" in note_path.read_text(encoding="utf-8").splitlines()
+    assert note_path.read_text(encoding="utf-8") == legacy_content
     async with db.scoped_session(session_maker) as session:
         repaired = await entity_repository.get_by_file_path(session, "legacy-null.md")
     assert repaired is not None
