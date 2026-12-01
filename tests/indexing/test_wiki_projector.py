@@ -933,10 +933,11 @@ def test_storage_rows_for_locally_written_projection_documents_are_not_source_ch
 
     assert plan.result.identity_collisions == ()
     assert plan.result.conflicts == ()
-    # A rebuild at the new watermark rewrites only projection metadata: no log
-    # lists a generated document as a change.
-    assert plan.writes
-    assert all(b"Written Back" not in write.content for write in plan.writes)
+    # A rebuild at the new watermark would change only projection metadata, so it
+    # writes nothing: had a log listed a generated document, that log would differ.
+    assert plan.writes == ()
+    assert plan.unchanged_paths == tuple(write.path for write in initial.writes)
+    assert plan.result.output_watermark == head
 
 
 def test_requested_scopes_cannot_omit_a_changed_note_scope() -> None:
@@ -1805,3 +1806,202 @@ def test_reserved_source_identity_does_not_freeze_other_wiki_outputs(
     )
     assert replay.writes == ()
     assert replay.result.identity_collisions == plan.result.identity_collisions
+
+
+# --- Write cost per save (#2193) ---
+# Every projector write is saved, indexed and embedded like a user note, so these
+# tests pin how many pages a save rewrites, not only what the pages say.
+
+
+class _ProjectedProject:
+    """Accepted notes, journal and projector output carried across projector runs."""
+
+    def __init__(self, notes: tuple[WikiSourceNote, ...]) -> None:
+        self.notes = {note.path: note for note in notes}
+        self.changes: list[WikiSourceChange] = []
+        self.documents: dict[str, WikiReservedDocument] = {}
+        self.output_watermark = 0
+
+    def accept(
+        self,
+        operation: WikiChangeOperation,
+        path: str,
+        title: str,
+        *,
+        accepted_at: datetime = ACCEPTED_AT,
+    ) -> None:
+        permalink = path.removesuffix(".md")
+        self.notes[path] = WikiSourceNote(
+            path=path,
+            permalink=permalink,
+            title=title,
+            note_type="Note",
+            checksum=f"{path}-{len(self.changes) + 1}",
+        )
+        self.changes.append(
+            WikiSourceChange(
+                partition_position=len(self.changes) + 1,
+                operation=operation,
+                path=path,
+                permalink=permalink,
+                title=title,
+                accepted_at=accepted_at,
+                materialized=True,
+                source="mcp",
+            )
+        )
+
+    def project(self, reason: WikiProjectionReason = WikiProjectionReason.accepted_note):
+        """Run one projection through every accepted change and apply its writes."""
+        position = len(self.changes)
+        new_changes = self.changes[self.output_watermark :]
+        scopes = (
+            ()
+            if reason is not WikiProjectionReason.accepted_note
+            else affected_wiki_scopes(*(change.path for change in new_changes))
+        )
+        plan = plan_wiki_projection(
+            _request(position=position, reason=reason, scopes=scopes),
+            WikiProjectionSnapshot(
+                project_id="project-88",
+                project_name="Project 88",
+                source_partition_position=position,
+                current_output_watermark=self.output_watermark,
+                source_accepted_at=self.changes[-1].accepted_at,
+                notes=tuple(self.notes.values()),
+                changes=tuple(self.changes),
+                reserved_documents=tuple(self.documents.values()),
+            ),
+        )
+        for write in plan.writes:
+            self.documents[write.path] = _reserved(write.path, write.content)
+        self.output_watermark = plan.result.output_watermark
+        return plan
+
+
+def _project_with_daily_note() -> _ProjectedProject:
+    """A project whose Wiki is current, with one note two folders deep."""
+    project = _ProjectedProject(notes=())
+    project.accept(WikiChangeOperation.created, "overview.md", "Overview")
+    project.accept(WikiChangeOperation.created, "team/notes/daily.md", "Daily")
+    project.project(WikiProjectionReason.manual_rebuild)
+    return project
+
+
+def _written_paths(plan: WikiProjectionPlan) -> list[str]:
+    return [write.path for write in plan.writes]
+
+
+def test_burst_of_creates_in_one_run_writes_each_affected_page_once() -> None:
+    burst_size = 12
+    project = _project_with_daily_note()
+    for number in range(burst_size):
+        project.accept(
+            WikiChangeOperation.created, f"team/notes/idea-{number}.md", f"Idea {number}"
+        )
+
+    plan = project.project()
+
+    # One run covers the whole burst: the folder's index plus the log of each of the
+    # three scopes, once each. Before batching this was 6 writes per save, 72 in all.
+    assert _written_paths(plan) == [
+        "log.md",
+        "team/log.md",
+        "team/notes/index.md",
+        "team/notes/log.md",
+    ]
+    assert plan.result.output_watermark == len(project.changes)
+    written = {write.path: write.content.decode() for write in plan.writes}
+    assert all(
+        f"[[team/notes/idea-{number}|Idea {number}]]" in written["team/notes/index.md"]
+        for number in range(burst_size)
+    )
+    assert written["team/notes/log.md"].count("Created [[team/notes/idea-") == burst_size
+
+
+def test_burst_of_updates_to_one_note_costs_the_same_as_one_update() -> None:
+    single = _project_with_daily_note()
+    single.accept(WikiChangeOperation.updated, "team/notes/daily.md", "Daily")
+    single_plan = single.project()
+
+    burst = _project_with_daily_note()
+    for _ in range(20):
+        burst.accept(WikiChangeOperation.updated, "team/notes/daily.md", "Daily")
+    burst_plan = burst.project()
+
+    # The note's title and folder are unchanged, so no index changes; only the logs
+    # of its three scopes gain the day's single "Updated" entry.
+    assert _written_paths(single_plan) == ["log.md", "team/log.md", "team/notes/log.md"]
+    assert _written_paths(burst_plan) == _written_paths(single_plan)
+    assert burst.documents["team/notes/log.md"].content.decode().count("Updated ") == 1
+
+
+def test_repeated_same_day_updates_rewrite_nothing() -> None:
+    project = _project_with_daily_note()
+    project.accept(WikiChangeOperation.updated, "team/notes/daily.md", "Daily")
+    project.project()
+    projected = dict(project.documents)
+
+    plans = []
+    for minute in range(1, 6):
+        project.accept(
+            WikiChangeOperation.updated,
+            "team/notes/daily.md",
+            "Daily",
+            accepted_at=ACCEPTED_AT.replace(minute=ACCEPTED_AT.minute + minute),
+        )
+        plans.append(project.project())
+
+    # Each run still advances the watermark, but every page already says everything
+    # it would say, so nothing is written and the bytes stay the first run's bytes.
+    assert all(plan.writes == () for plan in plans)
+    assert all(
+        plan.result.output_watermark == plan.request.through_partition_position for plan in plans
+    )
+    assert plans[-1].result.unchanged == len(projected)
+    assert project.documents == projected
+
+
+def test_an_update_on_a_new_day_or_with_a_new_title_is_logged_again() -> None:
+    project = _project_with_daily_note()
+    project.accept(WikiChangeOperation.updated, "team/notes/daily.md", "Daily")
+    project.project()
+
+    project.accept(
+        WikiChangeOperation.updated,
+        "team/notes/daily.md",
+        "Daily",
+        accepted_at=ACCEPTED_AT.replace(day=ACCEPTED_AT.day + 1),
+    )
+    next_day = project.project()
+    project.accept(
+        WikiChangeOperation.updated,
+        "team/notes/daily.md",
+        "Daily standup",
+        accepted_at=ACCEPTED_AT.replace(day=ACCEPTED_AT.day + 1, hour=19),
+    )
+    renamed = project.project()
+
+    assert _written_paths(next_day) == ["log.md", "team/log.md", "team/notes/log.md"]
+    # A new title changes the folder's listing as well as the logs.
+    assert _written_paths(renamed) == [
+        "log.md",
+        "team/log.md",
+        "team/notes/index.md",
+        "team/notes/log.md",
+    ]
+    log = project.documents["team/notes/log.md"].content.decode()
+    assert log.count("Updated [[team/notes/daily|Daily]]") == 2
+    assert "Updated [[team/notes/daily|Daily standup]]" in log
+
+
+def test_a_stamp_only_difference_never_rewrites_a_page() -> None:
+    project = _project_with_daily_note()
+    project.accept(WikiChangeOperation.updated, "team/notes/daily.md", "Daily")
+    plan = project.project()
+
+    # Indexes rendered at the new watermark differ from the stored ones only in
+    # generated.at and source_watermark, so they are reported unchanged, not written.
+    assert {"index.md", "team/index.md", "team/notes/index.md"} <= set(plan.unchanged_paths)
+    stored_root_index = project.documents["index.md"].content.decode()
+    assert 'source_watermark: "2"' in stored_root_index
