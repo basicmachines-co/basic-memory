@@ -537,3 +537,24 @@ async def test_local_wiki_refuses_skipped_note_permalink_changed_after_planning(
         await apply_local_wiki_projection(inspection, session_maker=session_maker)
 
     assert not (config_home / "log.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_local_wiki_keeps_user_reserved_name_note_identity_when_skipped(
+    config_home,
+    session_maker,
+    test_project,
+):
+    # A user-written index.md in an unportable folder is still the user's note: its
+    # permalink `log` must block the generated root log.md, not be dropped.
+    (config_home / "note.md").write_text("# Note\n", encoding="utf-8")
+    unportable = config_home / "Claude Ideas "
+    unportable.mkdir()
+    (unportable / "index.md").write_text(
+        "---\ntitle: My Index\npermalink: log\n---\n\n# Mine\n", encoding="utf-8"
+    )
+
+    inspection = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+
+    assert [conflict.path for conflict in inspection.plan.result.identity_collisions] == ["log.md"]
+    assert "log.md" not in {write.path for write in inspection.plan.writes}

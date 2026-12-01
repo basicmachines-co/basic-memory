@@ -314,16 +314,17 @@ async def _load_local_wiki_snapshot(
     for relative_path in scan.file_paths:
         if not runtime_file_path_is_markdown_note(relative_path):
             continue
-        # Reserved documents in an unportable folder are skipped unparsed: the
-        # projector never writes there, and their identity is the projector's own.
         problem = wiki_source_path_problem(relative_path)
         is_reserved = PurePosixPath(relative_path).name.casefold() in RESERVED_WIKI_FILENAMES
-        if problem is not None and is_reserved:
-            skipped_sources.append(WikiSkippedSource(path=relative_path, reason=problem))
-            continue
         path = project_root / relative_path
         content = path.read_bytes()
-        if is_reserved:
+        # In an unportable folder, a projector-owned index.md or log.md has no
+        # identity of its own to keep. A user-written one is a note like any other
+        # and falls through to keep its permalink reserved.
+        if problem is not None and is_reserved and _is_projector_owned(relative_path, content):
+            skipped_sources.append(WikiSkippedSource(path=relative_path, reason=problem))
+            continue
+        if is_reserved and problem is None:
             reserved_documents.append(
                 WikiReservedDocument(
                     path=relative_path,
