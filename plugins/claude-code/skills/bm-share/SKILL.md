@@ -24,7 +24,7 @@ project — session checkpoints and `/basic-memory:bm-remember` always stay pers
    - `primaryProject` — the source project notes are read from.
 
    If `teamProjects` is empty, tell the user there's no share target configured and
-   suggest adding one (or running `/basic-memory:bm-setup`), then stop. Don't invent a
+   suggest adding one (or running `/basic-memory:bm-claude-code-setup`), then stop. Don't invent a
    target.
 
 2. **Find the source note.** From `$ARGUMENTS` (a title, permalink, or `memory://`

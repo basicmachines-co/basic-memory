@@ -60,7 +60,7 @@ def test_install(claude_run: Mock, options: list[str], answer: str | None) -> No
     result = runner.invoke(app, ["install", "claude-code", *options], input=answer)
     assert result.exit_code == 0, result.output
     assert [call.args[0] for call in claude_run.call_args_list] == [MARKETPLACE, PLUGIN]
-    assert "/basic-memory:bm-setup" in result.output
+    assert "/basic-memory:bm-claude-code-setup" in result.output
 
 
 @pytest.mark.parametrize("scope", ["project", "local"])
