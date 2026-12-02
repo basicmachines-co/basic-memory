@@ -46,6 +46,7 @@ COMBINED_EXCLUDED = {
     "memory-reflect",
     "memory-literary-analysis",
 }
+CHATGPT_COMBINED_EXCLUDED = {"memory-start"}
 INTERNAL = "memory-ci-capture"
 
 
@@ -424,13 +425,14 @@ def test_combined_skill_layout_and_routing(repo_dist: Path, tmp_path: Path, asse
     assert "Memory Quest" in frontmatter["description"]
     assert build_skills_dist.ROUTING_TABLE_MARKER not in skill_file.read_text(encoding="utf-8")
 
-    expected = sorted(set(_distributed()) - COMBINED_EXCLUDED)
+    excluded = COMBINED_EXCLUDED | (CHATGPT_COMBINED_EXCLUDED if "openai" in asset else set())
+    expected = sorted(set(_distributed()) - excluded)
     targets = _routing_targets(skill_file.read_text(encoding="utf-8"))
     assert targets == [f"references/{name}.md" for name in expected]
     for target in targets:
         assert (skill_root / target).is_file()
 
-    for name in COMBINED_EXCLUDED | {INTERNAL}:
+    for name in excluded | {INTERNAL}:
         assert not (skill_root / "references" / f"{name}.md").exists()
         assert not (skill_root / "references" / name).exists()
     assert not any("/evals/" in member for member in members)
@@ -450,14 +452,9 @@ def test_combined_references_rewrite_resource_links(repo_dist: Path, tmp_path: P
     assert "`references/assistant-setup.md`" not in onboarding
 
 
-@pytest.mark.parametrize(
-    "asset", ["skills/basic-memory.zip", "skills-openai/basic-memory-chatgpt.zip"]
-)
-def test_combined_skill_routes_new_users_to_memory_start(
-    repo_dist: Path, tmp_path: Path, asset: str
-) -> None:
+def test_combined_skill_routes_new_users_to_memory_start(repo_dist: Path, tmp_path: Path) -> None:
     """A first session goes to memory-start, which saves by default, not onboarding."""
-    skill_root = _extract(repo_dist / asset, tmp_path)
+    skill_root = _extract(repo_dist / "skills/basic-memory.zip", tmp_path)
     router = (skill_root / "SKILL.md").read_text(encoding="utf-8")
     rows = {target: row for row in router.splitlines() for target in _routing_targets(row + "\n")}
     assert "getting started" in rows["references/memory-start.md"]
@@ -467,6 +464,18 @@ def test_combined_skill_routes_new_users_to_memory_start(
 
     start = (skill_root / "references/memory-start.md").read_text(encoding="utf-8")
     assert "ask me first" in start
+
+
+def test_chatgpt_combined_skill_leaves_first_sessions_to_bm_setup(
+    repo_dist: Path, tmp_path: Path
+) -> None:
+    """ChatGPT and Codex reach Cloud's bm_setup, so no bundled skill competes with it."""
+    skill_root = _extract(repo_dist / "skills-openai/basic-memory-chatgpt.zip", tmp_path)
+    router = (skill_root / "SKILL.md").read_text(encoding="utf-8")
+    assert "memory-start" not in router
+    assert not (skill_root / "references/memory-start.md").exists()
+    # The individual skill still ships for hosts that install skills one by one.
+    assert (repo_dist / "skills-openai/memory-start-chatgpt.zip").is_file()
 
 
 def test_combined_openai_yaml(repo_dist: Path) -> None:
