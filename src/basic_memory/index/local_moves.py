@@ -122,7 +122,10 @@ class LocalProjectIndexMoveContentUpdater(ProjectIndexMoveContentUpdater):
         app_config = self.entity_service.app_config
         if app_config is None:
             raise RuntimeError("local move content updates require app_config")
-        if not app_config.update_permalinks_on_move:
+        # Trigger: move permalink updates or all sync-time frontmatter writes are disabled.
+        # Why: this updater's only content change is a note-file frontmatter rewrite.
+        # Outcome: leave the canonical bytes untouched and produce no move content plan.
+        if not app_config.update_permalinks_on_move or not app_config.ensure_frontmatter_on_sync:
             return None
         if not self.file_service.is_markdown(moved_file.new_path):
             return None

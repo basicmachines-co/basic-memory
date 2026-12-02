@@ -23,6 +23,7 @@ class MovePermalinkConfig:
     """Just the permalink policy flags the move content planner reads."""
 
     update_permalinks_on_move: bool = True
+    ensure_frontmatter_on_sync: bool = True
 
 
 @dataclass(slots=True)
@@ -110,6 +111,22 @@ async def test_plan_moved_file_content_respects_move_permalink_policy(tmp_path: 
         StaticMoveEntityService(app_config=MovePermalinkConfig(update_permalinks_on_move=False)),
     )
     assert await no_move_updates.plan_moved_file_content(_session(), _moved_file()) is None
+
+
+@pytest.mark.asyncio
+async def test_plan_moved_file_content_respects_frontmatter_write_policy(tmp_path: Path) -> None:
+    moved_file = _moved_file()
+    file_path = tmp_path / moved_file.new_path
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    original_content = b"---\ntitle: Renamed\n---\n\n# Renamed\n"
+    file_path.write_bytes(original_content)
+    updater = _updater(
+        tmp_path,
+        StaticMoveEntityService(app_config=MovePermalinkConfig(ensure_frontmatter_on_sync=False)),
+    )
+
+    assert await updater.plan_moved_file_content(_session(), moved_file) is None
+    assert file_path.read_bytes() == original_content
 
 
 @pytest.mark.asyncio

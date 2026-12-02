@@ -1729,7 +1729,7 @@ async def test_batch_indexer_resolves_permalink_without_writing_when_frontmatter
     assert existing_permalink is not None
 
     original_content = "# Frontmatterless\n\nBody content.\n"
-    await _create_file(project_config.home / path, original_content)
+    await _create_file(project_config.home / path, original_content.encode("utf-8"))
 
     original_writer = file_service.update_frontmatter_with_result
     frontmatter_writer = AsyncMock(side_effect=original_writer)
@@ -1774,7 +1774,7 @@ async def test_batch_indexer_leaves_existing_frontmatter_untouched_when_permalin
 
     path = "notes/flow_style.md"
     original_content = '---\ntitle: "Flow Style"\ntags: [decision, memory]\n---\n\n# Flow Style\n'
-    await _create_file(project_config.home / path, original_content)
+    await _create_file(project_config.home / path, original_content.encode("utf-8"))
 
     original_writer = file_service.update_frontmatter_with_result
     frontmatter_writer = AsyncMock(side_effect=original_writer)
