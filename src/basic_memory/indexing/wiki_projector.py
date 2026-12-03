@@ -1,10 +1,37 @@
-"""Deterministic, storage-neutral planning for the Basic Memory Wiki Projector."""
+"""Deterministic, storage-neutral planning for the Basic Memory Wiki Projector.
+
+The projector keeps an `index.md` and a `log.md` in every folder ("scope") and in the
+project root. Each page it writes is saved, indexed and embedded like a user note, so
+its write count is its cost (#2193).
+
+Cost of one accepted save to a note `d` folders deep (it has `d + 1` scopes):
+
+| Save                                      | Before         | Now                       |
+|-------------------------------------------|----------------|---------------------------|
+| Update, same title, first one that day    | `2 * (d + 1)`  | `d + 1` (logs only)       |
+| Update, same title, again that day        | `2 * (d + 1)`  | `0`                       |
+| Create in an existing folder              | `2 * (d + 1)`  | `d + 2` (logs + 1 index)  |
+| Rename the title                          | `2 * (d + 1)`  | `d + 2` (logs + 1 index)  |
+
+A note in `a/b/` has three scopes (`a/b`, `a` and the root): every save used to cost 6
+writes, and now costs 0 to 4. Moves, deletes and new folders also rewrite each index
+whose listing changes. Two rules make this:
+
+- A page is written only when its content changes. The `generated.at` and
+  `source_watermark` stamp alone never causes a rewrite.
+- A log keeps one "Updated" entry per note per UTC day (until the note is renamed,
+  moved or deleted); see `_log_worthy_changes`.
+
+One run plans every accepted change up to its target position and merges the scopes
+those changes affect, so a burst of `N` saves that lands in one run writes each
+affected page at most once, not `N` times.
+"""
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import StrEnum
 from hashlib import sha256
 import json
@@ -158,6 +185,46 @@ class WikiReservedDocument:
 
 
 @dataclass(frozen=True, slots=True)
+class WikiSkippedSource:
+    """Accepted note or history entry whose path the Wiki cannot project portably.
+
+    A folder name can be legal on the user's machine and still not be portable, for
+    example `Claude Ideas ` with a trailing space or `Notes: 2024` with a colon. Its
+    index.md and log.md could not be written on every sync target, so the note (or the
+    history entry that mentions it) is left out and reported, like a scope collision.
+
+    Its permalink is still the user's: the planner keeps it reserved so no generated
+    index.md or log.md can take the same identity. A deleted history entry and a
+    reserved document have none.
+    """
+
+    path: str
+    reason: str
+    permalink: str | None = None
+
+    @property
+    def message(self) -> str:
+        return f"Wiki skipped {self.path}: {self.reason}"
+
+
+def wiki_source_path_problem(*paths: str | None) -> str | None:
+    """Return why the Wiki cannot project a note at these paths, or None when it can.
+
+    Adapters call this before building a WikiSourceNote, WikiSourceChange or
+    WikiReservedDocument, so one unportable path becomes a WikiSkippedSource instead
+    of an exception that fails every run for the project.
+    """
+    for path in paths:
+        if path is None:
+            continue
+        try:
+            _normalize_note_path(path)
+        except ValueError as error:
+            return str(error)
+    return None
+
+
+@dataclass(frozen=True, slots=True)
 class WikiProjectionSnapshot:
     """Complete deterministic input needed to plan one projector run."""
 
@@ -169,6 +236,7 @@ class WikiProjectionSnapshot:
     notes: tuple[WikiSourceNote, ...]
     changes: tuple[WikiSourceChange, ...]
     reserved_documents: tuple[WikiReservedDocument, ...] = ()
+    skipped_sources: tuple[WikiSkippedSource, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.project_id.strip():
@@ -345,7 +413,7 @@ def _plan_wiki_projection(
                 updated=0,
                 unchanged=0,
                 conflicts=(),
-                warnings=(warning,),
+                warnings=(warning, *_skipped_source_warnings(snapshot)),
                 pending_materialization=pending,
             ),
         )
@@ -418,6 +486,11 @@ def _plan_wiki_projection(
         for change in changes
         if change.operation is not WikiChangeOperation.deleted
     )
+    source_permalink_keys.update(
+        portable_path_key(source.permalink)
+        for source in snapshot.skipped_sources
+        if source.permalink is not None
+    )
     identity_collisions = tuple(
         WikiProjectionConflict(
             path=reserved_paths_by_permalink[key],
@@ -449,14 +522,19 @@ def _plan_wiki_projection(
     existing_by_path = {
         portable_path_key(document.path): document for document in snapshot.reserved_documents
     }
-    collision_warnings = tuple(collision.message for collision in scope_collisions) + tuple(
-        f"Wiki skipped {conflict.path}: {conflict.reason}" for conflict in identity_collisions
+    collision_warnings = (
+        tuple(collision.message for collision in scope_collisions)
+        + tuple(
+            f"Wiki skipped {conflict.path}: {conflict.reason}" for conflict in identity_collisions
+        )
+        + _skipped_source_warnings(snapshot)
     )
     projected_scopes = tuple(
         scope
         for scope in projected_scopes
         if portable_path_key(_reserved_path(scope, "index.md")) not in skipped_identity_paths
     )
+    log_changes = _log_worthy_changes(changes)
     rendered: dict[str, bytes] = {}
     for scope in scopes:
         rendered[_reserved_path(scope, "index.md")] = _render_index(
@@ -468,7 +546,7 @@ def _plan_wiki_projection(
         )
         rendered[_reserved_path(scope, "log.md")] = _render_log(
             snapshot=snapshot,
-            changes=changes,
+            changes=log_changes,
             scope=scope,
             source_watermark=request.through_partition_position,
         )
@@ -515,14 +593,14 @@ def _plan_wiki_projection(
     updated = 0
     for path, content in sorted(rendered.items()):
         existing = existing_by_path.get(portable_path_key(path))
-        if existing is not None and (
-            existing.content == content
-            or (
-                projector_only_advance
-                and _without_projection_metadata(existing.content)
-                == _without_projection_metadata(content)
-            )
-        ):
+        # Every rendered page carries the run's `generated.at` and `source_watermark`,
+        # so its bytes change on every run even when nothing it lists changed. Each
+        # write is then saved, indexed and embedded like a user note (#2193), so a
+        # page is rewritten only when its content changes. Its stamp then records the
+        # run that last changed it; the run ledger owns the project's watermark.
+        if existing is not None and _without_projection_metadata(
+            existing.content
+        ) == _without_projection_metadata(content):
             unchanged_paths.append(path)
             continue
         writes.append(
@@ -591,6 +669,13 @@ def _projection_scopes(
             current_scopes.add(scope.as_posix())
             scope = scope.parent
     return tuple(sorted(scopes & current_scopes))
+
+
+def _skipped_source_warnings(snapshot: WikiProjectionSnapshot) -> tuple[str, ...]:
+    # A note and the history entries that mention it share one path, so one
+    # unportable folder is reported once per path, not once per entry.
+    by_path = {source.path: source for source in snapshot.skipped_sources}
+    return tuple(by_path[path].message for path in sorted(by_path))
 
 
 def _scope_collisions(scopes: Iterable[str]) -> tuple[WikiScopeCollision, ...]:
@@ -680,6 +765,37 @@ def _render_index(
         # so those links should become relations in the graph.
         parse_semantics=True,
     )
+
+
+def _log_worthy_changes(changes: tuple[WikiSourceChange, ...]) -> tuple[WikiSourceChange, ...]:
+    """Drop updates that would repeat the note's newest log entry for the same UTC day.
+
+    Agents often append to the same note many times a day. Logging each append put a
+    new line, and so a rewrite, into the log of the note's folder and every folder
+    above it. An update that follows the note's own "Updated" entry on the same UTC
+    day, with the same path and title, adds nothing a reader can use, so that entry
+    stands for all of them and the logs stay byte-identical. A create, rename, move,
+    delete or a new day starts a new entry.
+    """
+    latest_entry_by_permalink: dict[str, WikiSourceChange] = {}
+    worthy: list[WikiSourceChange] = []
+    for change in sorted(changes, key=lambda change: change.partition_position):
+        if not change.materialized:
+            worthy.append(change)
+            continue
+        latest = latest_entry_by_permalink.get(change.permalink)
+        if (
+            change.operation is WikiChangeOperation.updated
+            and latest is not None
+            and latest.operation is WikiChangeOperation.updated
+            and latest.path == change.path
+            and latest.title == change.title
+            and _utc_date(latest.accepted_at) == _utc_date(change.accepted_at)
+        ):
+            continue
+        latest_entry_by_permalink[change.permalink] = change
+        worthy.append(change)
+    return tuple(worthy)
 
 
 def _render_log(
@@ -970,6 +1086,10 @@ def _direct_child_projected_scope(scope: str, projected_scope: str) -> str | Non
 
 def _display_name(value: str) -> str:
     return value.replace("-", " ").replace("_", " ").strip().title()
+
+
+def _utc_date(value: datetime) -> date:
+    return value.astimezone(timezone.utc).date()
 
 
 def _isoformat_utc(value: datetime) -> str:

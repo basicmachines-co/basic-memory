@@ -13,17 +13,16 @@
 ## Skip the install — try Basic Memory in the cloud
 
 Claude, Codex, or Cursor connected in 30 seconds. No Python, no JSON, no
-terminal. **$15.00/mo locked in for life** (12.50/mo yearly pricing). 7-day free
-trial — cancel any time before day 7 if it's not for you. Beta pricing —
-sign up now and your rate never goes up. OSS users: code `BMFOSS` takes
-another 20% off for 3 months.
+terminal. **Plans start at $19/mo**, with a 7-day free trial. Cancel any time
+before day 7 if it's not for you. OSS users: code `BMFOSS` takes 20% off for
+3 months.
 
 [Start free trial →](https://basicmemory.com?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=banner)
 
 ### Basic Memory Teams is now available!
 
 Give your team a single, shared cloud workspace. Knowledge isn't confined to one person — anything a teammate writes is immediately available to everyone else and to their AI assistants. 
-Edit a note together in real time, hand work off between humans and agents, and build one connected knowledge base instead of scattered copies. Same pricing - start with one user and add more as needed. 
+Edit a note together in real time, hand work off between humans and agents, and build one connected knowledge base instead of scattered copies. Cloud includes 2 members, Pro includes 10 with invite-only projects, and Business includes 25.
 
 ---
 
@@ -66,7 +65,7 @@ Pick the path that fits you. Both run the same product on the same Markdown.
 - Cross-device sync built in
 - We handle hosting, backups, snapshots
 
-**$15.00/mo locked for life** · 7-day free trial · cancel any time
+**From $19/mo** · 7-day free trial · cancel any time
 
 [**Start free trial →**](https://basicmemory.com?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=quickstart)
 
@@ -148,14 +147,19 @@ Built on WorkOS AuthKit, Neon Postgres, and Tigris S3.
 
 ### Pricing
 
-**$15.00/mo, locked in for the life of your subscription** (regular price
-$19). Sign up during beta and the rate never goes up — as long as you stay
-subscribed, you keep the price. One plan, no tiers, no surprise upgrades.
-Unlimited notes, unlimited projects, every feature.
+Three plans, each with unlimited notes and projects:
+
+- **Cloud, $19/mo.** For individuals. Up to 2 members.
+- **Pro, $99/mo.** Up to 10 members, invite-only projects, and scoped API keys.
+- **Business, $249/mo.** Up to 25 members, audit log, and longer snapshot history.
+
+Each plan includes monthly usage credits. See
+[basicmemory.com/pricing](https://basicmemory.com/pricing?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=pricing)
+for details.
 
 - 7-day free trial. Cancel any time before day 7 if it's not for you.
 - Cancel anytime after that too — export your notes whenever you want.
-- OSS users: code `BMFOSS` for another 20% off for 3 months (~$11.40/mo).
+- OSS users: code `BMFOSS` for 20% off for 3 months.
 
 [**Start your 7-day free trial →**](https://basicmemory.com?utm_source=github&utm_medium=referral&utm_campaign=readme&utm_content=cloud-section)
 
@@ -164,7 +168,7 @@ Unlimited notes, unlimited projects, every feature.
 |  | Cloud | Local |
 |---|---|---|
 | **Setup time** | 30 seconds | 2 minutes (requires Python) |
-| **Cost** | $15.00/mo, locked for life (7-day trial) | Free |
+| **Cost** | From $19/mo (7-day trial) | Free |
 | **Storage** | We host (Tigris S3) | Your disk |
 | **Cross-device sync** | Built in | Manual (Git, Syncthing, etc.) |
 | **Mobile access** | Yes (web + app) | No |
@@ -215,7 +219,7 @@ just package-check-openclaw
 
 The Claude Code plugin is the bridge between Claude's working memory and Basic
 Memory — session-start briefings, pre-compaction checkpoints, an opt-in capture
-output style, and `/basic-memory:bm-setup` · `:remember` · `:share` · `:status`.
+output style, and `/basic-memory:bm-claude-code-setup` · `:remember` · `:share` · `:status`.
 
 **Connect the Basic Memory MCP server first** — see [Connect your AI
 client](#connect-your-ai-client). The plugin's hooks and skills call it, so it's a

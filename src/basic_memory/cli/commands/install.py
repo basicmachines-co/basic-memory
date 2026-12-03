@@ -151,7 +151,7 @@ def install_claude_code(
             ("plugin", "install", "basic-memory@basicmachines-co", "--scope", scope.value),
         ),
         next_steps=(
-            "Basic Memory plugin installed. Restart Claude Code and run /basic-memory:bm-setup.",
+            "Basic Memory plugin installed. Restart Claude Code and run /basic-memory:bm-claude-code-setup.",
             # The plugin ships no MCP server of its own, so an unconnected server
             # leaves every skill failing on its first tool call.
             "Its skills call the Basic Memory MCP server; connect it if you have not: "

@@ -154,7 +154,7 @@ def test_session_start_unconfigured_prints_setup_nudge(bm_home: Path, tmp_path: 
 
     assert result.exit_code == 0
     assert "isn't set up for this project yet" in result.stdout
-    assert "/basic-memory:bm-setup" in result.stdout
+    assert "/basic-memory:bm-claude-code-setup" in result.stdout
 
 
 def test_session_start_configured_but_unreachable_signals_status(
