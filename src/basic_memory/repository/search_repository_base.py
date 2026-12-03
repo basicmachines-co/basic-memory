@@ -783,6 +783,11 @@ class SearchRepositoryBase(ABC):
             expected_deletions=expected_deletions,
         )
 
+    # SQLite caps expression-tree depth at SQLITE_MAX_EXPR_DEPTH (1000). Each
+    # expected generation is a 3-term AND under an OR chain, so one statement
+    # fails for large stale manifests (#2209). Batch like SQLiteVecIndex.delete.
+    _STAGE_DELETION_BATCH_SIZE = 200
+
     async def _stage_vector_deletions(
         self,
         session: AsyncSession,
@@ -792,52 +797,66 @@ class SearchRepositoryBase(ABC):
         expected_deletions: Sequence[_StagedVectorDeletion] | None = None,
     ) -> list[_StagedVectorDeletion]:
         """Durably stage and return the exact manifest generations to delete."""
-        params: dict[str, object] = {
+        base_params: dict[str, object] = {
             "project_id": self.project_id,
             "entity_id": entity_id,
         }
-        generation_clause = ""
+        statements: list[tuple[str, dict[str, object]]] = []
         if expected_deletions is not None:
             if not expected_deletions:
                 return []
-            predicates: list[str] = []
-            for index, deletion in enumerate(expected_deletions):
-                params[f"row_id_{index}"] = deletion.row_id
-                params[f"source_hash_{index}"] = deletion.source_hash
-                params[f"vector_index_{index}"] = deletion.vector_index
-                predicates.append(
-                    f"(id = :row_id_{index} "
-                    f"AND source_hash = :source_hash_{index} "
-                    f"AND vector_index = :vector_index_{index})"
+            generations = list(
+                dict.fromkeys(
+                    (deletion.row_id, deletion.source_hash, deletion.vector_index)
+                    for deletion in expected_deletions
                 )
-            generation_clause = " AND (" + " OR ".join(predicates) + ")"
+            )
+            for start in range(0, len(generations), self._STAGE_DELETION_BATCH_SIZE):
+                params = dict(base_params)
+                predicates: list[str] = []
+                batch = generations[start : start + self._STAGE_DELETION_BATCH_SIZE]
+                for index, (row_id, source_hash, vector_index) in enumerate(batch):
+                    params[f"row_id_{index}"] = row_id
+                    params[f"source_hash_{index}"] = source_hash
+                    params[f"vector_index_{index}"] = vector_index
+                    predicates.append(
+                        f"(id = :row_id_{index} "
+                        f"AND source_hash = :source_hash_{index} "
+                        f"AND vector_index = :vector_index_{index})"
+                    )
+                statements.append((" AND (" + " OR ".join(predicates) + ")", params))
         elif row_ids is not None:
             if not row_ids:
                 return []
+            params = dict(base_params)
             placeholders: list[str] = []
             for index, row_id in enumerate(row_ids):
                 params[f"row_id_{index}"] = row_id
                 placeholders.append(f":row_id_{index}")
-            generation_clause = " AND id IN (" + ", ".join(placeholders) + ")"
+            statements.append((" AND id IN (" + ", ".join(placeholders) + ")", params))
+        else:
+            statements.append(("", base_params))
 
-        result = await session.execute(
-            text(
-                "UPDATE search_vector_chunks SET embedding_status = 'pending' "
-                "WHERE project_id = :project_id AND entity_id = :entity_id"
-                + generation_clause
-                + " RETURNING id, chunk_key, source_hash, vector_index"
-            ),
-            params,
-        )
-        staged = [
-            _StagedVectorDeletion(
-                row_id=int(row["id"]),
-                chunk_key=str(row["chunk_key"]),
-                source_hash=str(row["source_hash"]),
-                vector_index=str(row["vector_index"]),
+        staged: list[_StagedVectorDeletion] = []
+        for generation_clause, params in statements:
+            result = await session.execute(
+                text(
+                    "UPDATE search_vector_chunks SET embedding_status = 'pending' "
+                    "WHERE project_id = :project_id AND entity_id = :entity_id"
+                    + generation_clause
+                    + " RETURNING id, chunk_key, source_hash, vector_index"
+                ),
+                params,
             )
-            for row in result.mappings().all()
-        ]
+            staged.extend(
+                _StagedVectorDeletion(
+                    row_id=int(row["id"]),
+                    chunk_key=str(row["chunk_key"]),
+                    source_hash=str(row["source_hash"]),
+                    vector_index=str(row["vector_index"]),
+                )
+                for row in result.mappings().all()
+            )
         self._assert_manifest_vector_ownership(deletion.vector_index for deletion in staged)
         return staged
 
