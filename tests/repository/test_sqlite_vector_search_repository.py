@@ -2580,3 +2580,72 @@ async def test_returned_rows_quote_their_own_best_chunks_and_ranking_reads_no_te
     ]
     assert [key.chunk_key for key in excerpts[("entity", others[0])]] == [f"entity:{others[0]}:0"]
     assert ("entity", 3999) not in excerpts
+
+
+@pytest.mark.asyncio
+async def test_stage_vector_deletions_batches_above_expression_depth_limit(search_repository):
+    """Staging more than ~995 expected deletions must not hit SQLITE_MAX_EXPR_DEPTH (#2209)."""
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("SQLite expression-depth limit is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    await search_repository.init_search_index()
+    project_id = search_repository.project_id
+    count = 1400
+    expected: list[StagedVectorDeletion] = []
+
+    async with db.scoped_session(search_repository.session_maker) as session:
+        for i in range(count):
+            row_id = 2209000 + i
+            chunk_key = f"entity:2209:{i}"
+            await session.execute(
+                text(
+                    "INSERT INTO search_vector_chunks ("
+                    "id, entity_id, project_id, chunk_key, source_type, source_row_id, "
+                    "chunk_index, chunk_text, source_hash, entity_fingerprint, "
+                    "embedding_model, vector_index, embedding_status"
+                    ") VALUES ("
+                    ":id, 2209, :project_id, :chunk_key, 'entity', 2209, :chunk_index, "
+                    "'text', 'hash-2209', 'fingerprint', :embedding_model, "
+                    "'sqlite-vec', 'ready')"
+                ),
+                {
+                    "id": row_id,
+                    "project_id": project_id,
+                    "chunk_key": chunk_key,
+                    "chunk_index": i,
+                    "embedding_model": search_repository._embedding_model_key(),
+                },
+            )
+            expected.append(
+                StagedVectorDeletion(
+                    row_id=row_id,
+                    chunk_key=chunk_key,
+                    source_hash="hash-2209",
+                    vector_index="sqlite-vec",
+                )
+            )
+        # A row whose generation moved on must not be staged.
+        await session.execute(
+            text("UPDATE search_vector_chunks SET source_hash = 'hash-newer' WHERE id = :id"),
+            {"id": 2209000},
+        )
+        await session.commit()
+
+    async with db.scoped_session(search_repository.session_maker) as session:
+        staged = await search_repository._delete_entity_chunks(
+            session, 2209, expected_deletions=expected + expected[:10]
+        )
+        await session.commit()
+
+    assert sorted(item.row_id for item in staged) == [2209000 + i for i in range(1, count)]
+    async with db.scoped_session(search_repository.session_maker) as session:
+        pending = await session.scalar(
+            text(
+                "SELECT COUNT(*) FROM search_vector_chunks "
+                "WHERE project_id = :project_id AND entity_id = 2209 "
+                "AND embedding_status = 'pending'"
+            ),
+            {"project_id": project_id},
+        )
+    assert pending == count - 1
