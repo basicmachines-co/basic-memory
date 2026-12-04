@@ -124,7 +124,7 @@ def test_runner_preserves_abrupt_pytest_exit(tmp_path: Path, exit_code: int) -> 
     assert result.returncode == exit_code, result.stdout + result.stderr
 
 
-def test_shards_run_all_tests_without_testmon_or_tracing(tmp_path: Path) -> None:
+def test_shards_run_all_tests_without_tracing(tmp_path: Path) -> None:
     (tmp_path / "pytest.ini").write_text("[pytest]\n")
     for index in range(4):
         (tmp_path / f"test_{index}.py").write_text(
@@ -151,13 +151,10 @@ def test_shards_run_all_tests_without_testmon_or_tracing(tmp_path: Path) -> None
             )
             assert result.returncode == 0, result.stdout + result.stderr
             assert "2 passed" in result.stdout
-    assert not (tmp_path / ".testmondata").exists()
 
 
-def test_ci_has_no_dependency_selection_or_testmon_caches() -> None:
-    workflow_text = (ROOT / ".github/workflows/test.yml").read_text()
-    assert "testmon" not in workflow_text
-    workflow = yaml.safe_load(workflow_text)
+def test_ci_has_no_dependency_selection() -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/test.yml").read_text())
     assert "pytest-flags" not in workflow["jobs"]["changes"]["outputs"]
 
 
@@ -190,7 +187,7 @@ def test_just_preserves_quoted_pytest_arguments(tmp_path: Path) -> None:
         env={
             **os.environ,
             "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
-            "BASIC_MEMORY_PYTEST_FLAGS": "--import-mode=importlib --testmon-noselect",
+            "BASIC_MEMORY_PYTEST_FLAGS": "--import-mode=importlib --strict-markers",
         },
         capture_output=True,
         text=True,
@@ -198,52 +195,47 @@ def test_just_preserves_quoted_pytest_arguments(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "<first_case or second_case>" in result.stdout
-    assert "<--testmon-noselect>" in result.stdout
+    assert "<--strict-markers>" in result.stdout
 
 
-def test_refresh_records_the_environment_used_by_fast_test(tmp_path: Path) -> None:
+def test_fast_test_requires_test_paths() -> None:
+    result = subprocess.run(
+        ["just", "fast-test"], cwd=ROOT, capture_output=True, text=True, check=False
+    )
+    assert result.returncode != 0
+    assert "fast-test needs test paths" in result.stderr
+
+
+def test_fast_test_forwards_the_named_paths(tmp_path: Path) -> None:
     uv = tmp_path / "uv"
     uv.write_text('#!/bin/sh\nprintf "<%s>\\n" "$@"\n')
     uv.chmod(0o755)
-    outputs = []
-    for recipe in ["testmon-refresh", "fast-test"]:
-        result = subprocess.run(
-            ["just", recipe],
-            cwd=ROOT,
-            env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert result.returncode == 0, result.stderr
-        outputs.append(result.stdout)
-    assert "<--testmon-noselect>" in outputs[0]
-    assert "<--testmon-forceselect>" in outputs[1]
-    assert next(line for line in outputs[0].splitlines() if "--testmon-env=" in line) == next(
-        line for line in outputs[1].splitlines() if "--testmon-env=" in line
+    result = subprocess.run(
+        ["just", "fast-test", "tests/importers", "-k", "first_case or second_case"],
+        cwd=ROOT,
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    assert result.returncode == 0, result.stderr
+    assert "<tests/importers>" in result.stdout
+    assert "<first_case or second_case>" in result.stdout
 
 
-def test_cli_smoke_ignores_incremental_selection_flags(tmp_path: Path) -> None:
+def test_cli_smoke_runs_the_exit_tests(tmp_path: Path) -> None:
     uv = tmp_path / "uv"
     uv.write_text('#!/bin/sh\nprintf "<%s>\\n" "$@"\n')
     uv.chmod(0o755)
     result = subprocess.run(
         ["just", "test-cli-smoke", "--durations=15"],
         cwd=ROOT,
-        env={
-            **os.environ,
-            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
-            "BASIC_MEMORY_PYTEST_FLAGS": "--testmon --testmon-forceselect",
-        },
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
         capture_output=True,
         text=True,
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert "<no:pytest-testmon>" in result.stdout
-    assert "<--testmon>" not in result.stdout
-    assert "<--testmon-forceselect>" not in result.stdout
     assert "<tests/cli/test_cli_tool_exit.py>" in result.stdout
     assert "<--durations=15>" in result.stdout
     workflow = yaml.safe_load((ROOT / ".github/workflows/test.yml").read_text())
