@@ -348,6 +348,12 @@ class BasicMemoryConfig(BaseSettings):
         description="Maximum number of concurrent provider requests for batched embedding generation when the active provider supports request-level concurrency.",
         gt=0,
     )
+    semantic_embedding_timeout: float = Field(
+        default=30.0,
+        description="Maximum seconds allowed for each OpenAI or LiteLLM embedding request. "
+        "FastEmbed runs locally and ignores this setting.",
+        gt=0,
+    )
     semantic_embedding_document_input_type: str | None = Field(
         default=None,
         description=(

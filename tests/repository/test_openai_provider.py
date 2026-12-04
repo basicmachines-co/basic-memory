@@ -212,6 +212,7 @@ def test_embedding_provider_factory_forwards_openai_api_configuration():
         semantic_embedding_provider="openai",
         semantic_embedding_api_base="https://embedding.example/v1",
         semantic_embedding_api_key="test-key",
+        semantic_embedding_timeout=12.5,
     )
 
     provider = create_embedding_provider(config)
@@ -219,6 +220,7 @@ def test_embedding_provider_factory_forwards_openai_api_configuration():
     assert isinstance(provider, OpenAIEmbeddingProvider)
     assert provider._base_url == "https://embedding.example/v1"
     assert provider._api_key == "test-key"
+    assert provider._timeout == 12.5
 
 
 @pytest.mark.parametrize(
