@@ -24,10 +24,10 @@ from typing import Any
 # provider instance (provider, model_name, explicit LiteLLM endpoint/key routing,
 # dimensions, semantic role/input-type/prefix settings, batch/request knobs,
 # the request timeout, and the resolved cache dir). Thread/parallel knobs are
-# deliberately excluded - they change ONNX *execution* only, not the loaded weights. Including them caused #872: in a
-# container/cgroup the CPU-derived thread count can drift between calls, producing
-# a fresh cache key and reloading the ~2.3GB model into a CPU arena that never
-# returns memory to the OS.
+# deliberately excluded - they change ONNX *execution* only, not the loaded weights.
+# Including them caused #872: in a container/cgroup the CPU-derived thread count
+# can drift between calls, producing a fresh cache key and reloading the ~2.3GB
+# model into a CPU arena that never returns memory to the OS.
 type ProviderCacheKey = tuple[
     str,
     str,

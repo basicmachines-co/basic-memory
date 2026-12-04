@@ -36,15 +36,6 @@ def openai_embedding_identity(*, model_name: str, dimensions: int, api_base: str
     return f"{model_name}:{dimensions}:unit-normalized"
 
 
-def _transient_errors() -> tuple[type[BaseException], ...]:
-    """Return the OpenAI SDK exceptions that mean the provider is temporarily unavailable."""
-    import openai
-
-    # APITimeoutError subclasses APIConnectionError; InternalServerError covers all 5xx.
-    names = ("APIConnectionError", "RateLimitError", "InternalServerError")
-    return tuple(error for name in names if (error := getattr(openai, name, None)) is not None)
-
-
 class OpenAIEmbeddingProvider:
     """Embedding provider backed by OpenAI's embeddings API."""
 
@@ -119,6 +110,10 @@ class OpenAIEmbeddingProvider:
             return []
 
         client = await self._get_client()
+        # Deferred like AsyncOpenAI in _get_client: importing the SDK adds ~300ms to
+        # every process start, and only API-backed embedding needs it.
+        import openai
+
         batches = [
             texts[start : start + self.batch_size]
             for start in range(0, len(texts), self.batch_size)
@@ -132,14 +127,17 @@ class OpenAIEmbeddingProvider:
                 # Why: raw SDK exceptions surface as generic search failures, so
                 #      callers cannot tell a network outage from a bad query.
                 # Outcome: a typed transient error that the API maps to a retryable 503.
+                # APITimeoutError subclasses APIConnectionError; InternalServerError is any 5xx.
                 try:
                     response = await client.embeddings.create(
                         model=self.model_name,
                         input=batch,
                     )
-                except Exception as exc:
-                    if not isinstance(exc, _transient_errors()):
-                        raise
+                except (
+                    openai.APIConnectionError,
+                    openai.RateLimitError,
+                    openai.InternalServerError,
+                ) as exc:
                     raise SemanticEmbeddingTransientError(
                         "Embedding provider is temporarily unavailable for model "
                         f"{self.model_name!r}."
