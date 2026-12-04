@@ -602,42 +602,22 @@ def test_semantic_embedding_timeout_must_be_positive(timeout):
         )
 
 
-class _TransientProviderError(RuntimeError):
-    pass
-
-
-class _BadRequestError(RuntimeError):
-    pass
-
-
-def _install_failing_litellm_stub(monkeypatch, error: Exception) -> None:
-    """Install a fake litellm module whose aembedding raises ``error``."""
-
-    async def _aembedding(**kwargs):
-        raise error
-
-    module = type(sys)("litellm")
-    setattr(module, "aembedding", _aembedding)
-    for name in (
-        "Timeout",
-        "APIConnectionError",
-        "RateLimitError",
-        "BadGatewayError",
-        "ServiceUnavailableError",
-        "InternalServerError",
-    ):
-        setattr(module, name, _TransientProviderError)
-    setattr(module, "BadRequestError", _BadRequestError)
-    monkeypatch.setitem(sys.modules, "litellm", module)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["embed_query", "embed_documents"])
-async def test_litellm_provider_classifies_transient_errors(monkeypatch, method):
-    """Connection, timeout, and rate-limit failures should become a typed transient error."""
-    transient_error = _TransientProviderError("connection refused")
-    _install_failing_litellm_stub(monkeypatch, transient_error)
-    provider = LiteLLMEmbeddingProvider(model_name="voyage/voyage-4-large", dimensions=3)
+async def test_litellm_provider_classifies_refused_connection(
+    closed_local_base_url: str, method: str
+):
+    """A refused connection to the embedding endpoint should become a typed transient error."""
+    litellm = pytest.importorskip("litellm")
+    # voyage/ routes through LiteLLM's own HTTP client, which makes one attempt;
+    # openai/ routes go through the OpenAI SDK and retry with backoff first.
+    provider = LiteLLMEmbeddingProvider(
+        model_name="voyage/voyage-4-large",
+        dimensions=3,
+        api_key="test-key",
+        api_base=closed_local_base_url,
+        timeout=5.0,
+    )
 
     with pytest.raises(SemanticEmbeddingTransientError, match="voyage/voyage-4-large") as caught:
         if method == "embed_query":
@@ -645,38 +625,35 @@ async def test_litellm_provider_classifies_transient_errors(monkeypatch, method)
         else:
             await provider.embed_documents(["offline document"])
 
-    assert caught.value.__cause__ is transient_error
+    assert isinstance(caught.value.__cause__, litellm.APIConnectionError)
 
 
 @pytest.mark.asyncio
-async def test_litellm_provider_passes_through_non_transient_errors(monkeypatch):
-    """Permanent provider errors such as bad requests should not be marked retryable."""
-    bad_request = _BadRequestError("invalid input")
-    _install_failing_litellm_stub(monkeypatch, bad_request)
-    provider = LiteLLMEmbeddingProvider(dimensions=3)
-
-    with pytest.raises(_BadRequestError) as caught:
-        await provider.embed_query("query")
-
-    assert caught.value is bad_request
-
-
-@pytest.mark.asyncio
-async def test_litellm_provider_classifies_real_litellm_connection_error():
-    """The real LiteLLM APIConnectionError should map to the typed transient error."""
-    litellm = pytest.importorskip("litellm")
-    provider = LiteLLMEmbeddingProvider(dimensions=3)
-    error = litellm.APIConnectionError(
-        message="offline", llm_provider="openai", model="text-embedding-3-small"
+@pytest.mark.parametrize("embedding_error_endpoint", [429, 500, 503], indirect=True)
+async def test_litellm_provider_classifies_transient_status_codes(embedding_error_endpoint: str):
+    """Rate limits and 5xx from a real endpoint should become a typed transient error."""
+    pytest.importorskip("litellm")
+    provider = LiteLLMEmbeddingProvider(
+        dimensions=3, api_key="test-key", api_base=embedding_error_endpoint
     )
 
-    async def _aembedding(**kwargs):
-        raise error
+    with pytest.raises(SemanticEmbeddingTransientError, match="text-embedding-3-small"):
+        await provider.embed_query("offline query")
 
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(litellm, "aembedding", _aembedding)
-        with pytest.raises(SemanticEmbeddingTransientError):
-            await provider.embed_query("query")
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("embedding_error_endpoint", [400], indirect=True)
+async def test_litellm_provider_passes_through_non_transient_errors(
+    embedding_error_endpoint: str,
+):
+    """Permanent provider errors such as bad requests should not be marked retryable."""
+    litellm = pytest.importorskip("litellm")
+    provider = LiteLLMEmbeddingProvider(
+        dimensions=3, api_key="test-key", api_base=embedding_error_endpoint
+    )
+
+    with pytest.raises(litellm.BadRequestError):
+        await provider.embed_query("query")
 
 
 def test_runtime_log_attrs():

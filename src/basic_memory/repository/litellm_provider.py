@@ -114,18 +114,6 @@ def _import_litellm() -> Any:
     return litellm
 
 
-def _transient_errors(litellm: Any) -> tuple[type[BaseException], ...]:
-    """Return the LiteLLM exceptions that mean the provider is temporarily unavailable."""
-    return (
-        litellm.Timeout,
-        litellm.APIConnectionError,
-        litellm.RateLimitError,
-        litellm.BadGatewayError,
-        litellm.ServiceUnavailableError,
-        litellm.InternalServerError,
-    )
-
-
 class LiteLLMEmbeddingProvider:
     """Embedding provider backed by the litellm SDK."""
 
@@ -215,9 +203,14 @@ class LiteLLMEmbeddingProvider:
                 # Outcome: a typed transient error that the API maps to a retryable 503.
                 try:
                     response = await litellm.aembedding(**params)
-                except Exception as exc:
-                    if not isinstance(exc, _transient_errors(litellm)):
-                        raise
+                except (
+                    litellm.Timeout,
+                    litellm.APIConnectionError,
+                    litellm.RateLimitError,
+                    litellm.BadGatewayError,
+                    litellm.ServiceUnavailableError,
+                    litellm.InternalServerError,
+                ) as exc:
                     raise SemanticEmbeddingTransientError(
                         "Embedding provider is temporarily unavailable for model "
                         f"{self.model_name!r}."
