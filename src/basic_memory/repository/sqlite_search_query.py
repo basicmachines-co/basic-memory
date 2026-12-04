@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.repository.metadata_filters import build_sqlite_json_path, parse_metadata_filters
-from basic_memory.repository.script_ngrams import analyze_script_query, script_query_token_groups
+from basic_memory.repository.script_ngrams import analyze_script_query
 from basic_memory.repository.search_filters import (
     AFTER_DATE_ORDER_BY,
     SQLITE_FILTER_DIALECT,
@@ -32,7 +32,11 @@ from basic_memory.repository.search_index_row import (
     capped_snippet_columns,
     snippet_length_columns,
 )
-from basic_memory.repository.search_query import PreparedSearchQuery, relaxed_query_words
+from basic_memory.repository.search_query import (
+    PreparedSearchQuery,
+    relaxed_query_words,
+    relaxed_script_token_groups,
+)
 from basic_memory.repository.search_scope import ProjectScope
 from basic_memory.repository.search_trace import SearchTraceCollector, build_fts_page_stage
 
@@ -241,24 +245,25 @@ def relaxed_fts_text(search_text: str | None) -> str | None:
     return " OR ".join(_relaxed_fts_term(word) for word in words)
 
 
-def relaxed_script_fts_text(search_text: str | None) -> str | None:
-    """OR-relaxed FTS5 expression for user-delimited script phrases, or None."""
-    if not search_text or relaxed_query_words(search_text) is None:
-        return None
-    script_query = analyze_script_query(search_text.strip())
-    token_groups = script_query_token_groups(search_text.strip())
-    if len(token_groups) < 2:
+def relaxed_script_fts_text(search_text: str) -> str | None:
+    """OR-relaxed FTS5 script clause for user-delimited script tokens, or None.
+
+    Each token group stays an AND of its ordered phrases; the groups are OR-ed.
+    """
+    token_groups = relaxed_script_token_groups(search_text)
+    if token_groups is None:
         return None
 
-    rendered_groups = []
+    group_expressions = []
     for group in token_groups:
         phrases = [f'"{" ".join(phrase)}"' for phrase in group]
         group_expression = " AND ".join(phrases)
-        rendered_groups.append(f"({group_expression})" if len(phrases) > 1 else group_expression)
+        group_expressions.append(f"({group_expression})" if len(phrases) > 1 else group_expression)
 
-    phrases = " OR ".join(rendered_groups)
-    script_clause = f"script_ngrams: ({phrases})"
-    return f" AND ({script_clause})" if script_query.word_text else script_clause
+    script_clause = f"script_ngrams: ({' OR '.join(group_expressions)})"
+    # The statement matches ``:text || :script_text``; after word text the clause needs AND.
+    word_text = analyze_script_query(search_text.strip()).word_text
+    return f" AND ({script_clause})" if word_text else script_clause
 
 
 def is_fts5_syntax_error(exc: Exception) -> bool:
@@ -634,20 +639,22 @@ class SQLiteFts:
             result = await active_session.execute(text(sql), params)
             rows = result.fetchall()
             relaxed_fallback_used = False
-            relaxed_script = (
-                relaxed_script_fts_text(search_text) if allow_relaxed and not rows else None
-            )
             # Trigger: multi-word natural-language query matched nothing under the
             # default all-terms-AND semantics.
             # Why: questions ("when did X do Y") rarely have every word in one
             # document; without relaxation the FTS half of hybrid search contributes
-            # zero candidates and ranking degrades to vector-only.
-            # Outcome: one retry with OR-joined prefix terms; bm25 still ranks
-            # multi-term matches first.
-            relaxed = relaxed_fts_text(relaxed_search_text) if allow_relaxed and not rows else None
-            if (relaxed and params.get("text")) or relaxed_script:
+            # zero candidates and ranking degrades to vector-only. Script text has no
+            # word boundaries, so only tokens the user separated with whitespace relax.
+            # Outcome: one retry with OR-joined prefix terms and OR-joined script token
+            # groups; bm25 still ranks multi-term matches first.
+            retry = allow_relaxed and not rows
+            relaxed = (
+                relaxed_fts_text(relaxed_search_text) if retry and params.get("text") else None
+            )
+            relaxed_script = relaxed_script_fts_text(search_text) if retry and search_text else None
+            if relaxed or relaxed_script:
                 relaxed_fallback_used = True
-                if relaxed and params.get("text"):
+                if relaxed:
                     params["text"] = (
                         f"{SQLITE_WORD_COLUMNS}: ({relaxed})"
                         if "script_text" in params

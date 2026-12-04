@@ -7,13 +7,19 @@ from dataclasses import dataclass
 
 _SCRIPT_BOUNDARY = "bm_script_boundary"
 
+# Ordered grams of one script run, matched as an adjacent phrase.
+type ScriptPhrase = tuple[str, ...]
+# The phrases of one whitespace-delimited query token. Punctuation inside a token splits
+# it into several runs, and all of them stay required together.
+type ScriptTokenGroup = tuple[ScriptPhrase, ...]
+
 
 @dataclass(frozen=True, slots=True)
 class ScriptQuery:
     """The word-oriented and script-oriented parts of one user query."""
 
     word_text: str | None
-    gram_phrases: tuple[tuple[str, ...], ...]
+    gram_phrases: tuple[ScriptPhrase, ...]
 
 
 # Inclusive codepoint ranges for scripts that are written without reliable word boundaries.
@@ -196,16 +202,18 @@ def analyze_script_query(text: str) -> ScriptQuery:
     )
 
 
-def script_query_token_groups(text: str) -> tuple[tuple[tuple[str, ...], ...], ...]:
-    """Group script runs by whitespace token and remove duplicate token groups."""
+def script_query_token_groups(text: str) -> tuple[ScriptTokenGroup, ...]:
+    """Group a query's script phrases by the whitespace-delimited token they came from.
+
+    Splitting the NFKC form, as analyze_script_query does, keeps every phrase identical to
+    one of that query's ``gram_phrases``. Repeated tokens collapse to one group.
+    """
     if not analyze_script_query(text).gram_phrases:
         return ()
 
-    groups: list[tuple[tuple[str, ...], ...]] = []
-    seen_groups: set[tuple[tuple[str, ...], ...]] = set()
-    for token in text.split():
+    groups: dict[ScriptTokenGroup, None] = {}
+    for token in unicodedata.normalize("NFKC", text).split():
         group = tuple(script_run_grams(run) for run in script_runs(token))
-        if group and group not in seen_groups:
-            groups.append(group)
-            seen_groups.add(group)
+        if group:
+            groups.setdefault(group, None)
     return tuple(groups)

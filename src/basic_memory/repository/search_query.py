@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from basic_memory.repository.script_ngrams import ScriptTokenGroup, script_query_token_groups
 from basic_memory.schemas.search import SearchItemType, SearchRetrievalMode
 from basic_memory.temporal import TemporalFilter
 
@@ -360,3 +361,20 @@ def relaxed_query_words(search_text: str | None) -> list[str] | None:
         return None
     pruned_words = [token for token in tokens if token not in RELAXATION_STOPWORDS]
     return _emit_relaxation_terms(pruned_words or tokens) or None
+
+
+def relaxed_script_token_groups(search_text: str | None) -> tuple[ScriptTokenGroup, ...] | None:
+    """Return the script token groups a failed strict query may OR together, or None.
+
+    Both backends read eligibility here so they widen exactly the same queries:
+
+    - the query must pass relaxed_query_words, so quoted, Boolean, numeric, and short
+      queries keep their strict script match;
+    - it must hold at least two distinct whitespace-delimited script tokens. Punctuation
+      such as ``適者/生存`` splits one token into several runs, and those stay required
+      together because the user did not separate them.
+    """
+    if not search_text or relaxed_query_words(search_text) is None:
+        return None
+    token_groups = script_query_token_groups(search_text.strip())
+    return token_groups if len(token_groups) >= 2 else None

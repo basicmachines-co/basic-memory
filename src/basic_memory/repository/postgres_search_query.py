@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.repository.metadata_filters import parse_metadata_filters
-from basic_memory.repository.script_ngrams import analyze_script_query, script_query_token_groups
+from basic_memory.repository.script_ngrams import analyze_script_query
 from basic_memory.repository.search_filters import (
     AFTER_DATE_ORDER_BY,
     POSTGRES_FILTER_DIALECT,
@@ -37,6 +37,7 @@ from basic_memory.repository.search_query import (
     PreparedSearchQuery,
     relaxation_word_tokens,
     relaxed_query_words,
+    relaxed_script_token_groups,
 )
 from basic_memory.repository.search_scope import ProjectScope
 from basic_memory.repository.search_trace import SearchTraceCollector, build_fts_page_stage
@@ -546,13 +547,21 @@ def compile_fts_filter(
     query: PreparedSearchQuery,
     *,
     allow_relaxed: bool = False,
+    relaxed_script: bool = False,
     candidate_keys: Sequence[SearchIndexKey] | None = None,
 ) -> CompiledFilter:
     """Compile Postgres FTS FROM/WHERE/score shared by search and count.
 
     ``allow_relaxed`` widens the indexed candidate set to the relaxed query's
     operands too, so the strict statement and its relaxed retry read the same rows.
+    ``relaxed_script`` compiles the retry's script predicate: OR between the query's
+    whitespace-delimited script tokens instead of AND across every script phrase.
     """
+    script_token_groups = relaxed_script_token_groups(query.search_text) if relaxed_script else None
+    if relaxed_script and script_token_groups is None:
+        raise ValueError(
+            f"Query {query.search_text!r} has no script tokens eligible for relaxed matching."
+        )
     params: dict[str, Any] = {}
     shared_conditions = shared_filter_conditions(
         scope, params, dialect=POSTGRES_FILTER_DIALECT, query=query, candidate_keys=candidate_keys
@@ -617,7 +626,6 @@ def compile_fts_filter(
             conditions.append(word_condition)
 
         if script_query.gram_phrases:
-            script_token_groups = script_query_token_groups(search_text.strip())
             script_tsqueries = [
                 " <-> ".join(f"'{gram}'" for gram in phrase) for phrase in script_query.gram_phrases
             ]
@@ -638,35 +646,22 @@ def compile_fts_filter(
                 f"@@ to_tsquery('simple', :script_text_{index})))"
                 for index in range(len(script_tsqueries))
             ]
-            if (
-                allow_relaxed
-                and relaxed_query_words(search_text) is not None
-                and len(script_token_groups) >= 2
-            ):
-                # Trigger: strict AND matching found no rows for multiple eligible,
-                #          distinct whitespace-delimited script token groups.
-                # Why: runs split by punctuation inside one token remain conjunctive,
-                #      while separate user-delimited tokens can widen recall.
-                # Outcome: the default remains strict AND; the search runner can switch
-                #          this one predicate to OR for its empty-result retry.
-                params["relaxed_script"] = False
-                strict_script = " AND ".join(script_conditions)
-                condition_by_phrase = {
-                    phrase: script_conditions[index]
-                    for index, phrase in enumerate(script_query.gram_phrases)
-                }
-                relaxed_groups = []
-                for group in script_token_groups:
-                    group_conditions = [condition_by_phrase[phrase] for phrase in group]
-                    group_expression = " AND ".join(group_conditions)
-                    relaxed_groups.append(
-                        f"({group_expression})" if len(group_conditions) > 1 else group_expression
-                    )
-                relaxed_script = " OR ".join(relaxed_groups)
+            # Trigger: the hybrid retry after a strict miss (``relaxed_script``).
+            # Why: script text has no word boundaries, so only tokens the user separated
+            #   with whitespace may widen recall. Runs split by punctuation inside one
+            #   token stay required together.
+            # Outcome: OR between token groups and AND within each group. The strict
+            #   statement keeps its AND across every phrase.
+            if script_token_groups is not None:
+                condition_by_phrase = dict(
+                    zip(script_query.gram_phrases, script_conditions, strict=True)
+                )
+                group_conditions = [
+                    " AND ".join(condition_by_phrase[phrase] for phrase in group)
+                    for group in script_token_groups
+                ]
                 conditions.append(
-                    "((CAST(:relaxed_script AS boolean) = FALSE AND "
-                    f"({strict_script})) OR (CAST(:relaxed_script AS boolean) = TRUE AND "
-                    f"({relaxed_script})))"
+                    f"({' OR '.join(f'({condition})' for condition in group_conditions)})"
                 )
             else:
                 conditions.extend(script_conditions)
@@ -969,38 +964,42 @@ class PostgresFts:
             else snippet_length_columns("search_index")
         )
 
-        # Trigger: rows tie on score, for example every row of a negated query.
-        # Why: an entity, an observation and a relation can share one numeric id, and
-        #   rows from two projects can share an id and type, so id alone left their
-        #   order to the plan. A different plan could reorder them, and OFFSET pages
-        #   could repeat or skip a row.
-        # Outcome: the full search_index key (id, type, project_id) ends the sort,
-        #   so tied rows always come back in one order.
-        sql = f"""
+        def page_statement(fts_filter: CompiledFilter) -> str:
+            # Trigger: rows tie on score, for example every row of a negated query.
+            # Why: an entity, an observation and a relation can share one numeric id, and
+            #   rows from two projects can share an id and type, so id alone left their
+            #   order to the plan. A different plan could reorder them, and OFFSET pages
+            #   could repeat or skip a row.
+            # Outcome: the full search_index key (id, type, project_id) ends the sort,
+            #   so tied rows always come back in one order.
+            return f"""
             SELECT{_result_columns(text_columns)},
-                {compiled.score_expression} as score
-            FROM {compiled.from_clause}
-            WHERE {compiled.where_clause}
-            ORDER BY {compiled.leading_order_by}score DESC {compiled.order_by_clause},
+                {fts_filter.score_expression} as score
+            FROM {fts_filter.from_clause}
+            WHERE {fts_filter.where_clause}
+            ORDER BY {fts_filter.leading_order_by}score DESC {fts_filter.order_by_clause},
                 search_index.id ASC, search_index.type ASC, search_index.project_id ASC
             LIMIT :limit
             OFFSET :offset
         """
 
+        sql = page_statement(compiled)
         logger.trace(f"Search {sql} params: {params}")
         fts_started_at = time.perf_counter() if trace is not None else None
 
         use_savepoint = session is not None or allow_relaxed
 
-        async def execute_rows(active_session: AsyncSession, query_params: dict[str, Any]):
+        async def execute_rows(
+            active_session: AsyncSession, fts_filter: CompiledFilter, query_params: dict[str, Any]
+        ) -> Sequence[Row[Any]]:
             # PostgreSQL leaves a transaction unusable after invalid tsquery syntax.
             # Scope retryable or caller-owned attempts to a savepoint so a relaxed
             # retry, and any caller continuing to use its session, starts healthy.
             return await execute_fts_statement(
                 active_session,
-                sql,
+                page_statement(fts_filter),
                 query_params,
-                prefer_index_scans=compiled.prefer_index_scans,
+                prefer_index_scans=fts_filter.prefer_index_scans,
                 use_savepoint=use_savepoint,
                 restore_planner_setting=session is not None,
             )
@@ -1011,15 +1010,20 @@ class PostgresFts:
                 if search_text and "script_text_0" in params
                 else search_text
             )
-            relaxed = relaxed_tsquery_text(relaxed_search_text) if allow_relaxed else None
-            relaxed_script = "relaxed_script" in params
-            fallback_available = bool((relaxed and params.get("text")) or relaxed_script)
+            relaxed = (
+                relaxed_tsquery_text(relaxed_search_text)
+                if allow_relaxed and params.get("text")
+                else None
+            )
+            relaxed_script = allow_relaxed and relaxed_script_token_groups(search_text) is not None
             strict_syntax_error = False
             relaxed_fallback_used = False
             try:
-                rows = await execute_rows(active_session, params)
+                rows = await execute_rows(active_session, compiled, params)
             except Exception as exc:
-                if not (is_tsquery_syntax_error(exc) and relaxed and params.get("text")):
+                # A syntax error comes from the strict word text. Only a relaxed word
+                # query replaces that text, so without one a retry would fail the same way.
+                if not (is_tsquery_syntax_error(exc) and relaxed):
                     raise
                 strict_syntax_error = True
                 rows = []
@@ -1029,10 +1033,12 @@ class PostgresFts:
             # invalid strict tsquery syntax.
             # Why: questions rarely have every word in one document; without
             # relaxation the FTS half of hybrid search contributes zero candidates.
-            # The relaxed renderer also tokenizes punctuation safely.
-            # Outcome: one retry with OR-joined prefix lexemes; ts_rank still ranks
-            # multi-term matches first.
-            if fallback_available and not rows:
+            # The relaxed renderer also tokenizes punctuation safely. Script text has
+            # no word boundaries, so only tokens the user separated with whitespace relax.
+            # Outcome: one retry with OR-joined prefix lexemes and, for script tokens,
+            # a recompiled OR-of-groups predicate; ts_rank still ranks multi-term
+            # matches first. The strict statement itself is unchanged.
+            if (relaxed or relaxed_script) and not rows:
                 relaxed_fallback_used = True
                 retry_reason = "invalid syntax" if strict_syntax_error else "0 results"
                 logger.debug(
@@ -1047,13 +1053,22 @@ class PostgresFts:
                     limit=limit,
                     offset=offset,
                 ):
-                    retry_params = dict(params)
-                    if relaxed and params.get("text"):
+                    retry_filter = (
+                        compile_fts_filter(
+                            scope,
+                            query,
+                            allow_relaxed=True,
+                            relaxed_script=True,
+                            candidate_keys=candidate_keys,
+                        )
+                        if relaxed_script
+                        else compiled
+                    )
+                    retry_params = {**retry_filter.params, "limit": limit, "offset": offset}
+                    if relaxed:
                         retry_params["text"] = relaxed
                         retry_params["text_exact"] = exact_tsquery_text(relaxed)
-                    if relaxed_script:
-                        retry_params["relaxed_script"] = True
-                    rows = await execute_rows(active_session, retry_params)
+                    rows = await execute_rows(active_session, retry_filter, retry_params)
             return rows, relaxed_fallback_used
 
         try:

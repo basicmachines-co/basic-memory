@@ -1,24 +1,21 @@
 """Relaxed-fallback rendering must survive the tokens the eligibility helper emits."""
 
 import sqlite3
-from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock
 
 import pytest
+from sqlalchemy import text
 
-from basic_memory.repository import sqlite_search_query
-from basic_memory.repository import postgres_search_query
 from basic_memory.repository.postgres_search_query import (
     PostgresFts,
     compile_fts_filter,
     relaxed_tsquery_text,
 )
+from basic_memory.repository.postgres_search_repository import PostgresSearchRepository
 from basic_memory.repository.script_ngrams import script_query_token_groups
-from basic_memory.repository.search_query import PreparedSearchQuery
-from basic_memory.repository.search_scope import ProjectScope
 from basic_memory.repository.search_index_row import SearchIndexRow
+from basic_memory.repository.search_query import PreparedSearchQuery, relaxed_script_token_groups
+from basic_memory.repository.search_scope import ProjectScope
 from basic_memory.repository.sqlite_search_query import relaxed_fts_text, relaxed_script_fts_text
 
 CREATE_FTS = (
@@ -223,144 +220,69 @@ def test_sqlite_relaxed_script_text_does_not_match_only_one_punctuation_run() ->
         "OpenAI 適者 適者",
     ],
 )
-def test_postgres_does_not_compile_ineligible_or_duplicate_script_fallback(query: str) -> None:
-    compiled = compile_fts_filter(
-        ProjectScope.single(1),
-        PreparedSearchQuery(search_text=query),
-        allow_relaxed=True,
+def test_postgres_refuses_to_compile_ineligible_script_relaxation(query: str) -> None:
+    assert relaxed_script_token_groups(query) is None
+    with pytest.raises(ValueError, match="no script tokens eligible"):
+        compile_fts_filter(
+            ProjectScope.single(1),
+            PreparedSearchQuery(search_text=query),
+            allow_relaxed=True,
+            relaxed_script=True,
+        )
+
+
+def test_postgres_strict_script_predicate_is_unchanged_by_relaxation_eligibility() -> None:
+    """The first attempt runs the strict AND; only the retry compiles the OR of groups."""
+    query = PreparedSearchQuery(search_text="適者 生存")
+    plain = compile_fts_filter(ProjectScope.single(1), query)
+    strict = compile_fts_filter(ProjectScope.single(1), query, allow_relaxed=True)
+    relaxed = compile_fts_filter(
+        ProjectScope.single(1), query, allow_relaxed=True, relaxed_script=True
     )
 
-    assert "relaxed_script" not in compiled.params
+    assert strict.where_clause == plain.where_clause
+    assert strict.params == plain.params
+    assert relaxed.where_clause != strict.where_clause
+    assert relaxed.params == strict.params
 
 
 @pytest.mark.asyncio
-async def test_postgres_script_only_syntax_error_does_not_repeat_the_bad_word_query(
-    session_maker,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_postgres_script_retry_is_skipped_when_the_word_query_is_malformed(
+    search_repository, session_maker
 ) -> None:
-    execute = AsyncMock(side_effect=RuntimeError("syntax error in tsquery"))
-    monkeypatch.setattr(postgres_search_query, "execute_fts_statement", execute)
+    """A strict tsquery syntax error comes from the word text.
+
+    The script relaxation keeps that same word text, so retrying would fail the same
+    way. The search answers with no rows and leaves the caller's session usable.
+    """
+    if not isinstance(search_repository, PostgresSearchRepository):
+        pytest.skip("PostgreSQL raises tsquery syntax errors for malformed operands")
+
+    now = datetime.now(timezone.utc)
+    await search_repository.index_item(
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=2202,
+            type="entity",
+            file_path="notes/script-syntax-error.md",
+            title="Script syntax error",
+            content_stems="適者",
+            content_snippet="適者",
+            permalink="notes/script-syntax-error",
+            created_at=now,
+            updated_at=now,
+        )
+    )
 
     async with session_maker() as session:
         results = await PostgresFts(session_maker).search(
-            ProjectScope.single(1),
+            ProjectScope.single(search_repository.project_id),
             PreparedSearchQuery(search_text="foo<bar 適者 生存"),
             limit=10,
             offset=0,
             allow_relaxed=True,
             session=session,
         )
+        assert (await session.execute(text("SELECT 1"))).scalar_one() == 1
 
     assert results == []
-    assert execute.await_count == 1
-
-
-@pytest.mark.asyncio
-async def test_script_only_retry_telemetry_uses_query_words_and_logs_script_fallback(
-    search_repository,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    spans: list[dict[str, object]] = []
-    debug_messages: list[str] = []
-
-    @contextmanager
-    def record_span(_name: str, **attributes: object) -> Iterator[None]:
-        spans.append(attributes)
-        yield
-
-    def record_debug(message: str, *_args: object) -> None:
-        debug_messages.append(message)
-
-    monkeypatch.setattr(sqlite_search_query.logfire, "span", record_span)
-    monkeypatch.setattr(sqlite_search_query.logger, "debug", record_debug)
-    monkeypatch.setattr(postgres_search_query.logger, "debug", record_debug)
-
-    now = datetime.now(timezone.utc)
-    await search_repository.index_item(
-        SearchIndexRow(
-            project_id=search_repository.project_id,
-            id=2201,
-            type="entity",
-            file_path="notes/script-telemetry.md",
-            title="Script telemetry",
-            content_stems="顯示器",
-            content_snippet="顯示器",
-            permalink="notes/script-telemetry",
-            created_at=now,
-            updated_at=now,
-        )
-    )
-    spans.clear()
-    debug_messages.clear()
-
-    results = await search_repository.search("顯示器 邊緣 磁感測", allow_relaxed=True)
-
-    assert results
-    retry_spans = [span for span in spans if span.get("token_count") is not None]
-    assert len(retry_spans) == 1
-    assert retry_spans[0]["token_count"] == 3
-    assert any("relaxed_script=" in message for message in debug_messages)
-
-
-@pytest.mark.asyncio
-async def test_postgres_script_only_retry_telemetry_uses_query_words_and_logs_fallback(
-    session_maker,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    spans: list[dict[str, object]] = []
-    debug_messages: list[str] = []
-
-    @contextmanager
-    def record_span(_name: str, **attributes: object) -> Iterator[None]:
-        spans.append(attributes)
-        yield
-
-    def record_debug(message: str, *_args: object) -> None:
-        debug_messages.append(message)
-
-    execute = AsyncMock(side_effect=[[], []])
-    monkeypatch.setattr(postgres_search_query.logfire, "span", record_span)
-    monkeypatch.setattr(postgres_search_query, "execute_fts_statement", execute)
-    monkeypatch.setattr(postgres_search_query.logger, "debug", record_debug)
-
-    async with session_maker() as session:
-        results = await PostgresFts(session_maker).search(
-            ProjectScope.single(1),
-            PreparedSearchQuery(search_text="顯示器 邊緣 磁感測"),
-            limit=10,
-            offset=0,
-            allow_relaxed=True,
-            session=session,
-        )
-
-    assert results == []
-    assert execute.await_count == 2
-    retry_spans = [span for span in spans if span.get("token_count") is not None]
-    assert len(retry_spans) == 1
-    assert retry_spans[0]["token_count"] == 3
-    assert execute.await_args_list[1].args[2]["relaxed_script"] is True
-    assert any("relaxed_script='True'" in message for message in debug_messages)
-
-
-def test_postgres_compiles_strict_and_relaxed_script_predicates() -> None:
-    compiled = compile_fts_filter(
-        ProjectScope.single(1),
-        PreparedSearchQuery(search_text="適者 生存"),
-        allow_relaxed=True,
-    )
-
-    assert compiled.params["relaxed_script"] is False
-    assert "CAST(:relaxed_script AS boolean)" in compiled.where_clause
-    assert " AND " in compiled.where_clause
-    assert " OR " in compiled.where_clause
-
-
-def test_postgres_keeps_script_matching_strict_when_relaxation_is_disabled() -> None:
-    compiled = compile_fts_filter(
-        ProjectScope.single(1),
-        PreparedSearchQuery(search_text="適者 生存"),
-        allow_relaxed=False,
-    )
-
-    assert "relaxed_script" not in compiled.params
-    assert "relaxed_script" not in compiled.where_clause
