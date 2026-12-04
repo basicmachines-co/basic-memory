@@ -47,7 +47,15 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
             # Ensure the destination folder exists
             await self.ensure_folder_exists(destination_folder)
 
-            conversations = source_data
+            # Claim paths in creation order so the earliest conversation keeps the
+            # plain date-and-title path whatever order the export lists them in.
+            conversations = sorted(
+                source_data,
+                key=lambda chat: (
+                    datetime.fromisoformat(chat["created_at"].replace("Z", "+00:00")),
+                    chat["uuid"],
+                ),
+            )
 
             # Process each conversation
             messages_imported = 0
@@ -55,9 +63,9 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
             file_paths: list[str] = []
             claimed_paths: dict[str, str] = {}
 
-            for index, chat in enumerate(conversations):
+            for chat in conversations:
                 # Get name, providing default for unnamed conversations
-                chat_name = chat.get("name") or f"Conversation {chat.get('uuid', 'untitled')}"
+                chat_name = chat.get("name") or f"Conversation {chat['uuid']}"
                 date_prefix = datetime.fromisoformat(
                     chat["created_at"].replace("Z", "+00:00")
                 ).strftime("%Y%m%d")
@@ -67,10 +75,7 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
                     if destination_folder
                     else f"{date_prefix}-{clean_title}"
                 )
-                # Conversations without a uuid fall back to their export position.
-                relative_path = claim_import_path(
-                    relative_path, chat.get("uuid") or f"export-{index}", claimed_paths
-                )
+                relative_path = claim_import_path(relative_path, chat["uuid"], claimed_paths)
                 permalink, file_path = self.build_import_paths(relative_path)
 
                 # Convert to entity

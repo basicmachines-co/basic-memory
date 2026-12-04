@@ -51,7 +51,12 @@ class ChatGPTImporter(Importer[ChatImportResult]):
         try:  # pragma: no cover
             # Ensure the destination folder exists
             await self.ensure_folder_exists(destination_folder)
-            conversations = source_data
+            # Claim paths in creation order so the earliest conversation keeps the
+            # plain date-and-title path whatever order the export lists them in.
+            conversations = sorted(
+                source_data,
+                key=lambda chat: (self._resolve_timestamps(chat)[0], self._stable_id(chat)),
+            )
 
             # Process each conversation
             messages_imported = 0
@@ -168,7 +173,12 @@ class ChatGPTImporter(Importer[ChatImportResult]):
         return f"Untitled conversation {self._stable_id(conversation)}"
 
     def _stable_id(self, conversation: Dict[str, Any]) -> str:
-        """The conversation id, or the root message id when the export has none."""
+        """The conversation id, or the root message id when the export has none.
+
+        Every conversation needs one: it orders same-time conversations and keeps
+        colliding titles in separate files. OpenAI exports always carry an id and
+        a root node, so a conversation with neither is malformed and rejected.
+        """
         stable_id = (
             conversation.get("conversation_id")
             or conversation.get("id")
