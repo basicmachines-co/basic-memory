@@ -6,6 +6,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from basic_memory.config import BasicMemoryConfig
 import basic_memory.repository.embedding_provider_factory as embedding_provider_factory_module
@@ -14,7 +15,10 @@ from basic_memory.repository.embedding_provider_factory import (
     reset_embedding_provider_cache,
 )
 from basic_memory.repository.litellm_provider import LiteLLMEmbeddingProvider
-from basic_memory.repository.semantic_errors import SemanticDependenciesMissingError
+from basic_memory.repository.semantic_errors import (
+    SemanticDependenciesMissingError,
+    SemanticEmbeddingTransientError,
+)
 from typing import Any
 
 
@@ -546,6 +550,133 @@ def test_factory_requires_litellm_dimensions_for_custom_models():
 
     with pytest.raises(ValueError, match="semantic_embedding_dimensions"):
         create_embedding_provider(config)
+
+
+def test_factory_forwards_semantic_embedding_timeout():
+    """Configured embedding timeout should reach the LiteLLM provider."""
+    config = BasicMemoryConfig(
+        env="test",
+        projects={"test": "/tmp/basic-memory-test"},
+        default_project="test",
+        semantic_embedding_provider="litellm",
+        semantic_embedding_timeout=7.5,
+    )
+
+    provider = create_embedding_provider(config)
+
+    assert isinstance(provider, LiteLLMEmbeddingProvider)
+    assert provider._timeout == 7.5
+
+
+def test_factory_cache_separates_semantic_embedding_timeouts():
+    """Configs differing only in timeout need distinct provider instances."""
+    shared_config = {
+        "env": "test",
+        "projects": {"test": "/tmp/basic-memory-test"},
+        "default_project": "test",
+        "semantic_embedding_provider": "litellm",
+    }
+
+    fast = create_embedding_provider(
+        BasicMemoryConfig(**shared_config, semantic_embedding_timeout=5.0)
+    )
+    slow = create_embedding_provider(
+        BasicMemoryConfig(**shared_config, semantic_embedding_timeout=45.0)
+    )
+
+    assert fast is not slow
+
+
+def test_semantic_embedding_timeout_defaults_to_30_seconds():
+    config = BasicMemoryConfig(env="test", projects={"test": "/tmp/basic-memory-test"})
+    assert config.semantic_embedding_timeout == 30.0
+
+
+@pytest.mark.parametrize("timeout", [0, -1.0])
+def test_semantic_embedding_timeout_must_be_positive(timeout):
+    with pytest.raises(ValidationError, match="semantic_embedding_timeout"):
+        BasicMemoryConfig(
+            env="test",
+            projects={"test": "/tmp/basic-memory-test"},
+            semantic_embedding_timeout=timeout,
+        )
+
+
+class _TransientProviderError(RuntimeError):
+    pass
+
+
+class _BadRequestError(RuntimeError):
+    pass
+
+
+def _install_failing_litellm_stub(monkeypatch, error: Exception) -> None:
+    """Install a fake litellm module whose aembedding raises ``error``."""
+
+    async def _aembedding(**kwargs):
+        raise error
+
+    module = type(sys)("litellm")
+    setattr(module, "aembedding", _aembedding)
+    for name in (
+        "Timeout",
+        "APIConnectionError",
+        "RateLimitError",
+        "BadGatewayError",
+        "ServiceUnavailableError",
+        "InternalServerError",
+    ):
+        setattr(module, name, _TransientProviderError)
+    setattr(module, "BadRequestError", _BadRequestError)
+    monkeypatch.setitem(sys.modules, "litellm", module)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["embed_query", "embed_documents"])
+async def test_litellm_provider_classifies_transient_errors(monkeypatch, method):
+    """Connection, timeout, and rate-limit failures should become a typed transient error."""
+    transient_error = _TransientProviderError("connection refused")
+    _install_failing_litellm_stub(monkeypatch, transient_error)
+    provider = LiteLLMEmbeddingProvider(model_name="voyage/voyage-4-large", dimensions=3)
+
+    with pytest.raises(SemanticEmbeddingTransientError, match="voyage/voyage-4-large") as caught:
+        if method == "embed_query":
+            await provider.embed_query("offline query")
+        else:
+            await provider.embed_documents(["offline document"])
+
+    assert caught.value.__cause__ is transient_error
+
+
+@pytest.mark.asyncio
+async def test_litellm_provider_passes_through_non_transient_errors(monkeypatch):
+    """Permanent provider errors such as bad requests should not be marked retryable."""
+    bad_request = _BadRequestError("invalid input")
+    _install_failing_litellm_stub(monkeypatch, bad_request)
+    provider = LiteLLMEmbeddingProvider(dimensions=3)
+
+    with pytest.raises(_BadRequestError) as caught:
+        await provider.embed_query("query")
+
+    assert caught.value is bad_request
+
+
+@pytest.mark.asyncio
+async def test_litellm_provider_classifies_real_litellm_connection_error():
+    """The real LiteLLM APIConnectionError should map to the typed transient error."""
+    litellm = pytest.importorskip("litellm")
+    provider = LiteLLMEmbeddingProvider(dimensions=3)
+    error = litellm.APIConnectionError(
+        message="offline", llm_provider="openai", model="text-embedding-3-small"
+    )
+
+    async def _aembedding(**kwargs):
+        raise error
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(litellm, "aembedding", _aembedding)
+        with pytest.raises(SemanticEmbeddingTransientError):
+            await provider.embed_query("query")
 
 
 def test_runtime_log_attrs():

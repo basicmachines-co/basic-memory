@@ -16,6 +16,7 @@ from basic_memory.repository.search_index_row import SearchIndexRow
 from basic_memory.repository.semantic_errors import (
     RerankProviderContractError,
     RerankTransientError,
+    SemanticEmbeddingTransientError,
     SemanticDependenciesMissingError,
     SemanticSearchDisabledError,
 )
@@ -585,6 +586,32 @@ async def test_search_router_returns_503_for_transient_reranker_failure(
 
     assert response.status_code == 503
     assert "temporarily unavailable" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_search_router_returns_503_for_transient_embedding_failure(
+    client: AsyncClient, app, v2_project_url
+):
+    """An unreachable embedding provider should be retryable and point at text search."""
+
+    class RaisingSearchService:
+        async def search(self, *args, **kwargs):
+            raise SemanticEmbeddingTransientError("Embedding provider is temporarily unavailable.")
+
+    app.dependency_overrides[get_search_service_v2_external] = lambda: RaisingSearchService()
+    try:
+        response = await client.request(
+            "QUERY",
+            f"{v2_project_url}/search/",
+            json={"text": "semantic query", "retrieval_mode": "hybrid"},
+        )
+    finally:
+        app.dependency_overrides.pop(get_search_service_v2_external, None)
+
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert "temporarily unavailable" in detail
+    assert "search_type='text'" in detail
 
 
 @pytest.mark.asyncio

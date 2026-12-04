@@ -13,6 +13,7 @@ from basic_memory.repository.search_repository import SearchIndexRow
 from basic_memory.repository.semantic_errors import (
     RerankProviderContractError,
     RerankTransientError,
+    SemanticEmbeddingTransientError,
     SemanticDependenciesMissingError,
     SemanticSearchDisabledError,
 )
@@ -104,6 +105,13 @@ def search_error_boundary() -> Iterator[None]:
         # earlier reranked pages. Preserve ordering semantics and make the outage
         # explicitly retryable instead.
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except SemanticEmbeddingTransientError as exc:
+        # The query could not be embedded, so vector and hybrid search cannot run.
+        # Keyword search needs no embeddings, so point callers at it.
+        raise HTTPException(
+            status_code=503,
+            detail=f"{exc} Retry later, or use search_type='text' for keyword search.",
+        ) from exc
     except RerankProviderContractError as exc:
         # Upstream reranker returned a malformed response: an upstream fault, not a
         # client error and not a transient outage (those map to a retryable 503).

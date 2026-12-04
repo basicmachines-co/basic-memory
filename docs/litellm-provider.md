@@ -99,6 +99,7 @@ All options can be set in config or as environment variables.
 | `semantic_embedding_query_prefix` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_QUERY_PREFIX` | Unset | Literal text prefix prepended to search queries before embedding. |
 | `semantic_embedding_batch_size` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_BATCH_SIZE` | Provider default (`64` for LiteLLM/OpenAI, `2` for FastEmbed) | Number of text chunks per provider request. |
 | `semantic_embedding_request_concurrency` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_REQUEST_CONCURRENCY` | `4` | Maximum concurrent LiteLLM embedding requests. |
+| `semantic_embedding_timeout` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_TIMEOUT` | `30.0` | Maximum seconds for each LiteLLM or OpenAI embedding request. When the provider times out, refuses the connection, or rate-limits the request, search returns a retryable 503 that suggests `search_type="text"`. |
 | `semantic_embedding_sync_batch_size` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_SYNC_BATCH_SIZE` | Provider default (`64` for LiteLLM/OpenAI, `2` for FastEmbed) | Number of prepared vector jobs flushed through the sync pipeline together. |
 
 ## Dimensions
