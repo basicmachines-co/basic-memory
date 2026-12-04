@@ -934,6 +934,10 @@ def rewrite_frontmatter_fields(
 
     post = frontmatter.Post(body)
     post.metadata.update(merged_metadata)
+    # Trigger: the note already had frontmatter, so the strip=False body starts with
+    # whatever followed the closing fence (a blank line, CRLF, or nothing).
+    # Why: dump_frontmatter's default blank separator would add a line to the body.
+    # Outcome: reattach the body verbatim; only a note without frontmatter gets one.
     return dump_frontmatter(post, body_separator="" if has_existing_frontmatter else "\n")
 
 

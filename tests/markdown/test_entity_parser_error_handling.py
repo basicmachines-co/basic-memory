@@ -4,6 +4,8 @@ import pytest
 from textwrap import dedent
 
 from basic_memory.markdown.entity_parser import EntityParser
+from basic_memory.markdown.utils import schema_to_markdown
+from basic_memory.schemas.base import Entity as EntitySchema
 
 
 @pytest.mark.asyncio
@@ -394,10 +396,7 @@ async def test_frontmatter_roundtrip_preserves_user_metadata(tmp_path):
 
 def test_schema_to_markdown_empty_metadata_no_metadata_key() -> None:
     """Render empty metadata with the standard separator and no extra fields."""
-    from basic_memory.markdown.utils import schema_to_markdown
-    from basic_memory.schemas.base import Entity
-
-    schema = Entity(
+    schema = EntitySchema(
         title="Empty Metadata Test",
         directory="",
         content="# Empty Metadata Test\n\nSome content.",
