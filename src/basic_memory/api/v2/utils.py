@@ -110,7 +110,7 @@ def search_error_boundary() -> Iterator[None]:
         # Keyword search needs no embeddings, so point callers at it.
         raise HTTPException(
             status_code=503,
-            detail=f"{exc} Retry later, or use search_type='text' for keyword search.",
+            detail=f"{exc} Retry later, or run a keyword/text search (mode='text' in bm_search).",
         ) from exc
     except RerankProviderContractError as exc:
         # Upstream reranker returned a malformed response: an upstream fault, not a
