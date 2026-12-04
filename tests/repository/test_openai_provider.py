@@ -23,7 +23,10 @@ from basic_memory.repository.embedding_provider import (
 from basic_memory.repository.fastembed_provider import FastEmbedEmbeddingProvider
 from basic_memory.repository.openai_provider import OpenAIEmbeddingProvider
 from basic_memory.repository.prefixing_provider import PrefixingEmbeddingProvider
-from basic_memory.repository.semantic_errors import SemanticDependenciesMissingError
+from basic_memory.repository.semantic_errors import (
+    SemanticDependenciesMissingError,
+    SemanticEmbeddingTransientError,
+)
 
 
 class _StubEmbeddingsApi:
@@ -176,6 +179,74 @@ async def test_openai_provider_missing_api_key_raises_error(monkeypatch):
         await provider.embed_query("test")
 
     assert "OPENAI_API_KEY" in str(error.value)
+
+
+def _install_openai_client_raising(monkeypatch, error: Exception) -> None:
+    """Point the real openai module's AsyncOpenAI at a client whose create raises ``error``."""
+    openai = pytest.importorskip("openai")
+
+    class _RaisingEmbeddingsApi:
+        async def create(self, *, model: str, input: list[str]):
+            raise error
+
+    class _RaisingAsyncOpenAI:
+        def __init__(self, *, api_key: str, base_url=None, timeout=30.0):
+            self.embeddings = _RaisingEmbeddingsApi()
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", _RaisingAsyncOpenAI)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+
+def _openai_transient_errors() -> list[Exception]:
+    openai = pytest.importorskip("openai")
+    httpx = pytest.importorskip("httpx")
+    request = httpx.Request("POST", "https://api.openai.com/v1/embeddings")
+    return [
+        openai.APITimeoutError(request=request),
+        openai.APIConnectionError(request=request),
+        openai.RateLimitError(
+            "rate limited", response=httpx.Response(429, request=request), body=None
+        ),
+        openai.InternalServerError(
+            "unavailable", response=httpx.Response(503, request=request), body=None
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["embed_query", "embed_documents"])
+@pytest.mark.parametrize("error_index", range(4))
+async def test_openai_provider_classifies_transient_errors(monkeypatch, method, error_index):
+    """Timeouts, connection loss, rate limits, and 5xx should become a typed transient error."""
+    error = _openai_transient_errors()[error_index]
+    _install_openai_client_raising(monkeypatch, error)
+    provider = OpenAIEmbeddingProvider(model_name="text-embedding-3-small", dimensions=3)
+
+    with pytest.raises(SemanticEmbeddingTransientError, match="text-embedding-3-small") as caught:
+        if method == "embed_query":
+            await provider.embed_query("offline query")
+        else:
+            await provider.embed_documents(["offline document"])
+
+    assert caught.value.__cause__ is error
+
+
+@pytest.mark.asyncio
+async def test_openai_provider_passes_through_non_transient_errors(monkeypatch):
+    """Permanent errors such as bad requests should not be marked retryable."""
+    openai = pytest.importorskip("openai")
+    httpx = pytest.importorskip("httpx")
+    request = httpx.Request("POST", "https://api.openai.com/v1/embeddings")
+    error = openai.BadRequestError(
+        "invalid input", response=httpx.Response(400, request=request), body=None
+    )
+    _install_openai_client_raising(monkeypatch, error)
+    provider = OpenAIEmbeddingProvider(dimensions=3)
+
+    with pytest.raises(openai.BadRequestError) as caught:
+        await provider.embed_query("query")
+
+    assert caught.value is error
 
 
 def test_embedding_provider_factory_selects_fastembed_by_default():
