@@ -1,15 +1,14 @@
-# Test performance and incremental runs
+# Test performance
 
 CI and local runs use the same root justfile recipes. CI runs complete suites in parallel shards without dependency tracing or caches.
-Local incremental selection remains available through `just fast-test`.
+Locally, `just fast-test <paths>` runs the test files or directories you name.
 
 ## Local iteration
 
 ```sh
-# Record a full baseline for the collection used by fast-test, then publish it
-# to the shared Git cache. This is intentionally a full, potentially slow run.
-just testmon-refresh
-just fast-test
+# Run the tests your change touches. Paths are required; there is no
+# change-based selection, so an empty argument list fails.
+just fast-test tests/importers tests/cli/test_import_chatgpt.py
 
 # Run the same shard as CI, or inspect its assigned files without executing tests.
 just test-unit-sqlite --splits 4 --group 1
@@ -21,10 +20,9 @@ just test-unit-sqlite -k 'test_ci_test_selection or test_pr_title_workflow'
 just test-int-postgres --durations=30 --junitxml=postgres-results.xml
 ```
 
-`testmon-refresh` records the same collection/environment as `fast-test`; it does not
-also execute the Postgres suite. Use `just test-postgres` for full Postgres validation.
-Local `fast-test` retains `COVERAGE_CORE=ctrace` and its separate testmon environment
-so repeated per-test dependencies are recorded correctly on Python 3.14.
+`fast-test` runs against SQLite. Use `just test-postgres` for full Postgres validation.
+pytest-testmon was removed: its local cache went stale or missing in new worktrees, so
+`fast-test` either silently ran the full suite or deselected the tests that were named.
 
 ## CI partitioning
 
@@ -43,8 +41,8 @@ Current parallelism:
 | Postgres unit | 6 |
 | Postgres integration | 4 |
 
-Both main and branch builds run complete suites. There are no testmon baselines,
-selection flags, or dependency caches in CI. Subprocess tests are included normally.
+Both main and branch builds run complete suites. There are no selection flags or
+dependency caches in CI. Subprocess tests are included normally.
 `just test-cli-smoke` also provides a small, early startup/exit check covering
 help/version startup, initialization, schema validation, and reset exit behavior.
 
@@ -79,4 +77,4 @@ is still required to measure the actual wall-clock improvement and shard imbalan
 
 The first traced CI trial hit heavy-test timeouts. Locally, the same overlapping-save
 test passed in 52.95 seconds without tracing and 136.05 seconds with testmon C tracing.
-CI therefore uses sharding alone; local incremental selection remains opt-in.
+CI therefore uses sharding alone.

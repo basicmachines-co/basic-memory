@@ -1,8 +1,6 @@
 # Basic Memory - Modern Command Runner
 
 PYTEST_FLAGS := env_var_or_default("BASIC_MEMORY_PYTEST_FLAGS", "--import-mode=importlib")
-TESTMON_SELECT_FLAGS := env_var_or_default("BASIC_MEMORY_TESTMON_SELECT_FLAGS", "--import-mode=importlib --testmon --testmon-forceselect")
-TESTMON_REFRESH_FLAGS := env_var_or_default("BASIC_MEMORY_TESTMON_REFRESH_FLAGS", "--import-mode=importlib --testmon-noselect")
 # Optional file sharding, shared by local recipes and CI
 # (e.g. "--splits 3 --group 2"). Empty locally.
 PYTEST_SPLIT_FLAGS := env_var_or_default("BASIC_MEMORY_PYTEST_SPLIT_FLAGS", "")
@@ -30,7 +28,7 @@ install:
 # Quick Start:
 #   just check             # Run static checks only (fix, format, typecheck)
 #   just fast-check        # Fast static check: fix, format, typecheck
-#   just fast-test         # Run pytest-testmon impacted tests
+#   just fast-test PATHS   # Run the named test files or directories
 #   just test              # Run all tests against SQLite and Postgres
 #   just test-sqlite       # Run all tests against SQLite
 #   just test-postgres     # Run all tests against Postgres (testcontainers)
@@ -84,36 +82,24 @@ test-int-sqlite *args:
 test-int-postgres *args:
     BASIC_MEMORY_ENV=test BASIC_MEMORY_TEST_POSTGRES=1 uv run python scripts/run_tests.py test-int {{PYTEST_SPLIT_FLAGS}} "$@" -- -p pytest_mock -v {{PYTEST_COV_FLAGS}} {{PYTEST_XDIST_FLAGS}} {{PYTEST_FLAGS}} -m "not semantic and not benchmark"
 
-# Fast test selection for local iteration; run targeted tests explicitly when possible.
-fast-test *args: testmon-seed
-    BASIC_MEMORY_ENV=test COVERAGE_CORE=ctrace uv run pytest -p pytest_mock -v --no-cov {{TESTMON_SELECT_FLAGS}} --testmon-env=local-ctrace-v1 {{args}}
-
-# Run tests impacted by recent changes (requires pytest-testmon).
-# Backcompat alias for the fast-test recipe.
-testmon *args:
-    just fast-test {{args}}
-
-# Seed pytest-testmon data into this worktree from the shared Git cache.
-testmon-seed:
-    uv run python scripts/testmon_cache.py seed
-
-# Record the same collection and environment that fast-test selects from.
-# CI's sharded recipes run complete suites independently of this local cache.
-testmon-refresh:
+# Run the named test files or directories for local iteration. Name the tests your
+# change touches; CI runs the full SQLite + Postgres matrix. There is no change-based
+# selection: an empty argument list fails instead of silently running the whole suite.
+[positional-arguments]
+fast-test *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    BASIC_MEMORY_TESTMON_SELECT_FLAGS="{{TESTMON_REFRESH_FLAGS}}" just fast-test
-    uv run python scripts/testmon_cache.py refresh
+    if [ "$#" -eq 0 ]; then
+        echo "fast-test needs test paths, e.g. just fast-test tests/importers" >&2
+        exit 2
+    fi
+    BASIC_MEMORY_ENV=test uv run pytest -p pytest_mock -v --no-cov {{PYTEST_FLAGS}} "$@"
 
-# Show local and shared pytest-testmon cache locations.
-testmon-status:
-    uv run python scripts/testmon_cache.py status
-
-# Child-process dependencies are invisible to testmon. Always run this small
-# startup/exit gate, regardless of the ordinary suite's selection flags.
+# Small startup/exit gate for the CLI processes; these bugs only show up in a real
+# child process, so CI runs it as its own job.
 [positional-arguments]
 test-cli-smoke *args:
-    BASIC_MEMORY_ENV=test uv run pytest -p pytest_mock -p no:pytest-testmon -q --no-cov --import-mode=importlib tests/cli/test_cli_tool_exit.py tests/cli/test_cli_exit.py tests/cli/test_db_reset_exit.py "$@"
+    BASIC_MEMORY_ENV=test uv run pytest -p pytest_mock -q --no-cov --import-mode=importlib tests/cli/test_cli_tool_exit.py tests/cli/test_cli_exit.py tests/cli/test_db_reset_exit.py "$@"
 
 # Run MCP smoke test (fast end-to-end loop)
 test-smoke:
