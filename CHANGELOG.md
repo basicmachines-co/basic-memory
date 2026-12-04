@@ -1,8 +1,37 @@
 # CHANGELOG
 
-## Unreleased
+## v1.1.0 (2026-12-04)
+
+Basic Memory 1.1 gives every MCP tool one operation: `bm_project` and `bm_schema` are
+split into separate tools. It adds moves between projects, skills over MCP (bundled
+skills and your own notes), and a read-only MCP mode. It also fixes a crash that stopped
+some Windows installs from starting, plus a long list of bugs, many reported and fixed by
+contributors. Restart MCP clients after upgrading so they load the new tool list.
+
+Users on 1.0.0 receive 1.1 through background auto-update. From 1.1 on, auto-update
+installs only patch releases; minor and major releases are announced with
+`bm update` instructions (#2164, #2177).
 
 ### Breaking Changes
+
+- **`bm_project` is split into three tools.** `bm_project(command="list")` becomes
+  `bm_project_list`, `bm_project(command="create", ...)` becomes `bm_project_create`
+  (`name` and `path` required), and `bm_project(command="recent", ...)` becomes
+  `bm_recent` (`project` required). The old name is removed with no alias. `bm tool`
+  follows: `bm tool project-list`, `project-create`, `recent`. Chat clients choose and
+  fill single-purpose tools more reliably than one tool with a `command` argument
+  (#2030, #2068).
+
+- **`bm_schema` is split into three tools:** `bm_schema_validate`, `bm_schema_infer`
+  and `bm_schema_diff`. `bm_schema_infer` and `bm_schema_diff` require `note_type` and
+  no longer take `identifier`. `bm tool` has `schema-validate`, `schema-infer` and
+  `schema-diff`; `bm schema validate|infer|diff` keeps its shape (#2069).
+
+- **The `memory://ai_assistant_guide` resource is removed.** The server instructions
+  and the manual (`bm_man`, `memory://man`) cover the same ground (#2071).
+
+  `bm man tools-migration` lists every 1.0 call and its 1.1 replacement. Update MCP
+  allowlists, agent instructions and hooks that name `bm_project` or `bm_schema`.
 
 - **Note formatting is removed.** The `format_on_save`, `formatter_command`,
   `formatters` and `formatter_timeout` settings, their `BASIC_MEMORY_*` environment
@@ -14,6 +43,69 @@
   are now stored exactly as written. Old keys in `config.json` are ignored. To format
   notes, run your formatter from your editor, or over the project folder yourself.
 
+- **Embedding batch sizes default per provider.** `semantic_embedding_batch_size` and
+  `semantic_embedding_sync_batch_size` now default to 64 for LiteLLM and OpenAI and
+  stay at 2 for FastEmbed (#2156, #2174). Earlier releases saved 2 into `config.json`,
+  and a saved value wins over the new default. To pick up the new defaults, run
+  `bm config unset semantic_embedding_batch_size` and
+  `bm config unset semantic_embedding_sync_batch_size`.
+
+- **The Claude Code plugin's `/basic-memory:bm-setup` is now
+  `/basic-memory:bm-claude-code-setup`,** so it is not confused with the connector's
+  account setup (#2200).
+
+### Features
+
+- **Move notes and folders between projects.** `bm_move(...,
+  destination_project="research")` moves a note or a directory into another project.
+  The moved note is new in the target, with a new id and its own history; links are
+  not rewritten, and a note already at the destination is never replaced (#1842,
+  #2048).
+
+- **Skills over MCP.** The server serves the bundled `memory-*` skills as
+  `skill://<name>/SKILL.md` resources and supports the MCP skills extension
+  (SEP-2640), so clients that support it can list and load them.
+
+- **`memory-start` skill** for a new user's first session. The server instructions,
+  skills router and assistant-setup routine now save notes by default; a user opts
+  out with one sentence (#2081).
+
+- **`setup(7)` manual page** explains how to make an assistant use Basic Memory in
+  every chat without being asked (#2102).
+
+- **Semantic search freshness.** Search responses report how current semantic
+  results are (`semantic_index_current_as_of`), and the CLI identifies itself to
+  Cloud (#2056, #2064).
+
+- **Schemas read frontmatter.** A schema field is satisfied by a frontmatter key or
+  by an observation category, frontmatter first (#1973, #2047).
+
+- **Read-only mode.** Set `read_only` (`BASIC_MEMORY_READ_ONLY=true`) and the MCP
+  server lists only read tools; `bm_write`, `bm_edit`, `bm_move`, `bm_delete`,
+  `bm_project_create` and `bm_project_delete` are hidden. Indexing keeps running
+  (#2134, #2175). Thanks @Goldloli.
+
+- **Notes as MCP skills.** A note with `type: skill` and Agent Skills `name` and
+  `description` frontmatter is served as `skill://<project>/<name>/SKILL.md`, next to
+  the bundled skills (#2139).
+
+- **A person in the web app can unlock a locked note.** `locked: true` still stops
+  agents from changing or unlocking a note; a host-verified person can remove the
+  lock (#2157).
+
+- **`semantic_embedding_timeout`** (default 30 s) bounds each LiteLLM or OpenAI
+  embedding request. A provider timeout, refused connection or rate limit returns a
+  retryable 503 that suggests `mode="text"`, instead of a 500 (#2182, #2223). Thanks
+  @orshih6.
+
+- **CJK and other unsegmented scripts.** When a search's full-text leg finds nothing,
+  it retries with the whitespace-separated script terms ORed together, so hybrid search
+  on a CJK vault returns full-text matches (#2183, #2227). Thanks @mikemikimike.
+
+- **API:** `GET /v2/projects/{id}/changes` returns a project's note changes since a
+  journal position (#2118), and directory tree file nodes carry the note's `checksum`
+  (#2117).
+
 ### Bug Fixes
 
 - **A workspace-qualified project or a cloud external ID now reaches that cloud
@@ -24,12 +116,14 @@
   error instead of reading the local project. A bare name still means the local project
   when one is in config. If you passed `<workspace>/<name>` and relied on reaching the
   local project, pass the bare name instead.
+
 - **`bm project remove <workspace>/<name>` (or an external ID) deletes only that
   workspace's project.** It used to send the delete to the default workspace, which
   could delete a same-named project, and its cloud files, in a workspace other than the
   one named. The confirmation prompt now names the workspace. A name that matches no
   cloud project deletes nothing and exits with an error. Removing a local project by
   its bare name is unchanged.
+
 - **A file path like `entities/Claude.ai.md` reaches that note, not its sibling
   `entities/Claude.md`.** `bm_read`, `bm_edit`, `bm_move` and `bm_delete` addressed by
   such a path used to act on the sibling without any error, whenever the extra
@@ -37,6 +131,191 @@
   (#2127). Hosts with the Redis read cache also stop serving note and link resolve
   answers stored by the earlier resolver: those reads are keyed afresh, so the first
   resolve after upgrading misses the cache. Other cached reads keep their entries.
+
+- **Note bodies are kept byte for byte when frontmatter changes.** Adding a permalink
+  during indexing, updating frontmatter, moving a note with a permalink update, and
+  creating or replacing a note through the API no longer strip leading or trailing
+  whitespace from the body (#2125, #2176, #2159, #2225). Thanks @rahulcomet.
+
+- **#2140**: ChatGPT and Claude conversation imports gave conversations that share a
+  date and title the same file, so later ones overwrote earlier ones. Each now gets
+  its own file; the earliest keeps the plain name and the others get an id suffix.
+  Names that differ only in case also get separate files (#2178). Thanks
+  @aloneangel45 for the test cases.
+
+- **#2209**: Deleting vectors for more than about 1,000 chunks at once failed on
+  SQLite with "Expression tree is too large". Staging and finalizing deletions now run
+  in bounded batches (#2224). Thanks @stella-h-choi.
+
+- **#2170**: A search that runs into the database statement timeout returns a bounded
+  504 instead of an unhandled 500.
+
+- `bm_read` returns a `checksum` for images and other files that are not notes, and
+  note responses keep the note checksum (#2150, #2179). Thanks @arturbordignon.
+
+- Section selectors such as `Budget [2026]` resolve to that heading when no
+  `[n]` occurrence index applies (#2189, #2190). Thanks @spark142857142857.
+
+- `bm import memory-json` reports only the relations it wrote (#2186, #2187). Thanks
+  @spark142857142857.
+
+- Pi integration: recall and capture use the request behind a skill command, not the
+  expanded skill text (#2188, #2191). Thanks @umer-2k1.
+
+- Deleting a note removes its search rows by entity id, including legacy rows with no
+  owner (#2153, #2172).
+
+- Postgres full-text chunk inserts are sliced into bounded batches (#2133, #2135).
+
+- Metadata is placed before body content when a search document is truncated, so long
+  notes keep their title and tags searchable (#2154, #2160).
+
+- Sync marks refused promotions as external changes (#2167), and forgets an entity's
+  checksum when its index pass ends superseded (#2166). A queued note-file delete is
+  skipped when a note lives at that path again (#2143).
+
+- Note changes that arrive through storage are journaled (#2121), and a folder delete
+  journals a delete for every note it removes (#2120). A stored file can replace a
+  projector note that never reached storage (#2128).
+
+- Wiki: unportable note paths are skipped instead of failing the project (#2197), and
+  projector pages are rewritten only when their content changes (#2195).
+
+- Hosts can keep `build_context` inside the seed project (#2144). Ingestion-run notes
+  are titled after their source file (#2141). The skills never overwrite an existing
+  Memory Master note (#2137).
+
+- **#2103**: On Windows with Smart App Control on, `bm mcp` exited before it answered
+  `initialize`, because startup loaded the Postgres driver's unsigned native
+  extension even on SQLite installs. SQLite installs no longer import it (#2108).
+
+- **#2101**: The Claude desktop app sets `PYTHONDONTWRITEBYTECODE=1`, so the Claude
+  Code plugin's hook environment compiled about 2,200 modules on every SessionStart
+  and could exceed the hook's timeout. The plugin's hook environments now compile at
+  install, the SessionStart timeout is 45 s, and the SessionStart brief no longer
+  imports the MCP tool stack (#2109, #2113). Thanks @Jonny-boy9000 for the profile.
+  Reported upstream as anthropics/claude-code#109426.
+
+- **#2065**: On SQLite 3.37 (Ubuntu 22.04's system SQLite), every vector search
+  failed with "An illegal WHERE constraint was provided on a vec0 auxiliary column".
+  Vector search now works there, and a failed similar-notes probe no longer fails
+  `bm_write` after the note is saved (#2067, #2107).
+
+- **#1810**: Listing projects with Cloud credentials could stall for 10 s or more
+  when a Cloud connect was slow. Cloud discovery now gives up connecting after 3 s,
+  explicit local routing skips it, and timeout messages name the request
+  (`GET 'workspaces'`, not `GET ''`) (#2112).
+
+- **#1653**: `bm_write` overwrite replaces the body and keeps frontmatter keys the new
+  content does not set. The tool description and `bm-write(3)` now say so and explain
+  how to remove a key (#2111).
+
+- Tool errors now carry structured content that fits the tool's output schema, so
+  clients that validate output show the refusal instead of a schema error (#2098).
+
+- A tool call without a required `project` gets a refusal that says how to find one,
+  instead of a raw validation error (#1984, #1990).
+
+- `bm_search` answers requests whose extra arguments cannot change the result, such
+  as paging on a single `identifier`, and names the ignored arguments instead of
+  refusing. `projects: null` is accepted (#2027).
+
+- `bm_search` matches both a note's stored permalink and its project-relative form,
+  so explicit frontmatter permalinks are found.
+
+- `bm_read` selects section headings that contain a slash, such as `Pros / Cons`.
+  Thanks @duchangyi666 (#2087, #2095).
+
+- `bm_read` on a plain text file no longer says the line count includes frontmatter.
+
+- `bm_write`'s similar-notes advice asks the user before merging notes, instead of
+  spelling out an edit and delete. The `memory-ingest` skill says the same (#2011).
+
+- Cloud projects use Cloud's own similar-notes threshold, so short unrelated notes
+  are no longer suggested as duplicates.
+
+- `bm_move` is marked destructive, since a move between projects deletes the original.
+
+- `bm_project_list` shows local projects too when a project name is unknown (#1809,
+  #2054). `bm reindex -p` reports a mistyped project as not found instead of as a
+  Cloud project (#2029).
+
+- `bm_recent` offers first-note onboarding only for a project with no notes (#1986,
+  #1994).
+
+- `bm_schema_validate`'s "no schema found" guidance uses only MCP tools, so it works
+  for Cloud users (#1985, #1991). When several schemas cover a note type, the oldest
+  one is used consistently (#2014).
+
+- In a project with a top-level folder named like the project, notes in that folder
+  get their own permalinks and resolve to themselves, not to root notes (#2024, #2025,
+  #2026).
+
+- Moving a note onto a path that differs from another note only in case or Unicode
+  form is refused, as creating one already was (#2023).
+
+- On Postgres, a note with a very long `status` or `type` value can be indexed (#2060).
+  Numeric metadata filters skip non-numeric values instead of failing the query
+  (#2061). Multi-word prefix queries rank notes by the words typed (#1981).
+
+- A note edited and then moved no longer records a `created_at` later than its
+  `updated_at`.
+
+- A project created while the server runs is watched right away, and catching up a
+  new project no longer blocks file watching for the others.
+
+- The CLI writes UTF-8 on Windows, so `bm tool read` no longer crashes on non-ASCII
+  notes and the Claude Code brief no longer arrives garbled.
+
+- Auto-update no longer reports an upgrade when a pinned `uv tool` install stayed on
+  the same version.
+
+- `bm cloud sync-setup` matches a Cloud project name in any spelling, as pull and push
+  do (#2097).
+
+- Hermes integration: works with Hermes v0.22's provider contract (#2013), passes the
+  project named by a workspace-qualified identifier (#2015, #2017), runs the `bm` and
+  `uv` that `PATH` names (#1783, #2110), and no longer leaves a `bm mcp` process
+  running after a shutdown during startup or a call in flight (#1649, #2052, #2092).
+  Thanks @tonydzi.
+
+- OpenClaw integration: starts when its project already exists in another folder
+  (#1988, #1989) and shows the schema results the server actually returns (#1997,
+  #1998).
+
+### Performance
+
+- Hybrid search runs its full-text and vector legs at the same time and reads one
+  vector window (#2062). Vector rows are ranked in the database, which cuts the bytes
+  a vector or hybrid search reads by about 70% (#1746, #2074). Full-text search no
+  longer runs an exact `COUNT(*)` next to each page (#2063).
+
+- The read cache serves project resolves and every note resolve, and creates, moves
+  and deletes no longer retire every cached read in their project (#2075, #2076,
+  #2077).
+
+- Note writes check for conflicting file paths through indexed columns instead of
+  loading every path in the project (#2010, #2012). Script n-grams for search are
+  built without per-character scans (#2009).
+
+- SQLite script n-grams no longer duplicate `content_snippet` (#2173). One-word
+  Postgres text searches use the indexed operand path (#2123), and full-text search
+  skips the `enable_seqscan` read and restore on its own session (#2136). Scoped
+  search runs its post-search reads on one session and reports `Server-Timing`
+  (#2119). A note write resolves only the links it can affect (#2165).
+
+### Security
+
+- **Pillow 13.0.0** fixes the October and November advisories, including
+  GHSA-74r2-7ff9-mjj2. The minimums are now `pillow>=13.0.0` and `fastembed>=0.9.1`
+  (#1806, #2100).
+
+- **pybars3 is removed.** It is unmaintained and carries CVE-2026-119716. The two
+  prompt endpoints build their text in Python (#2044, #2096).
+
+### Dependencies
+
+- FastMCP 4.2.6 (#2115, #2152).
 
 ## v1.0.0 (2026-10-29)
 
