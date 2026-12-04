@@ -108,6 +108,13 @@ installs only patch releases; minor and major releases are announced with
 
 ### Bug Fixes
 
+- **Installs and upgrades no longer allow every pre-release.** No dependency needs a
+  pre-release since 1.0 pinned a stable FastMCP, but `--prerelease=allow` pulled
+  unrelated alphas and release candidates (protobuf, redis, sqlite-vec, wrapt) into the
+  tool environment. The README, docs, plugins and integration installers drop the flag,
+  and auto-update and its hints pass `--prerelease=if-necessary-or-explicit`, which
+  replaces the setting uv saved from an older install (#2164, #2177).
+
 - **A workspace-qualified project or a cloud external ID now reaches that cloud
   project, even when a local project has the same name.** `--project <workspace>/<name>`
   or a cloud project's external ID, in a `bm_*` MCP tool or a `bm tool` command, used to
