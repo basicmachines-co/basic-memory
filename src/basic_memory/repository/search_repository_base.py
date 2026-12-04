@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, cast
 
 import logfire as logfire
 from loguru import logger
-from sqlalchemy import Executable, Result, inspect, text
+from sqlalchemy import Executable, Result, RowMapping, inspect, text
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -41,7 +41,7 @@ from basic_memory.repository.search_reader import (
     vector_eligible,
 )
 from basic_memory.repository.search_scope import ProjectScope
-from basic_memory.repository.script_ngrams import build_script_ngrams
+from basic_memory.repository.script_ngrams import build_script_ngrams, script_ngram_inputs
 from basic_memory.repository.search_trace import SearchTraceCollector
 from basic_memory.repository.semantic_chunking import (
     SemanticSourceRow,
@@ -85,6 +85,49 @@ OVERSIZED_ENTITY_VECTOR_SHARD_SIZE = semantic_vector_sync.OVERSIZED_ENTITY_VECTO
 _SQLITE_MAX_PREPARE_WINDOW = semantic_vector_sync.SQLITE_MAX_PREPARE_WINDOW
 
 type StoredEmbeddingStatus = Literal["pending", "ready"]
+
+# SQLite caps expression-tree depth at SQLITE_MAX_EXPR_DEPTH (1000). Each exact
+# manifest generation adds one OR to the WHERE clause, so one statement over a
+# large stale manifest fails (#2209). Batches of 200 match SQLiteVecIndex.delete.
+MANIFEST_GENERATION_BATCH_SIZE = 200
+
+
+@dataclass(frozen=True, slots=True)
+class ManifestRowFilter:
+    """A `search_vector_chunks` WHERE-clause suffix and its bind parameters."""
+
+    sql: str
+    params: dict[str, object]
+
+
+def manifest_generation_filters(
+    deletions: Iterable[_StagedVectorDeletion],
+) -> list[ManifestRowFilter]:
+    """Match exact manifest generations in batches SQLite can parse.
+
+    Every predicate checks row id, source hash, and vector index together, so a
+    row whose generation moved on after staging never matches. Duplicate
+    generations collapse to one predicate.
+    """
+    generations = list(dict.fromkeys(deletions))
+    filters: list[ManifestRowFilter] = []
+    for start in range(0, len(generations), MANIFEST_GENERATION_BATCH_SIZE):
+        batch = generations[start : start + MANIFEST_GENERATION_BATCH_SIZE]
+        params: dict[str, object] = {}
+        predicates: list[str] = []
+        for index, deletion in enumerate(batch):
+            params[f"row_id_{index}"] = deletion.row_id
+            params[f"source_hash_{index}"] = deletion.source_hash
+            params[f"vector_index_{index}"] = deletion.vector_index
+            predicates.append(
+                f"(id = :row_id_{index} "
+                f"AND source_hash = :source_hash_{index} "
+                f"AND vector_index = :vector_index_{index})"
+            )
+        filters.append(
+            ManifestRowFilter(sql=" AND (" + " OR ".join(predicates) + ")", params=params)
+        )
+    return filters
 
 
 @dataclass(frozen=True, slots=True)
@@ -791,53 +834,51 @@ class SearchRepositoryBase(ABC):
         row_ids: Sequence[int] | None = None,
         expected_deletions: Sequence[_StagedVectorDeletion] | None = None,
     ) -> list[_StagedVectorDeletion]:
-        """Durably stage and return the exact manifest generations to delete."""
-        params: dict[str, object] = {
+        """Durably stage and return the exact manifest generations to delete.
+
+        Every batch runs on the caller's session, so staging stays one transaction.
+        """
+        entity_params: dict[str, object] = {
             "project_id": self.project_id,
             "entity_id": entity_id,
         }
-        generation_clause = ""
         if expected_deletions is not None:
             if not expected_deletions:
                 return []
-            predicates: list[str] = []
-            for index, deletion in enumerate(expected_deletions):
-                params[f"row_id_{index}"] = deletion.row_id
-                params[f"source_hash_{index}"] = deletion.source_hash
-                params[f"vector_index_{index}"] = deletion.vector_index
-                predicates.append(
-                    f"(id = :row_id_{index} "
-                    f"AND source_hash = :source_hash_{index} "
-                    f"AND vector_index = :vector_index_{index})"
-                )
-            generation_clause = " AND (" + " OR ".join(predicates) + ")"
+            row_filters = manifest_generation_filters(expected_deletions)
         elif row_ids is not None:
             if not row_ids:
                 return []
-            placeholders: list[str] = []
-            for index, row_id in enumerate(row_ids):
-                params[f"row_id_{index}"] = row_id
-                placeholders.append(f":row_id_{index}")
-            generation_clause = " AND id IN (" + ", ".join(placeholders) + ")"
+            row_id_params: dict[str, object] = {
+                f"row_id_{index}": row_id for index, row_id in enumerate(row_ids)
+            }
+            placeholders = ", ".join(f":{name}" for name in row_id_params)
+            row_filters = [
+                ManifestRowFilter(sql=f" AND id IN ({placeholders})", params=row_id_params)
+            ]
+        else:
+            row_filters = [ManifestRowFilter(sql="", params={})]
 
-        result = await session.execute(
-            text(
-                "UPDATE search_vector_chunks SET embedding_status = 'pending' "
-                "WHERE project_id = :project_id AND entity_id = :entity_id"
-                + generation_clause
-                + " RETURNING id, chunk_key, source_hash, vector_index"
-            ),
-            params,
-        )
-        staged = [
-            _StagedVectorDeletion(
-                row_id=int(row["id"]),
-                chunk_key=str(row["chunk_key"]),
-                source_hash=str(row["source_hash"]),
-                vector_index=str(row["vector_index"]),
+        staged: list[_StagedVectorDeletion] = []
+        for row_filter in row_filters:
+            result = await session.execute(
+                text(
+                    "UPDATE search_vector_chunks SET embedding_status = 'pending' "
+                    "WHERE project_id = :project_id AND entity_id = :entity_id"
+                    + row_filter.sql
+                    + " RETURNING id, chunk_key, source_hash, vector_index"
+                ),
+                {**entity_params, **row_filter.params},
             )
-            for row in result.mappings().all()
-        ]
+            staged.extend(
+                _StagedVectorDeletion(
+                    row_id=int(row["id"]),
+                    chunk_key=str(row["chunk_key"]),
+                    source_hash=str(row["source_hash"]),
+                    vector_index=str(row["vector_index"]),
+                )
+                for row in result.mappings().all()
+            )
         self._assert_manifest_vector_ownership(deletion.vector_index for deletion in staged)
         return staged
 
@@ -856,21 +897,6 @@ class SearchRepositoryBase(ABC):
         if not hasattr(self, "_semantic_vector_index"):
             return
 
-        params: dict[str, object] = {
-            "project_id": self.project_id,
-            "entity_id": prepared.entity_id,
-        }
-        predicates: list[str] = []
-        for index, deletion in enumerate(prepared.staged_deletions):
-            params[f"row_id_{index}"] = deletion.row_id
-            params[f"source_hash_{index}"] = deletion.source_hash
-            params[f"vector_index_{index}"] = deletion.vector_index
-            predicates.append(
-                f"(id = :row_id_{index} "
-                f"AND source_hash = :source_hash_{index} "
-                f"AND vector_index = :vector_index_{index})"
-            )
-        generation_clause = " OR ".join(predicates)
         deletions = [
             VectorDeletion(
                 key=VectorKey(
@@ -882,66 +908,66 @@ class SearchRepositoryBase(ABC):
             for deletion in prepared.staged_deletions
         ]
 
-        external_vector_index = self._semantic_vector_index_name not in BUILT_IN_VECTOR_INDEX_NAMES
-        if external_vector_index:
-            async with db.scoped_session(self.session_maker) as session:
-                connection = await session.connection()
-                if connection.dialect.name == "sqlite":
-                    lock_statement = (
-                        "UPDATE search_vector_chunks SET source_hash = source_hash "
-                        "WHERE project_id = :project_id AND entity_id = :entity_id "
-                        "AND embedding_status = 'pending' AND ("
-                        + generation_clause
-                        + ") RETURNING id, chunk_key, source_hash, vector_index"
-                    )
-                else:
-                    lock_statement = (
-                        "SELECT id, chunk_key, source_hash, vector_index "
-                        "FROM search_vector_chunks "
-                        "WHERE project_id = :project_id AND entity_id = :entity_id "
-                        "AND embedding_status = 'pending' AND ("
-                        + generation_clause
-                        + ") FOR UPDATE"
-                    )
-                result = await session.execute(text(lock_statement), params)
-                rows = result.mappings().all()
-                self._assert_manifest_vector_ownership(row["vector_index"] for row in rows)
-                current_generations = {(int(row["id"]), str(row["source_hash"])) for row in rows}
-                current_deletions = [
-                    deletion
-                    for deletion, staged in zip(
-                        deletions,
-                        prepared.staged_deletions,
-                        strict=True,
-                    )
-                    if (staged.row_id, staged.source_hash) in current_generations
-                ]
-                if not current_deletions:
-                    return
-                await self._semantic_vector_index.delete(self.project_id, current_deletions)
+        # Trigger: the configured adapter is built in (sqlite-vec, pgvector).
+        # Why: built-in adapters share the authoritative database and remove the
+        # pending manifest rows in the same transaction as their vectors.
+        # Outcome: no separate manifest DELETE is needed here.
+        if self._semantic_vector_index_name in BUILT_IN_VECTOR_INDEX_NAMES:
+            await self._semantic_vector_index.delete(self.project_id, deletions)
+            return
+
+        entity_params: dict[str, object] = {
+            "project_id": self.project_id,
+            "entity_id": prepared.entity_id,
+        }
+        generation_filters = manifest_generation_filters(prepared.staged_deletions)
+        async with db.scoped_session(self.session_maker) as session:
+            connection = await session.connection()
+            if connection.dialect.name == "sqlite":
+                lock_prefix = "UPDATE search_vector_chunks SET source_hash = source_hash "
+                lock_suffix = " RETURNING id, chunk_key, source_hash, vector_index"
+            else:
+                lock_prefix = (
+                    "SELECT id, chunk_key, source_hash, vector_index FROM search_vector_chunks "
+                )
+                lock_suffix = " FOR UPDATE"
+            # Constraint: the external adapter lives outside the SQL database. Every
+            # batch locks its rows in this one transaction, and the lock holds across
+            # the adapter delete, so a newer prepare cannot advance these
+            # generations before the adapter and manifest deletes commit together.
+            rows: list[RowMapping] = []
+            for generation_filter in generation_filters:
+                result = await session.execute(
+                    text(
+                        lock_prefix + "WHERE project_id = :project_id AND entity_id = :entity_id "
+                        "AND embedding_status = 'pending'" + generation_filter.sql + lock_suffix
+                    ),
+                    {**entity_params, **generation_filter.params},
+                )
+                rows.extend(result.mappings().all())
+            self._assert_manifest_vector_ownership(row["vector_index"] for row in rows)
+            current_generations = {(int(row["id"]), str(row["source_hash"])) for row in rows}
+            current_deletions = [
+                deletion
+                for deletion, staged in zip(
+                    deletions,
+                    prepared.staged_deletions,
+                    strict=True,
+                )
+                if (staged.row_id, staged.source_hash) in current_generations
+            ]
+            if not current_deletions:
+                return
+            await self._semantic_vector_index.delete(self.project_id, current_deletions)
+            for generation_filter in generation_filters:
                 await session.execute(
                     text(
                         "DELETE FROM search_vector_chunks "
                         "WHERE project_id = :project_id AND entity_id = :entity_id "
-                        "AND embedding_status = 'pending' AND (" + generation_clause + ")"
+                        "AND embedding_status = 'pending'" + generation_filter.sql
                     ),
-                    params,
+                    {**entity_params, **generation_filter.params},
                 )
-                await session.commit()
-            return
-
-        await self._semantic_vector_index.delete(self.project_id, deletions)
-        if self._semantic_vector_index_name in BUILT_IN_VECTOR_INDEX_NAMES:
-            return
-        async with db.scoped_session(self.session_maker) as session:
-            await session.execute(
-                text(
-                    "DELETE FROM search_vector_chunks "
-                    "WHERE project_id = :project_id AND entity_id = :entity_id "
-                    "AND embedding_status = 'pending' AND (" + generation_clause + ")"
-                ),
-                params,
-            )
             await session.commit()
 
     # ------------------------------------------------------------------
@@ -980,9 +1006,11 @@ class SearchRepositoryBase(ABC):
             insert_data = search_index_row.to_insert(serialize_json=True)
             insert_data["project_id"] = self.project_id
             insert_data["script_ngrams"] = build_script_ngrams(
-                search_index_row.title,
-                search_index_row.content_stems,
-                search_index_row.content_snippet,
+                *script_ngram_inputs(
+                    search_index_row.title,
+                    search_index_row.content_stems,
+                    search_index_row.content_snippet,
+                )
             )
 
             # Insert new record
@@ -1033,9 +1061,11 @@ class SearchRepositoryBase(ABC):
                 insert_data = row.to_insert(serialize_json=True)
                 insert_data["project_id"] = self.project_id
                 insert_data["script_ngrams"] = build_script_ngrams(
-                    row.title,
-                    row.content_stems,
-                    row.content_snippet,
+                    *script_ngram_inputs(
+                        row.title,
+                        row.content_stems,
+                        row.content_snippet,
+                    )
                 )
                 insert_data_list.append(insert_data)
 
@@ -1118,13 +1148,21 @@ class SearchRepositoryBase(ABC):
     ) -> None:
         """Delete all search index entries for an entity.
 
+        Matches ``get_entity_search_rows()`` ownership keys so legacy upgraded
+        rows with ``entity_id IS NULL`` (entity ``id`` or relation ``from_id``)
+        are deleted alongside rows stamped with ``entity_id``.
         This implementation is shared across backends as it uses standard SQL DELETE.
         A caller-owned ``session`` keeps the delete inside the caller's transaction.
         """
         async with db.scoped_session(self.session_maker, session) as session:
             await session.execute(
                 text(
-                    "DELETE FROM search_index WHERE entity_id = :entity_id AND project_id = :project_id"
+                    "DELETE FROM search_index "
+                    "WHERE project_id = :project_id AND ("
+                    "(type = 'entity' AND id = :entity_id) "
+                    "OR entity_id = :entity_id "
+                    "OR (type = 'relation' AND from_id = :entity_id)"
+                    ")"
                 ),
                 {"entity_id": entity_id, "project_id": self.project_id},
             )

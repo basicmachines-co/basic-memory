@@ -7,7 +7,11 @@ import pytest
 from fastmcp.exceptions import NotFoundError
 
 from basic_memory.mcp import tools
-from basic_memory.mcp.server import mcp, set_project_delete_visibility
+from basic_memory.mcp.server import (
+    WRITES_TAG,
+    mcp,
+    set_tool_visibility,
+)
 
 V1_TOOLS = {
     "bm_read",
@@ -68,14 +72,14 @@ def test_fresh_process_exposes_only_v1_tools() -> None:
 @pytest.mark.asyncio
 async def test_config_cannot_restore_retired_tools() -> None:
     try:
-        set_project_delete_visibility(mcp, True)
+        set_tool_visibility(mcp, read_only=False, enable_project_delete=True)
         registered = {tool.name: tool for tool in await mcp.list_tools()}
         assert set(registered) == V1_TOOLS | {"bm_project_delete"}
         for tool in registered.values():
             assert tool.annotations is not None
             assert tool.title == tool.annotations.title
     finally:
-        set_project_delete_visibility(mcp, False)
+        set_tool_visibility(mcp, read_only=False, enable_project_delete=False)
 
 
 @pytest.mark.asyncio
@@ -83,3 +87,59 @@ async def test_config_cannot_restore_retired_tools() -> None:
 async def test_retired_tools_cannot_be_called(name: str) -> None:
     with pytest.raises(NotFoundError):
         await mcp.call_tool(name, {})
+
+
+@pytest.mark.asyncio
+async def test_writes_tag_matches_read_only_annotations() -> None:
+    """Every non-read-only tool carries WRITES_TAG, so read-only mode covers it.
+
+    set_tool_visibility hides by tag, not by annotation, so a write tool
+    registered without WRITES_TAG would stay reachable in read-only mode.
+    """
+    try:
+        set_tool_visibility(mcp, read_only=False, enable_project_delete=True)
+        registered = await mcp.list_tools()
+        tagged = {tool.name for tool in registered if WRITES_TAG in (tool.tags or set())}
+        annotated = {
+            tool.name
+            for tool in registered
+            if tool.annotations is not None and tool.annotations.read_only_hint is False
+        }
+        assert tagged == annotated
+    finally:
+        set_tool_visibility(mcp, read_only=False, enable_project_delete=False)
+
+
+@pytest.mark.asyncio
+async def test_read_only_mode_hides_and_blocks_write_tools() -> None:
+    read_only_names = {
+        "bm_read",
+        "bm_search",
+        "bm_context",
+        "bm_list",
+        "bm_find",
+        "bm_man",
+        "bm_project_list",
+        "bm_recent",
+        "bm_schema_validate",
+        "bm_schema_infer",
+        "bm_schema_diff",
+    }
+    try:
+        set_tool_visibility(mcp, read_only=True, enable_project_delete=False)
+        assert {tool.name for tool in await mcp.list_tools()} == read_only_names
+        for name in ("bm_write", "bm_edit", "bm_move", "bm_delete", "bm_project_create"):
+            with pytest.raises(NotFoundError):
+                await mcp.call_tool(name, {})
+    finally:
+        set_tool_visibility(mcp, read_only=False, enable_project_delete=False)
+        assert {tool.name for tool in await mcp.list_tools()} == V1_TOOLS
+
+
+@pytest.mark.asyncio
+async def test_read_only_mode_hides_project_delete_even_when_enabled() -> None:
+    try:
+        set_tool_visibility(mcp, read_only=True, enable_project_delete=True)
+        assert "bm_project_delete" not in {tool.name for tool in await mcp.list_tools()}
+    finally:
+        set_tool_visibility(mcp, read_only=False, enable_project_delete=False)

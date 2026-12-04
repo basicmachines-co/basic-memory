@@ -52,7 +52,7 @@ from basic_memory.man import (
     replace_options,
     replace_parameters,
 )
-from basic_memory.mcp.server import mcp, set_project_delete_visibility
+from basic_memory.mcp.server import mcp, set_tool_visibility
 import basic_memory.mcp.tools  # noqa: F401  (importing registers the tools)
 
 # Importing the command modules runs their @app.command()/@app.add_typer
@@ -199,7 +199,7 @@ async def main() -> None:
     arguments = parser.parse_args()
     # The manual documents every tool, including the project-delete tools that a
     # server shows only when enable_project_delete is on.
-    set_project_delete_visibility(mcp, True)
+    set_tool_visibility(mcp, read_only=False, enable_project_delete=True)
     tools = {tool.name: tool for tool in await mcp.list_tools(run_middleware=False)}
     if arguments.new:
         scaffold(tools, arguments.new)

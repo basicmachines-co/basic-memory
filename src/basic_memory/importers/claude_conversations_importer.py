@@ -7,7 +7,7 @@ from typing import override, Any, Dict, List, Optional
 from basic_memory.markdown.schemas import EntityFrontmatter, EntityMarkdown
 from basic_memory.importers.base import Importer
 from basic_memory.schemas.importer import ChatImportResult
-from basic_memory.importers.utils import clean_filename, format_timestamp
+from basic_memory.importers.utils import claim_import_path, clean_filename, format_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -47,16 +47,25 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
             # Ensure the destination folder exists
             await self.ensure_folder_exists(destination_folder)
 
-            conversations = source_data
+            # Claim paths in creation order so the earliest conversation keeps the
+            # plain date-and-title path whatever order the export lists them in.
+            conversations = sorted(
+                source_data,
+                key=lambda chat: (
+                    datetime.fromisoformat(chat["created_at"].replace("Z", "+00:00")),
+                    chat["uuid"],
+                ),
+            )
 
             # Process each conversation
             messages_imported = 0
             chats_imported = 0
             file_paths: list[str] = []
+            claimed_paths: dict[str, str] = {}
 
             for chat in conversations:
                 # Get name, providing default for unnamed conversations
-                chat_name = chat.get("name") or f"Conversation {chat.get('uuid', 'untitled')}"
+                chat_name = chat.get("name") or f"Conversation {chat['uuid']}"
                 date_prefix = datetime.fromisoformat(
                     chat["created_at"].replace("Z", "+00:00")
                 ).strftime("%Y%m%d")
@@ -66,6 +75,7 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
                     if destination_folder
                     else f"{date_prefix}-{clean_title}"
                 )
+                relative_path = claim_import_path(relative_path, chat["uuid"], claimed_paths)
                 permalink, file_path = self.build_import_paths(relative_path)
 
                 # Convert to entity

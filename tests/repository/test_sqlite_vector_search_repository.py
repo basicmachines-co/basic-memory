@@ -2580,3 +2580,150 @@ async def test_returned_rows_quote_their_own_best_chunks_and_ranking_reads_no_te
     ]
     assert [key.chunk_key for key in excerpts[("entity", others[0])]] == [f"entity:{others[0]}:0"]
     assert ("entity", 3999) not in excerpts
+
+
+# Above SQLITE_MAX_EXPR_DEPTH (1000) when one statement ORs every generation (#2209).
+_LARGE_MANIFEST_SIZE = 1400
+
+
+async def _insert_large_ready_manifest(
+    search_repository: SQLiteSearchRepository,
+    *,
+    entity_id: int,
+    vector_index: str,
+) -> list[StagedVectorDeletion]:
+    """Insert one entity's ready manifest rows and return their exact generations.
+
+    The first row then moves to a newer source hash, so it must survive any
+    cleanup of the returned generations.
+    """
+    first_row_id = entity_id * 1000
+    generations = [
+        StagedVectorDeletion(
+            row_id=first_row_id + index,
+            chunk_key=f"entity:{entity_id}:{index}",
+            source_hash=f"hash-{entity_id}",
+            vector_index=vector_index,
+        )
+        for index in range(_LARGE_MANIFEST_SIZE)
+    ]
+    async with db.scoped_session(search_repository.session_maker) as session:
+        await session.execute(
+            text(
+                "INSERT INTO search_vector_chunks ("
+                "id, entity_id, project_id, chunk_key, source_type, source_row_id, "
+                "chunk_index, chunk_text, source_hash, entity_fingerprint, "
+                "embedding_model, vector_index, embedding_status"
+                ") VALUES ("
+                ":id, :entity_id, :project_id, :chunk_key, 'entity', :entity_id, "
+                ":chunk_index, 'text', :source_hash, 'fingerprint', :embedding_model, "
+                ":vector_index, 'ready')"
+            ),
+            [
+                {
+                    "id": generation.row_id,
+                    "entity_id": entity_id,
+                    "project_id": search_repository.project_id,
+                    "chunk_key": generation.chunk_key,
+                    "chunk_index": index,
+                    "source_hash": generation.source_hash,
+                    "embedding_model": search_repository._embedding_model_key(),
+                    "vector_index": vector_index,
+                }
+                for index, generation in enumerate(generations)
+            ],
+        )
+        await session.execute(
+            text("UPDATE search_vector_chunks SET source_hash = 'hash-newer' WHERE id = :id"),
+            {"id": first_row_id},
+        )
+        await session.commit()
+    return generations
+
+
+async def _manifest_status_counts(
+    search_repository: SQLiteSearchRepository, entity_id: int
+) -> dict[str, int]:
+    async with db.scoped_session(search_repository.session_maker) as session:
+        result = await session.execute(
+            text(
+                "SELECT embedding_status, COUNT(*) FROM search_vector_chunks "
+                "WHERE project_id = :project_id AND entity_id = :entity_id "
+                "GROUP BY embedding_status"
+            ),
+            {"project_id": search_repository.project_id, "entity_id": entity_id},
+        )
+        return {str(status): int(count) for status, count in result.all()}
+
+
+@pytest.mark.asyncio
+async def test_stage_vector_deletions_batches_above_expression_depth_limit(search_repository):
+    """Staging more than ~995 expected deletions must not hit SQLITE_MAX_EXPR_DEPTH (#2209)."""
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("SQLite expression-depth limit is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    await search_repository.init_search_index()
+    expected = await _insert_large_ready_manifest(
+        search_repository, entity_id=2209, vector_index="sqlite-vec"
+    )
+
+    async with db.scoped_session(search_repository.session_maker) as session:
+        staged = await search_repository._delete_entity_chunks(
+            session, 2209, expected_deletions=expected + expected[:10]
+        )
+        await session.commit()
+
+    assert sorted(item.row_id for item in staged) == [
+        generation.row_id for generation in expected[1:]
+    ]
+    assert await _manifest_status_counts(search_repository, 2209) == {
+        "pending": _LARGE_MANIFEST_SIZE - 1,
+        "ready": 1,
+    }
+
+
+@pytest.mark.asyncio
+async def test_external_finalize_batches_above_expression_depth_limit(search_repository):
+    """Finalizing a large external-adapter deletion must not hit SQLITE_MAX_EXPR_DEPTH.
+
+    Staging alone succeeding is not enough: finalize locks and deletes the same
+    generations, and a failure there leaves the rows pending forever.
+    """
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("SQLite expression-depth limit is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    adapter = RecordingVectorIndex()
+    search_repository._semantic_vector_index = adapter
+    search_repository._semantic_vector_index_name = "recording"
+    await search_repository.init_search_index()
+    expected = await _insert_large_ready_manifest(
+        search_repository, entity_id=2210, vector_index="recording"
+    )
+    adapter.records.update(
+        {
+            VectorKey(entity_id=2210, chunk_key=generation.chunk_key): (0.0, 0.0, 0.0, 1.0)
+            for generation in expected
+        }
+    )
+
+    async with db.scoped_session(search_repository.session_maker) as session:
+        staged = await search_repository._delete_entity_chunks(
+            session, 2210, expected_deletions=expected
+        )
+        await session.commit()
+    await search_repository._finalize_prepared_vector_deletions(
+        PreparedEntityVectorSync(
+            entity_id=2210,
+            sync_start=0.0,
+            source_rows_count=0,
+            embedding_jobs=[],
+            delete_entity_vectors=True,
+            staged_deletions=staged,
+        )
+    )
+
+    # Only the row whose generation moved on keeps its manifest row and vector.
+    assert await _manifest_status_counts(search_repository, 2210) == {"ready": 1}
+    assert list(adapter.records) == [VectorKey(entity_id=2210, chunk_key=expected[0].chunk_key)]

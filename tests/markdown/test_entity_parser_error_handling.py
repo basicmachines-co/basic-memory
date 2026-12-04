@@ -2,9 +2,10 @@
 
 import pytest
 from textwrap import dedent
-from types import SimpleNamespace
 
 from basic_memory.markdown.entity_parser import EntityParser
+from basic_memory.markdown.utils import schema_to_markdown
+from basic_memory.schemas.base import Entity as EntitySchema
 
 
 @pytest.mark.asyncio
@@ -393,37 +394,25 @@ async def test_frontmatter_roundtrip_preserves_user_metadata(tmp_path):
     assert "type: litnote" in output, "User's type should be preserved"
 
 
-@pytest.mark.asyncio
-async def test_schema_to_markdown_empty_metadata_no_metadata_key():
-    """Regression test: schema_to_markdown with entity_metadata={} must not emit 'metadata:' in YAML.
-
-    The bug was that an empty entity_metadata dict would still call post.metadata.update({}),
-    which is harmless, but prior versions could produce a spurious 'metadata: {}' key via
-    incorrect Post() construction. This test ensures the guard (`if entity_metadata:`) prevents
-    that — an empty dict is falsy and should skip the update entirely.
-    """
-    from basic_memory.markdown.utils import schema_to_markdown
-    from basic_memory.file_utils import dump_frontmatter
-
-    schema = SimpleNamespace(
+def test_schema_to_markdown_empty_metadata_no_metadata_key() -> None:
+    """Render empty metadata with the standard separator and no extra fields."""
+    schema = EntitySchema(
         title="Empty Metadata Test",
-        note_type="note",
-        permalink="empty-metadata-test",
+        directory="",
         content="# Empty Metadata Test\n\nSome content.",
         entity_metadata={},
     )
 
-    post = await schema_to_markdown(schema)
-    output = dump_frontmatter(post)
+    output = schema_to_markdown(schema, permalink="empty-metadata-test")
 
-    # The YAML output should NOT contain a 'metadata:' key
-    assert "metadata:" not in output, (
-        f"Empty entity_metadata should not produce 'metadata:' in YAML output.\nGot:\n{output}"
+    assert output == (
+        "---\n"
+        "title: Empty Metadata Test\n"
+        "type: note\n"
+        "permalink: empty-metadata-test\n"
+        "---\n\n"
+        "# Empty Metadata Test\n\nSome content."
     )
-    # Should still have the expected frontmatter fields
-    assert "title: Empty Metadata Test" in output
-    assert "type: note" in output
-    assert "permalink: empty-metadata-test" in output
 
 
 @pytest.mark.asyncio

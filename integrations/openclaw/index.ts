@@ -56,11 +56,9 @@ async function installBasicMemoryIfMissing(bmBin: string): Promise<void> {
   }
 
   log.info("installing basic-memory via uv (this may take a minute)...")
-  // basic-memory pins a FastMCP pre-release; without this flag uv silently
-  // installs the last release that had none (#1338).
   const { stdout } = await execFileAsync(
     "uv",
-    ["tool", "install", "basic-memory", "--prerelease=allow", "--force"],
+    ["tool", "install", "basic-memory", "--force"],
     { encoding: "utf-8", timeout: 120_000 },
   )
   log.info(`basic-memory installed: ${stdout.trim().split("\n").pop()}`)

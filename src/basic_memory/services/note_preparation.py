@@ -432,8 +432,7 @@ async def prepare_create_entity_content(
         skip_conflict_check=skip_conflict_check,
         session=session,
     )
-    post = await schema_to_markdown(schema)
-    markdown_content = dump_frontmatter(post)
+    markdown_content = schema_to_markdown(schema, permalink=permalink)
     return await _build_prepared_write(
         dependencies,
         file_path=file_path,
@@ -488,13 +487,11 @@ async def prepare_update_entity_content(
         skip_conflict_check=skip_conflict_check,
         session=session,
     )
-    post = await schema_to_markdown(schema)
-    merged_metadata = deepcopy(existing_metadata)
-    merged_metadata.update(post.metadata)
-    merged_metadata["permalink"] = resolved_permalink
-    merged_post = frontmatter.Post(post.content)
-    merged_post.metadata.update(merged_metadata)
-    markdown_content = dump_frontmatter(merged_post)
+    markdown_content = schema_to_markdown(
+        schema,
+        permalink=resolved_permalink,
+        existing_metadata=existing_metadata,
+    )
     return await _build_prepared_write(
         dependencies,
         file_path=file_path,
@@ -922,20 +919,10 @@ def rewrite_frontmatter_fields(
     Section offsets are computed against the body, so callers that patch an
     already-parsed note rely on the body round-tripping unchanged.
     """
-    had_separator = True
-    if has_frontmatter(markdown_content):
+    has_existing_frontmatter = has_frontmatter(markdown_content)
+    if has_existing_frontmatter:
         current_metadata = parse_frontmatter(markdown_content)
-        # strip=False: a frontmatter-only rewrite must not reflow the body (leading
-        # blank lines, trailing hard-break spaces). dump_frontmatter re-inserts the
-        # single blank separator line after the closing fence, so drop exactly one
-        # leading newline here to round-trip the body unchanged.
         body = remove_frontmatter(markdown_content, strip=False)
-        if body.startswith("\r\n"):
-            body = body[2:]
-        elif body.startswith("\n"):
-            body = body[1:]
-        else:
-            had_separator = False
     else:
         current_metadata = {}
         body = markdown_content
@@ -947,14 +934,11 @@ def rewrite_frontmatter_fields(
 
     post = frontmatter.Post(body)
     post.metadata.update(merged_metadata)
-    if not had_separator and body:
-        # Trigger: the original note had no blank line between the closing fence and
-        # the body ("---\nBody"), but dump_frontmatter always emits one.
-        # Outcome: serialize the frontmatter alone and reattach the body verbatim so
-        # a frontmatter-only merge cannot insert a blank line into the body.
-        post.content = ""
-        return dump_frontmatter(post) + body
-    return dump_frontmatter(post)
+    # Trigger: the note already had frontmatter, so the strip=False body starts with
+    # whatever followed the closing fence (a blank line, CRLF, or nothing).
+    # Why: dump_frontmatter's default blank separator would add a line to the body.
+    # Outcome: reattach the body verbatim; only a note without frontmatter gets one.
+    return dump_frontmatter(post, body_separator="" if has_existing_frontmatter else "\n")
 
 
 async def prepare_edit_entity_content(

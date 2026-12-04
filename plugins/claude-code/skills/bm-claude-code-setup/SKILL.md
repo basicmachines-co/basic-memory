@@ -1,6 +1,6 @@
 ---
-name: bm-setup
-description: Set up the Basic Memory plugin for this project — a short guided interview that configures the project mapping, seeds note schemas, learns or suggests placement conventions, and enables capture reflexes. Use when the user runs /basic-memory:bm-setup, says "set up basic memory", or asks to configure/bootstrap the plugin.
+name: bm-claude-code-setup
+description: Configure the Basic Memory Claude Code plugin for this repository — a short guided interview that maps the repo to a Basic Memory project, seeds note schemas, learns or suggests placement conventions, and enables capture reflexes. Use when the user runs /basic-memory:bm-claude-code-setup or asks to configure the Basic Memory plugin for this project. Not for setting up a Basic Memory account or connector; the connector serves its own setup.
 argument-hint: (no arguments — runs an interactive interview)
 ---
 
@@ -20,11 +20,9 @@ First confirm the **Basic Memory MCP server is connected** — call
 wired into Claude Code yet. **Stop and walk the user through it first** (everything
 below depends on it):
 
-1. Install it: `uv tool install basic-memory --prerelease=allow` (or
-   `pip install basic-memory`), a version exposing the 1.0 `bm_*` tools. Keep `--prerelease=allow`
-   with uv: published releases pin a FastMCP pre-release, and without the flag uv
-   silently installs an older Basic Memory release.
-2. Connect it: `claude mcp add basic-memory -- uvx --prerelease=allow basic-memory mcp`,
+1. Install it: `uv tool install basic-memory` (or
+   `pip install basic-memory`), a version exposing the 1.0 `bm_*` tools.
+2. Connect it: `claude mcp add basic-memory -- uvx basic-memory mcp`,
    then restart the session so the MCP server loads.
 
 Re-check `bm_project_list()` before continuing — don't start the interview until
@@ -62,7 +60,7 @@ Ask only what you can't infer. Cover:
      - *Cloud project* (the user wants capture in a cloud workspace): pass the
        `workspace` selector (a slug from `bm_project_list()`) and a cloud-style path
        like `/<name>`, and create it with a **cloud-connected** MCP server. A purely
-       local server (`uvx --prerelease=allow basic-memory mcp`) treats the path as a local directory and
+       local server (`uvx basic-memory mcp`) treats the path as a local directory and
        fails to create it (e.g. read-only `/`). When both a local and a cloud server
        are connected, route creation *and* the schema seeding through the cloud one,
        and pin `primaryProject` to the new project's `external_id` UUID
@@ -139,7 +137,7 @@ Ask only what you can't infer. Cover:
 ### 1. Seed the schemas
 The plugin ships seed schemas at `<plugin>/schemas/` — that's **two directories up
 from this skill's directory, then `schemas/`** (this skill is at
-`<plugin>/skills/bm-setup/`). Read `coding-session.md` for a coding profile or
+`<plugin>/skills/bm-claude-code-setup/`). Read `coding-session.md` for a coding profile or
 `session.md` for a general profile, then read `decision.md` and `task.md`.
 
 These schemas cover notes the Claude integration writes directly. Lifecycle
@@ -233,7 +231,7 @@ nudge — the config's presence is the signal that setup has run.
 Before you close, prove recall actually resolves — this catches a misnamed project,
 missing cloud credentials, or a ref that doesn't route, while the user is still here
 to fix it. Use the CLI the hook uses (`basic-memory` / `bm` /
-`uvx --prerelease=allow basic-memory`). `--project` takes a project name,
+`uvx basic-memory`). `--project` takes a project name,
 `workspace/project`, or a project id.
 
 - **Primary:** run the open-decision query the SessionStart hook runs against
@@ -249,7 +247,7 @@ to fix it. Use the CLI the hook uses (`basic-memory` / `bm` /
   **error** means the ref doesn't route.
 - **Hook health:** run
   `basic-memory hook status --harness claude --project-dir <project-root>` with
-  the first available `basic-memory`, `bm`, or `uvx --prerelease=allow basic-memory` launcher. It
+  the first available `basic-memory`, `bm`, or `uvx basic-memory` launcher. It
   must find the intended settings and report the selected project and capture
   state. Record the shared inbox depth and last-flush state in the setup summary;
   the counts include envelopes from every supported harness.

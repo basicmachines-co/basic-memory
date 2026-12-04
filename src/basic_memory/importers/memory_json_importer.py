@@ -69,6 +69,7 @@ class MemoryJsonImporter(Importer[EntityImportResult]):
 
             # Second pass - create and write entities
             entities_created = 0
+            relations_written = 0
             for name, entity_data in entities.items():
                 # Get entity type with fallback
                 entity_type = entity_data.entity_type
@@ -106,14 +107,13 @@ class MemoryJsonImporter(Importer[EntityImportResult]):
                 # Write file using relative path - FileService handles base_path
                 await self.write_entity(entity, file_path)
                 entities_created += 1
-
-            relations_count = sum(len(rels) for rels in entity_relations.values())
+                relations_written += len(entity.relations)
 
             return EntityImportResult(
-                import_count={"entities": entities_created, "relations": relations_count},
+                import_count={"entities": entities_created, "relations": relations_written},
                 success=True,
                 entities=entities_created,
-                relations=relations_count,
+                relations=relations_written,
                 skipped_entities=0,
             )
 

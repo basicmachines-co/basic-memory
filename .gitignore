@@ -1,7 +1,6 @@
 *.py[cod]
 __pycache__/
 .pytest_cache/
-.testmondata*
 .coverage
 htmlcov/
 
@@ -61,7 +60,6 @@ claude-output
 .mcp.json
 !/plugins/codex/.mcp.json
 .mcpregistry_*
-/.testmondata
 .benchmarks/
 /.scratch/
 

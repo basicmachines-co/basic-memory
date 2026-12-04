@@ -22,10 +22,9 @@ See the [README.md](README.md) file for a project overview.
 - Run unit tests (Postgres): `just test-unit-postgres`
 - Run integration tests (SQLite): `just test-int-sqlite`
 - Run integration tests (Postgres): `just test-int-postgres`
-- Run impacted tests: `just fast-test` or `just testmon` (pytest-testmon; only tests affected by changed code)
 - Run MCP smoke test: `just test-smoke`
 - Fast static check: `just fast-check` (fix, format, typecheck)
-- Fast test loop: `just fast-test` (pytest-testmon impacted tests)
+- Fast test loop: `just fast-test tests/<paths>` (runs the named test files or directories; paths are required)
 - Local consistency check: `just doctor`
 - Run all consolidated agent package checks: `just package-check`
 - Run Claude Code plugin checks: `just package-check-claude-code`
@@ -50,20 +49,16 @@ See the [README.md](README.md) file for a project overview.
 
 **Doctor Note:** `just doctor` runs with a temporary HOME/config so it won't touch your local Basic Memory settings. It leaves temp dirs in `/tmp` (safe to ignore or remove).
 
-**Testmon Note:** When no files have changed, `just testmon` may collect 0 tests. That's expected and means no impacted tests were detected.
-
 ### Code/Test/Verify Loop (fast path)
 
 1) **Code:** make changes.
 2) **Check:** `just fast-check` (fix, format, typecheck; no tests).
-3) **Test:** `just fast-test` for pytest-testmon impacted tests, or a targeted `uv run pytest ...` command.
+3) **Test:** `just fast-test <test paths>` for the tests your change touches. CI runs the full matrix.
 4) **Verify:** `just doctor` (end-to-end file ↔ DB loop in a temp project).
 5) **Package verify:** `just package-check` when changes touch `plugins/`, `skills/`, `integrations/`, package metadata, or release wiring.
 6) **Full gate (when needed):** `just test` for SQLite + Postgres.
 
 Run `just test-smoke` when you specifically need the MCP smoke flow.
-
-If testmon is “cold,” the first run may be long. Subsequent runs get much faster.
 
 ### Consolidated Agent Package Checks
 
@@ -377,7 +372,7 @@ The recipe runs `just lint` + `just typecheck`, then updates every release manif
 
 **Release dry run:** `just release-dry-run v0.21.4` previews the consolidated version update without writing files.
 
-**Development builds are not published to PyPI.** Documented installs pass `--prerelease=allow` (published releases through v0.23.2 pin a FastMCP pre-release), and uv applies that flag to basic-memory itself, so a `.devN` build on PyPI would outrank the stable release for every fresh install. To try unreleased `main`, install from git: `uv tool install "basic-memory @ git+https://github.com/basicmachines-co/basic-memory" --prerelease=allow`. Keep any old `.dev` versions on PyPI yanked.
+**Development builds are not published to PyPI.** Installs made with `--prerelease=allow` (documented through 1.0, and saved in older uv tool receipts) apply that flag to basic-memory itself, so a `.devN` build on PyPI would outrank the stable release for those installs. To try unreleased `main`, install from git: `uv tool install "basic-memory @ git+https://github.com/basicmachines-co/basic-memory"`. Keep any old `.dev` versions on PyPI yanked.
 
 **Do not tag releases by hand.** A bare `git tag vX.Y.Z` skips the in-code version bump. Package metadata is still correct (uv-dynamic-versioning derives it from the git tag) but `basic-memory --version` reports the previous release, which is what happened with v0.21.2 → v0.21.3.
 

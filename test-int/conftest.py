@@ -95,7 +95,7 @@ from basic_memory.deps import get_engine_factory, get_app_config
 
 # Import MCP tools so they're available for testing
 from basic_memory.mcp import tools  # noqa: F401
-from basic_memory.mcp.server import mcp as mcp_instance, set_project_delete_visibility
+from basic_memory.mcp.server import mcp as mcp_instance, set_tool_visibility
 
 
 # =============================================================================
@@ -576,7 +576,7 @@ def project_delete_enabled(config_manager: ConfigManager) -> Generator[None, Non
     config.enable_project_delete = True
     config_manager.save_config(config)
     yield
-    set_project_delete_visibility(mcp_instance, False)
+    set_tool_visibility(mcp_instance, read_only=False, enable_project_delete=False)
 
 
 @pytest_asyncio.fixture

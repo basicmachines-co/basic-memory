@@ -8,10 +8,8 @@ A ~5-minute walkthrough from zero to a working memory bridge. New to the idea? R
 - **Claude Code.**
 - **Basic Memory** with the 1.0 `bm_*` tool surface installed and connected as an MCP server:
   ```bash
-  uv tool install basic-memory --prerelease=allow
+  uv tool install basic-memory
   ```
-  (`--prerelease=allow` is required: Basic Memory depends on a FastMCP pre-release,
-  and without the flag uv silently installs an older release.)
   Then add it to Claude Code (`claude mcp add` or your MCP config). Confirm it's
   reachable — Claude should be able to call `bm_project_list()`.
 
@@ -36,7 +34,7 @@ claude plugin details basic-memory@basicmachines-co
 ```
 
 You should see **Skills (8): bm-checkpoint, bm-decide, bm-orient, bm-remember,
-bm-setup, bm-share, bm-status, bm-writing** and **Hooks (2): SessionStart,
+bm-claude-code-setup, bm-share, bm-status, bm-writing** and **Hooks (2): SessionStart,
 PreCompact**.
 
 ## 3. Run setup
@@ -44,7 +42,7 @@ PreCompact**.
 In a project (repo) where you want memory, run:
 
 ```
-/basic-memory:bm-setup
+/basic-memory:bm-claude-code-setup
 ```
 
 It's a short interview. It will:
@@ -90,7 +88,7 @@ graph accumulates.
 On Basic Memory Cloud with a team workspace, you can read team context into your brief
 and publish back deliberately.
 
-Re-run `/basic-memory:bm-setup` (or edit `.claude/settings.json`). Because project names
+Re-run `/basic-memory:bm-claude-code-setup` (or edit `.claude/settings.json`). Because project names
 repeat across workspaces, team projects use **workspace-qualified names**
 (`my-team/notes`) or `external_id` UUIDs — setup finds these for you via
 `bm_project_list()`.

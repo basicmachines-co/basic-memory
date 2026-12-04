@@ -97,5 +97,5 @@ def is_unlock_only(
         key: value for key, value in proposed_metadata.items() if key != LOCKED_FIELD
     }
     return expected_metadata == proposed_without_lock and remove_frontmatter(
-        locked_markdown
-    ) == remove_frontmatter(proposed_markdown)
+        locked_markdown, strip=False
+    ) == remove_frontmatter(proposed_markdown, strip=False)

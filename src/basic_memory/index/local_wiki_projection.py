@@ -29,10 +29,12 @@ from basic_memory.indexing.wiki_projector import (
     WikiProjectionRequest,
     WikiProjectionSnapshot,
     WikiReservedDocument,
+    WikiSkippedSource,
     WikiSourceChange,
     WikiSourceNote,
     is_projector_change,
     plan_wiki_projection,
+    wiki_source_path_problem,
 )
 from basic_memory.markdown import EntityParser
 from basic_memory.models import AcceptedProjectNoteChange, Project
@@ -67,6 +69,9 @@ class LocalWikiSourceState:
     notes: tuple[WikiSourceNote, ...]
     changes: tuple[WikiSourceChange, ...]
     reserved_documents: tuple[WikiReservedDocument, ...]
+    # Skipped notes still reserve their permalinks, so a change to one must
+    # invalidate a plan that decided which generated pages may be written.
+    skipped_sources: tuple[WikiSkippedSource, ...]
     ignore_patterns: tuple[str, ...]
 
 
@@ -277,6 +282,7 @@ def _source_state(
         notes=snapshot.notes,
         changes=snapshot.changes,
         reserved_documents=snapshot.reserved_documents,
+        skipped_sources=snapshot.skipped_sources,
         ignore_patterns=tuple(sorted(ignore_patterns)),
     )
 
@@ -295,6 +301,7 @@ async def _load_local_wiki_snapshot(
     parser = EntityParser(project_root)
     source_notes: list[WikiSourceNote] = []
     reserved_documents: list[WikiReservedDocument] = []
+    skipped_sources: list[WikiSkippedSource] = []
     scan = scan_local_project_index_files(
         project_root,
         ignore_patterns=ignore_patterns,
@@ -307,9 +314,17 @@ async def _load_local_wiki_snapshot(
     for relative_path in scan.file_paths:
         if not runtime_file_path_is_markdown_note(relative_path):
             continue
+        problem = wiki_source_path_problem(relative_path)
+        is_reserved = PurePosixPath(relative_path).name.casefold() in RESERVED_WIKI_FILENAMES
         path = project_root / relative_path
         content = path.read_bytes()
-        if PurePosixPath(relative_path).name.casefold() in RESERVED_WIKI_FILENAMES:
+        # In an unportable folder, a projector-owned index.md or log.md has no
+        # identity of its own to keep. A user-written one is a note like any other
+        # and falls through to keep its permalink reserved.
+        if problem is not None and is_reserved and _is_projector_owned(relative_path, content):
+            skipped_sources.append(WikiSkippedSource(path=relative_path, reason=problem))
+            continue
+        if is_reserved and problem is None:
             reserved_documents.append(
                 WikiReservedDocument(
                     path=relative_path,
@@ -326,6 +341,11 @@ async def _load_local_wiki_snapshot(
             relative_path,
             include_project=include_project_permalinks,
         )
+        if problem is not None:
+            skipped_sources.append(
+                WikiSkippedSource(path=relative_path, reason=problem, permalink=permalink)
+            )
+            continue
         source_notes.append(
             WikiSourceNote(
                 path=relative_path,
@@ -337,16 +357,50 @@ async def _load_local_wiki_snapshot(
         )
     async with db.scoped_session(session_maker) as session:
         change_rows = (
-            await session.execute(
-                select(AcceptedProjectNoteChange)
-                .where(
-                    AcceptedProjectNoteChange.project_id == project.id,
-                    AcceptedProjectNoteChange.partition_position <= project.partition_position,
+            (
+                await session.execute(
+                    select(AcceptedProjectNoteChange)
+                    .where(
+                        AcceptedProjectNoteChange.project_id == project.id,
+                        AcceptedProjectNoteChange.partition_position <= project.partition_position,
+                    )
+                    .order_by(AcceptedProjectNoteChange.partition_position)
                 )
-                .order_by(AcceptedProjectNoteChange.partition_position)
             )
-        ).scalars()
-        journal_changes = tuple(
+            .scalars()
+            .all()
+        )
+
+    # Trigger: a local rebuild writes index.md and log.md straight into the project
+    #   folder, and indexing them journals one storage row per generated file.
+    # Why: those rows are the projector's own output. Counting them would advance the
+    #   source watermark and acceptance time rendered into every generated file, so
+    #   each rebuild would leave the projection outdated for the next one.
+    # Outcome: the local snapshot ends at the last source change.
+    source_rows = tuple(
+        change
+        for change in change_rows
+        if not is_projector_change(source=change.source, path=change.file_path)
+    )
+    changes: list[WikiSourceChange] = []
+    for change in source_rows:
+        # An unportable path in old history (a note once kept in `Claude Ideas `)
+        # leaves that entry out of the logs; it still counts toward the watermark.
+        problem = wiki_source_path_problem(change.file_path, change.previous_file_path)
+        if problem is not None:
+            skipped_sources.append(
+                WikiSkippedSource(
+                    path=change.file_path,
+                    reason=problem,
+                    permalink=(
+                        None
+                        if WikiChangeOperation(change.operation) is WikiChangeOperation.deleted
+                        else change.permalink
+                    ),
+                )
+            )
+            continue
+        changes.append(
             WikiSourceChange(
                 partition_position=change.partition_position,
                 operation=WikiChangeOperation(change.operation),
@@ -358,22 +412,12 @@ async def _load_local_wiki_snapshot(
                 materialized=change.materialized_at is not None,
                 source=change.source,
             )
-            for change in change_rows
         )
 
-    # Trigger: a local rebuild writes index.md and log.md straight into the project
-    #   folder, and indexing them journals one storage row per generated file.
-    # Why: those rows are the projector's own output. Counting them would advance the
-    #   source watermark and acceptance time rendered into every generated file, so
-    #   each rebuild would leave the projection outdated for the next one.
-    # Outcome: the local snapshot ends at the last source change.
-    changes = tuple(
-        change
-        for change in journal_changes
-        if not is_projector_change(source=change.source, path=change.path)
+    source_partition_position = max(
+        (change.partition_position for change in source_rows), default=0
     )
-    source_partition_position = max((change.partition_position for change in changes), default=0)
-    accepted_at = [change.accepted_at for change in changes]
+    accepted_at = [ensure_timezone_aware(change.accepted_at) for change in source_rows]
     source_accepted_at = max((*accepted_at, ensure_timezone_aware(project.created_at)))
     return WikiProjectionSnapshot(
         project_id=project.external_id,
@@ -384,8 +428,9 @@ async def _load_local_wiki_snapshot(
         current_output_watermark=0,
         source_accepted_at=source_accepted_at,
         notes=tuple(source_notes),
-        changes=changes,
+        changes=tuple(changes),
         reserved_documents=tuple(reserved_documents),
+        skipped_sources=tuple(skipped_sources),
     )
 
 

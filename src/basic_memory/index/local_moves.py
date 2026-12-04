@@ -38,6 +38,7 @@ from basic_memory.runtime.storage import (
     STORAGE_OBJECT_DELETED_EVENT,
 )
 from basic_memory.read_cache import ReadCacheInvalidator, invalidate_cache
+from basic_memory.yaml_policy import SimpleSafeDumper
 from basic_memory.services import FileService
 
 
@@ -89,10 +90,14 @@ def merged_frontmatter_markdown(content: str, updates: Mapping[str, object]) -> 
     """
     current_frontmatter: dict[str, object] = {}
     body = content
+    # The body is canonical note content: keep its exact bytes after an existing
+    # closing fence; a note without frontmatter gets one blank line before it (#2125).
+    body_separator = "\n"
     if has_frontmatter(content):
         try:
             current_frontmatter = dict(parse_frontmatter(content))
-            body = remove_frontmatter(content)
+            body = remove_frontmatter(content, strip=False)
+            body_separator = ""
         except ParseError as error:
             logger.warning(
                 "Treating file with malformed frontmatter as plain markdown",
@@ -102,8 +107,10 @@ def merged_frontmatter_markdown(content: str, updates: Mapping[str, object]) -> 
             body = content
 
     merged_frontmatter = {**current_frontmatter, **updates}
-    yaml_block = yaml.dump(merged_frontmatter, sort_keys=False, allow_unicode=True)
-    return f"---\n{yaml_block}---\n\n{body.strip()}"
+    yaml_block = yaml.dump(
+        merged_frontmatter, Dumper=SimpleSafeDumper, sort_keys=False, allow_unicode=True
+    )
+    return f"---\n{yaml_block}---\n{body_separator}{body}"
 
 
 @dataclass(frozen=True, slots=True)

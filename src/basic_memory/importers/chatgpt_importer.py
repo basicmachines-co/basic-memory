@@ -7,7 +7,7 @@ from typing import override, Any, Dict, List, Optional, Set
 from basic_memory.markdown.schemas import EntityFrontmatter, EntityMarkdown
 from basic_memory.importers.base import Importer
 from basic_memory.schemas.importer import ChatImportResult
-from basic_memory.importers.utils import clean_filename, format_timestamp
+from basic_memory.importers.utils import claim_import_path, clean_filename, format_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -51,12 +51,18 @@ class ChatGPTImporter(Importer[ChatImportResult]):
         try:  # pragma: no cover
             # Ensure the destination folder exists
             await self.ensure_folder_exists(destination_folder)
-            conversations = source_data
+            # Claim paths in creation order so the earliest conversation keeps the
+            # plain date-and-title path whatever order the export lists them in.
+            conversations = sorted(
+                source_data,
+                key=lambda chat: (self._resolve_timestamps(chat)[0], self._stable_id(chat)),
+            )
 
             # Process each conversation
             messages_imported = 0
             chats_imported = 0
             file_paths: list[str] = []
+            claimed_paths: dict[str, str] = {}
 
             for chat in conversations:
                 created_at, modified_at = self._resolve_timestamps(chat)
@@ -67,6 +73,9 @@ class ChatGPTImporter(Importer[ChatImportResult]):
                     f"{destination_folder}/{date_prefix}-{clean_title}"
                     if destination_folder
                     else f"{date_prefix}-{clean_title}"
+                )
+                relative_path = claim_import_path(
+                    relative_path, self._stable_id(chat), claimed_paths
                 )
                 permalink, file_path = self.build_import_paths(relative_path)
 
@@ -161,16 +170,23 @@ class ChatGPTImporter(Importer[ChatImportResult]):
         title = conversation.get("title")
         if isinstance(title, str) and title.strip():
             return title
+        return f"Untitled conversation {self._stable_id(conversation)}"
+
+    def _stable_id(self, conversation: Dict[str, Any]) -> str:
+        """The conversation id, or the root message id when the export has none.
+
+        Every conversation needs one: it orders same-time conversations and keeps
+        colliding titles in separate files. OpenAI exports always carry an id and
+        a root node, so a conversation with neither is malformed and rejected.
+        """
         stable_id = (
             conversation.get("conversation_id")
             or conversation.get("id")
             or self._root_message_id(conversation)
         )
         if not stable_id:
-            raise ValueError(
-                "ChatGPT conversation has no title, conversation id, or root message id"
-            )
-        return f"Untitled conversation {stable_id}"
+            raise ValueError("ChatGPT conversation has no conversation id or root message id")
+        return stable_id
 
     def _root_message_id(self, conversation: Dict[str, Any]) -> str | None:
         """The id of the conversation's root node, which later messages never change."""

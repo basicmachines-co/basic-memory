@@ -23,7 +23,7 @@ the direct OpenAI embedding provider work without it. To opt into LiteLLM
 embeddings or reranking, install the extra in the environment running Basic Memory:
 
 ```bash
-uv tool install --force "basic-memory[litellm]" --prerelease=allow --python 3.14
+uv tool install --force "basic-memory[litellm]" --python 3.14
 # Or, in a pip-managed environment:
 pip install "basic-memory[litellm]"
 ```
@@ -33,7 +33,7 @@ does not yet provide Python 3.15 wheels.
 
 When reinstalling with uv, include every extra you still use in the same
 specification. For example, users who also use Milvus need
-`uv tool install --force "basic-memory[litellm,milvus]" --prerelease=allow --python 3.14`.
+`uv tool install --force "basic-memory[litellm,milvus]" --python 3.14`.
 
 When upgrading an existing LiteLLM configuration, keep requesting this extra.
 Selecting `litellm` in config does not install packages automatically; without
@@ -47,7 +47,7 @@ pip or `uv tool install` does not modify that environment. Use an isolated uv
 process when opting into LiteLLM, rather than changing Homebrew-managed files:
 
 ```bash
-uvx --python 3.14 --prerelease=allow --from "basic-memory[litellm]" bm --help
+uvx --python 3.14 --from "basic-memory[litellm]" bm --help
 ```
 
 Pass the desired `bm` subcommand after `bm`. For an MCP client, use this launch
@@ -56,7 +56,7 @@ configuration so it starts the process that has the SDK:
 ```json
 {
   "command": "uvx",
-  "args": ["--python", "3.14", "--prerelease=allow", "--from", "basic-memory[litellm]", "bm", "mcp"]
+  "args": ["--python", "3.14", "--from", "basic-memory[litellm]", "bm", "mcp"]
 }
 ```
 
@@ -97,10 +97,10 @@ All options can be set in config or as environment variables.
 | `semantic_embedding_query_input_type` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_QUERY_INPUT_TYPE` | Auto | LiteLLM `input_type` for search queries. |
 | `semantic_embedding_document_prefix` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_DOCUMENT_PREFIX` | Unset | Literal text prefix prepended to indexed document chunks before embedding. |
 | `semantic_embedding_query_prefix` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_QUERY_PREFIX` | Unset | Literal text prefix prepended to search queries before embedding. |
-| `semantic_embedding_batch_size` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_BATCH_SIZE` | `2` | Number of text chunks per provider request. |
+| `semantic_embedding_batch_size` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_BATCH_SIZE` | Provider default (`64` for LiteLLM/OpenAI, `2` for FastEmbed) | Number of text chunks per provider request. |
 | `semantic_embedding_request_concurrency` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_REQUEST_CONCURRENCY` | `4` | Maximum concurrent LiteLLM embedding requests. |
 | `semantic_embedding_timeout` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_TIMEOUT` | `30.0` | Maximum seconds for each LiteLLM or OpenAI embedding request attempt. The OpenAI client retries failed requests twice by default, so with the `openai` provider and OpenAI-routed LiteLLM models one embedding call can take up to three attempts plus backoff, more than 3x this value. Other LiteLLM providers (for example `voyage/`) make a single attempt. When the provider times out, refuses the connection, or rate-limits the request, search returns a retryable 503 that suggests a keyword search (`mode="text"` in `bm_search`). |
-| `semantic_embedding_sync_batch_size` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_SYNC_BATCH_SIZE` | `2` | Number of prepared vector jobs flushed through the sync pipeline together. |
+| `semantic_embedding_sync_batch_size` | `BASIC_MEMORY_SEMANTIC_EMBEDDING_SYNC_BATCH_SIZE` | Provider default (`64` for LiteLLM/OpenAI, `2` for FastEmbed) | Number of prepared vector jobs flushed through the sync pipeline together. |
 
 ## Dimensions
 
@@ -193,11 +193,11 @@ Embedding a real corpus through a network API is far slower than local FastEmbed
 the defaults are tuned for the local case. Two things to know before you run a full
 reindex.
 
-**Raise the sync batch size.** `semantic_embedding_sync_batch_size` defaults to `2`, and
-it — not `semantic_embedding_batch_size` — governs throughput on the sync pipeline. With
-the default, a full reindex can take tens of seconds *per note* against a remote provider.
-Raising both to a larger value turns a multi-minute (or longer) reindex into well under a
-minute for the same corpus:
+**Tune batch sizes for your provider's limits.** When `semantic_embedding_provider` is
+`litellm` or `openai`, both `semantic_embedding_batch_size` and
+`semantic_embedding_sync_batch_size` default to `64` (`fastembed` defaults to `2`).
+`semantic_embedding_sync_batch_size` governs how many prepared chunks flush through the
+sync pipeline together, while `semantic_embedding_batch_size` caps each HTTP request:
 
 ```bash
 export BASIC_MEMORY_SEMANTIC_EMBEDDING_SYNC_BATCH_SIZE=32
@@ -206,6 +206,18 @@ export BASIC_MEMORY_SEMANTIC_EMBEDDING_BATCH_SIZE=64
 
 Stay within the provider's per-request size and rate limits — Cohere v3, for example,
 accepts up to 96 inputs per embedding request.
+
+**Upgrading from 1.0 or earlier.** Earlier releases wrote `2` for both batch sizes into
+`config.json`, and a saved value always wins over the provider default. If you use a remote
+provider and your config still has `2`, remove both settings to pick up the new defaults:
+
+```bash
+bm config unset semantic_embedding_batch_size
+bm config unset semantic_embedding_sync_batch_size
+```
+
+Batch size only changes how requests are grouped. Existing vectors stay valid, so nothing
+needs to be re-embedded.
 
 **Changing dimensions requires recreating the vector table.** Basic Memory dimensions the
 vector table on first index and refuses to mix sizes. Switching to a model with a
