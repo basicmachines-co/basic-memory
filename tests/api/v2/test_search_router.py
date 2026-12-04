@@ -611,7 +611,7 @@ async def test_search_router_returns_503_for_transient_embedding_failure(
     assert response.status_code == 503
     detail = response.json()["detail"]
     assert "temporarily unavailable" in detail
-    assert "search_type='text'" in detail
+    assert "mode='text'" in detail
 
 
 @pytest.mark.asyncio
