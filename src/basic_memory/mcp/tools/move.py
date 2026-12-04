@@ -42,8 +42,8 @@ from basic_memory.utils import generate_permalink, validate_project_path
         "its file extension ('.markdown' may become '.md'). Pass `expected_checksum` (from "
         "bm_read) to move a note only if it is still the revision you read. "
         "`destination_project` moves into another project: the note is written there as a "
-        "new note (new id, its own history, links not rewritten) and deleted here; a "
-        "directory moves note by note."
+        "new note (new id and permalink, its own history, links not rewritten) and deleted "
+        "here; a directory moves note by note."
     ),
     tags={"notes", WRITES_TAG},
     annotations={

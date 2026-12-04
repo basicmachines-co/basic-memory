@@ -39,8 +39,9 @@ revision you read.
 
 `destination_project` moves into another project; `destination` is then a path
 in that project. The note is written there and then deleted here, so it is a
-new note: it gets a new id and its own version history, and links in either
-project are not rewritten. The original is deleted only after the copy is
+new note: it gets a new id, a permalink for its new path, and its own version
+history. Its old permalink and `memory://` URL do not follow it, and links in
+either project are not rewritten. The original is deleted only after the copy is
 written, and only if it is still the revision that was copied; if that delete
 is refused, the copy is removed again and nothing has moved. A note already at
 the destination is never replaced, and a locked note is refused. A directory
