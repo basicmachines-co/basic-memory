@@ -58,8 +58,9 @@ installs only patch releases; minor and major releases are announced with
 
 - **Move notes and folders between projects.** `bm_move(...,
   destination_project="research")` moves a note or a directory into another project.
-  The moved note is new in the target, with a new id and its own history; links are
-  not rewritten, and a note already at the destination is never replaced (#1842,
+  The moved note is new in the target, with a new id, a permalink for its new path
+  and its own history; its old permalink does not follow it, links are not
+  rewritten, and a note already at the destination is never replaced (#1842,
   #2048).
 
 - **Skills over MCP.** The server serves the bundled `memory-*` skills as
@@ -87,7 +88,10 @@ installs only patch releases; minor and major releases are announced with
 
 - **Notes as MCP skills.** A note with `type: skill` and Agent Skills `name` and
   `description` frontmatter is served as `skill://<project>/<name>/SKILL.md`, next to
-  the bundled skills (#2139).
+  the bundled skills (#2139). Serving is off by default, since any agent that can
+  write a note could write a skill: turn it on per project with
+  `bm project skills <project>` (`--off` to stop). The new `skills(7)` manual page
+  covers both kinds of skill.
 
 - **A person in the web app can unlock a locked note.** `locked: true` still stops
   agents from changing or unlocking a note; a host-verified person can remove the
