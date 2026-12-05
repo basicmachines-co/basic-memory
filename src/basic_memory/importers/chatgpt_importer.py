@@ -17,6 +17,23 @@ logger = logging.getLogger(__name__)
 UNKNOWN_DATE_SENTINEL = 86400.0
 
 
+def _is_hidden_message(message: dict[str, Any]) -> bool:
+    """Return whether a ChatGPT message is flagged as visually hidden."""
+    metadata = message.get("metadata")
+    return isinstance(metadata, dict) and bool(metadata.get("is_visually_hidden_from_conversation"))
+
+
+def _extract_part_text(part: Any) -> str | None:
+    """Extract displayable text from one entry of a ChatGPT `parts` array."""
+    if isinstance(part, str):
+        return part
+    if isinstance(part, dict):
+        text = part.get("text")
+        if isinstance(text, str):
+            return text
+    return None
+
+
 class ChatGPTImporter(Importer[ChatImportResult]):
     """Service for importing ChatGPT conversations."""
 
@@ -90,10 +107,8 @@ class ChatGPTImporter(Importer[ChatImportResult]):
                 msg_count = sum(
                     1
                     for node in chat["mapping"].values()
-                    if node.get("message")
-                    and not node.get("message", {})
-                    .get("metadata", {})
-                    .get("is_visually_hidden_from_conversation")
+                    if isinstance(node.get("message"), dict)
+                    and not _is_hidden_message(node["message"])
                 )
 
                 chats_imported += 1
@@ -277,7 +292,7 @@ class ChatGPTImporter(Importer[ChatImportResult]):
         # Format each message
         for msg in messages:
             # Skip hidden messages
-            if msg.get("metadata", {}).get("is_visually_hidden_from_conversation"):
+            if _is_hidden_message(msg):
                 continue
 
             # Get author and timestamp
@@ -297,7 +312,7 @@ class ChatGPTImporter(Importer[ChatImportResult]):
 
         return "\n".join(lines)
 
-    def _get_message_content(self, message: Dict[str, Any]) -> str:  # pragma: no cover
+    def _get_message_content(self, message: Dict[str, Any]) -> str:
         """Extract clean message content.
 
         Args:
@@ -306,14 +321,30 @@ class ChatGPTImporter(Importer[ChatImportResult]):
         Returns:
             Cleaned message content.
         """
-        if not message or "content" not in message:
+        if not message:
             return ""
 
-        content = message["content"]
-        if content.get("content_type") == "text":
-            return "\n".join(content.get("parts", []))
-        elif content.get("content_type") == "code":
-            return f"```{content.get('language', '')}\n{content.get('text', '')}\n```"
+        content = message.get("content")
+        if not isinstance(content, dict):
+            return ""
+
+        content_type = content.get("content_type")
+        # Trigger: ChatGPT exports encode plain and attachment-bearing turns as
+        #          "text" or "multimodal_text", where `parts` may mix strings with
+        #          structured asset/quote dicts or null entries.
+        # Why: calling "\n".join() directly on `parts` raises TypeError and aborts
+        #      the whole export, while ignoring "multimodal_text" drops user text.
+        # Outcome: preserve all textual parts and skip null or non-text objects.
+        if content_type in ("text", "multimodal_text"):
+            parts = content.get("parts")
+            if not isinstance(parts, list):
+                return ""
+            text_parts = [text for part in parts if (text := _extract_part_text(part)) is not None]
+            return "\n".join(text_parts)
+        if content_type == "code":
+            language = content.get("language") or ""
+            text = content.get("text") or ""
+            return f"```{language}\n{text}\n```"
         return ""
 
     def _traverse_messages(
