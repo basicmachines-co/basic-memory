@@ -396,8 +396,8 @@ async def test_conflicting_prefix_raises_naming_both(multi_project_config):
 
     assert str(excinfo.value) == (
         "path names project 'second-project' but project 'My Research' was passed — "
-        "use 'second-project/<path>' alone, or project='My Research' with a "
-        "project-relative path"
+        "use project='second-project' with a project-relative path, or "
+        "project='My Research' with a project-relative path"
     )
 
 
