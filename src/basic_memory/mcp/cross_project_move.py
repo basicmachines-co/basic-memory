@@ -161,7 +161,11 @@ async def _move_one(
 
     # --- Write the copy ---
     copy = await _write_copy(
-        target, destination_path, entity.title, _without_permalink(content), output_format
+        target,
+        destination_path,
+        entity.title,
+        _without_permalink(content, entity.title),
+        output_format,
     )
 
     # --- Delete the source ---
@@ -200,7 +204,7 @@ async def _move_one(
     return MovedNote(previous_file_path=file_path, file_path=copy.file_path)
 
 
-def _without_permalink(content: str) -> str:
+def _without_permalink(content: str, title: str) -> str:
     """The note's markdown without its frontmatter `permalink`, body bytes untouched.
 
     The permalink names the note's path in the source project, so in the target it
@@ -218,6 +222,12 @@ def _without_permalink(content: str) -> str:
     if "permalink" not in frontmatter:
         return content
     del frontmatter["permalink"]
+    # Trigger: the permalink was the note's only frontmatter field.
+    # Why: an empty mapping dumps as the bare body, and the target would read a
+    # YAML-shaped block at the top of that body as the copy's frontmatter.
+    # Outcome: the fences stay, holding the title the target writes there anyway.
+    if not frontmatter:
+        frontmatter["title"] = title
     body = remove_frontmatter(content, strip=False)
     return dump_frontmatter(build_post(body, frontmatter), body_separator="")
 
