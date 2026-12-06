@@ -237,27 +237,6 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for code layers and dependency 
 [docs/DOMAIN_MODEL.md](docs/DOMAIN_MODEL.md) for the meaning and invariants of the concepts those
 layers implement.
 
-**Directory Structure:**
-- `/alembic` - Alembic db migrations
-- `/api` - FastAPI REST endpoints + `container.py` composition root
-- `/cli` - Typer CLI + `container.py` composition root
-- `/deps` - Feature-scoped FastAPI dependencies (config, db, projects, repositories, services, importers)
-- `/importers` - Import functionality for Claude, ChatGPT, and other sources
-- `/markdown` - Markdown parsing and processing
-- `/mcp` - MCP server + `container.py` composition root + `clients/` typed API clients
-- `/models` - SQLAlchemy ORM models
-- `/picoschema` - Picoschema parsing, resolution, validation, inference, and drift
-- `/repository` - Data access layer
-- `/schemas` - Pydantic models for validation
-- `/services` - Business logic layer
-- `/index` - Local runtime indexing adapters, watch service + `watch_coordinator.py` for lifecycle management
-- `/indexing` - Portable indexing runners and planners shared by local and hosted runtimes
-- `/runtime` - RuntimeMode resolution + runtime Protocol contracts
-- `/plugins/claude-code` - Claude Code plugin marketplace package, hooks, skills, and agent harness
-- `/skills` - Canonical framework-agnostic Basic Memory `SKILL.md` source
-- `/integrations/hermes` - Hermes memory-provider plugin
-- `/integrations/openclaw` - OpenClaw npm/TypeScript plugin
-
 **Composition Roots:**
 Each entrypoint (API, MCP, CLI) has a composition root that:
 - Reads `ConfigManager` (the only place that reads global config)
@@ -356,37 +335,10 @@ See SPEC-16 for full context manager refactor details.
 
 ### Release Process
 
-Releases are driven by `just release` / `just beta` — never by a bare `git tag`. The recipes bump version metadata, run pre-flight checks, land the bump on `main` through a release PR, tag, and push the tag. GitHub Actions then publishes to PyPI and updates the Homebrew formula.
-
-**Main requires PRs.** The `main` ruleset rejects direct pushes ("Changes must be made through a pull request") and the repo disallows merge commits, so the recipes push a `release/vX.Y.Z` branch, open a PR titled `chore(core): release vX.Y.Z`, rebase-merge it with `gh pr merge --rebase`, then tag the rebased bump commit on `main` (located by its commit subject, since rebasing rewrites the SHA) and push the tag. The CHANGELOG entry for the version must already be on `main` — land it via a normal PR before running the recipe (it pre-flight-checks for a `## vX.Y.Z` heading).
-
-**Stable release:**
-
-```
-just release v0.21.3
-```
-
-The recipe runs `just lint` + `just typecheck`, then updates every release manifest through `scripts/update_versions.py`: `src/basic_memory/__init__.py`, `server.json`, the root Claude marketplace, the Claude Code plugin manifest and local marketplace, the Hermes `plugin.yaml`, and the OpenClaw `package.json`. It commits as `chore: update version to X.Y.Z for vX.Y.Z release` on a `release/vX.Y.Z` branch, lands it on `main` via a rebase-merged PR, then tags the rebased commit and pushes the tag. After the tag lands, the `Release` workflow builds the Python package, publishes to PyPI, creates the GitHub release with auto-generated notes, publishes the OpenClaw npm package, and updates the Homebrew formula. The recipe finishes by printing the post-release tasks the workflow doesn't cover.
-
-**Beta release:** `just beta v0.21.3b1` — same flow with a beta-suffixed tag. PyPI consumers install with `pip install basic-memory --pre`. The recipe refuses a beta whenever `pyproject.toml` pins a FastMCP pre-release (`fastmcp==X.Y.ZbN`): installs then need `--prerelease=allow`, which uv also applies to basic-memory itself, so a beta on PyPI would become the default install for stable users. Override deliberately with `BASIC_MEMORY_ALLOW_BETA_WITH_PRERELEASE_DEPS=1`.
-
-**Release dry run:** `just release-dry-run v0.21.4` previews the consolidated version update without writing files.
-
-**Development builds are not published to PyPI.** Installs made with `--prerelease=allow` (documented through 1.0, and saved in older uv tool receipts) apply that flag to basic-memory itself, so a `.devN` build on PyPI would outrank the stable release for those installs. To try unreleased `main`, install from git: `uv tool install "basic-memory @ git+https://github.com/basicmachines-co/basic-memory"`. Keep any old `.dev` versions on PyPI yanked.
-
-**Do not tag releases by hand.** A bare `git tag vX.Y.Z` skips the in-code version bump. Package metadata is still correct (uv-dynamic-versioning derives it from the git tag) but `basic-memory --version` reports the previous release, which is what happened with v0.21.2 → v0.21.3.
-
-**Post-release tasks** the recipe surfaces but doesn't run:
-- `docs.basicmemory.com` — add a What's New page under `content/2.whats-new/` and bump the version badge in `content/index.md` (the changelog page auto-fetches GitHub releases; see that repo's CLAUDE.md version-bump checklist)
-- `basicmemory.com` — the marketing site (Astro + React, repo
-  `basicmachines-co/basicmemory.com`, formerly `basicmachines.co`) carries **no
-  hardcoded version number** in its UI, so there is nothing to bump. For a
-  significant release, optionally add a dated announcement post under
-  `src/content/blog/` (model it on an existing `basic-memory-vX-Y-Z-release.md`).
-  Skip entirely for routine patch releases.
-- MCP Registry — after the version is live on PyPI, dispatch `.github/workflows/mcp-registry-publish.yml` (`gh workflow run mcp-registry-publish.yml`); do not run `mcp-publisher` locally
-
-See `.claude/commands/release/release.md` (and `beta.md`, `release-check.md`, `changelog.md` alongside it) for the full release + post-release runbook, including the slash commands.
+- Release only through `just release vX.Y.Z` / `just beta vX.Y.ZbN`, never a bare `git tag`: a hand tag skips the in-code version bump.
+- The CHANGELOG entry (`## vX.Y.Z`) must already be on `main`, landed through its own PR.
+- Never publish `.dev` builds to PyPI.
+- The full runbook, gotchas, and post-release tasks live in `.claude/commands/release/release.md` (`/release`), with `beta.md`, `release-check.md`, and `changelog.md` alongside.
 
 ## BASIC MEMORY PRODUCT USAGE
 
@@ -405,26 +357,7 @@ See `.claude/commands/release/release.md` (and `beta.md`, `release-check.md`, `c
 
 ### Basic Memory Commands
 
-**Local Commands:**
-- Check sync status: `basic-memory status`
-- Doctor check (file <-> DB loop): `basic-memory doctor`
-- Import from Claude: `basic-memory import claude conversations`
-- Import from ChatGPT: `basic-memory import chatgpt`
-- Import from Memory JSON: `basic-memory import memory-json`
-- Tool access: `basic-memory tool` (provides CLI access to MCP tools)
-
-**Config Management:**
-- List all settings (effective values, env overrides marked): `basic-memory config list`
-- Get one setting: `basic-memory config get cli_output_style`
-- Set a setting (validated through the config model): `basic-memory config set cli_output_style plain`
-- Revert a setting to its default: `basic-memory config unset cli_output_style`
-
-**Project Management:**
-- List projects: `basic-memory project list`
-- Add project: `basic-memory project add "name" ~/path`
-- Project info: `basic-memory project info`
-- Set cloud mode: `basic-memory project set-cloud "name"`
-- Set local mode: `basic-memory project set-local "name"`
+`basic-memory --help` (alias `bm`) lists the local, config, import, and project commands.
 
 **Cloud Commands (requires subscription):**
 - Authenticate (global): `basic-memory cloud login`
@@ -450,32 +383,7 @@ MCP prompts live in `src/basic_memory/mcp/prompts/`. Every tool has a manual pag
 (`bm man <tool>`, or the `memory://man` resource). Treat the registry and the manual as the
 source of truth for tool names and signatures rather than a list in this file.
 
-### Cloud Features (v0.15.0+)
-
-Basic Memory now supports cloud synchronization and storage (requires active subscription):
-
-**Authentication:**
-- JWT-based authentication with subscription validation
-- Secure session management with token refresh
-- Support for multiple cloud projects
-
-**File Sync:**
-- `bm cloud pull` / `bm cloud push`: additive, git-style transfers on Personal and Team workspaces
-- Conflict resolution with `--on-conflict`
-- The rclone mirror commands (`sync`, `bisync`) were removed in 1.0 (#1845)
-
-**Cloud Project Management:**
-- Create and manage projects in the cloud
-- Toggle between local and cloud modes
-- Per-project sync configuration
-- Subscription-based access control
-
-**Security & Performance:**
-- Removed .env file loading for improved security
-- .gitignore integration (respects gitignored files)
-- WAL mode for SQLite performance
-- Background relation resolution (non-blocking startup)
-- API performance optimizations (SPEC-11)
+### Cloud Routing
 
 **Per-Project Cloud Routing:**
 
