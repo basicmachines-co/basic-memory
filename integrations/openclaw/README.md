@@ -234,7 +234,6 @@ These skills ship with the plugin — no installation needed:
 - **memory-metadata-search** — query notes by frontmatter fields
 - **memory-notes** — guidance for writing well-structured notes
 - **memory-okf** — make a project ready for OKF export
-- **memory-onboarding** — guided setup of a new knowledge system
 - **memory-reflect** — periodic consolidation of recent notes into durable memory
 - **memory-research** — research synthesis into durable notes
 - **memory-schema** — schema lifecycle (infer, create, validate, diff)

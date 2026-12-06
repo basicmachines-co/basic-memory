@@ -33,7 +33,7 @@ RELEASE_TAG = "skills-latest"
 STAGING_PREFIX = "staging--"
 RETIRED_PREFIX = "retired--"
 # The web app and docs link to these by name; publishing without one is a bug.
-CONTRACT_ASSETS = ("basic-memory.zip", "basic-memory-chatgpt.zip", "memory-onboarding.zip")
+CONTRACT_ASSETS = ("basic-memory.zip", "basic-memory-chatgpt.zip")
 
 
 class Release(Protocol):
