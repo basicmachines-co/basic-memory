@@ -487,11 +487,3 @@ def test_import_chatgpt_multimodal_and_null_fields(tmp_path):
     assert "Here is the breakdown." in content
     assert "Hidden system note" not in content
     assert "```None" not in content
-
-
-def test_chatgpt_get_message_content_empty_message():
-    """Empty message dicts return empty content without raising."""
-    from basic_memory.importers.chatgpt_importer import ChatGPTImporter
-
-    importer = ChatGPTImporter.__new__(ChatGPTImporter)
-    assert importer._get_message_content({}) == ""

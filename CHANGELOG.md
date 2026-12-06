@@ -290,6 +290,11 @@ installs only patch releases; minor and major releases are announced with
   (#1988, #1989) and shows the schema results the server actually returns (#1997,
   #1998).
 
+- `bm import chatgpt` keeps the text of image, audio and file messages
+  (`multimodal_text`), and `bm import chatgpt` and `bm import claude conversations` no
+  longer stop on `null` message fields or thinking and tool-use blocks (#2230, #2231).
+  Thanks @GEM-ICE.
+
 ### Performance
 
 - Hybrid search runs its full-text and vector legs at the same time and reads one
