@@ -1,6 +1,6 @@
 # CHANGELOG
 
-## v1.1.0 (2026-12-04)
+## v1.1.0 (2026-12-06)
 
 Basic Memory 1.1 gives every MCP tool one operation: `bm_project` and `bm_schema` are
 split into separate tools. It adds moves between projects, skills over MCP (bundled
