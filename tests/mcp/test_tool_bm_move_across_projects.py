@@ -116,6 +116,33 @@ async def test_a_moved_note_gets_a_permalink_in_the_destination(
     )
 
 
+@pytest.mark.asyncio
+async def test_a_permalink_only_frontmatter_keeps_its_fences(
+    client, test_project, second_project, project_repository, session_maker
+):
+    # The body opens with a YAML-shaped block. Without the note's own fences it
+    # would be read as the copy's frontmatter and leave the body.
+    body = "\n---\nexample: value\n---\nBody\n"
+    (Path(test_project.path) / "notes").mkdir()
+    (Path(test_project.path) / "notes/plan.md").write_text(
+        f"---\npermalink: notes/plan\n---\n{body}", encoding="utf-8"
+    )
+    await LocalProjectIndexRunner(
+        project_repository=project_repository, session_maker=session_maker
+    ).index_project(test_project.id)
+
+    await bm_move(
+        identifier="notes/plan.md",
+        destination="inbox/plan.md",
+        destination_project=second_project.name,
+        project=test_project.name,
+    )
+
+    moved = await _read(second_project, "inbox/plan.md")
+    assert "example" not in moved["frontmatter"]
+    assert remove_frontmatter(moved["content"], strip=False) == body
+
+
 @pytest.mark.parametrize(
     "content",
     [
@@ -125,7 +152,7 @@ async def test_a_moved_note_gets_a_permalink_in_the_destination(
     ],
 )
 def test_content_without_a_readable_permalink_is_copied_unchanged(content):
-    assert _without_permalink(content) == content
+    assert _without_permalink(content, "Plan") == content
 
 
 @pytest.mark.asyncio
