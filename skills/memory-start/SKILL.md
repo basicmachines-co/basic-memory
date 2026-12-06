@@ -114,9 +114,3 @@ bm_delete(project="<project>", identifier="<path from the save result>")
 
 If the save updated an existing note, don't delete it. Edit it back to how it
 was before and say so.
-
-## What comes next
-
-Don't offer a full setup in the first session. Once the user has a few notes
-and has come back to them, offer memory-onboarding to design a fuller system
-with note types and folders.

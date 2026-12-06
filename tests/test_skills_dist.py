@@ -95,7 +95,7 @@ def test_repo_skills_and_lists_validate() -> None:
 def test_ci_capture_is_internal_and_others_are_not() -> None:
     assert validate_skills.is_internal_skill(SKILLS_ROOT / INTERNAL / "SKILL.md")
     assert INTERNAL not in _distributed()
-    assert "memory-onboarding" in _distributed()
+    assert "memory-notes" in _distributed()
 
 
 # --- Validator: frontmatter rules ---
@@ -329,8 +329,8 @@ def test_asset_names_cover_every_skill_in_both_flavors(repo_dist: Path) -> None:
     }
     # One release holds both flavors, so no basename may repeat.
     assert not plain & chatgpt
-    # Linked from the web app and earlier docs.
-    assert "memory-onboarding.zip" in plain
+    assert "memory-onboarding.zip" not in plain
+    assert "memory-onboarding-chatgpt.zip" not in chatgpt
     assert f"{INTERNAL}.zip" not in plain
     assert not (repo_dist / "skills" / ".stage").exists()
 
@@ -362,9 +362,6 @@ def test_each_zip_holds_one_skill_folder(repo_dist: Path, flavor: str) -> None:
 def test_references_ship_with_their_skill(repo_dist: Path) -> None:
     members = _names(repo_dist / "skills/memory-comark.zip")
     assert "memory-comark/references/components.md" in members
-    assert not any(
-        "evals" in member for member in _names(repo_dist / "skills/memory-onboarding.zip")
-    )
 
 
 def test_bundle_holds_every_individual_skill(repo_dist: Path) -> None:
@@ -447,9 +444,6 @@ def test_combined_references_rewrite_resource_links(repo_dist: Path, tmp_path: P
     assert not comark.startswith("---")
     assert "](memory-comark/references/components.md)" in comark
     assert (skill_root / "references/memory-comark/references/components.md").is_file()
-    onboarding = (skill_root / "references/memory-onboarding.md").read_text(encoding="utf-8")
-    assert "`references/memory-onboarding/references/assistant-setup.md`" in onboarding
-    assert "`references/assistant-setup.md`" not in onboarding
 
 
 def test_combined_skill_routes_new_users_to_memory_start(repo_dist: Path, tmp_path: Path) -> None:
@@ -458,7 +452,7 @@ def test_combined_skill_routes_new_users_to_memory_start(repo_dist: Path, tmp_pa
     router = (skill_root / "SKILL.md").read_text(encoding="utf-8")
     rows = {target: row for row in router.splitlines() for target in _routing_targets(row + "\n")}
     assert "getting started" in rows["references/memory-start.md"]
-    assert "getting started" not in rows["references/memory-onboarding.md"]
+    assert "references/memory-onboarding.md" not in rows
     assert "Ask before saving" not in router
     assert "Save by default" in router
 
