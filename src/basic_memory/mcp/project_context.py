@@ -1859,8 +1859,8 @@ async def resolve_project_path_route(
             )
         raise ProjectPrefixConflictError(
             f"path names project '{detected}' but project '{explicit}' was passed — "
-            f"use '{detected}/<path>' alone, or project='{explicit}' with a "
-            "project-relative path"
+            f"use project='{detected}' with a project-relative path, or "
+            f"project='{explicit}' with a project-relative path"
         )
 
     if detected is not None:
