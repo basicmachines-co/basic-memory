@@ -115,6 +115,11 @@ installs only patch releases; minor and major releases are announced with
   and auto-update and its hints pass `--prerelease=if-necessary-or-explicit`, which
   replaces the setting uv saved from an older install (#2164, #2177).
 
+- The `bm_list` and `bm_find` `path` description no longer says `<project>/path`
+  reaches another project; the prefix must agree with `project`. The conflict error
+  now suggests passing the other project instead of leaving `project` out, which the
+  schema does not allow (#2218, #2232). Thanks @anhnt256.
+
 - **A workspace-qualified project or a cloud external ID now reaches that cloud
   project, even when a local project has the same name.** `--project <workspace>/<name>`
   or a cloud project's external ID, in a `bm_*` MCP tool or a `bm tool` command, used to
