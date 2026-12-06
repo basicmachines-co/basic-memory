@@ -123,7 +123,9 @@ def test_a_failed_upload_changes_nothing_live(archives: dict[str, Path]) -> None
 
 
 def test_next_run_recovers_from_an_interrupted_one(archives: dict[str, Path]) -> None:
-    release = FakeRelease(_live(list(CONTRACT), "old"), fail_on=("rename", "basic-memory-chatgpt.zip"))
+    release = FakeRelease(
+        _live(list(CONTRACT), "old"), fail_on=("rename", "basic-memory-chatgpt.zip")
+    )
     with pytest.raises(RuntimeError):
         publish_skills_release.publish(release, archives)
 

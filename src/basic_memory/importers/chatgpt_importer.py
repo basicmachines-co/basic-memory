@@ -321,9 +321,6 @@ class ChatGPTImporter(Importer[ChatImportResult]):
         Returns:
             Cleaned message content.
         """
-        if not message:
-            return ""
-
         content = message.get("content")
         if not isinstance(content, dict):
             return ""
