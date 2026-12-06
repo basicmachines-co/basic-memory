@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
-#     "basic-memory @ git+https://github.com/basicmachines-co/basic-memory@v1.0.0",
+#     "basic-memory @ git+https://github.com/basicmachines-co/basic-memory@v1.1.0",
 #     "fastmcp==4.2.6",
 # ]
 # [tool.uv]

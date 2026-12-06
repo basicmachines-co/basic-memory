@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
-#     "basic-memory>=1.0.0",
+#     "basic-memory>=1.1.0",
 #     "fastmcp==4.2.6",
 # ]
 # [tool.uv]

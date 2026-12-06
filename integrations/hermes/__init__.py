@@ -60,7 +60,7 @@ def _spawn_thread(target: Callable[[], None], *, name: str) -> threading.Thread:
     return thread
 
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 logger = logging.getLogger("hermes.memory.basic-memory")
 
