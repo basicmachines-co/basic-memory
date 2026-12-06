@@ -54,6 +54,16 @@ installs only patch releases; minor and major releases are announced with
   `/basic-memory:bm-claude-code-setup`,** so it is not confused with the connector's
   account setup (#2200).
 
+- **A workspace-qualified project or a cloud external ID reaches that cloud project,**
+  not a same-named local project. Pass the bare name to reach the local project. See
+  Bug Fixes below.
+
+- **Auto-update installs only patch releases from 1.1 on.** Minor and major releases
+  are announced with `bm update` instructions (#2164, #2177).
+
+- **`bm_move` is marked destructive,** since a move between projects deletes the
+  original. Clients that confirm destructive tools now ask before a move.
+
 ### Features
 
 - **Move notes and folders between projects.** `bm_move(...,
