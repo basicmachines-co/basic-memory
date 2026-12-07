@@ -1,0 +1,67 @@
+---
+title: bm-changes(3)
+type: manpage
+section: 3
+name: bm-changes
+summary: list a project's note changes (created, updated, moved, deleted) after a journal position, oldest first
+generated: registry
+tool: bm_changes
+verified: 1.1.0 mcp
+---
+
+# bm-changes(3)
+
+## NAME
+
+**bm-changes** — list a project's note changes (created, updated, moved, deleted) after a journal position, oldest first
+
+## SYNOPSIS
+
+```
+bm_changes(project, after=0, limit=200, output_format="text")
+```
+
+## DESCRIPTION
+
+Reads a project's change journal. Every accepted change to a Markdown note takes
+the next position: created, updated (new content or metadata), moved, or deleted.
+Positions start at 1 and rise by exactly one per change, so they have no gaps.
+
+A change made straight in storage (a local editor, WebDAV, a sync tool) appears
+with source `storage` once the project index picks it up. Files that are not
+Markdown notes, such as images and PDFs, are not recorded.
+
+Use it to catch up after missed `note.changed` events. Each event carries its
+`position`. When the next event's position is more than one higher, or the
+event stream reports `truncated`, call bm_changes with `after` set to the last
+position you handled, and continue from `next_after` while `has_more` is true.
+
+## PARAMETERS
+
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
+- **after** (integer, optional, default: 0) — Return changes after this position. 0 reads from the start.
+- **limit** (integer, optional, default: 200) — Most changes to return.
+- **output_format** (optional, default: "text")
+
+## EXAMPLES
+
+```
+bm_changes(project="demo", after=41)
+# → head: 43
+#   next_after: 43
+#   has_more: false
+#   42 updated plans/launch-plan.md checksum=13e0d14c… source=api
+#   43 moved plans/done/launch-plan.md (from plans/launch-plan.md) checksum=13e0d14c… source=storage
+```
+
+## GOTCHAS
+
+- A position past the journal's head is refused with the head to restart from.
+  That happens when the project database was restored from an older backup;
+  reload what you hold of the project.
+- The journal records metadata, not content. Read a changed note with bm_read.
+
+## SEE ALSO
+
+- see_also [[bm-read(3)]]
+- see_also [[bm-recent(3)]]

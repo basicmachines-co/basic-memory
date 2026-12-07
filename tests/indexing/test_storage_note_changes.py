@@ -272,6 +272,7 @@ async def test_writer_skips_note_without_permalink_with_a_warning(
         note_external_id="legacy-note",
         permalink=None,
         title="Legacy",
+        note_type="note",
         file_path="legacy.md",
         content_type="text/markdown",
         db_version=None,

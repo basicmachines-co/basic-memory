@@ -29,6 +29,8 @@ dependencies = [
     "alembic>=1.14.1",
     "pillow>=13.0.0",
     "fastmcp==4.2.7",
+    # MCP Events (note.changed); released in lockstep with fastmcp.
+    "fastmcp-events==4.2.7",
     "pyjwt>=2.15.0",
     "python-dotenv>=1.1.0",
     "pytest-aio>=1.9.0",
@@ -70,6 +72,8 @@ milvus = [
 ]
 redis = [
     "redis>=8.0.0,<9",
+    # RedisEventLog for MCP Events (Docket); the version tracks fastmcp.
+    "fastmcp-events[redis]==4.2.7",
 ]
 # Native PDF extraction for document ingestion. Optional so the default install
 # stays parser-free; the worker records the installed version in run identity.
@@ -146,6 +150,8 @@ dev = [
     "freezegun>=1.5.5",
     "testcontainers[postgres]>=4.0.0",
     "redis>=8.0.0,<9",
+    # RedisEventLog for the MCP Events tests.
+    "fastmcp-events[redis]==4.2.7",
     "pdf-inspector>=0.2.6,<2",
     "psycopg>=3.2.0",
     "pyright>=1.1.408",

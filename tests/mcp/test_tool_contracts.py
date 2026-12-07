@@ -82,6 +82,7 @@ EXPECTED_TOOL_SIGNATURES: dict[str, list[str]] = {
     "bm_recent": ["project", "since", "items", "page", "page_size", "output_format"],
     "bm_project_delete": ["name", "delete_notes", "workspace", "output_format"],
     "bm_man": ["page", "query", "output_format"],
+    "bm_changes": ["after", "limit", "output_format", "project"],
     "bm_schema_validate": ["note_type", "identifier", "output_format", "project"],
     "bm_schema_infer": ["note_type", "threshold", "output_format", "project"],
     "bm_schema_diff": ["note_type", "output_format", "project"],
@@ -130,6 +131,7 @@ EXPECTED_TOOL_SIGNATURES: dict[str, list[str]] = {
 # every tool must set annotations.title and explicit readOnlyHint, destructiveHint, and
 # openWorldHint values.
 EXPECTED_TOOL_ANNOTATIONS: dict[str, dict[str, bool]] = {
+    "bm_changes": {"readOnlyHint": True, "destructiveHint": False},
     "bm_context": {"readOnlyHint": True, "destructiveHint": False},
     "bm_find": {"readOnlyHint": True, "destructiveHint": False},
     "bm_list": {"readOnlyHint": True, "destructiveHint": False},
@@ -165,6 +167,7 @@ EXPECTED_EDIT_NOTE_OPERATIONS = [
 
 
 TOOL_FUNCTIONS: dict[str, object] = {
+    "bm_changes": tools.bm_changes,
     "bm_context": tools.bm_context,
     "bm_find": tools.bm_find,
     "bm_list": tools.bm_list,
