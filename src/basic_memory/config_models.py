@@ -622,6 +622,45 @@ class BasicMemoryConfig(BaseSettings):
         ),
     )
 
+    mcp_events_poll_interval_ms: int = Field(
+        default=5000,
+        ge=1000,
+        description=(
+            "How long MCP Events clients that poll note.changed wait between polls, in "
+            "milliseconds. Push clients get each event as it is written. "
+            "Env: BASIC_MEMORY_MCP_EVENTS_POLL_INTERVAL_MS"
+        ),
+    )
+
+    mcp_events_redis_url: Optional[str] = Field(
+        default=None,
+        description=(
+            "Keep the MCP Events log in Redis (a stream per event type) instead of in "
+            "this process's memory. Every process pointed at the same Redis shares one "
+            "log, and subscription cursors survive restarts. Needs the redis extra. "
+            "Env: BASIC_MEMORY_MCP_EVENTS_REDIS_URL"
+        ),
+    )
+
+    mcp_events_max_events: int = Field(
+        default=10_000,
+        ge=1,
+        description=(
+            "How many recent events the MCP Events log keeps, across all projects. A "
+            "client away for longer resumes with truncated=true and catches up with "
+            "bm_changes. Env: BASIC_MEMORY_MCP_EVENTS_MAX_EVENTS"
+        ),
+    )
+
+    mcp_events_webhooks: bool = Field(
+        default=False,
+        description=(
+            "Offer webhook delivery (events/subscribe) for MCP Events. Off by default. "
+            "Webhook subscriptions need an MCP auth provider, and this server keeps them "
+            "in memory. Env: BASIC_MEMORY_MCP_EVENTS_WEBHOOKS"
+        ),
+    )
+
     enable_posix_tools: bool = Field(
         default=True,
         description=(

@@ -5,7 +5,7 @@ Encapsulates project-level endpoints.
 
 from typing import Any
 
-from httpx import AsyncClient
+from httpx import AsyncClient, HTTPStatusError
 
 # call_* helpers live in basic_memory.mcp.api_calls; importing that at module
 # level loads fastmcp.exceptions and the mcp SDK during CLI startup,
@@ -13,6 +13,10 @@ from httpx import AsyncClient
 from basic_memory.schemas import ProjectIndexStatusResponse, ProjectInfoResponse
 from basic_memory.schemas.project_info import ProjectList, ProjectStatusResponse
 from basic_memory.schemas.v2 import ProjectResolveResponse
+from basic_memory.schemas.v2.project_changes import (
+    CursorAheadOfHeadDetail,
+    ProjectChangesResponse,
+)
 from basic_memory.schemas.doctor import ProjectDoctorReport
 
 
@@ -222,6 +226,37 @@ class ProjectClient:
             f"/v2/projects/{project_external_id}/status",
         )
         return ProjectIndexStatusResponse.model_validate(response.json())
+
+    async def list_changes(
+        self, project_external_id: str, *, after: int, limit: int
+    ) -> ProjectChangesResponse | CursorAheadOfHeadDetail:
+        """Read one page of the project's change journal after a position.
+
+        A cursor past the journal's head is an answer, not a failure: the journal it
+        came from is gone (a restored database), and the caller resets to the head.
+
+        Raises:
+            ToolError: If the request fails for any other reason
+        """
+        from fastmcp.exceptions import ToolError
+
+        from basic_memory.mcp.api_calls import call_get
+
+        try:
+            response = await call_get(
+                self.http_client,
+                f"/v2/projects/{project_external_id}/changes",
+                params={"after": after, "limit": limit},
+                client_name="project",
+                operation="list_changes",
+                path_template="/v2/projects/{project_id}/changes",
+            )
+        except ToolError as error:
+            cause = error.__cause__
+            if isinstance(cause, HTTPStatusError) and cause.response.status_code == 409:
+                return CursorAheadOfHeadDetail.model_validate(cause.response.json()["detail"])
+            raise
+        return ProjectChangesResponse.model_validate(response.json())
 
     async def get_doctor_report(self, project_external_id: str) -> ProjectDoctorReport:
         """Report a project's problems and their repairs without changing the project."""

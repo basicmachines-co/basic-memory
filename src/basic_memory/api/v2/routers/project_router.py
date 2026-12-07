@@ -470,6 +470,7 @@ async def list_project_changes(
                 "note_external_id": row.note_external_id,
                 "permalink": row.permalink,
                 "title": row.title,
+                "note_type": row.note_type,
                 "file_path": row.file_path,
                 "previous_file_path": row.previous_file_path,
                 "accepted_at": row.accepted_at,

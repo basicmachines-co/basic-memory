@@ -56,6 +56,7 @@ class StorageNoteIdentity:
     note_external_id: NoteExternalId
     permalink: str | None
     title: str
+    note_type: str
     file_path: RuntimeFilePath
     content_type: RuntimeContentType
     # The note's accepted revision, or None for a file with no note_content row.
@@ -95,6 +96,7 @@ async def load_storage_note_identities(
             Entity.external_id,
             Entity.permalink,
             Entity.title,
+            Entity.note_type,
             Entity.file_path,
             Entity.content_type,
             NoteContent.db_version,
@@ -117,6 +119,7 @@ async def load_storage_note_identities(
             note_external_id=str(row["external_id"]),
             permalink=str(permalink) if permalink is not None else None,
             title=str(row["title"]),
+            note_type=str(row["note_type"]),
             file_path=str(row["file_path"]),
             content_type=str(row["content_type"]),
             db_version=int(db_version) if db_version is not None else None,
@@ -192,6 +195,7 @@ async def record_storage_note_changes(
             note_external_id=change.note.note_external_id,
             permalink=str(change.note.permalink),
             title=change.note.title,
+            note_type=change.note.note_type,
             operation=change.operation,
             file_path=change.note.file_path,
             previous_file_path=change.previous_file_path,

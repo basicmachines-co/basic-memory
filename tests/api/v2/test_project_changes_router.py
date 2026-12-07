@@ -6,6 +6,7 @@ back through the route.
 """
 
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -131,6 +132,7 @@ async def test_changes_hides_internal_columns(
         "note_external_id",
         "permalink",
         "title",
+        "note_type",
         "file_path",
         "previous_file_path",
         "accepted_at",
@@ -140,6 +142,7 @@ async def test_changes_hides_internal_columns(
         "actor_kind",
         "actor_name",
     }
+    assert change["note_type"] == "note"
 
 
 @pytest.mark.asyncio
@@ -315,6 +318,21 @@ async def test_changes_lists_a_note_written_straight_to_storage(
     )
     assert change.db_version == 1
     assert change.actor_kind is None
+
+
+@pytest.mark.asyncio
+async def test_changes_report_when_a_change_was_accepted_as_an_instant(
+    client: AsyncClient, v2_project_url: str
+) -> None:
+    # Writers stamp accepted_at in UTC. SQLite drops the zone, and reading the naive
+    # value as local time shifted it by the machine's UTC offset.
+    before = datetime.now(UTC)
+    await _create_note(client, v2_project_url, "Stamped")
+    after = datetime.now(UTC)
+
+    [change] = (await _changes(client, v2_project_url)).changes
+
+    assert before - timedelta(seconds=1) <= change.accepted_at <= after + timedelta(seconds=1)
 
 
 def test_changes_openapi_describes_storage_changes(app: FastAPI) -> None:

@@ -100,6 +100,7 @@ def mcp(
     import basic_memory.mcp.resources  # noqa: F401  # pragma: no cover
     import basic_memory.mcp.resources.skills  # noqa: F401  # pragma: no cover
     import basic_memory.mcp.resources.note_skills  # noqa: F401  # pragma: no cover
+    import basic_memory.mcp.events  # noqa: F401  # pragma: no cover
 
     # Initialize logging for MCP (file only, stdout breaks protocol)
     init_mcp_logging()

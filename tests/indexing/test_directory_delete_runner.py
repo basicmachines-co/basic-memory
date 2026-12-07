@@ -150,6 +150,8 @@ class FakeExecuteSession:
     def __init__(self, results: list[FakeExecuteResult]) -> None:
         self.results = results
         self.queries: list[tuple[object, object | None]] = []
+        # The journal writer stashes committed rows here for MCP Events (#2244).
+        self.info: dict[str, object] = {}
 
     def get_bind(self) -> SimpleNamespace:
         return SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
@@ -174,6 +176,7 @@ def deleted_entity_row(
         title=f"Note {entity_id}",
         file_path=path,
         content_type=content_type,
+        note_type="note",
     )
 
 

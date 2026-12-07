@@ -51,6 +51,8 @@ The `app` fixture ensures FastAPI dependency overrides are active, and
 """
 
 import os
+import shutil
+import time
 from typing import AsyncGenerator, Generator, Literal
 
 import pytest
@@ -69,6 +71,9 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import NullPool
+from redis import Redis as SyncRedis
+from redis.exceptions import RedisError
+from testcontainers.core.container import DockerContainer
 from testcontainers.postgres import PostgresContainer
 
 from httpx import AsyncClient, ASGITransport
@@ -593,3 +598,56 @@ async def indexed_project(client: AsyncClient, test_project: Project) -> Project
 
     await ProjectClient(client).index(test_project.external_id, run_in_background=False)
     return test_project
+
+
+# =============================================================================
+# Redis (read cache and MCP Events)
+# =============================================================================
+
+
+def _wait_for_redis(url: str) -> None:
+    client = SyncRedis.from_url(
+        url,
+        socket_connect_timeout=0.1,
+        socket_timeout=0.1,
+    )
+    deadline = time.monotonic() + 10
+    last_error: RedisError | None = None
+    try:
+        while time.monotonic() < deadline:
+            try:
+                client.ping()
+                return
+            except RedisError as error:
+                last_error = error
+                time.sleep(0.05)
+    finally:
+        client.close()
+
+    raise RuntimeError("Redis test server did not become ready") from last_error
+
+
+@pytest.fixture(scope="session")
+def redis_url() -> Generator[str, None, None]:
+    """Use a configured Redis server or start a real Redis 8 testcontainer."""
+    configured_url = os.environ.get("BASIC_MEMORY_TEST_REDIS_URL")
+    if configured_url:
+        _wait_for_redis(configured_url)
+        yield configured_url
+        return
+
+    # GitHub's Windows runners cannot start the Linux Redis image through testcontainers.
+    # A configured URL still runs the same real-server suite on Windows when one is available.
+    if os.name == "nt":
+        pytest.skip("Set BASIC_MEMORY_TEST_REDIS_URL to run real Redis tests on Windows")
+
+    if shutil.which("docker") is None:
+        pytest.skip("Docker is required for real Redis integration tests")
+
+    image = os.environ.get("BASIC_MEMORY_TEST_REDIS_IMAGE", "redis:8.8-alpine")
+    with DockerContainer(image).with_exposed_ports(6379) as container:
+        host = container.get_container_host_ip()
+        port = container.get_exposed_port(6379)
+        url = f"redis://{host}:{port}/0"
+        _wait_for_redis(url)
+        yield url

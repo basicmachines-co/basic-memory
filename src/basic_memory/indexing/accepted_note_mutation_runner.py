@@ -420,6 +420,7 @@ async def record_accepted_project_note_change(
         note_external_id=entity.external_id,
         permalink=entity.permalink,
         title=entity.title,
+        note_type=entity.note_type,
         operation=operation,
         file_path=entity.file_path,
         previous_file_path=previous_file_path,

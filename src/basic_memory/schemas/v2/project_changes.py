@@ -36,6 +36,13 @@ class ProjectChange(BaseModel):
     )
     permalink: str = Field(description="The note's permalink after this change.")
     title: str = Field(description="The note's title after this change.")
+    note_type: str | None = Field(
+        default=None,
+        description=(
+            "The note's frontmatter type after this change, such as note or plan. "
+            "Null for changes recorded before the journal kept it."
+        ),
+    )
     file_path: str = Field(
         description=(
             "The note's file path, relative to the project root, after this change. "

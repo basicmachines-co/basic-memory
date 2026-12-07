@@ -20,7 +20,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from basic_memory.models.base import Base
-from basic_memory.utils import ensure_timezone_aware, generate_permalink
+from basic_memory.utils import generate_permalink
 
 
 class Project(Base):
@@ -156,6 +156,9 @@ class AcceptedProjectNoteChange(Base):
     note_external_id: Mapped[str] = mapped_column(String, nullable=False)
     permalink: Mapped[str] = mapped_column(Text, nullable=False)
     title: Mapped[str] = mapped_column(Text, nullable=False)
+    # The note's frontmatter `type:` when the change was accepted, so a subscriber can
+    # filter by it after the note is gone. NULL on rows written before it was recorded.
+    note_type: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     operation: Mapped[str] = mapped_column(String, nullable=False)
     file_path: Mapped[str] = mapped_column(Text, nullable=False)
     previous_file_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -179,6 +182,12 @@ class AcceptedProjectNoteChange(Base):
         # SQLite drops timezone information when persisting DateTime columns.
         # Normalize project-journal timestamps at the model boundary so the
         # projector receives the same aware instants on every supported backend.
-        if name in {"accepted_at", "materialized_at"} and isinstance(value, datetime):
-            return ensure_timezone_aware(value)
+        # Every journal writer stamps these in UTC, so a naive value is UTC wall
+        # time. Reading it as local time shifted it by the machine's UTC offset.
+        if (
+            name in {"accepted_at", "materialized_at"}
+            and isinstance(value, datetime)
+            and value.tzinfo is None
+        ):
+            return value.replace(tzinfo=UTC)
         return value
