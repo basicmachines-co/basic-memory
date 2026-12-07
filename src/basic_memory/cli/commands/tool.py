@@ -200,6 +200,13 @@ def write(
     overwrite: Annotated[
         Optional[bool], typer.Option("--overwrite", help="Replace an existing note")
     ] = None,
+    replace_frontmatter: Annotated[
+        bool,
+        typer.Option(
+            "--replace-frontmatter",
+            help="On overwrite, drop frontmatter keys the content does not supply",
+        ),
+    ] = False,
     expected_checksum: ExpectedChecksumOption = None,
     project: ProjectOption = None,
     json_output: JsonOption = False,
@@ -235,6 +242,7 @@ def write(
         tags=tags,
         metadata=metadata,
         overwrite=overwrite,
+        replace_frontmatter=replace_frontmatter,
         expected_checksum=expected_checksum,
         project=project,
         json_output=json_output,
