@@ -95,6 +95,7 @@ EXPECTED_TOOL_SIGNATURES: dict[str, list[str]] = {
         "metadata",
         "overwrite",
         "expected_checksum",
+        "replace_frontmatter",
         "output_format",
         "project",
     ],

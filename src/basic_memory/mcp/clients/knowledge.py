@@ -72,6 +72,7 @@ class KnowledgeClient:
         *,
         overwrite: bool,
         expected_checksum: str | None = None,
+        replace_frontmatter: bool = False,
     ) -> WriteNoteResponse:
         """Write at an exact path and preserve the service's expected outcomes."""
         from basic_memory.mcp.api_calls import call_post
@@ -88,6 +89,7 @@ class KnowledgeClient:
                     note=note,
                     overwrite=overwrite,
                     expected_checksum=expected_checksum,
+                    replace_frontmatter=replace_frontmatter,
                 ).model_dump(mode="json"),
                 client_name="knowledge",
                 operation="write_note",

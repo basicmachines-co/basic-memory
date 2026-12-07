@@ -52,6 +52,39 @@ async def test_write_outcomes_preserve_identity_and_content(
     assert "Replacement" in path.read_text()
 
 
+async def test_write_merges_frontmatter_unless_the_request_replaces_it(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    endpoint = f"/v2/projects/{test_project.external_id}/knowledge/write"
+    note = {"title": "Owned", "directory": "notes", "content": "---\nowner: sam\n---\nOne"}
+    created = await client.post(endpoint, json={"note": note})
+    assert created.json()["kind"] == "created"
+    path = Path(test_project.path) / "notes/Owned.md"
+
+    # The default stays a merge, so an older client that never sends the field
+    # keeps the keys it did not set.
+    merged = await client.post(
+        endpoint, json={"note": {**note, "content": "Two"}, "overwrite": True}
+    )
+    assert merged.json()["kind"] == "updated"
+    assert "owner: sam" in path.read_text()
+
+    replaced = await client.post(
+        endpoint,
+        json={
+            "note": {**note, "content": "Three"},
+            "overwrite": True,
+            "replace_frontmatter": True,
+        },
+    )
+    assert replaced.json()["kind"] == "updated"
+    assert replaced.json()["entity"]["permalink"] == created.json()["entity"]["permalink"]
+    text = path.read_text()
+    assert "owner" not in text
+    assert "Three" in text
+
+
 async def test_write_rejection_keeps_validation_detail(
     client: AsyncClient,
     test_project: Project,
