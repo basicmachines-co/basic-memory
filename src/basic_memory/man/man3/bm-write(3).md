@@ -20,7 +20,8 @@ verified: 0.24.1 mcp
 ```
 bm_write(content, project, identifier=None, title=None, directory=None,
          note_type="note", tags=None, metadata=None, overwrite=None,
-         expected_checksum=None, output_format="text")
+         expected_checksum=None, replace_frontmatter=False,
+         output_format="text")
 ```
 
 ## DESCRIPTION
@@ -37,7 +38,11 @@ if it is still the revision you read. To change part of a note, use bm_edit.
 
 Overwriting replaces the body and merges the frontmatter. A key the note already
 has is kept unless the new content's frontmatter, `tags`, `note_type` or
-`metadata` sets it. To remove a key, edit the note's frontmatter with bm_edit.
+`metadata` sets it. To write the whole document, pass `replace_frontmatter=true`
+with the overwrite: the frontmatter is then exactly what the content, `tags`,
+`note_type` and `metadata` supply, and keys left out are removed. `title`, `type`
+and `permalink` are always written, and the note keeps its permalink. To remove
+one key from a note, edit its frontmatter with bm_edit.
 
 Content may hold frontmatter, observations (`- [category] fact #tag`) and
 relations (`- relation_type [[Other Note]]`). Observations and relations are
@@ -49,7 +54,7 @@ observations and relations with bm_context.
 
 ## PARAMETERS
 
-- **content** (string, required) — The note's Markdown; it may start with frontmatter. On overwrite, frontmatter keys the note already has are kept unless this content sets them.
+- **content** (string, required) — The note's Markdown; it may start with frontmatter. On overwrite, frontmatter keys the note already has are kept unless this content sets them or `replace_frontmatter` is true.
 - **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
 - **identifier** (string | null, optional, default: None) — File path for the note, e.g. 'notes/plan.md'; '.md' is added when missing. '<project>/path' writes into another project. Use instead of title + directory.
 - **title** (string | null, optional, default: None) — Note title. With `directory`, it also names the file. With `identifier`, it is used when the content has no frontmatter title.
@@ -59,6 +64,7 @@ observations and relations with bm_context.
 - **metadata** (object | null, optional, default: None) — Extra frontmatter fields, merged into the note's frontmatter.
 - **overwrite** (boolean | null, optional, default: None) — Replace the body of a note that already exists, keeping frontmatter keys the new content does not set. Default: the write_note_overwrite_default setting (false unless changed).
 - **expected_checksum** (string | null, optional, default: None) — Replace the note only while it is still this revision (the checksum from bm_read). Implies overwrite=true.
+- **replace_frontmatter** (boolean, optional, default: False) — On overwrite, write exactly the frontmatter that `content`, `tags`, `note_type` and `metadata` supply, dropping keys the note already has. Title, type and permalink are always written. Default false: merge.
 - **output_format** (optional, default: "text")
 
 ## EXAMPLES
@@ -91,6 +97,8 @@ bm_write(identifier="plans/launch-plan.md", content="# again", project="demo")
   (`Release Checklist.md`); its permalink is the slug (`release-checklist`).
 - A folder name the model would rewrite (unsupported characters) is refused
   rather than silently changed.
+- `replace_frontmatter` does not imply `overwrite`. Without it, an existing note
+  is still an `ALREADY_EXISTS` error; on a new note the flag changes nothing.
 
 ## SEE ALSO
 

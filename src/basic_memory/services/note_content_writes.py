@@ -492,6 +492,7 @@ class NoteContentMutationService:
         user_profile_id: UUID | None,
         source: str,
         expected_checksum: str | None = None,
+        replace_frontmatter: bool = False,
     ) -> WriteOutcome:
         """Create at a path or replace its current owner, without search resolution.
 
@@ -503,6 +504,10 @@ class NoteContentMutationService:
         revision the caller read. It is checked inside the update transaction, so
         a write that lands after the caller's read wins and this one reports a
         revision conflict instead of replacing it.
+
+        ``replace_frontmatter`` applies to a replacement only: the written
+        frontmatter is exactly what ``data`` supplies instead of a merge with the
+        current note's keys (#2242).
         """
         target: NoteLocation | None = None
         try:
@@ -588,6 +593,7 @@ class NoteContentMutationService:
                         source=source,
                         base_checksum=expected_checksum,
                         base_file_path=target_path if expected_checksum is not None else None,
+                        replace_frontmatter=replace_frontmatter,
                     )
                     return Updated(change)
                 case _:

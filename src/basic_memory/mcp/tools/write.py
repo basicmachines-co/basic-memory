@@ -72,7 +72,8 @@ class NotePlacement:
         "file name. An existing note is an error unless `overwrite=true`; pass "
         "`expected_checksum` (from bm_read) to replace only the revision you read. Overwrite "
         "replaces the body; frontmatter keys the note already has are kept unless the new "
-        "content or arguments set them. To change part of a note use bm_edit. Content may "
+        "content or arguments set them, or `replace_frontmatter=true` drops them. To change "
+        "part of a note use bm_edit. Content may "
         "hold frontmatter, observations "
         "('- [category] fact #tag') and relations ('- relation_type [[Other Note]]')."
     ),
@@ -91,7 +92,8 @@ async def bm_write(
         Field(
             description=(
                 "The note's Markdown; it may start with frontmatter. On overwrite, frontmatter "
-                "keys the note already has are kept unless this content sets them."
+                "keys the note already has are kept unless this content sets them or "
+                "`replace_frontmatter` is true."
             )
         ),
     ],
@@ -158,6 +160,16 @@ async def bm_write(
             ),
         ),
     ] = None,
+    replace_frontmatter: Annotated[
+        bool,
+        Field(
+            description=(
+                "On overwrite, write exactly the frontmatter that `content`, `tags`, "
+                "`note_type` and `metadata` supply, dropping keys the note already has. "
+                "Title, type and permalink are always written. Default false: merge."
+            )
+        ),
+    ] = False,
     output_format: OutputFormat = "text",
     *,
     project: ProjectParam,
@@ -240,7 +252,10 @@ async def bm_write(
         knowledge_client = KnowledgeClient(target.client, target.project.external_id)
         try:
             outcome = await knowledge_client.write_note(
-                note, overwrite=effective_overwrite, expected_checksum=expected_checksum
+                note,
+                overwrite=effective_overwrite,
+                expected_checksum=expected_checksum,
+                replace_frontmatter=replace_frontmatter,
             )
         except ToolError as error:
             raise note_change_failure(
