@@ -8,6 +8,10 @@ import pytest
 from fastmcp import Client
 from fastmcp.skills import SkillsClientExtension
 
+# The real server registers both skill providers; import both so these tests see
+# the same catalog, whatever other test modules happen to be collected.
+import basic_memory.mcp.resources.note_skills  # noqa: F401  # registers the provider
+from basic_memory.config import ConfigManager
 from basic_memory.mcp.resources.skills import distributed_skills_root
 from basic_memory.mcp.server import mcp
 
@@ -17,7 +21,9 @@ def _shipped_skill_names() -> set[str]:
 
 
 @pytest.mark.asyncio
-async def test_skills_list_offers_every_shipped_skill() -> None:
+async def test_skills_list_offers_every_shipped_skill(config_manager: ConfigManager) -> None:
+    # config_manager isolates HOME: the note-skills provider reads the user's config,
+    # and a trusted project there would add its skill notes to this catalog.
     async with Client(mcp, extensions=[SkillsClientExtension()]) as client:
         skills = await client.list_skills()
 
@@ -30,7 +36,9 @@ async def test_skills_list_offers_every_shipped_skill() -> None:
 
 
 @pytest.mark.asyncio
-async def test_skill_get_returns_files_matching_the_shipped_bytes() -> None:
+async def test_skill_get_returns_files_matching_the_shipped_bytes(
+    config_manager: ConfigManager,
+) -> None:
     root = distributed_skills_root()
     async with Client(mcp, extensions=[SkillsClientExtension()]) as client:
         skill = await client.get_skill("skill://memory-notes/SKILL.md")
@@ -41,7 +49,9 @@ async def test_skill_get_returns_files_matching_the_shipped_bytes() -> None:
 
 
 @pytest.mark.asyncio
-async def test_clients_without_the_extension_read_skills_as_resources() -> None:
+async def test_clients_without_the_extension_read_skills_as_resources(
+    config_manager: ConfigManager,
+) -> None:
     # Compare decoded bytes: read_text would turn a CRLF checkout (Windows) into LF,
     # while the served text keeps the file's line endings.
     skill_path = distributed_skills_root() / "memory-notes" / "SKILL.md"
