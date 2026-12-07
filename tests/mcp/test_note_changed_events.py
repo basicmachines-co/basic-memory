@@ -15,7 +15,7 @@ from typing import Any, override
 
 import anyio
 import pytest
-from fastmcp import Client
+from fastmcp import Client, FastMCP
 from fastmcp.utilities.tests import asgi_client
 from fastmcp_events import (
     EventsClientExtension,
@@ -39,6 +39,8 @@ from basic_memory.mcp.events import (
     note_events,
     publish_note_changes,
     publishing_note_changes,
+    register_default_note_events,
+    register_note_events,
 )
 from basic_memory.mcp.server import mcp
 from basic_memory.models import Project
@@ -48,6 +50,12 @@ from basic_memory.runtime.project_partition import (
     RuntimeAcceptedProjectNoteChange,
     RuntimeProjectNoteOperation,
 )
+
+
+@pytest.fixture(autouse=True)
+def served_note_events(app_config) -> None:
+    """Register the config default on the shared server, as `bm mcp` does at startup."""
+    register_default_note_events(mcp, app_config)
 
 
 def events_client() -> Client[Any]:
@@ -438,6 +446,31 @@ async def test_rows_committed_just_before_shutdown_are_still_emitted(
 
 
 # --- What the server offers ---
+
+
+@pytest.mark.asyncio
+async def test_a_server_gets_exactly_one_events_extension(app_config):
+    """Cloud registers its own; the default and a second registration cannot join it."""
+
+    async def any_project(project: str) -> str:
+        return project
+
+    server = FastMCP("cloud")
+    register_note_events(
+        server,
+        note_events(log=InMemoryEventLog(), poll_interval_ms=1234, project_access=any_project),
+    )
+    # What `bm mcp` does at startup leaves Cloud's extension in place.
+    register_default_note_events(server, app_config)
+    with pytest.raises(RuntimeError, match="already has its note events extension"):
+        register_note_events(server, note_events(log=InMemoryEventLog(), poll_interval_ms=5000))
+
+    async with Client(server, extensions=[EventsClientExtension()]) as client:
+        [event_type] = await list_events(client)
+        polled = await poll_events_mcp(client, NOTE_CHANGED, {"project": "p"})
+
+    assert event_type.name == NOTE_CHANGED
+    assert polled.next_poll_ms == 1234
 
 
 @pytest.mark.asyncio

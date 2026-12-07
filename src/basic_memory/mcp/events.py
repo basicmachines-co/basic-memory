@@ -27,9 +27,11 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from typing import Annotated, Any, override
+from weakref import WeakSet
 
 import anyio
 from anyio.streams.memory import MemoryObjectReceiveStream
+from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.extensions import MethodBinding
 from fastmcp_events import EventsExtension, WebhookDelivery
@@ -41,9 +43,8 @@ from mcp.shared.exceptions import MCPError
 from mcp_types import INTERNAL_ERROR
 from pydantic import BaseModel, Field
 
-from basic_memory.config import BasicMemoryConfig, ConfigManager
+from basic_memory.config import BasicMemoryConfig
 from basic_memory.mcp.project_context import get_project_client
-from basic_memory.mcp.server import mcp
 from basic_memory.runtime.note_change_feed import NoteChangeBatch, open_note_change_feed
 from basic_memory.runtime.project_partition import RuntimeAcceptedProjectNoteChange
 from basic_memory.schemas.v2.project_changes import ProjectChangeOperation
@@ -340,14 +341,42 @@ def configured_event_log(config: BasicMemoryConfig) -> EventLog:
     return InMemoryEventLog(config.mcp_events_max_events)
 
 
-_config = ConfigManager().config
-# Trigger: webhook delivery is turned on in config.
-# Why: webhooks need an auth provider and a subscription store, and the local server
-#   has neither by default. Cloud passes its own delivery, backed by its Redis.
-# Outcome: events/subscribe and events/unsubscribe exist only when it is on.
-events = note_events(
-    log=configured_event_log(_config),
-    poll_interval_ms=_config.mcp_events_poll_interval_ms,
-    webhooks=WebhookDelivery() if _config.mcp_events_webhooks else None,
-)
-mcp.add_extension(events)
+# --- Registering it on a server ---
+
+
+_servers_with_note_events: WeakSet[FastMCP] = WeakSet()
+
+
+def register_note_events(server: FastMCP, extension: NoteEventsExtension) -> None:
+    """Give `server` its Events extension, once, before it serves.
+
+    Nothing registers one at import. The composition root that builds the server
+    chooses it: `bm mcp` registers the config default, and Cloud registers its own
+    (its Redis log, webhooks and project check). A second registration on the same
+    server is refused, so a server never carries two.
+    """
+    if server in _servers_with_note_events:
+        raise RuntimeError(f"Server {server.name!r} already has its note events extension")
+    server.add_extension(extension)
+    _servers_with_note_events.add(server)
+
+
+def register_default_note_events(server: FastMCP, config: BasicMemoryConfig) -> None:
+    """Register the extension `config` describes, unless the server already has one."""
+    # Trigger: the server already has an extension, from Cloud or an earlier call.
+    # Why: a composition root that supplied its own must keep it.
+    # Outcome: the existing extension stays; nothing is added.
+    if server in _servers_with_note_events:
+        return
+    # Trigger: webhook delivery is turned on in config.
+    # Why: webhooks need an auth provider and a subscription store, and the local
+    #   server has neither by default.
+    # Outcome: events/subscribe and events/unsubscribe exist only when it is on.
+    register_note_events(
+        server,
+        note_events(
+            log=configured_event_log(config),
+            poll_interval_ms=config.mcp_events_poll_interval_ms,
+            webhooks=WebhookDelivery() if config.mcp_events_webhooks else None,
+        ),
+    )
