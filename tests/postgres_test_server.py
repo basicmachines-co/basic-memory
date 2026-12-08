@@ -10,13 +10,16 @@ Without a configured URL, each session (and so each worker) starts its own
 testcontainers server, which is already isolated.
 """
 
+import asyncio
 import functools
 import os
 from pathlib import Path
 
 from alembic.script import ScriptDirectory
-from sqlalchemy import Connection, URL, create_engine, text
+from sqlalchemy import Connection, URL, create_engine, event, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DisconnectionError
+from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from basic_memory import db
 from basic_memory.models import Base
@@ -66,6 +69,34 @@ def configured_postgres_sync_url() -> str | None:
     if not worker:
         return sync_url
     return _fresh_worker_database(sync_url, worker)
+
+
+def pooled_test_engine(async_url: str) -> AsyncEngine:
+    """Create one test's pooled asyncpg engine.
+
+    The session-wide engine uses NullPool because it outlives each test's event loop,
+    and an asyncpg connection only works on the loop that opened it. NullPool opens a
+    new connection, with a SCRAM login hashed in Python, for every scoped session, and
+    one note write opens dozens. That churn made Postgres tests several times slower
+    than SQLite. A pool per test keeps connections, and the caller disposes it at
+    teardown.
+
+    CLI tests still run commands in-process under their own asyncio.run loop, so a
+    connection checked out on a different loop than the one that opened it is
+    discarded and replaced.
+    """
+    engine = create_async_engine(async_url, echo=False, pool_size=5, max_overflow=10)
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def remember_loop(dbapi_connection, connection_record) -> None:
+        connection_record.info["loop"] = asyncio.get_running_loop()
+
+    @event.listens_for(engine.sync_engine, "checkout")
+    def reject_other_loop(dbapi_connection, connection_record, proxy) -> None:
+        if connection_record.info["loop"] is not asyncio.get_running_loop():
+            raise DisconnectionError("pooled connection belongs to another event loop")
+
+    return engine
 
 
 # Fixtures resolve the URL for every test; the database is rebuilt once per session.

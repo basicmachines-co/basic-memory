@@ -17,36 +17,23 @@ splitter = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(splitter)
 
 
-def test_partitions_are_balanced_disjoint_and_exhaustive() -> None:
-    files = [Path(f"tests/test_{index}.py") for index in range(6)]
-    durations = {f"{path}::test_example": float(index + 1) for index, path in enumerate(files)}
-    shards = splitter.split_files(files, durations, 3)
-    assert sorted(path for shard in shards for path in shard) == files
-    totals = [sum(durations[f"{path}::test_example"] for path in shard) for shard in shards]
-    assert totals == [7.0, 7.0, 7.0]
-    assert splitter.split_files(list(reversed(files)), durations, 3) == shards
-
-
-def test_new_files_are_included_and_obsolete_timings_are_ignored() -> None:
-    files = [Path("tests/test_known.py"), Path("tests/test_new.py")]
-    durations = {"tests/test_known.py::test_one": 5.0, "deleted.py::test_old": 1000.0}
-    assert splitter.split_files(files, durations, 2) == [[files[0]], [files[1]]]
-
-
-def test_cold_suite_balances_file_sizes(tmp_path: Path) -> None:
-    files = [tmp_path / f"test_{index}.py" for index in range(4)]
+def test_partitions_are_balanced_disjoint_and_exhaustive(tmp_path: Path) -> None:
+    files = [tmp_path / f"test_{index}.py" for index in range(6)]
     for index, path in enumerate(files):
         path.write_text("#" * (index + 1))
-    shards = splitter.split_files(files, {}, 2)
-    assert [sum(path.stat().st_size for path in shard) for shard in shards] == [5, 5]
+    shards = splitter.split_files(files, 3)
+    assert sorted(path for shard in shards for path in shard) == files
+    assert [sum(path.stat().st_size for path in shard) for shard in shards] == [7, 7, 7]
+    assert splitter.split_files(list(reversed(files)), 3) == shards
 
 
-def test_zero_duration_files_do_not_all_land_on_one_shard() -> None:
-    files = [Path(f"test_{index}.py") for index in range(4)]
-    durations = {f"{path}::test_one": 0.0 for path in files}
-    assert [len(shard) for shard in splitter.split_files(files, durations, 2)] == [2, 2]
+def test_empty_files_do_not_all_land_on_one_shard(tmp_path: Path) -> None:
+    files = [tmp_path / f"test_{index}.py" for index in range(4)]
+    for path in files:
+        path.write_text("")
+    assert [len(shard) for shard in splitter.split_files(files, 2)] == [2, 2]
     with pytest.raises(ValueError, match="positive"):
-        splitter.split_files(files, durations, 0)
+        splitter.split_files(files, 0)
 
 
 def test_cli_excludes_files_under_excluded_directories(tmp_path: Path) -> None:
