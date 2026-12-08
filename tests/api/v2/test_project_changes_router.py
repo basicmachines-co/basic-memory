@@ -141,6 +141,7 @@ async def test_changes_hides_internal_columns(
         "db_checksum",
         "actor_kind",
         "actor_name",
+        "user_id",
     }
     assert change["note_type"] == "note"
 

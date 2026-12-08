@@ -93,6 +93,9 @@ class NoteChanged(BaseModel):
     version: int | None
     source: str
     actor: NoteChangedActor | None
+    # The signed-in person behind the write, as a stable id; null, never omitted,
+    # when there is none. See ProjectChange.user_id.
+    user_id: str | None
     accepted_at: datetime
 
     def for_subscription(
@@ -167,6 +170,9 @@ def note_changed_payload(change: RuntimeAcceptedProjectNoteChange) -> NoteChange
         version=change.db_version,
         source=change.source,
         actor=actor,
+        user_id=(
+            None if change.actor_user_profile_id is None else str(change.actor_user_profile_id)
+        ),
         accepted_at=change.accepted_at,
     )
 
