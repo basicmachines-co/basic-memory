@@ -1,6 +1,5 @@
 """Repository for managing entities in the knowledge graph."""
 
-import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,15 +27,9 @@ from basic_memory.runtime.storage import (
     RUNTIME_MARKDOWN_CONTENT_TYPE,
     runtime_file_path_is_markdown_note,
 )
-from basic_memory.utils import ensure_timezone_aware, file_path_conflict_keys
+from basic_memory.utils import ensure_timezone_aware, file_path_alias, file_path_conflict_keys
 
 type EntityMetadata = dict[str, Any] | None
-
-
-def file_path_alias(file_path: Union[Path, str]) -> str:
-    """Return the forgiving filename alias used only after exact path lookup misses."""
-    normalized_path = unicodedata.normalize("NFC", Path(file_path).as_posix())
-    return normalized_path.casefold().replace("_", "-")
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,19 +238,13 @@ class EntityRepository(Repository[Entity]):
         fallback only returns an entity when the forgiving alias is unique within the project;
         colliding files such as ``alpha-note.md`` and ``alpha_note.md`` remain unresolved.
         """
-        normalized_alias = file_path_alias(file_path)
-
-        # SQLite's lower() only folds ASCII while Postgres follows its configured collation.
-        # Compare the lightweight identity rows in Python so both backends apply the same
-        # Unicode casefolding rules. This path runs only after exact semantic/path matches miss;
-        # bulk relation resolution builds the equivalent project-wide index once instead.
-        query = self.select(Entity.id, Entity.file_path)
-        result = await self.execute_query(session, query, use_query_options=False)
-        matching_ids = [
-            entity_id
-            for entity_id, stored_file_path in result.all()
-            if file_path_alias(stored_file_path) == normalized_alias
-        ]
+        # The alias is computed in Python and stored per row, because SQLite's lower() only
+        # folds ASCII while Postgres follows its collation. Matching the stored column is one
+        # indexed lookup; comparing in SQL or scanning every path per miss was not (#2256).
+        # Two rows are enough to tell a unique alias from a colliding one.
+        query = self.select(Entity.id).where(Entity.file_path_alias == file_path_alias(file_path))
+        result = await self.execute_query(session, query.limit(2), use_query_options=False)
+        matching_ids = list(result.scalars().all())
         if len(matching_ids) != 1:
             return None
         return await self.get_by_id(
