@@ -434,7 +434,7 @@ async def test_file_path_alias_fallback_is_one_indexed_query(
         event.remove(engine.sync_engine, "before_cursor_execute", record)
 
     assert resolved is not None and resolved.id == target.id
-    alias_statements = [entry for entry in statements if "file_path_alias =" in entry[0]]
+    alias_statements = [entry for entry in statements if "file_path_alias IN" in entry[0]]
     assert len(alias_statements) == 1, statements
     statement, parameters = alias_statements[0]
 
@@ -454,3 +454,44 @@ async def test_file_path_alias_fallback_is_one_indexed_query(
     assert "ix_entity_project_file_path_alias" in plan, plan
     if db_backend == "postgres":
         assert "Seq Scan" not in plan, plan
+
+
+async def _clear_stored_alias(session_maker, entity_id: int) -> None:
+    """Leave the row as code that predates migration 0047 inserts it: alias ''."""
+    async with db.scoped_session(session_maker) as session:
+        await session.execute(
+            text("UPDATE entity SET file_path_alias = '' WHERE id = :id"), {"id": entity_id}
+        )
+
+
+@pytest.mark.asyncio
+async def test_file_path_alias_fallback_finds_a_row_whose_stored_alias_is_empty(
+    entity_repository: EntityRepository, session_maker
+) -> None:
+    """A row written before its alias was stored still resolves by alias."""
+    target = await _add_file(entity_repository, session_maker, file_path="notes/Target_Note.md")
+    await _clear_stored_alias(session_maker, target.id)
+
+    async with db.scoped_session(session_maker) as session:
+        resolved = await entity_repository.get_unique_by_file_path_alias(
+            session, "notes/target-note.md", load_relations=False
+        )
+
+    assert resolved is not None and resolved.id == target.id
+
+
+@pytest.mark.asyncio
+async def test_file_path_alias_fallback_counts_an_empty_alias_row_as_a_collision(
+    entity_repository: EntityRepository, session_maker
+) -> None:
+    """A row with an empty stored alias still makes a shared alias ambiguous."""
+    stale = await _add_file(entity_repository, session_maker, file_path="notes/alpha_note.md")
+    await _add_file(entity_repository, session_maker, file_path="notes/alpha-note.md")
+    await _clear_stored_alias(session_maker, stale.id)
+
+    async with db.scoped_session(session_maker) as session:
+        resolved = await entity_repository.get_unique_by_file_path_alias(
+            session, "notes/Alpha_Note.md", load_relations=False
+        )
+
+    assert resolved is None

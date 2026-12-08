@@ -241,10 +241,24 @@ class EntityRepository(Repository[Entity]):
         # The alias is computed in Python and stored per row, because SQLite's lower() only
         # folds ASCII while Postgres follows its collation. Matching the stored column is one
         # indexed lookup; comparing in SQL or scanning every path per miss was not (#2256).
-        # Two rows are enough to tell a unique alias from a colliding one.
-        query = self.select(Entity.id).where(Entity.file_path_alias == file_path_alias(file_path))
-        result = await self.execute_query(session, query.limit(2), use_query_options=False)
-        matching_ids = list(result.scalars().all())
+        target_alias = file_path_alias(file_path)
+
+        # Trigger: a row with an empty stored alias.
+        # Why: migration 0047 adds the column with DEFAULT '' while hosted app servers keep
+        # writing, so a row inserted by code that predates the column keeps '' until that
+        # note is next written. Matching only the stored alias would silently skip it.
+        # Outcome: those rows (normally none) are read through the same index and their
+        # alias is computed from file_path here.
+        query = self.select(Entity.id, Entity.file_path, Entity.file_path_alias).where(
+            Entity.file_path_alias.in_((target_alias, ""))
+        )
+        result = await self.execute_query(session, query, use_query_options=False)
+        matching_ids = [
+            entity_id
+            for entity_id, entity_file_path, stored_alias in result.all()
+            if (stored_alias or file_path_alias(entity_file_path)) == target_alias
+        ]
+        # Only an alias that identifies exactly one file resolves.
         if len(matching_ids) != 1:
             return None
         return await self.get_by_id(
