@@ -479,6 +479,7 @@ async def list_project_changes(
                 "db_checksum": row.db_checksum,
                 "actor_kind": row.actor_kind,
                 "actor_name": row.actor_name,
+                "user_id": row.actor_user_profile_id,
             }
         )
         for row in rows

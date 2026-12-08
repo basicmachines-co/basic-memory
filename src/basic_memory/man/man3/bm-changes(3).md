@@ -31,6 +31,13 @@ A change made straight in storage (a local editor, WebDAV, a sync tool) appears
 with source `storage` once the project index picks it up. Files that are not
 Markdown notes, such as images and PDFs, are not recorded.
 
+Each change names the signed-in person behind it, when there is one, as
+`user_id`: a stable Basic Memory user id, the same one `bm_whoami` reports as
+`user.id` and the same for every credential that person uses. It is null when
+no signed-in person made the change: local writes, changes picked up from
+storage, and system writes. `note.changed` events carry the same `user_id`.
+In text output it appears as `user=<id>` at the end of the line.
+
 Use it to catch up after missed `note.changed` events. Each event carries its
 `position`. When the next event's position is more than one higher, or the
 event stream reports `truncated`, call bm_changes with `after` set to the last
@@ -50,7 +57,7 @@ bm_changes(project="demo", after=41)
 # → head: 43
 #   next_after: 43
 #   has_more: false
-#   42 updated plans/launch-plan.md checksum=13e0d14c… source=api
+#   42 updated plans/launch-plan.md checksum=13e0d14c… source=api user=5f0c2a9e-…
 #   43 moved plans/done/launch-plan.md (from plans/launch-plan.md) checksum=13e0d14c… source=storage
 ```
 

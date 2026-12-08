@@ -81,6 +81,15 @@ class ProjectChange(BaseModel):
         default=None,
         description="The display name of the actor that made the change, when it was identified.",
     )
+    user_id: str | None = Field(
+        default=None,
+        description=(
+            "The stable Basic Memory user id of the signed-in person who made the change, "
+            "the same id bm_whoami reports as user.id. It stays the same across every "
+            "credential that person uses. Null when no signed-in person made the change: "
+            "local writes, changes picked up from storage, and system writes."
+        ),
+    )
 
 
 class ProjectChangesResponse(BaseModel):

@@ -1,9 +1,48 @@
 """bm_changes reads a project's change journal after a position (#2244)."""
 
+import functools
+from typing import Any
+from uuid import UUID
+
 import pytest
+from fastapi import FastAPI
 from fastmcp.exceptions import ToolError
 
+from basic_memory.deps.services import get_note_content_mutation_service
 from basic_memory.mcp.tools import bm_changes, bm_move, bm_write
+from basic_memory.services.note_content_writes import (
+    NoteContentMutationActorContext,
+    NoteContentMutationKind,
+    NoteContentMutationService,
+)
+
+SIGNED_IN_USER_ID = UUID("22222222-2222-4222-8222-222222222222")
+
+
+class SignedInPerson:
+    """Attribute every write to one signed-in person, as a hosted runtime does."""
+
+    def resolve_mutation_actor(
+        self,
+        *,
+        mutation_kind: NoteContentMutationKind,
+        requested: NoteContentMutationActorContext,
+    ) -> NoteContentMutationActorContext:
+        return NoteContentMutationActorContext(
+            user_profile_id=SIGNED_IN_USER_ID, source=requested.source
+        )
+
+
+def sign_in(app: FastAPI) -> None:
+    # FastAPI reads the override's parameters through __wrapped__, so the real
+    # dependency's wiring still builds the service this override decorates.
+    @functools.wraps(get_note_content_mutation_service)
+    async def attributed_service(**dependencies: Any) -> NoteContentMutationService:
+        service = await get_note_content_mutation_service(**dependencies)
+        service.actor_resolver = SignedInPerson()
+        return service
+
+    app.dependency_overrides[get_note_content_mutation_service] = attributed_service
 
 
 @pytest.mark.asyncio
@@ -29,6 +68,25 @@ async def test_json_pages_through_the_journal(client, test_project):
     )
     assert rest["has_more"] is False
     assert rest["next_after"] == rest["head"] == moved["position"]
+    # No signed-in person behind a local write: the id is null, not left out.
+    assert [c["user_id"] for c in first["changes"] + rest["changes"]] == [None, None, None]
+
+
+@pytest.mark.asyncio
+async def test_a_signed_in_write_shows_the_persons_user_id(app, client, test_project):
+    await bm_write(identifier="notes/local.md", content="L", project=test_project.name)
+    sign_in(app)
+    await bm_write(identifier="notes/signed.md", content="S", project=test_project.name)
+
+    page = await bm_changes(output_format="json", project=test_project.name)
+    assert isinstance(page, dict)
+    assert [c["user_id"] for c in page["changes"]] == [None, str(SIGNED_IN_USER_ID)]
+
+    text = await bm_changes(project=test_project.name)
+    assert isinstance(text, str)
+    *_, local, signed = text.splitlines()
+    assert local.endswith("source=api")
+    assert signed.endswith(f"source=api user={SIGNED_IN_USER_ID}")
 
 
 @pytest.mark.asyncio

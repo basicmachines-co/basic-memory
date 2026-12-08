@@ -8,13 +8,16 @@ Emits run on a publisher task after the commit, so a poll right after a write ca
 come back before the event is in the log. `poll_until` waits for the expected count.
 """
 
+import functools
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, override
+from uuid import UUID
 
 import anyio
 import pytest
+from fastapi import FastAPI
 from fastmcp import Client, FastMCP
 from fastmcp.utilities.tests import asgi_client
 from fastmcp_events import (
@@ -32,6 +35,7 @@ from mcp.shared.exceptions import MCPError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import basic_memory.mcp.tools  # noqa: F401  # registers bm_write, bm_move, bm_delete
+from basic_memory.deps.services import get_note_content_mutation_service
 from basic_memory.index.local_project import LocalProjectIndexRunner
 from basic_memory.mcp.events import (
     NOTE_CHANGED,
@@ -50,6 +54,13 @@ from basic_memory.runtime.project_partition import (
     RuntimeAcceptedProjectNoteChange,
     RuntimeProjectNoteOperation,
 )
+from basic_memory.services.note_content_writes import (
+    NoteContentMutationActorContext,
+    NoteContentMutationKind,
+    NoteContentMutationService,
+)
+
+SIGNED_IN_USER_ID = UUID("22222222-2222-4222-8222-222222222222")
 
 
 @pytest.fixture(autouse=True)
@@ -102,6 +113,36 @@ async def index(
     ).index_project(project.id, force_full=True)
 
 
+class SignedInPerson:
+    """Attribute every write to one signed-in person, as a hosted runtime does.
+
+    The origin stays unknown (no actor kind or name), like a write from the web app.
+    """
+
+    def resolve_mutation_actor(
+        self,
+        *,
+        mutation_kind: NoteContentMutationKind,
+        requested: NoteContentMutationActorContext,
+    ) -> NoteContentMutationActorContext:
+        return NoteContentMutationActorContext(
+            user_profile_id=SIGNED_IN_USER_ID, source=requested.source
+        )
+
+
+@pytest.fixture
+def signed_in(app: FastAPI) -> None:
+    # FastAPI reads the override's parameters through __wrapped__, so the real
+    # dependency's wiring still builds the service this override decorates.
+    @functools.wraps(get_note_content_mutation_service)
+    async def attributed_service(**dependencies: Any) -> NoteContentMutationService:
+        service = await get_note_content_mutation_service(**dependencies)
+        service.actor_resolver = SignedInPerson()
+        return service
+
+    app.dependency_overrides[get_note_content_mutation_service] = attributed_service
+
+
 # --- Delivery ---
 
 
@@ -146,6 +187,8 @@ async def test_push_delivers_a_write_at_once(client, test_project, app_config):
     assert event.data["source"] == "api"
     assert event.data["project_id"] == test_project.external_id
     assert event.event_id == f"{test_project.external_id}:{event.data['position']}"
+    # No signed-in person behind a local write: the id is null, not left out.
+    assert event.data["user_id"] is None
 
 
 @pytest.mark.asyncio
@@ -309,6 +352,7 @@ async def test_a_local_editor_edit_and_a_pdf(
     assert event.data["file_path"] == "inbox/edited.md"
     assert event.data["source"] == "storage"
     assert event.data["actor"] is None
+    assert event.data["user_id"] is None
     assert event.data["note_type"] == "plan"
     assert event.data["checksum"] is not None
 
@@ -443,6 +487,22 @@ async def test_rows_committed_just_before_shutdown_are_still_emitted(
 
     read = await log.read(NOTE_CHANGED, start, count=10)
     assert [event.data["position"] for _, event in read.entries] == [9]
+
+
+# --- Who made the change ---
+
+
+@pytest.mark.asyncio
+async def test_a_signed_in_write_carries_the_persons_user_id(client, test_project, signed_in):
+    arguments = {"project": test_project.name}
+    async with events_client() as mcp_client:
+        start = await poll(mcp_client, arguments, None)
+        await write(mcp_client, identifier="notes/a.md", content="# A", project=test_project.name)
+        [event] = await poll_until(mcp_client, arguments, start.cursor, 1)
+
+    assert event.data["user_id"] == str(SIGNED_IN_USER_ID)
+    # The person is known even when the write's origin is not.
+    assert event.data["actor"] is None
 
 
 # --- What the server offers ---

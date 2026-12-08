@@ -95,9 +95,10 @@ def _format_text(changes: list[ProjectChange], *, head: int, next_after: int, mo
         moved = (
             f" (from {change.previous_file_path})" if change.previous_file_path is not None else ""
         )
+        user = f" user={change.user_id}" if change.user_id is not None else ""
         lines.append(
             f"{change.position} {change.operation} {change.file_path}{moved} "
-            f"checksum={change.db_checksum} source={change.source}"
+            f"checksum={change.db_checksum} source={change.source}{user}"
         )
     if not changes:
         lines.append("No changes after this position.")
