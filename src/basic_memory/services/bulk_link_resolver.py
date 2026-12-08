@@ -3,6 +3,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 import uuid as uuid_mod
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from basic_memory.config import BasicMemoryConfig
 from basic_memory.indexing.models import RelationTargetRequest
 from basic_memory.markdown.path_links import is_path_target, resolve_project_path
-from basic_memory.models import Entity, Project
+from basic_memory.models import Project
 from basic_memory.repository.entity_repository import EntityRepository, file_path_alias
 from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.services.link_resolver import normalize_link_text
@@ -76,6 +77,28 @@ class RelationTargetReference:
 # --- Snapshot indexes ---
 
 
+class LinkTargetIdentity(Protocol):
+    """The fields a link can name a note by.
+
+    Snapshots load `EntityLinkIdentity` rows; a full `Entity` also satisfies this.
+    """
+
+    @property
+    def id(self) -> int: ...
+
+    @property
+    def external_id(self) -> str: ...
+
+    @property
+    def title(self) -> str: ...
+
+    @property
+    def permalink(self) -> str | None: ...
+
+    @property
+    def file_path(self) -> str: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ProjectReferenceIndex:
     """Project registry snapshot with the regular resolver's lookup precedence."""
@@ -108,7 +131,7 @@ class ProjectReferenceIndex:
 class StrictProjectLinkMatch:
     """Exact project-local match, including ambiguity that blocks fallback routing."""
 
-    entity: Entity | None
+    entity: LinkTargetIdentity | None
     ambiguous: bool = False
 
 
@@ -117,24 +140,24 @@ class ProjectEntityIdentityIndex:
     """Lightweight project entity identities used by one bulk-resolution pass."""
 
     project: Project
-    by_external_id: Mapping[str, Entity]
-    by_permalink: Mapping[str, Entity]
-    by_title: Mapping[str, tuple[Entity, ...]]
-    by_file_path: Mapping[str, Entity]
-    by_file_path_alias: Mapping[str, Entity]
+    by_external_id: Mapping[str, LinkTargetIdentity]
+    by_permalink: Mapping[str, LinkTargetIdentity]
+    by_title: Mapping[str, tuple[LinkTargetIdentity, ...]]
+    by_file_path: Mapping[str, LinkTargetIdentity]
+    by_file_path_alias: Mapping[str, LinkTargetIdentity]
 
     @classmethod
     def from_entities(
         cls,
         project: Project,
-        entities: Sequence[Entity],
+        entities: Sequence[LinkTargetIdentity],
     ) -> "ProjectEntityIdentityIndex":
         """Build deterministic exact-match indexes without graph relationships."""
-        title_matches: dict[str, list[Entity]] = {}
-        by_external_id: dict[str, Entity] = {}
-        by_permalink: dict[str, Entity] = {}
-        by_file_path: dict[str, Entity] = {}
-        file_path_alias_matches: dict[str, list[Entity]] = {}
+        title_matches: dict[str, list[LinkTargetIdentity]] = {}
+        by_external_id: dict[str, LinkTargetIdentity] = {}
+        by_permalink: dict[str, LinkTargetIdentity] = {}
+        by_file_path: dict[str, LinkTargetIdentity] = {}
+        file_path_alias_matches: dict[str, list[LinkTargetIdentity]] = {}
 
         for entity in entities:
             by_external_id[entity.external_id] = entity
@@ -226,7 +249,7 @@ class ProjectEntityIdentityIndex:
         self,
         identifier: str,
         candidate_permalink: str,
-        holder: Entity,
+        holder: LinkTargetIdentity,
         *,
         include_project_permalinks: bool,
         workspace_permalink: str | None,
@@ -262,7 +285,7 @@ class BulkLinkResolutionSnapshot:
     include_project_permalinks: bool
     workspace_permalink: str | None
 
-    def resolve(self, target: RelationTargetReference) -> Entity | None:
+    def resolve(self, target: RelationTargetReference) -> LinkTargetIdentity | None:
         """Resolve one parsed target without additional I/O."""
         current_index = self.entity_indexes[self.current_project_id]
 
@@ -353,7 +376,7 @@ async def load_bulk_link_resolution_snapshot(
     project_repository: ProjectRepository,
     app_config: BasicMemoryConfig,
     session: AsyncSession,
-    only_entities: Sequence[Entity] | None = None,
+    only_entities: Sequence[LinkTargetIdentity] | None = None,
 ) -> BulkLinkResolutionSnapshot:
     """Load every project entity index needed by one target batch.
 
@@ -393,8 +416,8 @@ async def load_bulk_link_resolution_snapshot(
             if project_id == current_project_id
             else EntityRepository(project_id=project_id)
         )
-        entities = await project_entity_repository.find_all(session, use_load_options=False)
-        entity_indexes[project_id] = ProjectEntityIdentityIndex.from_entities(project, entities)
+        identities = await project_entity_repository.find_link_identities(session)
+        entity_indexes[project_id] = ProjectEntityIdentityIndex.from_entities(project, identities)
 
     workspace_context = current_workspace_permalink_context()
     workspace_permalink = (
@@ -427,17 +450,17 @@ class BulkLinkResolver:
         requests: Sequence[RelationTargetRequest],
         *,
         session: AsyncSession,
-    ) -> dict[RelationTargetRequest, Entity | None]:
+    ) -> dict[RelationTargetRequest, LinkTargetIdentity | None]:
         """Resolve unique relation targets with I/O bounded by referenced projects."""
         return await self._resolve(requests, session=session, only_entities=None)
 
     async def resolve_relation_targets_among(
         self,
         requests: Sequence[RelationTargetRequest],
-        entities: Sequence[Entity],
+        entities: Sequence[LinkTargetIdentity],
         *,
         session: AsyncSession,
-    ) -> dict[RelationTargetRequest, Entity | None]:
+    ) -> dict[RelationTargetRequest, LinkTargetIdentity | None]:
         """Resolve targets as if ``entities`` were the project's only notes.
 
         More notes can only add title ties and slug collisions, never remove them.
@@ -452,8 +475,8 @@ class BulkLinkResolver:
         requests: Sequence[RelationTargetRequest],
         *,
         session: AsyncSession,
-        only_entities: Sequence[Entity] | None,
-    ) -> dict[RelationTargetRequest, Entity | None]:
+        only_entities: Sequence[LinkTargetIdentity] | None,
+    ) -> dict[RelationTargetRequest, LinkTargetIdentity | None]:
         unique_requests = tuple(dict.fromkeys(requests))
         targets = tuple(
             RelationTargetReference.from_request(request) for request in unique_requests

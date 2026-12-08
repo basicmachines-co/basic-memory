@@ -195,7 +195,7 @@ async def test_relation_refresh_retries_after_search_write_failure_and_runtime_r
         pending_refreshes = await relation_repository.list_pending_search_refreshes(session)
         filtered_refreshes = await relation_repository.list_pending_search_refreshes(
             session,
-            entity_id=source_id,
+            entity_ids=[source_id],
         )
     assert [(relation.from_id, relation.to_id) for relation in resolved_relations] == [
         (source_id, target_id)

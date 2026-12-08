@@ -32,7 +32,7 @@ from basic_memory.repository.relation_repository import (
     AcceptedRelationWrite,
     RelationRepository,
 )
-from basic_memory.services.bulk_link_resolver import BulkLinkResolver
+from basic_memory.services.bulk_link_resolver import BulkLinkResolver, LinkTargetIdentity
 
 DANGLING_LINKS = 2_000
 
@@ -49,7 +49,7 @@ class CountingLinkResolver:
         requests: Sequence[RelationTargetRequest],
         *,
         session: AsyncSession,
-    ) -> Mapping[RelationTargetRequest, Entity | None]:
+    ) -> Mapping[RelationTargetRequest, LinkTargetIdentity | None]:
         self.full_project_requests.extend(requests)
         return await self.resolver.resolve_relation_targets(requests, session=session)
 
@@ -59,7 +59,7 @@ class CountingLinkResolver:
         entities: Sequence[Entity],
         *,
         session: AsyncSession,
-    ) -> Mapping[RelationTargetRequest, Entity | None]:
+    ) -> Mapping[RelationTargetRequest, LinkTargetIdentity | None]:
         return await self.resolver.resolve_relation_targets_among(
             requests, entities, session=session
         )

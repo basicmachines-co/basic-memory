@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -2796,10 +2796,10 @@ class RuntimeFactoryRelationRepository:
     ) -> Sequence[UnresolvedRelation]:
         return ()
 
-    async def find_unresolved_relations_for_entity(
+    async def find_unresolved_relations_for_entities(
         self,
         session: AsyncSession,
-        entity_id: int,
+        entity_ids: Collection[int],
     ) -> Sequence[UnresolvedRelation]:
         return ()
 
@@ -2829,7 +2829,7 @@ class RuntimeFactoryRelationRepository:
         self,
         session: AsyncSession,
         *,
-        entity_id: int | None = None,
+        entity_ids: Collection[int] | None = None,
     ) -> Sequence[PendingRelationSearchRefresh]:
         return ()
 

@@ -869,9 +869,8 @@ class BatchIndexer:
         resolved_count = 0
         unresolved_count = 0
         if resolvable_entity_ids:
-            resolved_count, unresolved_count = await self._resolve_batch_relations(
-                resolvable_entity_ids,
-                max_concurrent=max_concurrent,
+            resolved_count, unresolved_count = await self.resolve_relation_targets(
+                resolvable_entity_ids
             )
 
         _, refresh_errors = await self._run_bounded(
@@ -890,14 +889,26 @@ class BatchIndexer:
             relations_unresolved=unresolved_count,
         )
 
-    async def resolve_relation_targets(
-        self,
-        entity_ids: list[int],
-        *,
-        max_concurrent: int,
-    ) -> tuple[int, int]:
-        """Resolve newly published relations through the shared guarded resolver."""
-        return await self._resolve_batch_relations(entity_ids, max_concurrent=max_concurrent)
+    async def resolve_relation_targets(self, entity_ids: list[int]) -> tuple[int, int]:
+        """Resolve newly published relations through the shared guarded resolver.
+
+        The whole batch resolves in one pass against one identity snapshot. Resolving
+        note by note reloaded every project note once per indexed note, which made
+        large imports quadratic (#2256).
+        """
+        ordered_entity_ids = sorted(set(entity_ids))
+        unresolved_before = await self._count_unresolved_relations(ordered_entity_ids)
+        await self.relation_resolution.resolve_relations(entity_ids=ordered_entity_ids)
+        remaining_unresolved = await self._count_unresolved_relations(ordered_entity_ids)
+        return max(0, unresolved_before - remaining_unresolved), remaining_unresolved
+
+    async def _count_unresolved_relations(self, entity_ids: list[int]) -> int:
+        """Count unresolved relations these entities carry, in a service-owned session."""
+        async with db.scoped_session(self.session_maker) as session:
+            relations = await self.relation_repository.find_unresolved_relations_for_entities(
+                session, entity_ids
+            )
+        return len(relations)
 
     async def refresh_indexed_entity_search(
         self,
@@ -963,43 +974,6 @@ class BatchIndexer:
                 refresh_ids=refresh.refresh_ids,
             )
         return refreshed
-
-    async def _resolve_batch_relations(
-        self,
-        entity_ids: list[int],
-        *,
-        max_concurrent: int,
-    ) -> tuple[int, int]:
-        if max_concurrent < 1:
-            raise ValueError("max_concurrent must be greater than zero")
-
-        ordered_entity_ids = sorted(set(entity_ids))
-        unresolved_relation_lists = await asyncio.gather(
-            *(
-                self._find_unresolved_relations_for_entity(entity_id)
-                for entity_id in ordered_entity_ids
-            )
-        )
-        unresolved_before = sum(len(relations) for relations in unresolved_relation_lists)
-
-        for entity_id in ordered_entity_ids:
-            await self.relation_resolution.resolve_relations(entity_id=entity_id)
-
-        remaining_relation_lists = await asyncio.gather(
-            *(
-                self._find_unresolved_relations_for_entity(entity_id)
-                for entity_id in ordered_entity_ids
-            )
-        )
-        remaining_unresolved = sum(len(relations) for relations in remaining_relation_lists)
-        return max(0, unresolved_before - remaining_unresolved), remaining_unresolved
-
-    async def _find_unresolved_relations_for_entity(self, entity_id: int):
-        """Load unresolved relations for one entity in a service-owned session."""
-        async with db.scoped_session(self.session_maker) as session:
-            return await self.relation_repository.find_unresolved_relations_for_entity(
-                session, entity_id
-            )
 
     # --- Search refresh ---
 
