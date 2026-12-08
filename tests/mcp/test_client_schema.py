@@ -204,6 +204,25 @@ class TestSchemaClientDiff:
         assert result.note_type == "person"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("note_type", "segment"),
+        [("CI/CD", "CI%2FCD"), ("a?b#c", "a%3Fb%23c"), ("two words", "two%20words")],
+    )
+    async def test_diff_encodes_note_type(self, schema_client, monkeypatch, note_type, segment):
+        """The note type stays one path segment whatever characters it holds."""
+        request = Request("GET", f"http://test/v2/projects/test-project-id/schema/diff/{segment}")
+        mock_response = Response(200, json={"note_type": note_type}, request=request)
+
+        async def mock_call_get(client, url, **kwargs):
+            assert url == f"/v2/projects/test-project-id/schema/diff/{segment}"
+            return mock_response
+
+        monkeypatch.setattr("basic_memory.mcp.api_calls.call_get", mock_call_get)
+
+        result = await schema_client.diff(note_type)
+        assert result.note_type == note_type
+
+    @pytest.mark.asyncio
     async def test_diff_with_drift(self, schema_client, monkeypatch):
         """Diff returns populated drift report."""
         report_data = {

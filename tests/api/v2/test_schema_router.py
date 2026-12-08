@@ -957,6 +957,48 @@ async def test_diff_with_schema_note(
 
 
 @pytest.mark.asyncio
+async def test_diff_note_type_containing_slash(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """A note type with "/" (e.g. "CI/CD") reaches the diff route instead of a 404."""
+    schema_entity, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="CI/CD Schema",
+            directory="schemas",
+            note_type="schema",
+            entity_metadata={
+                "entity": "CI/CD",
+                "version": 1,
+                "schema": {"name": "string"},
+            },
+            content="# CI/CD schema\n",
+        )
+    )
+    await search_service.index_entity(schema_entity)
+    pipeline, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="Pipeline",
+            directory="ops",
+            note_type="CI/CD",
+            entity_metadata={"name": "Pipeline", "owner": "ops"},
+            content="# Pipeline\n",
+        )
+    )
+    await search_service.index_entity(pipeline)
+
+    response = await client.get(f"{v2_project_url}/schema/diff/CI%2FCD")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["note_type"] == "CI/CD"
+    assert data["schema_found"] is True
+
+
+@pytest.mark.asyncio
 async def test_diff_invalid_mode_returns_client_error(
     client: AsyncClient,
     test_project: Project,

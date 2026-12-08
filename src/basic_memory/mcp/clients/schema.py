@@ -3,6 +3,8 @@
 Encapsulates all /v2/projects/{project_id}/schema/* endpoints.
 """
 
+from urllib.parse import quote
+
 from httpx import AsyncClient
 
 # call_* helpers live in basic_memory.mcp.api_calls; importing that at module
@@ -116,6 +118,7 @@ class SchemaClient:
 
         response = await call_get(
             self.http_client,
-            f"{self._base_path}/diff/{note_type}",
+            # Encode the whole type: "/" would split the path, "?" and "#" would end it.
+            f"{self._base_path}/diff/{quote(note_type, safe='')}",
         )
         return DriftReport.model_validate(response.json())
