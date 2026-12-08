@@ -2,6 +2,7 @@
 
 from importlib import import_module
 
+import pytest
 from alembic import command
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
@@ -100,3 +101,30 @@ def test_downgrade_drops_file_path_alias(
     assert "file_path_alias" not in columns
     assert len(columns) == len(set(columns)), f"entity has duplicated columns: {columns}"
     assert migration.INDEX_NAME not in indexes
+
+
+def test_a_postgres_retry_backfills_every_row_again(
+    migration_database: tuple[str, Engine],  # noqa: F811
+    db_backend: str,
+) -> None:
+    """A rerun of 0047 recomputes every alias: empty ones and stale non-empty ones alike."""
+    if db_backend != "postgres":
+        # SQLite runs 0047 in one transaction, so a failure leaves nothing to retry.
+        pytest.skip("only the Postgres upgrade commits partway and can be retried")
+    database_url, engine = migration_database
+    config = _alembic_config(database_url)
+    command.upgrade(config, migration.revision)
+
+    # Rows inserted without the column, as code that predates 0047 writes them: alias ''.
+    _seed(engine, SEEDED_PATHS)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE entity SET file_path_alias = 'stale' WHERE id = 1"))
+
+    command.stamp(config, PREVIOUS_REVISION)
+    command.upgrade(config, migration.revision)
+
+    with engine.connect() as connection:
+        rows = connection.execute(text("SELECT file_path, file_path_alias FROM entity")).all()
+    assert len(rows) == len(SEEDED_PATHS)
+    for file_path, alias in rows:
+        assert alias == file_path_alias(file_path), file_path

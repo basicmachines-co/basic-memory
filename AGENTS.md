@@ -268,6 +268,9 @@ Flow: MCP Tool → Typed Client → HTTP API → Router → Service → Reposito
   with two heads. Fix it by renumbering your revision to the next ID (file name and `revision`)
   and pointing its `down_revision` at the new head. Never add a merge revision once numbered
   revisions start; `tests/test_migration_graph.py` requires a linear numbered tail.
+- Postgres indexes in migrations are always built CONCURRENTLY: call `build_index_concurrently`
+  (`alembic/postgres_indexes.py`) inside `op.get_context().autocommit_block()`.
+  `tests/test_postgres_concurrent_index_migrations.py` fails on any plain CREATE INDEX from 0047 on.
 - SQLite is used for indexing and full text search, files are source of truth
 - Testing uses pytest with asyncio support (strict mode)
 - Unit tests (`tests/`) use mocks when necessary; integration tests (`test-int/`) use real implementations

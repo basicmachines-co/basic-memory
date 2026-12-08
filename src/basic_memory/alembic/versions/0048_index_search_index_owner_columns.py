@@ -9,6 +9,9 @@ columns were indexed, so each of those statements read every row in the project.
 Postgres only: SQLite's search_index is an FTS5 virtual table, which cannot carry
 ordinary indexes.
 
+Both indexes are built CONCURRENTLY outside the migration transaction: a plain build would
+block every write to search_index for as long as it takes to index a large tenant.
+
 Revision ID: 0048
 Revises: 0047
 Create Date: 2026-12-08 12:30:00.000000
@@ -18,6 +21,8 @@ Create Date: 2026-12-08 12:30:00.000000
 from typing import Sequence, Union
 
 from alembic import op
+
+from basic_memory.alembic.postgres_indexes import build_index_concurrently
 
 revision: str = "0048"
 down_revision: Union[str, None] = "0047"
@@ -32,15 +37,15 @@ def upgrade() -> None:
     if op.get_bind().dialect.name != "postgresql":
         return
 
-    # The DDL must stay identical to CREATE_POSTGRES_SEARCH_INDEX_ENTITY_ID and
+    # The index definitions must match CREATE_POSTGRES_SEARCH_INDEX_ENTITY_ID and
     # CREATE_POSTGRES_SEARCH_INDEX_RELATION_FROM_ID in models/search.py, which is what
     # the test suite creates instead of migrating.
-    op.execute("CREATE INDEX IF NOT EXISTS ix_search_index_entity_id ON search_index (entity_id)")
-    op.execute("""
-        CREATE INDEX IF NOT EXISTS ix_search_index_relation_from_id
-        ON search_index (from_id)
-        WHERE type = 'relation'
-    """)
+    with op.get_context().autocommit_block():
+        build_index_concurrently("ix_search_index_entity_id", "ON search_index (entity_id)")
+        build_index_concurrently(
+            "ix_search_index_relation_from_id",
+            "ON search_index (from_id) WHERE type = 'relation'",
+        )
 
 
 def downgrade() -> None:
