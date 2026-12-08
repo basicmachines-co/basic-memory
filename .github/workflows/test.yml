@@ -51,7 +51,6 @@ jobs:
               - 'justfile'
               - '.github/workflows/test.yml'
               - 'scripts/**'
-              - '.test_durations'
 
   static-checks:
     needs: changes
@@ -327,7 +326,7 @@ jobs:
       matrix:
         # Shard the largest suite across parallel jobs: each shard is a full job
         # with its own Postgres service running 1/4 of the files, balanced
-        # by the recorded .test_durations (refresh with `just test-durations-postgres`).
+        # by file size.
         # Within a shard, xdist runs one worker per runner core (2 on ubuntu-latest),
         # each on its own database on that service.
         # Postgres runs on the latest Python only — the SQLite matrix carries

@@ -159,7 +159,6 @@ dev = [
     "cst-lsp>=0.1.3",
     "libcst>=1.8.6",
     "pytest-timeout>=2.4.0",
-    "pytest-split>=0.11.0",
     "markitdown[docx,pptx]>=0.1.7,<0.2",
     # Footnote parsing for the document page-citation tests.
     "mdit-py-plugins>=0.6.1",
