@@ -65,11 +65,6 @@ POSTGRES_UNIT_EXCLUDES := "--exclude tests/mcp --exclude tests/cli"
 test-unit-postgres *args:
     BASIC_MEMORY_ENV=test BASIC_MEMORY_TEST_POSTGRES=1 uv run python scripts/run_tests.py tests {{POSTGRES_UNIT_EXCLUDES}} {{PYTEST_SPLIT_FLAGS}} "$@" -- -p pytest_mock -v {{PYTEST_COV_FLAGS}} {{PYTEST_XDIST_FLAGS}} {{PYTEST_FLAGS}}
 
-# Re-record Postgres unit test durations so CI's file shards stay balanced.
-# Without .test_durations the file splitter estimates work from file sizes.
-test-durations-postgres:
-    BASIC_MEMORY_ENV=test BASIC_MEMORY_TEST_POSTGRES=1 uv run pytest -p pytest_mock -q --no-cov --store-durations --durations-path .test_durations --ignore=tests/mcp --ignore=tests/cli tests
-
 # Run integration tests against SQLite (excludes semantic tests and on-demand benchmarks —
 # use just test-semantic / run benchmark files explicitly)
 [positional-arguments]

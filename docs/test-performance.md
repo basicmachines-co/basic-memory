@@ -26,11 +26,9 @@ pytest-testmon was removed: its local cache went stale or missing in new worktre
 
 ## CI partitioning
 
-`scripts/run_tests.py` assigns complete files to disjoint groups using committed
-`.test_durations`. Files with recorded durations are balanced by their aggregate time;
-new files use the suite's mean file time. A suite with no timing history uses file sizes.
-`just test-durations-postgres` refreshes the existing unit timing file.
-The partition keeps tests sharing a file together and runs every assigned test.
+`scripts/run_tests.py` assigns complete files to disjoint groups, balanced by file size.
+There is no recorded timing file to refresh. The partition keeps tests sharing a file
+together and runs every assigned test.
 
 Current parallelism:
 
