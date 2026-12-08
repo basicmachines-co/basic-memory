@@ -9,8 +9,15 @@ twice per missed link, so a large import read the whole project once per danglin
 ``entity.file_path_alias`` now holds that alias for every row, and an index scoped by
 project finds matches directly. As in 0043, the backfill computes values in Python with the
 application's own function, in id-ordered batches, so SQLite and Postgres hold identical
-values. SQLite gets a NOT NULL column with an empty-string default that only satisfies
-ALTER TABLE; Postgres adds it nullable, backfills, then sets NOT NULL.
+values. Both backends add a NOT NULL column with an empty-string default that only satisfies
+ALTER TABLE; the backfill replaces it in every row.
+
+On Postgres the whole upgrade runs outside the migration transaction, so no lock outlives
+its own statement. Adding a column with a constant default only changes the catalog
+(Postgres 11+): it takes an ACCESS EXCLUSIVE lock for milliseconds and never scans or
+rewrites the table. Each backfill batch commits on its own, holding row locks on at most
+BACKFILL_BATCH_SIZE rows. The index is built CONCURRENTLY, which does not block writes.
+A retry after a failure repeats every step safely.
 
 Revision ID: 0047
 Revises: 0046
@@ -22,6 +29,8 @@ from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
+
+from basic_memory.alembic.postgres_indexes import build_index_concurrently
 
 # The stored alias must be byte-identical to what the running application computes for
 # new writes, so the backfill uses the application's own function rather than a copy.
@@ -61,19 +70,26 @@ def _backfill(connection: sa.Connection) -> None:
 def upgrade() -> None:
     """Add, backfill, and index the file path alias."""
     connection = op.get_bind()
-    is_postgres = connection.dialect.name == "postgresql"
 
-    if is_postgres:
-        op.execute("ALTER TABLE entity ADD COLUMN file_path_alias VARCHAR")
-    else:
+    if connection.dialect.name != "postgresql":
         op.execute("ALTER TABLE entity ADD COLUMN file_path_alias VARCHAR NOT NULL DEFAULT ''")
+        _backfill(connection)
+        op.execute(
+            f"CREATE INDEX IF NOT EXISTS {INDEX_NAME} ON entity (project_id, file_path_alias)"
+        )
+        return
 
-    _backfill(connection)
-
-    if is_postgres:
-        op.execute("ALTER TABLE entity ALTER COLUMN file_path_alias SET NOT NULL")
-
-    op.execute(f"CREATE INDEX IF NOT EXISTS {INDEX_NAME} ON entity (project_id, file_path_alias)")
+    # Trigger: Postgres, where hosted tenants keep serving reads and writes while migrating.
+    # Why: inside the migration transaction the ADD COLUMN lock would last until commit,
+    # blocking every read and write of entity for the whole backfill and index build.
+    # Outcome: every statement commits on its own; see the module docstring for the locks.
+    with op.get_context().autocommit_block():
+        op.execute(
+            "ALTER TABLE entity ADD COLUMN IF NOT EXISTS file_path_alias "
+            "VARCHAR NOT NULL DEFAULT ''"
+        )
+        _backfill(connection)
+        build_index_concurrently(INDEX_NAME, "ON entity (project_id, file_path_alias)")
 
 
 def downgrade() -> None:
