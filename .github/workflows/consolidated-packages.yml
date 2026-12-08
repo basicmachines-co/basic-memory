@@ -40,9 +40,9 @@ jobs:
     name: Claude Code marketplace
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
 
       - uses: extractions/setup-just@v4
 
@@ -56,9 +56,9 @@ jobs:
     name: Codex plugin
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
 
       - uses: extractions/setup-just@v4
 
@@ -69,9 +69,9 @@ jobs:
     name: Shared skills
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
 
       - uses: extractions/setup-just@v4
 
@@ -89,7 +89,7 @@ jobs:
     name: Hermes unit tests
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     defaults:
       run:
         working-directory: integrations/hermes
@@ -99,7 +99,7 @@ jobs:
     env:
       UV_PYTHON: "3.12"
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
 
       - uses: extractions/setup-just@v4
 
@@ -114,9 +114,9 @@ jobs:
 
   tau:
     name: Tau extension
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
       - uses: extractions/setup-just@v4
       - uses: astral-sh/setup-uv@v3
       - name: Verify Tau extension
@@ -126,9 +126,9 @@ jobs:
     name: Pi package
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
 
       - uses: extractions/setup-just@v4
 
@@ -144,12 +144,12 @@ jobs:
     name: OpenClaw package
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     defaults:
       run:
         working-directory: integrations/openclaw
     steps:
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
 
       - uses: extractions/setup-just@v4
 

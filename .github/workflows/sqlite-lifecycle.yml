@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [blacksmith-4vcpu-windows-2025, blacksmith-4vcpu-ubuntu-2604, blacksmith-6vcpu-macos-26]
         repetition: [1, 2, 3]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15

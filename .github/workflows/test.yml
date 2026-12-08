@@ -29,11 +29,11 @@ jobs:
     # Docs/workflow-only changes skip the entire test matrix while the workflow
     # still concludes successfully.
     name: Detect code changes
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: useblacksmith/checkout@v1
       - id: filter
         uses: dorny/paths-filter@v3
         with:
@@ -57,14 +57,14 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     name: Static Checks (Python 3.12)
     timeout-minutes: 20
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
 
     # Pin every uv call, including `uv run` inside just recipes. See top of file.
     env:
       UV_PYTHON: "3.12"
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: useblacksmith/checkout@v1
         with:
           submodules: true
 
@@ -101,11 +101,11 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     name: CLI startup and exit smoke
     timeout-minutes: 10
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     env:
       UV_PYTHON: "3.12"
     steps:
-      - uses: actions/checkout@v6
+      - uses: useblacksmith/checkout@v1
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
@@ -130,7 +130,7 @@ jobs:
     # CLI lifecycle regressions covered before merge without that suite's cost.
     if: needs.changes.outputs.code == 'true' && github.ref_name != 'main'
     name: Windows path and checksum regressions (Python 3.12)
-    runs-on: windows-latest
+    runs-on: blacksmith-4vcpu-windows-2025
     timeout-minutes: 15
     env:
       UV_PYTHON: "3.12"
@@ -173,16 +173,16 @@ jobs:
       fail-fast: false
       matrix:
         group: [1, 2, 3, 4]
-        os: [ubuntu-latest, windows-latest]
+        os: [blacksmith-4vcpu-ubuntu-2604, blacksmith-4vcpu-windows-2025]
         python-version: ["3.12", "3.13", "3.14"]
         exclude:
           # Windows carries platform coverage on one Python version.
-          - os: windows-latest
+          - os: blacksmith-4vcpu-windows-2025
             python-version: "3.13"
-          - os: windows-latest
+          - os: blacksmith-4vcpu-windows-2025
             python-version: "3.14"
           # Windows is the slowest row, so branch pushes skip it and main runs it.
-          - os: ${{ github.ref_name == 'main' && 'none' || 'windows-latest' }}
+          - os: ${{ github.ref_name == 'main' && 'none' || 'blacksmith-4vcpu-windows-2025' }}
             python-version: "3.12"
     runs-on: ${{ matrix.os }}
 
@@ -249,16 +249,16 @@ jobs:
       fail-fast: false
       matrix:
         group: [1, 2]
-        os: [ubuntu-latest, windows-latest]
+        os: [blacksmith-4vcpu-ubuntu-2604, blacksmith-4vcpu-windows-2025]
         python-version: ["3.12", "3.13", "3.14"]
         exclude:
           # Windows carries platform coverage on one Python version.
-          - os: windows-latest
+          - os: blacksmith-4vcpu-windows-2025
             python-version: "3.13"
-          - os: windows-latest
+          - os: blacksmith-4vcpu-windows-2025
             python-version: "3.14"
           # Windows is the slowest row, so branch pushes skip it and main runs it.
-          - os: ${{ github.ref_name == 'main' && 'none' || 'windows-latest' }}
+          - os: ${{ github.ref_name == 'main' && 'none' || 'blacksmith-4vcpu-windows-2025' }}
             python-version: "3.12"
     runs-on: ${{ matrix.os }}
 
@@ -333,7 +333,7 @@ jobs:
         # Python-version coverage; Postgres carries backend coverage.
         group: [1, 2, 3, 4]
         python-version: ["3.14"]
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -359,7 +359,7 @@ jobs:
       COVERAGE_CORE: sysmon
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: useblacksmith/checkout@v1
         with:
           submodules: true
 
@@ -417,7 +417,7 @@ jobs:
         # Latest Python only: SQLite carries version coverage, Postgres carries
         # backend coverage.
         python-version: ["3.14"]
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     services:
       postgres:
         image: pgvector/pgvector:pg16
@@ -443,7 +443,7 @@ jobs:
       COVERAGE_CORE: sysmon
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: useblacksmith/checkout@v1
         with:
           submodules: true
 
@@ -497,14 +497,14 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     name: Coverage
     timeout-minutes: 15
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
 
     # Pin every uv call, including `uv run` inside just recipes. See top of file.
     env:
       UV_PYTHON: "3.14"
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: useblacksmith/checkout@v1
 
       - name: Set up Python 3.14
         uses: actions/setup-python@v6
@@ -542,14 +542,14 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     name: Test Semantic (Python 3.12)
     timeout-minutes: 45
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
 
     # Pin every uv call, including `uv run` inside just recipes. See top of file.
     env:
       UV_PYTHON: "3.12"
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: useblacksmith/checkout@v1
         with:
           submodules: true
 
@@ -593,11 +593,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: blacksmith-4vcpu-ubuntu-2604
             python-version: "3.12"
-          - os: macos-latest
+          - os: blacksmith-6vcpu-macos-26
             python-version: "3.13"
-          - os: windows-latest
+          - os: blacksmith-4vcpu-windows-2025
             python-version: "3.12"
     runs-on: ${{ matrix.os }}
 

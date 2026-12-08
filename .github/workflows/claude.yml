@@ -53,7 +53,7 @@ jobs:
         github.event.sender.author_association == 'MEMBER' ||
         github.event.sender.author_association == 'COLLABORATOR'
       )
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2604
     permissions:
       # write access lets @claude push its working branch and open the PR;
       # with contents:read the push failed as github-actions[bot] (403) and the
@@ -69,7 +69,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: useblacksmith/checkout@v1
         with:
           fetch-depth: 1
 
