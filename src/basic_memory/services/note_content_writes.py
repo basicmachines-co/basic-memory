@@ -50,6 +50,7 @@ from basic_memory.runtime.note_content import (
     RuntimeAcceptedNoteChange,
     RuntimeNoteContentResponsePayload,
 )
+from basic_memory.runtime.note_change_feed import holding_note_changes
 from basic_memory.runtime.project_partition import RuntimeProjectNoteOperation
 from basic_memory.read_cache import (
     ReadCacheChange,
@@ -395,41 +396,49 @@ class NoteContentMutationService:
         self,
         project_external_id: str,
         *,
-        freshened: ReadCacheChange,
+        freshen_entity_external_id: str | None,
     ) -> AsyncIterator[ReadCacheChangeRecorder]:
         """Retire what the mutation recorded once it can publish authoritative state.
 
-        ``freshened`` is what converging the note's file state published before the
-        mutation began; it is stale whether or not the mutation is accepted.
+        An existing note's file state converges first; what that made stale is retired
+        whether or not the mutation is accepted. Both commit journal rows, and their
+        note.changed events wait until the retire step has run (#2248).
         """
-        recorder = ReadCacheChangeRecorder()
-        read_cache = self.read_cache
-        if read_cache is None:
-            yield recorder
-            return
+        with holding_note_changes():
+            freshened = ReadCacheChange()
+            if freshen_entity_external_id is not None:
+                freshened = await self.freshen_existing_note_content(
+                    project_external_id=project_external_id,
+                    entity_external_id=freshen_entity_external_id,
+                )
+            recorder = ReadCacheChangeRecorder()
+            read_cache = self.read_cache
+            if read_cache is None:
+                yield recorder
+                return
 
-        try:
-            yield recorder
-        except AcceptedNoteMutationRejected:
-            # A rejection commits nothing of its own.
+            try:
+                yield recorder
+            except AcceptedNoteMutationRejected:
+                # A rejection commits nothing of its own.
+                with logfire.span("note write invalidates read cache"):
+                    await finish_read_cache_invalidation(read_cache, project_external_id, freshened)
+                raise
+            except BaseException:
+                # Transaction exit can raise after its commit reached the database, and
+                # nothing describes that commit, so retire the whole project.
+                with logfire.span("note write invalidates read cache"):
+                    await finish_project_read_cache_invalidation(read_cache, project_external_id)
+                raise
+            change = recorder.change
+            if change.is_empty:
+                # Every accepted mutation records itself in _finish_mutation; one that did
+                # not is a gap in this service, and must not leave older reads visible.
+                change = ReadCacheChange.whole_project()
             with logfire.span("note write invalidates read cache"):
-                await finish_read_cache_invalidation(read_cache, project_external_id, freshened)
-            raise
-        except BaseException:
-            # Transaction exit can raise after its commit reached the database, and
-            # nothing describes that commit, so retire the whole project.
-            with logfire.span("note write invalidates read cache"):
-                await finish_project_read_cache_invalidation(read_cache, project_external_id)
-            raise
-        change = recorder.change
-        if change.is_empty:
-            # Every accepted mutation records itself in _finish_mutation; one that did
-            # not is a gap in this service, and must not leave older reads visible.
-            change = ReadCacheChange.whole_project()
-        with logfire.span("note write invalidates read cache"):
-            await finish_read_cache_invalidation(
-                read_cache, project_external_id, change | freshened
-            )
+                await finish_read_cache_invalidation(
+                    read_cache, project_external_id, change | freshened
+                )
 
     def _resolve_actor(
         self,
@@ -767,16 +776,13 @@ class NoteContentMutationService:
             ),
             source=actor.source,
         )
-        freshened = ReadCacheChange()
-        if isinstance(request, AcceptedNoteUpdateMutation):
-            freshened = await self.freshen_existing_note_content(
-                project_external_id=request.project_external_id,
-                entity_external_id=request.entity_external_id,
-            )
+        freshen_entity_external_id = (
+            request.entity_external_id if isinstance(request, AcceptedNoteUpdateMutation) else None
+        )
         with logfire.span("note write scopes read cache changes"):
             async with self._mutation_cache_scope(
                 request.project_external_id,
-                freshened=freshened,
+                freshen_entity_external_id=freshen_entity_external_id,
             ) as cache_change:
                 with logfire.span("note write runs accept transaction"):
                     async with accepted_note_transaction(self.session_maker) as session:
@@ -867,14 +873,10 @@ class NoteContentMutationService:
             actor_name=actor_name,
         )
         try:
-            freshened = await self.freshen_existing_note_content(
-                project_external_id=project_external_id,
-                entity_external_id=entity_external_id,
-            )
             with logfire.span("note write scopes read cache changes"):
                 async with self._mutation_cache_scope(
                     project_external_id,
-                    freshened=freshened,
+                    freshen_entity_external_id=entity_external_id,
                 ) as cache_change:
                     with logfire.span("note write runs accept transaction"):
                         async with accepted_note_transaction(self.session_maker) as session:
@@ -936,13 +938,9 @@ class NoteContentMutationService:
             actor_name=actor_name,
         )
         try:
-            freshened = await self.freshen_existing_note_content(
-                project_external_id=project_external_id,
-                entity_external_id=entity_external_id,
-            )
             async with self._mutation_cache_scope(
                 project_external_id,
-                freshened=freshened,
+                freshen_entity_external_id=entity_external_id,
             ) as cache_change:
                 async with accepted_note_transaction(self.session_maker) as session:
                     result = await run_accepted_note_move(
@@ -996,13 +994,9 @@ class NoteContentMutationService:
             actor_name=actor_name,
         )
         try:
-            freshened = await self.freshen_existing_note_content(
-                project_external_id=project_external_id,
-                entity_external_id=entity_external_id,
-            )
             async with self._mutation_cache_scope(
                 project_external_id,
-                freshened=freshened,
+                freshen_entity_external_id=entity_external_id,
             ) as cache_change:
                 async with accepted_note_transaction(self.session_maker) as session:
                     result = await run_accepted_note_delete(

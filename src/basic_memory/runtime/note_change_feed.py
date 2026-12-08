@@ -11,12 +11,20 @@ feed, a bounded in-process queue; a rollback drops them. A publisher task reads 
 feed and emits events. With no feed installed (the CLI, tests that do not subscribe),
 committed rows are simply forgotten: the journal stays the record either way.
 
+A writer that keeps a read cache retires the cached reads a write made stale only
+after the commit. An event sent at commit could reach a subscriber whose read still
+gets the previous revision from the cache (#2248). Such a writer runs inside
+`holding_note_changes()`, which keeps the rows committed in its context and hands them
+over when the block exits, after the retire step, whether the block succeeded or not.
+
 Invariant: no savepoint wraps a journal write. A row written inside a savepoint that
 rolls back while its outer transaction commits would still be handed over.
 """
 
-from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator, Sequence
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 
 import anyio
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -33,6 +41,17 @@ _PENDING_KEY = "basic_memory.pending_note_changes"
 DEFAULT_MAX_PENDING_BATCHES = 1000
 
 _feed: MemoryObjectSendStream[NoteChangeBatch] | None = None
+
+
+@dataclass(slots=True)
+class _HeldNoteChanges:
+    batches: list[NoteChangeBatch] = field(default_factory=list)
+    open: bool = True
+
+
+_held: ContextVar[_HeldNoteChanges | None] = ContextVar(
+    "basic_memory_held_note_changes", default=None
+)
 
 
 def stash_note_changes(
@@ -67,22 +86,60 @@ async def open_note_change_feed(
         send.close()
 
 
-@event.listens_for(Session, "after_commit")
-def _hand_over_committed_changes(session: Session) -> None:
-    changes = session.info.pop(_PENDING_KEY, None)
-    if not changes or _feed is None:
+@contextmanager
+def holding_note_changes() -> Iterator[None]:
+    """Hand over rows committed in this context only when the block exits.
+
+    Wrap a write and the read-cache retire step that follows its commit, so an event
+    never reaches a subscriber before a read would return the revision it names. The
+    held rows go out even when the block raises: a failed retire retires the whole
+    project, and the write committed regardless.
+
+    Inside an open hold this does nothing; the outermost hold hands everything over.
+    """
+    if _held.get() is not None:
+        yield
+        return
+    held = _HeldNoteChanges()
+    token = _held.set(held)
+    try:
+        yield
+    finally:
+        _held.reset(token)
+        held.open = False
+        for batch in held.batches:
+            _hand_over(batch)
+
+
+def _hand_over(batch: NoteChangeBatch) -> None:
+    if _feed is None:
         return
     # Trigger: the publisher has fallen this far behind, or has stopped.
     # Why: the write has committed; a slow publisher must not block or fail it.
     # Outcome: the batch is dropped and logged. Subscribers see the gap in journal
     #   positions and catch up from the journal.
     try:
-        _feed.send_nowait(tuple(changes))
+        _feed.send_nowait(batch)
     except (anyio.WouldBlock, anyio.BrokenResourceError, anyio.ClosedResourceError):
         logger.warning(
             "Note change feed did not take committed journal rows; events for them are lost",
-            positions=[change.partition_position for change in changes],
+            positions=[change.partition_position for change in batch],
         )
+
+
+@event.listens_for(Session, "after_commit")
+def _hand_over_committed_changes(session: Session) -> None:
+    changes = session.info.pop(_PENDING_KEY, None)
+    if not changes:
+        return
+    # SQLAlchemy runs this listener in the committing task's context, so a hold the
+    # writer opened is visible here. A hold that has closed (a commit from a child
+    # task that outlived it) no longer holds anything.
+    held = _held.get()
+    if held is not None and held.open:
+        held.batches.append(tuple(changes))
+        return
+    _hand_over(tuple(changes))
 
 
 @event.listens_for(Session, "after_rollback")
