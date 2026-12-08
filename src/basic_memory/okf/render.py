@@ -21,10 +21,10 @@ from basic_memory.markdown.path_links import (
     resolve_project_path,
 )
 from basic_memory.markdown.plugins import _is_escaped
-from basic_memory.repository.entity_repository import file_path_alias
 from basic_memory.services.bulk_link_resolver import RelationTargetReference
 from basic_memory.services.link_resolver import normalize_link_text
 from basic_memory.utils import (
+    file_path_alias,
     build_file_path_permalink,
     build_permalink_resolution_candidates,
     generate_permalink,

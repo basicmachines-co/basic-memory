@@ -27,6 +27,7 @@ from basic_memory.repository import EntityRepository
 from basic_memory.services import EntityService
 from basic_memory.utils import (
     build_canonical_permalink,
+    file_path_alias,
     file_path_conflict_keys,
     generate_permalink,
     normalize_file_path_for_comparison,
@@ -80,13 +81,16 @@ async def _assert_keys_match_path(session_maker, entity_id: int, file_path: str)
     async with db.scoped_session(session_maker) as session:
         row = (
             await session.execute(
-                select(Entity.file_path, Entity.file_path_key, Entity.file_path_permalink).where(
-                    Entity.id == entity_id
-                )
+                select(
+                    Entity.file_path,
+                    Entity.file_path_key,
+                    Entity.file_path_permalink,
+                    Entity.file_path_alias,
+                ).where(Entity.id == entity_id)
             )
         ).one()
     keys = file_path_conflict_keys(file_path)
-    assert tuple(row) == (file_path, keys.path_key, keys.permalink)
+    assert tuple(row) == (file_path, keys.path_key, keys.permalink, file_path_alias(file_path))
 
 
 # --- The conflict rule ---
@@ -400,3 +404,53 @@ async def test_insert_without_conflict_keys_is_rejected(session_maker, test_proj
                 ),
                 {"project_id": test_project.id, "now": datetime.now(timezone.utc)},
             )
+
+
+@pytest.mark.asyncio
+async def test_file_path_alias_fallback_is_one_indexed_query(
+    entity_repository: EntityRepository,
+    session_maker,
+    engine_factory,
+    db_backend: str,
+) -> None:
+    """A link that misses exact matches finds its alias by index, not a project scan (#2256)."""
+    for index in range(200):
+        await _add_file(entity_repository, session_maker, file_path=f"notes/Note {index}.md")
+    target = await _add_file(entity_repository, session_maker, file_path="notes/Target_Note.md")
+
+    engine: AsyncEngine = engine_factory[0]
+    statements: list[tuple[str, Sequence[Any]]] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany) -> None:
+        statements.append((statement, parameters))
+
+    event.listen(engine.sync_engine, "before_cursor_execute", record)
+    try:
+        async with db.scoped_session(session_maker) as session:
+            resolved = await entity_repository.get_unique_by_file_path_alias(
+                session, "NOTES/target-note.md", load_relations=False
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", record)
+
+    assert resolved is not None and resolved.id == target.id
+    alias_statements = [entry for entry in statements if "file_path_alias =" in entry[0]]
+    assert len(alias_statements) == 1, statements
+    statement, parameters = alias_statements[0]
+
+    async with engine.connect() as connection:
+        if db_backend == "postgres":
+            await connection.exec_driver_sql("ANALYZE entity")
+            await connection.exec_driver_sql("SET enable_seqscan = off")
+            plan_rows = await connection.exec_driver_sql(f"EXPLAIN {statement}", parameters)
+        else:
+            plan_rows = await connection.exec_driver_sql(
+                f"EXPLAIN QUERY PLAN {statement}", parameters
+            )
+        plan = "\n".join(str(row[-1]) for row in plan_rows.all())
+        if db_backend == "postgres":
+            await connection.exec_driver_sql("RESET enable_seqscan")
+
+    assert "ix_entity_project_file_path_alias" in plan, plan
+    if db_backend == "postgres":
+        assert "Seq Scan" not in plan, plan

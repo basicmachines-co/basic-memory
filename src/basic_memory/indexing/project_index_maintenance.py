@@ -20,7 +20,7 @@ from basic_memory.indexing.storage_note_changes import (
     settle_stored_note_changes,
 )
 from basic_memory.models import Entity, NoteContent, Relation
-from basic_memory.models.knowledge import file_path_conflict_columns
+from basic_memory.models.knowledge import FILE_PATH_DERIVED_COLUMNS, file_path_conflict_columns
 from basic_memory.repository.accepted_note_vector_cleanup import (
     ProjectIndexExternalVectorCleaner,
     delete_project_index_vector_rows,
@@ -674,7 +674,7 @@ def _build_move_batch_update_values(
         old_path: file_path_conflict_columns(new_path)
         for old_path, new_path in target_paths_by_old_path.items()
     }
-    for column_name in ("file_path_key", "file_path_permalink"):
+    for column_name in FILE_PATH_DERIVED_COLUMNS:
         entity_values[column_name] = case(
             {
                 old_path: columns[column_name]

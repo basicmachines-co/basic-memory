@@ -12,11 +12,12 @@ from basic_memory.config import BasicMemoryConfig
 from basic_memory.indexing.models import RelationTargetRequest
 from basic_memory.markdown.path_links import is_path_target, resolve_project_path
 from basic_memory.models import Project
-from basic_memory.repository.entity_repository import EntityRepository, file_path_alias
+from basic_memory.repository.entity_repository import EntityRepository
 from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.services.link_resolver import normalize_link_text
 from basic_memory.utils import (
     build_permalink_resolution_candidates,
+    file_path_alias,
     generate_permalink,
     own_project_remainder,
     normalize_project_reference,
