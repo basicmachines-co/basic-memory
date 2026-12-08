@@ -11,7 +11,7 @@ import pytest
 import pytest_asyncio
 
 from fake_embeddings import use_fake_embeddings
-from postgres_test_server import configured_postgres_sync_url
+from postgres_test_server import configured_postgres_sync_url, pooled_test_engine
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
@@ -389,12 +389,14 @@ async def engine_factory(
         # roll back, and continue through new scoped sessions.
         # Why: binding every scoped session to one savepoint-backed connection can
         # leave that connection in PendingRollbackError state for later sessions.
-        # Outcome: keep the session-scoped engine, but use normal Postgres
-        # transaction semantics and reset rows/schema between tests.
+        # Outcome: reset rows/schema through the session-scoped engine, then give the
+        # test its own pooled engine with normal Postgres transaction semantics.
         await _reset_postgres_test_schema(postgres_engine, async_url)
 
+        test_engine = pooled_test_engine(async_url)
+
         session_maker = async_sessionmaker(
-            bind=postgres_engine,
+            bind=test_engine,
             class_=AsyncSession,
             expire_on_commit=False,
             autoflush=False,
@@ -412,16 +414,17 @@ async def engine_factory(
         # Some codepaths (e.g. app initialization / MCP lifespan) call db.get_or_create_db(),
         # which would otherwise create a separate engine and run migrations, conflicting with
         # our test-created schema (and causing DuplicateTableError).
-        db._engine = postgres_engine
+        db._engine = test_engine
         db._session_maker = session_maker
 
         try:
-            yield postgres_engine, session_maker
+            yield test_engine, session_maker
         finally:
-            if db._engine is postgres_engine:
+            if db._engine is test_engine:
                 db._engine = None
             if db._session_maker is session_maker:
                 db._session_maker = None
+            await test_engine.dispose()
     else:
         # SQLite mode
         db_type = DatabaseType.MEMORY
