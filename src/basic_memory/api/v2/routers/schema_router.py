@@ -410,7 +410,9 @@ async def infer_schema_endpoint(
 # --- Drift Detection ---
 
 
-@router.get("/schema/diff/{note_type}", response_model=DriftReport)
+# Note types are free text and may contain "/" (e.g. "CI/CD"); the path converter
+# keeps such a type in one parameter instead of failing the route match with a 404.
+@router.get("/schema/diff/{note_type:path}", response_model=DriftReport)
 async def diff_schema_endpoint(
     entity_repository: EntityRepositoryV2ExternalDep,
     file_service: FileServiceV2ExternalDep,
