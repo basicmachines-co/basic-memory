@@ -8,7 +8,7 @@
 
 ## Reporting a Vulnerability
 
-If you find a vulnerability, please contact hello@basicmachines.co.
+If you find a vulnerability, please contact hello+security@basicmemory.com.
 
 Please do not open a public GitHub issue for security vulnerabilities. We aim
 to respond within 72 hours and will coordinate a fix and disclosure timeline
