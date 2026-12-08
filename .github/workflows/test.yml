@@ -190,7 +190,7 @@ jobs:
     env:
       UV_PYTHON: ${{ matrix.python-version }}
       # The ubuntu 3.14 rows record coverage for the coverage job; sysmon keeps it cheap.
-      BASIC_MEMORY_PYTEST_COV_FLAGS: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14' && '--cov --cov-report= --cov-fail-under=0' || '--no-cov' }}
+      BASIC_MEMORY_PYTEST_COV_FLAGS: ${{ matrix.os == 'blacksmith-4vcpu-ubuntu-2604' && matrix.python-version == '3.14' && '--cov --cov-report= --cov-fail-under=0' || '--no-cov' }}
       COVERAGE_CORE: sysmon
 
     steps:
@@ -232,7 +232,7 @@ jobs:
             test-files.txt
 
       - name: Upload coverage data
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14'
+        if: matrix.os == 'blacksmith-4vcpu-ubuntu-2604' && matrix.python-version == '3.14'
         uses: actions/upload-artifact@v4
         with:
           name: coverage-sqlite-unit-g${{ matrix.group }}
@@ -266,7 +266,7 @@ jobs:
     env:
       UV_PYTHON: ${{ matrix.python-version }}
       # The ubuntu 3.14 rows record coverage for the coverage job; sysmon keeps it cheap.
-      BASIC_MEMORY_PYTEST_COV_FLAGS: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14' && '--cov --cov-report= --cov-fail-under=0' || '--no-cov' }}
+      BASIC_MEMORY_PYTEST_COV_FLAGS: ${{ matrix.os == 'blacksmith-4vcpu-ubuntu-2604' && matrix.python-version == '3.14' && '--cov --cov-report= --cov-fail-under=0' || '--no-cov' }}
       COVERAGE_CORE: sysmon
 
     steps:
@@ -308,7 +308,7 @@ jobs:
             test-files.txt
 
       - name: Upload coverage data
-        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.14'
+        if: matrix.os == 'blacksmith-4vcpu-ubuntu-2604' && matrix.python-version == '3.14'
         uses: actions/upload-artifact@v4
         with:
           name: coverage-sqlite-integration-g${{ matrix.group }}
