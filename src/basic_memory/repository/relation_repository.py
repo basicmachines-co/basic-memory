@@ -1,5 +1,6 @@
 """Repository for managing Relation objects."""
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from itertools import batched
 from typing import override, Sequence, List, Optional
@@ -735,19 +736,15 @@ class RelationRepository(Repository[Relation]):
         result = await self.execute_query(session, query, use_query_options=False)
         return result.scalars().all()
 
-    async def find_unresolved_relations_for_entity(
-        self, session: AsyncSession, entity_id: int
+    async def find_unresolved_relations_for_entities(
+        self, session: AsyncSession, entity_ids: Collection[int]
     ) -> Sequence[Relation]:
-        """Find unresolved relations for a specific entity.
+        """Find unresolved relations carried by these source entities.
 
-        Args:
-            entity_id: The entity whose unresolved outgoing relations to find.
-
-        Returns:
-            List of unresolved relations where this entity is the source.
+        Reads only the relation's own columns, like `find_unresolved_relations`.
         """
         query = self.select().filter(
-            Relation.from_id == entity_id,
+            Relation.from_id.in_(entity_ids),
             Relation.to_id.is_(None),
             current_relation_generation_predicate(
                 project_id=self.project_id,
@@ -755,14 +752,14 @@ class RelationRepository(Repository[Relation]):
                 generation=Relation.generation,
             ),
         )
-        result = await self.execute_query(session, query)
+        result = await self.execute_query(session, query, use_query_options=False)
         return result.scalars().all()
 
     async def list_pending_search_refreshes(
         self,
         session: AsyncSession,
         *,
-        entity_id: int | None = None,
+        entity_ids: Collection[int] | None = None,
     ) -> list[PendingRelationSearchRefresh]:
         """Return committed relation changes whose source projection needs refresh."""
         query = (
@@ -773,8 +770,8 @@ class RelationRepository(Repository[Relation]):
             )
             .order_by(RelationSearchRefresh.id)
         )
-        if entity_id is not None:
-            query = query.where(RelationSearchRefresh.entity_id == entity_id)
+        if entity_ids is not None:
+            query = query.where(RelationSearchRefresh.entity_id.in_(entity_ids))
         result = await session.execute(query)
         return [
             PendingRelationSearchRefresh(id=refresh_id, entity_id=refresh_entity_id)

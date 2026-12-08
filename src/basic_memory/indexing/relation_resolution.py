@@ -139,12 +139,12 @@ class RelationResolutionRelationRepository(Protocol):
     ) -> Sequence[UnresolvedRelation]:
         """Return unresolved relations currently visible in the project."""
 
-    async def find_unresolved_relations_for_entity(
+    async def find_unresolved_relations_for_entities(
         self,
         session: AsyncSession,
-        entity_id: EntityId,
+        entity_ids: Collection[EntityId],
     ) -> Sequence[UnresolvedRelation]:
-        """Return unresolved relations for one source entity."""
+        """Return unresolved relations carried by these source entities."""
 
     async def apply_resolved_targets(
         self,
@@ -157,7 +157,7 @@ class RelationResolutionRelationRepository(Protocol):
         self,
         session: AsyncSession,
         *,
-        entity_id: EntityId | None = None,
+        entity_ids: Collection[EntityId] | None = None,
     ) -> Sequence[PendingRelationSearchRefresh]:
         """Return durable relation-search refresh work."""
 
@@ -307,25 +307,30 @@ class RepositoryRelationResolutionRuntime:
 
     async def resolve_relations(
         self,
-        entity_id: EntityId | None = None,
+        entity_ids: Collection[EntityId] | None = None,
     ) -> AffectedEntityIds:
-        """Resolve visible forward references and refresh affected entities."""
+        """Resolve visible forward references and refresh affected entities.
+
+        ``entity_ids`` limits the pass to links those notes carry. A batch passes all
+        of its notes at once so the whole batch resolves against one identity
+        snapshot; one call per note reloaded the project once per note (#2256).
+        """
         async with db.scoped_session(self.session_maker) as session:
-            if entity_id is None:
+            if entity_ids is None:
                 unresolved_relations = await self.relation_repository.find_unresolved_relations(
                     session
                 )
                 logger.debug("Resolving all forward references", count=len(unresolved_relations))
             else:
                 unresolved_relations = (
-                    await self.relation_repository.find_unresolved_relations_for_entity(
+                    await self.relation_repository.find_unresolved_relations_for_entities(
                         session,
-                        entity_id,
+                        entity_ids,
                     )
                 )
                 logger.debug(
-                    "Resolving forward references for entity {}",
-                    entity_id,
+                    "Resolving forward references for entities",
+                    entities=len(entity_ids),
                     count=len(unresolved_relations),
                 )
 
@@ -337,7 +342,7 @@ class RepositoryRelationResolutionRuntime:
         await self._write_resolved_targets(
             unresolved_relations, source_paths, resolved_targets_by_request
         )
-        return await self._refresh_pending_sources(entity_id)
+        return await self._refresh_pending_sources(entity_ids)
 
     async def changed_note_versions(self, since: datetime) -> frozenset[NoteVersion]:
         """Return every note version written at or after ``since``."""
@@ -497,12 +502,14 @@ class RepositoryRelationResolutionRuntime:
                     relation_ids=stale_relation_ids,
                 )
 
-    async def _refresh_pending_sources(self, entity_id: EntityId | None) -> AffectedEntityIds:
+    async def _refresh_pending_sources(
+        self, entity_ids: Collection[EntityId] | None
+    ) -> AffectedEntityIds:
         """Publish search rows for every source note with a pending relation refresh."""
         async with db.scoped_session(self.session_maker) as session:
             pending_refreshes = await self.relation_repository.list_pending_search_refreshes(
                 session,
-                entity_id=entity_id,
+                entity_ids=entity_ids,
             )
             affected_entity_ids: AffectedEntityIds = {
                 refresh.entity_id for refresh in pending_refreshes

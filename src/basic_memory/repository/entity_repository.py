@@ -64,6 +64,17 @@ class NoteVersion:
     updated_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class EntityLinkIdentity:
+    """The columns a link can name a note by, without the rest of the entity row."""
+
+    id: int
+    external_id: str
+    title: str
+    permalink: str | None
+    file_path: str
+
+
 class EntityRepository(Repository[Entity]):
     """Repository for Entity model.
 
@@ -258,6 +269,31 @@ class EntityRepository(Repository[Entity]):
     # -------------------------------------------------------------------------
     # Lightweight methods for permalink resolution (no eager loading)
     # -------------------------------------------------------------------------
+
+    async def find_link_identities(self, session: AsyncSession) -> list[EntityLinkIdentity]:
+        """Return every note's link identity columns for one bulk-resolution snapshot.
+
+        Bulk link resolution needs only these five columns. Full rows carry metadata
+        and sync bookkeeping, which made each snapshot several times larger (#2256).
+        """
+        query = self.select(
+            Entity.id,
+            Entity.external_id,
+            Entity.title,
+            Entity.permalink,
+            Entity.file_path,
+        )
+        result = await self.execute_query(session, query, use_query_options=False)
+        return [
+            EntityLinkIdentity(
+                id=entity_id,
+                external_id=external_id,
+                title=title,
+                permalink=permalink,
+                file_path=file_path,
+            )
+            for entity_id, external_id, title, permalink, file_path in result.tuples().all()
+        ]
 
     async def permalink_exists(self, session: AsyncSession, permalink: str) -> bool:
         """Check if a permalink exists without loading the full entity.

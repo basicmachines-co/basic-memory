@@ -1,6 +1,6 @@
 """Tests for portable relation resolution orchestration."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import FrozenInstanceError, dataclass
 from datetime import datetime, timedelta
 from typing import override, cast
@@ -142,16 +142,16 @@ class StubRelationRepository:
         self.calls += 1
         return self._unresolved_per_call[index]
 
-    async def find_unresolved_relations_for_entity(
+    async def find_unresolved_relations_for_entities(
         self,
         session: AsyncSession,
-        entity_id: int,
+        entity_ids: Collection[int],
     ) -> list[FakeRelation]:
         assert isinstance(session, FakeSession)
         return [
             relation
             for relation in await self.find_unresolved_relations(session)
-            if relation.from_id == entity_id
+            if relation.from_id in entity_ids
         ]
 
     async def apply_resolved_targets(
@@ -179,13 +179,13 @@ class StubRelationRepository:
         self,
         session: AsyncSession,
         *,
-        entity_id: int | None = None,
+        entity_ids: Collection[int] | None = None,
     ) -> list[PendingRelationSearchRefresh]:
         assert isinstance(session, FakeSession)
         return [
             refresh
             for refresh in self.pending_search_refreshes
-            if entity_id is None or refresh.entity_id == entity_id
+            if entity_ids is None or refresh.entity_id in entity_ids
         ]
 
     async def clear_pending_search_refreshes(

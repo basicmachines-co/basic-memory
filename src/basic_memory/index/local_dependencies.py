@@ -519,10 +519,7 @@ class LocalMarkdownFileIndexer(IndexFileExecutor):
         generation_is_current = publication.generation_is_current
         touched_note_ids = publication.detached_note_ids
         if generation_is_current and synced.resolve_relations:
-            await self.batch_indexer.resolve_relation_targets(
-                [synced.entity.id],
-                max_concurrent=1,
-            )
+            await self.batch_indexer.resolve_relation_targets([synced.entity.id])
             # Inline resolution can attach links to notes the previous generation never
             # pointed at; those notes gain an incoming relation now.
             relation_repository = (
