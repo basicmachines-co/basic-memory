@@ -131,6 +131,20 @@ ON search_index ({SEARCH_INDEX_ROW_KEY_COLUMNS})
 WHERE permalink IS NOT NULL
 """)
 
+# Every indexed note deletes and rewrites the search rows it owns, matched by
+# `entity_id` or, for relation rows, `from_id`, and the entity foreign key cascades
+# deletes by `entity_id`. Without these indexes each of those statements read every
+# row in the project; a 30K-note import read 58B search_index tuples (#2256).
+CREATE_POSTGRES_SEARCH_INDEX_ENTITY_ID = DDL("""
+CREATE INDEX IF NOT EXISTS ix_search_index_entity_id ON search_index (entity_id)
+""")
+
+CREATE_POSTGRES_SEARCH_INDEX_RELATION_FROM_ID = DDL("""
+CREATE INDEX IF NOT EXISTS ix_search_index_relation_from_id
+ON search_index (from_id)
+WHERE type = 'relation'
+""")
+
 # Define FTS5 virtual table creation for SQLite only
 # This DDL is executed separately for SQLite databases
 CREATE_SEARCH_INDEX = DDL("""
