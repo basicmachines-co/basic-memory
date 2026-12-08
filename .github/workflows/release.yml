@@ -71,7 +71,8 @@ jobs:
     # npm publishes only for stable product tags. Pre-release Python tags use
     # versions like 0.21.3b1, which are not valid npm pre-release semver.
     if: ${{ !contains(github.ref_name, 'dev') && !contains(github.ref_name, 'b') && !contains(github.ref_name, 'rc') }}
-    runs-on: blacksmith-4vcpu-ubuntu-2604
+    # npm --provenance only supports GitHub-hosted runners.
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
@@ -79,7 +80,7 @@ jobs:
       run:
         working-directory: integrations/openclaw
     steps:
-      - uses: useblacksmith/checkout@v1
+      - uses: actions/checkout@v6
 
       - uses: extractions/setup-just@v4
 
