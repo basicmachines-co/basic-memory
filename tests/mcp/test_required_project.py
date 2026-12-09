@@ -22,6 +22,7 @@ SCOPED_TOOLS = {
     "bm_list": {"path": "/"},
     "bm_find": {"path": "/"},
     "bm_context": {"identifier": "notes/plan.md"},
+    "bm_graph": {},
     "bm_schema_validate": {},
 }
 
