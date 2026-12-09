@@ -21,7 +21,7 @@ from basic_memory.schemas.response import (
     DirectoryMoveResult,
     DirectoryDeleteResult,
 )
-from basic_memory.schemas.v2.graph import GraphNode, OrphanEntitiesResponse
+from basic_memory.schemas.v2.graph import GraphNode, GraphResponse, OrphanEntitiesResponse
 from basic_memory.schemas.v2.entity import (
     EntityResolveResponse,
     EntityResponseV2,
@@ -456,7 +456,25 @@ class KnowledgeClient:
             )
         return EntityResponse.model_validate(response.json())
 
-    # --- Orphan detection ---
+    # --- Project graph ---
+
+    async def get_graph(self) -> GraphResponse:
+        """Read all project nodes and resolved relations without note content."""
+        from basic_memory.mcp.api_calls import call_get
+
+        with debug_span(
+            "mcp.client.knowledge.get_graph",
+            client_name="knowledge",
+            operation="get_graph",
+        ):
+            response = await call_get(
+                self.http_client,
+                f"{self._base_path}/graph",
+                client_name="knowledge",
+                operation="get_graph",
+                path_template="/v2/projects/{project_id}/knowledge/graph",
+            )
+        return GraphResponse.model_validate(response.json())
 
     async def get_orphans(self) -> list[GraphNode]:
         """Get entities that have no incoming or outgoing relations."""

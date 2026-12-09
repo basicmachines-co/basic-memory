@@ -181,7 +181,8 @@ def _format_context_markdown(graph: GraphContext, project: str, *, compact: bool
         "Follow the Basic Memory knowledge graph from a note: the note, its observations, "
         "and the notes its relations reach, up to `depth` hops (1-5). `identifier` is a "
         "path, permalink, memory:// URL, or a pattern such as 'specs/*'. `since` limits "
-        "related results to recent changes. `compact` returns the graph without note "
+        "related results to recent changes; all_time removes the time filter. "
+        "`compact` returns the graph without note "
         "bodies; read chosen notes with bm_read."
     ),
     tags={"navigation"},
@@ -209,6 +210,9 @@ async def bm_context(
         int, Field(ge=1, le=MAX_CONTEXT_DEPTH, description="Relation hops to follow (1-5).")
     ] = 1,
     since: Since = "7d",
+    all_time: Annotated[
+        bool, Field(description="Ignore since and include older connections.")
+    ] = False,
     max_related: Annotated[
         int,
         Field(
@@ -262,7 +266,7 @@ async def bm_context(
         graph = await MemoryClient(target.client, target.project.external_id).build_context(
             index_path,
             depth=depth,
-            timeframe=since,
+            timeframe=None if all_time else since,
             page=page,
             page_size=page_size,
             max_related=max_related,
@@ -283,7 +287,8 @@ async def bm_context(
             {
                 "identifier": identifier,
                 "depth": depth,
-                "since": since,
+                "since": since if not all_time else None,
+                "all_time": all_time or None,
                 "max_related": max_related,
                 "compact": compact or None,
                 "output_format": output_format,
