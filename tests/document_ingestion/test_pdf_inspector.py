@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
 
-from basic_memory.document_ingestion.bounded_process import kill_and_wait
+from basic_memory.document_ingestion import bounded_process
 from tests.document_ingestion.process_fakes import FakeProcess, install_fake_process
 from basic_memory.document_ingestion.pdf_inspector import (
     PDF_INSPECTOR_ENGINE,
@@ -90,7 +91,7 @@ async def test_pdf_inspector_rejects_oversized_source_before_spawning(
     async def unexpected_subprocess(*args: object, **kwargs: object) -> None:
         raise AssertionError("subprocess must not start")
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", unexpected_subprocess)
+    monkeypatch.setattr(bounded_process, "_spawn_worker", unexpected_subprocess)
     inspector = PdfInspector(limits=PdfInspectorLimits(max_source_bytes=3))
 
     with pytest.raises(PdfInspectorSourceTooLargeError):
@@ -106,7 +107,7 @@ async def test_pdf_inspector_names_a_loop_without_subprocess_support(
     async def selector_loop_spawn(*args: object, **kwargs: object) -> None:
         raise NotImplementedError
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", selector_loop_spawn)
+    monkeypatch.setattr(bounded_process, "_spawn_worker", selector_loop_spawn)
     inspector = PdfInspector()
 
     with pytest.raises(PdfInspectorProcessError, match="subprocess support"):
@@ -233,12 +234,13 @@ async def test_pdf_inspector_rejects_invalid_child_result(
 
 @pytest.mark.asyncio
 async def test_kill_and_wait_tolerates_a_child_that_already_exited() -> None:
+    transport = Mock(spec=asyncio.SubprocessTransport)
     raced = FakeProcess(returncode=None, kill_raises=True)
-    await kill_and_wait(cast(asyncio.subprocess.Process, raced))
+    await bounded_process.kill_and_wait(cast(asyncio.subprocess.Process, raced), transport)
     assert raced.waited is True
 
     finished = FakeProcess(returncode=0)
-    await kill_and_wait(cast(asyncio.subprocess.Process, finished))
+    await bounded_process.kill_and_wait(cast(asyncio.subprocess.Process, finished), transport)
     assert finished.killed is False
     assert finished.waited is True
 

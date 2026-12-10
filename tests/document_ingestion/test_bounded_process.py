@@ -2,7 +2,7 @@
 
 import asyncio
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from threading import Event
 
@@ -15,6 +15,36 @@ from basic_memory.document_ingestion.bounded_process import (
     BoundedProcessOutputLimitError,
     run_bounded_process,
 )
+
+
+@pytest.mark.parametrize("fd", [1, 2], ids=["stdout", "stderr"])
+def test_cleanup_closes_an_open_output_pipe_after_the_worker_exits(fd: int) -> None:
+    async def check_cleanup() -> None:
+        process, transport = await bounded_process._spawn_worker(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"]
+        )
+        try:
+            # Keep EOF pending, as when another process still holds the write end.
+            output = transport.get_pipe_transport(fd)
+            assert isinstance(output, asyncio.ReadTransport)
+            output.pause_reading()
+            assert process.stdin is not None
+            process.stdin.close()
+            async with asyncio.timeout(5):
+                while process.returncode is None:
+                    await asyncio.sleep(0.01)
+            assert process.returncode == 0
+            assert not output.is_closing()
+
+            async with asyncio.timeout(2):
+                await bounded_process.kill_and_wait(process, transport)
+            assert output.is_closing()
+        finally:
+            transport.close()
+            await process.wait()
+
+    factory = getattr(asyncio, "ProactorEventLoop", asyncio.SelectorEventLoop)
+    asyncio.run(check_cleanup(), loop_factory=factory)
 
 
 @pytest.mark.asyncio
@@ -34,28 +64,30 @@ async def test_cancelling_on_a_loop_without_subprocess_support_keeps_the_caller_
 ) -> None:
     caller = asyncio.get_running_loop()
     started: asyncio.Future[asyncio.subprocess.Process] = caller.create_future()
-    spawn = asyncio.create_subprocess_exec
+    spawn = bounded_process._spawn_worker
     reap = bounded_process.kill_and_wait
     caller_responded = Event()
     responsive_during_cleanup = False
 
-    async def slow_cleanup(process: asyncio.subprocess.Process) -> None:
+    async def slow_cleanup(
+        process: asyncio.subprocess.Process, transport: asyncio.SubprocessTransport
+    ) -> None:
         nonlocal responsive_during_cleanup
         with CancelScope(shield=True):
             caller.call_soon_threadsafe(caller_responded.set)
             responsive_during_cleanup = await asyncio.to_thread(caller_responded.wait, 1)
-            await reap(process)
+            await reap(process, transport)
 
     async def spawn_on_worker(
-        *argv: str, stdin: int, stdout: int, stderr: int
-    ) -> asyncio.subprocess.Process:
+        argv: Sequence[str],
+    ) -> tuple[asyncio.subprocess.Process, asyncio.SubprocessTransport]:
         if asyncio.get_running_loop() is caller:
             raise NotImplementedError
-        process = await spawn(*argv, stdin=stdin, stdout=stdout, stderr=stderr)
+        process, transport = await spawn(argv)
         caller.call_soon_threadsafe(started.set_result, process)
-        return process
+        return process, transport
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn_on_worker)
+    monkeypatch.setattr(bounded_process, "_spawn_worker", spawn_on_worker)
     monkeypatch.setattr(bounded_process, "kill_and_wait", slow_cleanup)
     if sys.platform != "win32":
         # Exercise the same handoff on Unix, whose default loop supports subprocesses.
