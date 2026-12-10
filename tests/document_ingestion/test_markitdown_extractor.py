@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import importlib.util
-import sys
 from datetime import UTC, datetime
 
 import pytest
@@ -46,10 +45,6 @@ def valid_output_json(*, format: MarkitdownFormat = MarkitdownFormat.docx) -> by
     )
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="Basic Memory pins the selector event loop on Windows, which cannot spawn subprocesses",
-)
 @pytest.mark.asyncio
 async def test_markitdown_extractor_converts_pptx_in_subprocess() -> None:
     extractor = MarkitdownExtractor(format=MarkitdownFormat.pptx)

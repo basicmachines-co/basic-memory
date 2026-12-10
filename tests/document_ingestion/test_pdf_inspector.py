@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import importlib.metadata
-import sys
 from typing import Any, cast
 
 import pytest
@@ -60,10 +59,6 @@ def minimal_text_pdf() -> bytes:
     return bytes(document)
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="Basic Memory pins the selector event loop on Windows, which cannot spawn subprocesses",
-)
 @pytest.mark.asyncio
 async def test_pdf_inspector_extracts_native_text_in_subprocess() -> None:
     inspector = PdfInspector(
@@ -106,7 +101,7 @@ async def test_pdf_inspector_rejects_oversized_source_before_spawning(
 async def test_pdf_inspector_names_a_loop_without_subprocess_support(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The Windows selector loop raises NotImplementedError; surface it as an adapter error."""
+    """Report a named adapter error if no available loop can start the worker."""
 
     async def selector_loop_spawn(*args: object, **kwargs: object) -> None:
         raise NotImplementedError

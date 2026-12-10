@@ -157,8 +157,7 @@ class PdfInspector:
                 )
             except BoundedProcessSpawnError as error:
                 raise PdfInspectorProcessError(
-                    "PDF extraction needs an event loop with subprocess support; "
-                    "Basic Memory runs the selector loop on Windows"
+                    "PDF extraction needs an event loop with subprocess support"
                 ) from error
             except BoundedProcessTimeoutError as error:
                 raise PdfInspectorTimeoutError(
