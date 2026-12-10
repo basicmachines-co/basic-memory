@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import importlib.metadata
 import importlib.util
 from datetime import UTC, datetime
@@ -10,6 +9,7 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
+from basic_memory.document_ingestion import bounded_process
 from basic_memory.document_ingestion.markitdown_extractor import (
     DOCX_MEDIA_TYPE,
     MARKITDOWN_ENGINE,
@@ -107,7 +107,7 @@ async def test_markitdown_extractor_rejects_an_oversized_source_before_spawning(
     async def unexpected_subprocess(*args: object, **kwargs: object) -> None:
         raise AssertionError("must not spawn for an oversized source")
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", unexpected_subprocess)
+    monkeypatch.setattr(bounded_process, "_spawn_worker", unexpected_subprocess)
     extractor = MarkitdownExtractor(
         format=MarkitdownFormat.docx, limits=MarkitdownLimits(max_source_bytes=3)
     )
@@ -135,7 +135,7 @@ async def test_markitdown_extractor_names_a_loop_without_subprocess_support(
     async def selector_loop_spawn(*args: object, **kwargs: object) -> None:
         raise NotImplementedError
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", selector_loop_spawn)
+    monkeypatch.setattr(bounded_process, "_spawn_worker", selector_loop_spawn)
 
     with pytest.raises(MarkitdownExtractionError, match="subprocess support"):
         await MarkitdownExtractor(format=MarkitdownFormat.docx).extract(

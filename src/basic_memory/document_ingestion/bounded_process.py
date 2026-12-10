@@ -102,16 +102,27 @@ async def run_bounded_process(
                 raise interrupted
 
 
+async def _spawn_worker(
+    argv: Sequence[str],
+) -> tuple[asyncio.subprocess.Process, asyncio.SubprocessTransport]:
+    # Keep the transport so cancellation can close our pipes independently of
+    # any writers that inherited the child's handles.
+    loop = asyncio.get_running_loop()
+    transport, protocol = await loop.subprocess_exec(
+        partial(asyncio.subprocess.SubprocessStreamProtocol, limit=_PIPE_CHUNK_BYTES, loop=loop),
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    return asyncio.subprocess.Process(transport, protocol, loop), transport
+
+
 async def _run_on_current_loop(
     argv: Sequence[str], stdin_bytes: bytes, timeout_seconds: float, max_output_bytes: int
 ) -> bytes:
     try:
-        process = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        process, transport = await _spawn_worker(argv)
     except NotImplementedError as error:
         raise BoundedProcessSpawnError(
             "child process needs an event loop with subprocess support"
@@ -120,16 +131,16 @@ async def _run_on_current_loop(
         async with asyncio.timeout(timeout_seconds):
             stdout, stderr = await _communicate_capped(process, stdin_bytes, cap=max_output_bytes)
     except asyncio.CancelledError:
-        await kill_and_wait(process)
+        await kill_and_wait(process, transport)
         raise
     except TimeoutError as error:
-        await kill_and_wait(process)
+        await kill_and_wait(process, transport)
         raise BoundedProcessTimeoutError(
             "child process exceeded the configured deadline"
         ) from error
     except BoundedProcessOutputLimitError:
         # A pipe crossed its ceiling while the child may still be writing.
-        await kill_and_wait(process)
+        await kill_and_wait(process, transport)
         raise
 
     if process.returncode != 0:
@@ -141,23 +152,22 @@ async def _run_on_current_loop(
     return stdout
 
 
-async def kill_and_wait(process: asyncio.subprocess.Process) -> None:
-    """Terminate and reap one child before releasing worker capacity."""
-    if process.returncode is None:
-        try:
-            process.kill()
-        except ProcessLookupError:
-            # The child can exit between the returncode check and the signal.
-            # Waiting still reaps it and preserves the caller's original outcome.
-            pass
-    # Portal cancellation stays active at each await. Finish cleanup before
-    # releasing the caller's extraction slot.
+async def kill_and_wait(
+    process: asyncio.subprocess.Process, transport: asyncio.SubprocessTransport
+) -> None:
+    """Close the parent's pipes and reap the direct child before releasing its slot."""
     with CancelScope(shield=True):
-        # A paused, full pipe can keep wait() blocked even after the child exits.
-        for stream in (process.stdout, process.stderr):
-            if stream is not None:
-                while await stream.read(_PIPE_CHUNK_BYTES):
-                    pass
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                # The child exited between the returncode check and the signal.
+                pass
+        # Cleanup discards output. Close our endpoints even if another process
+        # holds a writer, so wait() can finish as soon as the direct child exits.
+        for fd in (0, 1, 2):
+            if (pipe := transport.get_pipe_transport(fd)) is not None:
+                pipe.close()
         await process.wait()
 
 
