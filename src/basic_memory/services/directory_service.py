@@ -405,10 +405,14 @@ class DirectoryService:
             return
 
         for child in node.children:
-            # The glob gates inclusion in the results only. Recursion below must not
-            # be gated by it: directory names rarely match file globs (e.g. "test"
-            # vs "*.md"), and pruning here would hide every file beneath them.
-            if not file_name_glob or fnmatch.fnmatch(child.name, file_name_glob):
+            # Always include directories; apply glob filtering only to files.
+            # Recursion must not be gated by the glob, or matching files inside
+            # directories would be hidden.
+            if (
+                child.type == "directory"
+                or not file_name_glob
+                or fnmatch.fnmatch(child.name, file_name_glob)
+            ):
                 result.append(child)
 
             # Recurse into subdirectories if we haven't reached max depth
