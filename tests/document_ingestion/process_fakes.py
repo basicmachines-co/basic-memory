@@ -65,6 +65,8 @@ class FakeProcess:
             raise ProcessLookupError
         self.killed = True
         self.returncode = -9
+        self.stdout.feed_eof()
+        self.stderr.feed_eof()
 
     async def wait(self) -> int:
         self.waited = True

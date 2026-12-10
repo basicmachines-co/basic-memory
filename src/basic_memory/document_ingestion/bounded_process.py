@@ -14,6 +14,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from functools import partial
+
+from anyio import CancelScope
+from anyio.from_thread import start_blocking_portal
 
 
 class BoundedProcessError(RuntimeError):
@@ -58,6 +62,23 @@ async def run_bounded_process(
     :class:`BoundedProcessError` subclass for every failure mode so the caller
     can name the failure in its own domain terms.
     """
+    run = partial(_run_on_current_loop, argv, stdin_bytes, timeout_seconds, max_output_bytes)
+    try:
+        return await run()
+    except BoundedProcessSpawnError:
+        # Windows uses a selector loop for SQLite. Only the extractor and its
+        # pipes need a proactor loop, which the portal owns until the child exits.
+        proactor = getattr(asyncio, "ProactorEventLoop", None)
+        if proactor is None:
+            raise
+
+    with start_blocking_portal(backend_options={"loop_factory": proactor}) as portal:
+        return await asyncio.wrap_future(portal.start_task_soon(run))
+
+
+async def _run_on_current_loop(
+    argv: Sequence[str], stdin_bytes: bytes, timeout_seconds: float, max_output_bytes: int
+) -> bytes:
     try:
         process = await asyncio.create_subprocess_exec(
             *argv,
@@ -66,13 +87,8 @@ async def run_bounded_process(
             stderr=asyncio.subprocess.PIPE,
         )
     except NotImplementedError as error:
-        # Trigger: the running loop cannot spawn subprocesses. Basic Memory
-        # installs the selector loop on Windows for aiosqlite (see db.py),
-        # and that loop has no subprocess transport.
-        # Outcome: a named error instead of a bare NotImplementedError.
         raise BoundedProcessSpawnError(
-            "child process needs an event loop with subprocess support; "
-            "Basic Memory runs the selector loop on Windows"
+            "child process needs an event loop with subprocess support"
         ) from error
     try:
         async with asyncio.timeout(timeout_seconds):
@@ -108,7 +124,15 @@ async def kill_and_wait(process: asyncio.subprocess.Process) -> None:
             # The child can exit between the returncode check and the signal.
             # Waiting still reaps it and preserves the caller's original outcome.
             pass
-    await process.wait()
+    # Portal cancellation stays active at each await. Finish cleanup before
+    # releasing the caller's extraction slot.
+    with CancelScope(shield=True):
+        # A paused, full pipe can keep wait() blocked even after the child exits.
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                while await stream.read(_PIPE_CHUNK_BYTES):
+                    pass
+        await process.wait()
 
 
 # Read pipes in modest chunks so the ceiling applies as bytes arrive rather than
