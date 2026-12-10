@@ -146,6 +146,17 @@ async def test_frontmatter_query_with_no_matches(client, test_project):
     assert text == "No notes under '/' match the filters."
 
 
+@pytest.mark.asyncio
+async def test_empty_later_frontmatter_page_points_back_to_page_one(client, test_project):
+    await _seed(test_project.name)
+
+    text = await find_text(
+        path="tasks", filters={"status": "active"}, page=2, page_size=1, project=test_project.name
+    )
+
+    assert text == "No results on page 2. Try page 1."
+
+
 # --- Refusals ---
 
 
