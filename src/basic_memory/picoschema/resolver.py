@@ -1,7 +1,7 @@
 """Schema resolver for Basic Memory.
 
 Finds the applicable schema for a note using a priority-based resolution order:
-  1. Inline schema  -> frontmatter['schema'] is a dict
+  1. Inline schema  -> frontmatter['schema'] is a dict (unless the note is itself a schema note)
   2. Explicit ref    -> frontmatter['schema'] is a string (entity name or permalink)
   3. Implicit by type -> frontmatter['type'] matches a schema note's entity field
   4. No schema       -> returns None (perfectly fine)
@@ -54,7 +54,8 @@ async def resolve_schema(
     """Resolve the schema for a note based on its frontmatter.
 
     Resolution order:
-    1. Inline schema (frontmatter['schema'] is a dict) - parsed directly
+    1. Inline schema (frontmatter['schema'] is a dict) - parsed directly,
+       except on a schema note (type: schema), where it defines other notes
     2. Explicit reference (frontmatter['schema'] is a string) - looked up via search_fn
     3. Implicit by type (frontmatter['type']) - searches for schema note with matching entity
     4. No schema - returns None
@@ -93,11 +94,14 @@ async def resolve_schema_with_source[Source](
     """
     schema_value = note_frontmatter.get("schema")
 
+    note_type = note_frontmatter.get("type")
+
     # --- 1. Inline schema ---
     # Trigger: schema field is a dict (the Picoschema definition lives in this note)
-    # Why: inline schemas are self-contained, no lookup needed
-    # Outcome: parse and return immediately
-    if isinstance(schema_value, dict):
+    # Why: inline schemas are self-contained, no lookup needed. A schema note's dict
+    #   describes the notes of its entity type, not the schema note itself
+    # Outcome: parse and return immediately; a schema note resolves by its type instead
+    if isinstance(schema_value, dict) and note_type != "schema":
         return ResolvedSchema(
             _schema_from_inline(schema_value, note_frontmatter), inline_source, kind="inline"
         )
@@ -115,10 +119,9 @@ async def resolve_schema_with_source[Source](
             )
 
     # --- 3. Implicit by type ---
-    # Trigger: no schema field, but the note has a type field
+    # Trigger: steps 1 and 2 found no schema, but the note has a type field
     # Why: convention — a note with type: Person looks for a schema with entity: Person
     # Outcome: search for a schema note whose entity matches the note's type
-    note_type = note_frontmatter.get("type")
     if note_type:
         candidates = await search_fn(note_type)
         if candidates:

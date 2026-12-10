@@ -231,6 +231,54 @@ async def test_validate_with_inline_schema(
 
 
 @pytest.mark.asyncio
+async def test_validate_does_not_apply_a_schema_note_to_itself(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """A schema note's fields describe its entity type, not the schema note (#2275)."""
+    schema_entity, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="Widget",
+            directory="schemas",
+            note_type="schema",
+            entity_metadata={
+                "entity": "widget",
+                "schema": {"owner": "string"},
+                "settings": {"validation": "strict"},
+            },
+            content="# Widget",
+        )
+    )
+    await search_service.index_entity(schema_entity)
+    widget, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="Sprocket", directory="widgets", note_type="widget", content="# Sprocket"
+        )
+    )
+    await search_service.index_entity(widget)
+
+    for params in ({"identifier": schema_entity.permalink}, {"note_type": "schema"}):
+        response = await client.post(f"{v2_project_url}/schema/validate", params=params)
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total_entities"] == 1
+        assert data["total_notes"] == 0
+        assert data["error_count"] == 0
+
+    # The schema still applies to the notes it describes.
+    response = await client.post(
+        f"{v2_project_url}/schema/validate", params={"identifier": widget.permalink}
+    )
+    data = response.json()
+    assert data["error_count"] == 1
+    assert "owner" in data["results"][0]["errors"][0]
+
+
+@pytest.mark.asyncio
 async def test_validate_invalid_mode_returns_client_error(
     client: AsyncClient,
     test_project: Project,
