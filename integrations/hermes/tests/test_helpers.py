@@ -240,6 +240,21 @@ def test_translate_search_no_limit(bm):
     assert args == {"project": "proj", "query": "hi"}
 
 
+@pytest.mark.parametrize("query_args", [{}, {"query": "migration"}])
+def test_translate_search_with_narrowing(bm, query_args):
+    narrowing = {
+        "filters": {"status": "open"},
+        "note_types": ["meeting"],
+        "items": ["observation"],
+        "categories": ["decision"],
+        "path": "projects",
+        "since": "7d",
+    }
+    tool, args = bm._translate_args("bm_search", {**query_args, **narrowing, "limit": 2}, "proj")
+    assert tool == "bm_search"
+    assert args == {"project": "proj", **query_args, **narrowing, "page_size": 2}
+
+
 def test_translate_read(bm):
     tool, args = bm._translate_args("bm_read", {"identifier": "x/y"}, "proj")
     assert tool == "bm_read"
@@ -433,6 +448,14 @@ def test_translate_read_forwards_frontmatter_and_output_format(bm):
         "include_frontmatter": True,
         "output_format": "json",
     }
+
+
+def test_search_tool_schema_accepts_narrowing_without_query(bm):
+    schema = next(tool for tool in bm.TOOL_SCHEMAS if tool["name"] == "bm_search")["parameters"]
+    assert "query" not in schema.get("required", [])
+    assert {"filters", "note_types", "items", "categories", "path", "since"} <= set(
+        schema["properties"]
+    )
 
 
 def test_note_tool_schemas_expose_passthrough_fields(bm):
