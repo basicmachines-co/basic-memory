@@ -13,6 +13,7 @@ its output contract, and the error types its callers see.
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Sequence
 from functools import partial
 
@@ -72,8 +73,33 @@ async def run_bounded_process(
         if proactor is None:
             raise
 
-    with start_blocking_portal(backend_options={"loop_factory": proactor}) as portal:
+    portal_manager = start_blocking_portal(backend_options={"loop_factory": proactor})
+    opening = asyncio.create_task(asyncio.to_thread(portal_manager.__enter__))
+    try:
+        portal = await asyncio.shield(opening)
         return await asyncio.wrap_future(portal.start_task_soon(run))
+    finally:
+        exc_type, exc, traceback = sys.exc_info()
+
+        async def close_portal() -> None:
+            # Startup may still be in flight. Pair every successful enter with
+            # an exit, and join the portal thread off the caller's event loop.
+            await opening
+            await asyncio.to_thread(portal_manager.__exit__, exc_type, exc, traceback)
+
+        # AnyIO shields its own scopes, but an asyncio caller may cancel us
+        # again during cleanup. Keep ownership until the worker slot is free.
+        with CancelScope(shield=True):
+            closing = asyncio.create_task(close_portal())
+            interrupted = None
+            while not closing.done():
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError as cancellation:
+                    interrupted = cancellation
+            closing.result()
+            if interrupted is not None:
+                raise interrupted
 
 
 async def _run_on_current_loop(
