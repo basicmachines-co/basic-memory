@@ -3,19 +3,25 @@
 The behaviour against a real held lock is pinned in
 ``tests/api/v2/test_note_write_lock_timeout.py``. These tests pin the pieces that
 need no database: which statement is issued and when, which error counts as a
-lock timeout, how query text is redacted, and how the limit is configured.
+lock timeout, how query text is redacted, how the limit is configured, and what
+the diagnostic exports to Logfire and how long it may take.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
+import time
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from logfire.testing import CaptureLogfire, capfire as capfire
 from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import basic_memory.services.note_write_lock_timeout as note_write_lock_timeout
 from basic_memory.config import BasicMemoryConfig
 from basic_memory.config_models import (
     DEFAULT_NOTE_WRITE_LOCK_TIMEOUT_SECONDS,
@@ -23,7 +29,10 @@ from basic_memory.config_models import (
 )
 from basic_memory.services.note_content_writes import NoteContentMutationService
 from basic_memory.services.note_write_lock_timeout import (
+    NOTE_WRITE_LOCK_TIMEOUT_DIAGNOSTIC_FAILED_EVENT,
+    NOTE_WRITE_LOCK_TIMEOUT_EVENT,
     is_lock_not_available,
+    log_note_write_lock_holders,
     redact_query_text,
     set_note_write_lock_timeout,
 )
@@ -126,6 +135,25 @@ def test_other_database_errors_are_not_lock_timeouts(sqlstate: str | None) -> No
         ),
         ("SELECT 'it''s' , E'x\\ny'", "SELECT ? , E?"),
         ("SELECT $$dollar secret$$, $tag$tagged secret$tag$", "SELECT ?, ?"),
+        # A backslash escapes the quote inside an escape string, so it does not
+        # close the literal.
+        ("SELECT E'secret\\'visible'", "SELECT E?"),
+        ("SELECT e'secret\\'visible', 'other'", "SELECT e?, ?"),
+        ("SELECT E'a\\\\', 'secret'", "SELECT E?, ?"),
+        # A standard literal treats the backslash as text and closes at the quote.
+        ("SELECT 'a\\', 'secret'", "SELECT ?, ?"),
+        # The e of a type name is not an escape-string prefix.
+        ("SELECT date'2026\\', 'secret'", "SELECT date?, ?"),
+        # A tagged dollar quote closes only at the same tag.
+        ("SELECT $tag$secret$$visible$tag$", "SELECT ?"),
+        ("SELECT $a$secret$b$visible$a$, 1", "SELECT ?, 1"),
+        ("SELECT $tag$secret$$visible", "SELECT ?"),
+        # Quotes in comments and quoted identifiers do not open a literal.
+        ("SELECT 1 -- it's\n, 'secret'", "SELECT 1 -- it's\n, ?"),
+        ("SELECT /* it's /* nested's */ */ 'secret'", "SELECT /* it's /* nested's */ */ ?"),
+        ("SELECT \"it's\", 'secret'", 'SELECT "it\'s", ?'),
+        # A $ inside an identifier does not open a dollar quote.
+        ("SELECT foo$bar$, 'secret'", "SELECT foo$bar$, ?"),
         # pg_stat_activity truncates long queries, which can cut a literal open.
         ("INSERT INTO note VALUES ('unterminated secr", "INSERT INTO note VALUES (?"),
         # Bind parameters are not literals.
@@ -191,3 +219,102 @@ def test_service_takes_the_environment_limit_when_none_is_passed(
     )
     assert from_env.lock_timeout_seconds == 0
     assert explicit.lock_timeout_seconds == 3
+
+
+def exported(capfire: CaptureLogfire, name: str) -> list[dict[str, Any]]:
+    return [span for span in capfire.exporter.exported_spans_as_dict() if span["name"] == name]
+
+
+async def log_holders() -> None:
+    await log_note_write_lock_holders(
+        cast(Any, object()),
+        project_external_id="project-1",
+        mutation_kind="edit",
+        lock_timeout_seconds=0.5,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_exports_exactly_one_logfire_warning(
+    capfire: CaptureLogfire,
+    loguru_to_logfire: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loguru reaches Logfire through its handler, so a direct Logfire call would duplicate."""
+    holder = {"pid": 42, "state": "idle in transaction", "transaction_age_seconds": 1.0}
+
+    async def holders(*_: object, **__: object) -> list[dict[str, Any]]:
+        return [holder]
+
+    monkeypatch.setattr(note_write_lock_timeout, "load_note_write_lock_holders", holders)
+    capfire.exporter.clear()
+
+    await log_holders()
+
+    records = capfire.exporter.exported_spans_as_dict()
+    assert [record["name"] for record in records] == [NOTE_WRITE_LOCK_TIMEOUT_EVENT]
+    attributes = records[0]["attributes"]
+    assert attributes["logfire.level_num"] == 13  # warning
+    assert attributes["project_external_id"] == "project-1"
+    assert attributes["mutation_kind"] == "edit"
+    assert attributes["lock_timeout_seconds"] == 0.5
+    assert attributes["holder_count"] == 1
+    holders_attribute = attributes["holders"]
+    if isinstance(holders_attribute, str):
+        holders_attribute = json.loads(holders_attribute)
+    assert holders_attribute == [holder]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_diagnostic_exports_exactly_one_logfire_warning(
+    capfire: CaptureLogfire,
+    loguru_to_logfire: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def broken(*_: object, **__: object) -> list[dict[str, Any]]:
+        raise RuntimeError("pg_stat_activity unreadable")
+
+    monkeypatch.setattr(note_write_lock_timeout, "load_note_write_lock_holders", broken)
+    capfire.exporter.clear()
+
+    await log_holders()
+
+    records = capfire.exporter.exported_spans_as_dict()
+    assert [record["name"] for record in records] == [
+        NOTE_WRITE_LOCK_TIMEOUT_DIAGNOSTIC_FAILED_EVENT
+    ]
+    attributes = records[0]["attributes"]
+    assert attributes["error_type"] == "RuntimeError"
+    assert attributes["error"] == "pg_stat_activity unreadable"
+    assert attributes["mutation_kind"] == "edit"
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_diagnostic_gives_up_within_its_budget(
+    capfire: CaptureLogfire,
+    loguru_to_logfire: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A diagnostic stuck on pool checkout must not hold back the caller's 503."""
+    budget = 0.2
+
+    async def stalled(*_: object, **__: object) -> list[dict[str, Any]]:
+        await asyncio.sleep(30)
+        return []
+
+    monkeypatch.setattr(note_write_lock_timeout, "load_note_write_lock_holders", stalled)
+    monkeypatch.setattr(note_write_lock_timeout, "LOCK_HOLDER_DIAGNOSTIC_BUDGET_SECONDS", budget)
+    capfire.exporter.clear()
+
+    started = time.monotonic()
+    await asyncio.wait_for(log_holders(), timeout=5)
+    elapsed = time.monotonic() - started
+
+    assert budget <= elapsed < budget + 1, elapsed
+    [failure] = exported(capfire, NOTE_WRITE_LOCK_TIMEOUT_DIAGNOSTIC_FAILED_EVENT)
+    assert failure["attributes"]["error_type"] == "TimeoutError"
+    assert exported(capfire, NOTE_WRITE_LOCK_TIMEOUT_EVENT) == []
+
+
+def test_diagnostic_budget_keeps_the_503_within_two_seconds_of_the_lock_timeout() -> None:
+    assert note_write_lock_timeout.LOCK_HOLDER_DIAGNOSTIC_BUDGET_SECONDS < 2

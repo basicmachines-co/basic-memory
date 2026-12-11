@@ -19,11 +19,11 @@ This module supplies the three pieces of the fix:
 
 from __future__ import annotations
 
+import asyncio
 import math
 import re
 from typing import Any
 
-import logfire
 from loguru import logger
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
@@ -33,11 +33,16 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 LOCK_NOT_AVAILABLE_SQLSTATE = "55P03"
 
 NOTE_WRITE_LOCK_TIMEOUT_EVENT = "note write lock timeout"
+NOTE_WRITE_LOCK_TIMEOUT_DIAGNOSTIC_FAILED_EVENT = "note write lock timeout diagnostic failed"
 NOTE_WRITE_LOCK_TIMEOUT_MESSAGE = "The project is busy with another change. Retry the write."
 NOTE_WRITE_RETRY_AFTER_SECONDS = 2
 
-# The diagnostic must never become a second long wait.
-LOCK_HOLDER_QUERY_TIMEOUT = "2s"
+# The diagnostic must never become a second long wait. The wall-clock budget
+# covers connection checkout and the query, and keeps the caller's 503 within
+# the lock timeout plus 2 s. The server-side statement timeout matches it, so
+# PostgreSQL also stops the query if the client's cancel is lost.
+LOCK_HOLDER_DIAGNOSTIC_BUDGET_SECONDS = 1.5
+LOCK_HOLDER_QUERY_TIMEOUT = "1500ms"
 LOCK_HOLDER_LIMIT = 5
 LOCK_HOLDER_QUERY_CHARS = 200
 
@@ -66,24 +71,132 @@ LOCK_HOLDER_QUERY = text(
     """
 )
 
-# A single-quoted literal ('' escapes a quote, E'' strings included), or a
-# dollar-quoted one ($$...$$ or $tag$...$tag$). An unterminated literal, as left
-# by pg_stat_activity's own truncation, runs to the end of the text.
-_QUOTED_LITERAL = re.compile(
-    r"'(?:[^']|'')*(?:'|$)|\$(?P<tag>[A-Za-z_][A-Za-z_0-9]*)?\$.*?(?:\$(?P=tag)\$|\$\$|$)",
-    re.DOTALL,
+# A dollar-quote delimiter: $$ or $tag$, where a tag is an identifier with no $.
+_DOLLAR_QUOTE_DELIMITER = re.compile(
+    r"\$(?:[A-Za-z_\x80-\U0010ffff][A-Za-z_0-9\x80-\U0010ffff]*)?\$"
 )
+
+
+def _is_identifier_char(char: str) -> bool:
+    """Whether a character can continue a PostgreSQL identifier or keyword."""
+    return char.isalnum() or char in "_$" or ord(char) >= 0x80
+
+
+def _end_of_quoted_string(query: str, start: int, *, backslash_escapes: bool) -> int:
+    """The index just past the single-quoted literal opening at ``start``.
+
+    ``''`` is a quote inside any literal. In an escape string (``E'...'``) a
+    backslash also escapes the next character, so ``\\'`` does not close it.
+    An unterminated literal runs to the end of the text.
+    """
+    index = start + 1
+    while index < len(query):
+        char = query[index]
+        if backslash_escapes and char == "\\":
+            index += 2
+        elif char == "'":
+            if query.startswith("'", index + 1):
+                index += 2
+            else:
+                return index + 1
+        else:
+            index += 1
+    return len(query)
+
+
+def _end_of_block_comment(query: str, start: int) -> int:
+    """The index just past the block comment opening at ``start``; they nest."""
+    depth = 0
+    index = start
+    while index < len(query):
+        if query.startswith("/*", index):
+            depth += 1
+            index += 2
+        elif query.startswith("*/", index):
+            depth -= 1
+            index += 2
+            if depth == 0:
+                return index
+        else:
+            index += 1
+    return len(query)
+
+
+def _end_of_quoted_identifier(query: str, start: int) -> int:
+    """The index just past the double-quoted identifier opening at ``start``."""
+    index = start + 1
+    while index < len(query):
+        if query[index] == '"':
+            if query.startswith('"', index + 1):
+                index += 2
+            else:
+                return index + 1
+        else:
+            index += 1
+    return len(query)
 
 
 def redact_query_text(query: str | None) -> str | None:
     """Replace quoted literals with ``?`` and keep the first 200 characters.
+
+    This scans the text the way PostgreSQL's lexer does, so a quote character
+    inside a comment or a quoted identifier cannot shift which text is treated
+    as a literal. It redacts standard (``'...'``), escape (``E'...'``) and
+    dollar-quoted (``$$...$$``, ``$tag$...$tag$``) literals. A tagged literal
+    ends only at the same tag. An unterminated literal, as left by
+    pg_stat_activity's own truncation, runs to the end of the text.
 
     Literals are replaced before truncating, so a cut can never expose part of
     one.
     """
     if query is None:
         return None
-    return _QUOTED_LITERAL.sub("?", query)[:LOCK_HOLDER_QUERY_CHARS]
+    parts: list[str] = []
+    copied_up_to = 0
+    index = 0
+    length = len(query)
+    while index < length:
+        char = query[index]
+        previous = query[index - 1] if index > 0 else ""
+        if query.startswith("--", index):
+            newline = query.find("\n", index)
+            index = length if newline == -1 else newline + 1
+        elif query.startswith("/*", index):
+            index = _end_of_block_comment(query, index)
+        elif char == '"':
+            index = _end_of_quoted_identifier(query, index)
+        elif char == "'":
+            # E'...' is an escape string only when the E starts a token: in
+            # date'...' the e ends a type name, and the literal is standard.
+            backslash_escapes = previous in ("E", "e") and (
+                index < 2 or not _is_identifier_char(query[index - 2])
+            )
+            end = _end_of_quoted_string(query, index, backslash_escapes=backslash_escapes)
+            parts.append(query[copied_up_to:index])
+            parts.append("?")
+            copied_up_to = index = end
+        elif char == "$" and not (previous and _is_identifier_char(previous)):
+            # A $ that continues an identifier (foo$bar) or is a bind parameter
+            # ($1) does not open a dollar-quoted literal.
+            opening = _DOLLAR_QUOTE_DELIMITER.match(query, index)
+            if opening is None:
+                index += 1
+                continue
+            closing = query.find(opening.group(), opening.end())
+            end = length if closing == -1 else closing + len(opening.group())
+            parts.append(query[copied_up_to:index])
+            parts.append("?")
+            copied_up_to = index = end
+        elif _is_identifier_char(char):
+            # Skip the whole identifier, so a $ inside it is never read as a
+            # dollar-quote opening.
+            index += 1
+            while index < length and _is_identifier_char(query[index]):
+                index += 1
+        else:
+            index += 1
+    parts.append(query[copied_up_to:])
+    return "".join(parts)[:LOCK_HOLDER_QUERY_CHARS]
 
 
 def is_postgres_session(session: AsyncSession) -> bool:
@@ -171,38 +284,27 @@ async def log_note_write_lock_holders(
     a failure is logged and swallowed. Run it after the failed transaction has
     rolled back, on a fresh session, so the write's own locks are gone.
     """
+    context = {
+        "project_external_id": project_external_id,
+        "mutation_kind": mutation_kind,
+        "lock_timeout_seconds": lock_timeout_seconds,
+    }
     try:
-        holders = await load_note_write_lock_holders(
-            session_maker, min_age_seconds=lock_timeout_seconds
-        )
+        # The whole diagnostic, connection checkout included, shares one
+        # wall-clock budget. Under contention the pool can make a checkout wait
+        # far longer than any statement, and the caller's 503 waits on this.
+        async with asyncio.timeout(LOCK_HOLDER_DIAGNOSTIC_BUDGET_SECONDS):
+            holders = await load_note_write_lock_holders(
+                session_maker, min_age_seconds=lock_timeout_seconds
+            )
     except Exception as error:
-        logger.opt(exception=error).warning(
-            "Note write lock timeout diagnostic failed: project_external_id={} mutation_kind={}",
-            project_external_id,
-            mutation_kind,
-        )
-        logfire.warn(
-            "note write lock timeout diagnostic failed",
-            project_external_id=project_external_id,
-            mutation_kind=mutation_kind,
-            lock_timeout_seconds=lock_timeout_seconds,
-            error_type=type(error).__name__,
-            error=str(error),
-        )
+        # Loguru is the one export path: Basic Memory and its hosted runtime
+        # both forward Loguru records to Logfire, where the bound fields become
+        # attributes. A second, direct Logfire call would export a duplicate.
+        logger.bind(**context, error_type=type(error).__name__, error=str(error)).opt(
+            exception=error
+        ).warning(NOTE_WRITE_LOCK_TIMEOUT_DIAGNOSTIC_FAILED_EVENT)
         return
-    logfire.warn(
-        NOTE_WRITE_LOCK_TIMEOUT_EVENT,
-        project_external_id=project_external_id,
-        mutation_kind=mutation_kind,
-        lock_timeout_seconds=lock_timeout_seconds,
-        holder_count=len(holders),
-        holders=holders,
-    )
-    logger.warning(
-        "Note write gave up waiting on a lock: project_external_id={} mutation_kind={} "
-        "lock_timeout_seconds={} holders={}",
-        project_external_id,
-        mutation_kind,
-        lock_timeout_seconds,
-        holders,
+    logger.bind(**context, holder_count=len(holders), holders=holders).warning(
+        NOTE_WRITE_LOCK_TIMEOUT_EVENT
     )

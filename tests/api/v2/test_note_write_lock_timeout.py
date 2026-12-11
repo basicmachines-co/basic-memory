@@ -72,6 +72,11 @@ def postgres_only[T](test: T) -> T:
     return cast(T, pytest.mark.postgres(pytest.mark.usefixtures("require_postgres")(test)))
 
 
+@pytest.fixture(autouse=True)
+def forward_loguru_to_logfire(loguru_to_logfire: None) -> None:
+    """The warnings reach Logfire through Loguru, as in a deployed process."""
+
+
 @pytest.fixture
 def lock_timeout(app_config: BasicMemoryConfig) -> BasicMemoryConfig:
     """Give the API's note writes a small lock timeout."""
