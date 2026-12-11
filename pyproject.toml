@@ -85,6 +85,10 @@ documents = [
     # Footnote parsing for the document page-citation tests.
     "mdit-py-plugins>=0.6.1",
 ]
+# Basic Memory capability for Pydantic AI agents (basic_memory.integrations.pydantic_ai).
+pydantic-ai = [
+    "pydantic-ai-slim>=2.80.0,<3",
+]
 
 [project.urls]
 Homepage = "https://github.com/basicmachines-co/basic-memory"
@@ -162,6 +166,8 @@ dev = [
     "markitdown[docx,pptx]>=0.1.7,<0.2",
     # Footnote parsing for the document page-citation tests.
     "mdit-py-plugins>=0.6.1",
+    # The Pydantic AI capability tests (basic_memory.integrations.pydantic_ai).
+    "pydantic-ai-slim>=2.80.0,<3",
 ]
 
 [tool.hatch.version]

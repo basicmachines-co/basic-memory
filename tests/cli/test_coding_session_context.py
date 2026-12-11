@@ -11,6 +11,7 @@ from typer.testing import CliRunner
 
 from basic_memory.cli.commands import hook as hook_module
 from basic_memory.cli.main import app as cli_app
+from basic_memory.hooks.brief import build_brief, gather_brief_context, rows
 from typing import Any
 
 runner = CliRunner()
@@ -169,35 +170,43 @@ def test_coding_recall_filters_by_repository_and_merges_codex_sessions() -> None
         return {"results": []}
 
     profile = hook_module.PROFILES[hook_module.Harness.codex]
-    with patch.object(hook_module, "_query", side_effect=fake_query):
-        context = asyncio.run(
-            hook_module._gather_context(
-                profile,
-                "demo",
-                "7d",
-                [],
-                repository="basicmachines-co/basic-memory",
-            )
+    context = asyncio.run(
+        gather_brief_context(
+            fake_query,
+            profile,
+            "demo",
+            "7d",
+            [],
+            repository="basicmachines-co/basic-memory",
         )
+    )
 
     coding_query = next(query for query in queries if query.get("note_types") == ["coding_session"])
     assert coding_query["filters"] == {"repository": "basicmachines-co/basic-memory"}
-    assert [row["title"] for row in hook_module._rows(context.sessions)] == ["Coding", "Legacy"]
+    assert [row["title"] for row in rows(context.sessions)] == ["Coding", "Legacy"]
     assert all(query.get("note_types") != ["codex_session", "session"] for query in queries)
 
 
 def test_coding_recall_requires_configured_repository() -> None:
     profile = hook_module.PROFILES[hook_module.Harness.codex]
-    with patch.object(hook_module, "_gather_context") as gather_context:
-        brief = hook_module._build_brief(
+    queries: list[str | None] = []
+
+    async def recording_query(project: str | None, **filters: object) -> dict[str, Any]:
+        queries.append(project)
+        return {"results": []}
+
+    brief = asyncio.run(
+        build_brief(
+            recording_query,
             profile,
             {"primaryProject": "demo", "sessionProfile": "coding"},
             configured=True,
         )
+    )
 
     assert "Coding session setup is incomplete" in brief
     assert "basicMemory.repository" in brief
-    gather_context.assert_not_called()
+    assert queries == []
 
 
 def test_required_git_value_rejects_non_repository(tmp_path: Path) -> None:
