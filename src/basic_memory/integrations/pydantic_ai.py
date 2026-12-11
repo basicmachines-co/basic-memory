@@ -67,6 +67,13 @@ AGENT_NAME = "pydantic-ai"
 # References are whole notes an agent was asked to work from, so they get far
 # more room than the brief's summary lists, and fail rather than truncate.
 DEFAULT_REFERENCE_BUDGET = 100_000
+# Seconds to connect and finish the MCP handshake. pydantic-ai's default is 5,
+# but a cold `basic-memory mcp` start (imports, config, database open) is slower:
+# the handshake takes ~3s alone on a laptop and 6.4-6.8s with 12 servers starting
+# at once; it ran past 5s on a GitHub ubuntu runner under xdist (#2280 CI), and
+# core's one-process stdio test takes 7-9s end to end on those runners. 30s is
+# over 4x the worst observed; a server that never answers still fails the run.
+DEFAULT_INIT_TIMEOUT = 30.0
 
 
 # --- Skills ---
@@ -280,6 +287,7 @@ class BasicMemory(AbstractCapability[Any]):
     every call reads and writes. With `repository` (owner/name), the brief recalls
     that repository's coding sessions and checkpoints can be written.
     `reference_budget` caps the characters all referenced notes may take together.
+    `init_timeout` bounds connecting to the server, in seconds.
     """
 
     server: MCPToolsetClient
@@ -288,6 +296,7 @@ class BasicMemory(AbstractCapability[Any]):
     repository: str | None = None
     references: Sequence[str] = ()
     reference_budget: int = DEFAULT_REFERENCE_BUDGET
+    init_timeout: float = DEFAULT_INIT_TIMEOUT
     recall_timeframe: str = PYDANTIC_AI_PROFILE.default_recall_timeframe
     checkpoint_folder: str = PYDANTIC_AI_PROFILE.default_capture_folder
     checkpoint_on_compact: bool = True
@@ -307,7 +316,12 @@ class BasicMemory(AbstractCapability[Any]):
 
     def __post_init__(self) -> None:
         # An explicit toolset id keeps tool names stable under durable execution.
-        self.toolset = MCPToolset(self.server, id="basic-memory", headers=self.headers)
+        self.toolset = MCPToolset(
+            self.server,
+            id="basic-memory",
+            headers=self.headers,
+            init_timeout=self.init_timeout,
+        )
 
     @override
     def get_toolset(self) -> MCPToolset[Any]:

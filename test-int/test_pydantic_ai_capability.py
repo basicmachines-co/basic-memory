@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, override
 
 import pytest
+from fastmcp.client.transports import StdioTransport
 from fastmcp.exceptions import ToolError
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
@@ -435,8 +436,28 @@ def test_skills_directory_is_the_skill_set_bm_ships():
         assert shipped == (REPO_ROOT / "skills" / name / "SKILL.md").read_bytes()
 
 
+def test_local_server_runs_basic_memory_mcp_over_stdio():
+    server = local_server()
+
+    assert isinstance(server, StdioTransport)
+    assert server.command == "basic-memory"
+    assert server.args == ["mcp", "--transport", "stdio"]
+    assert server.env is None
+
+    custom = local_server(command=("uvx", "basic-memory"), env={"HOME": "/srv/agent"})
+    assert custom.command == "uvx"
+    assert custom.args == ["basic-memory", "mcp", "--transport", "stdio"]
+    assert custom.env == {"HOME": "/srv/agent"}
+
+
 @pytest.mark.asyncio
 async def test_local_stdio_server(tmp_path: Path):
+    """One real `basic-memory mcp` process serves the whole agent run.
+
+    The session stays open across the seed write, the brief, and the run, so the
+    test starts exactly one cold server and waits on it with the capability's own
+    init_timeout (DEFAULT_INIT_TIMEOUT, sized to measured CI cold starts).
+    """
     home = tmp_path / "home"
     home.mkdir()
     server = local_server(
@@ -449,9 +470,10 @@ async def test_local_stdio_server(tmp_path: Path):
         },
     )
     memory = BasicMemory(server=server, project="main", repository=REPOSITORY)
-    await seed(memory, "Local task", "task", status="active")
 
-    result = await Agent(FunctionModel(recorder()), capabilities=[memory]).run("Orient.")
+    async with memory.toolset:
+        await seed(memory, "Local task", "task", status="active")
+        result = await Agent(FunctionModel(recorder()), capabilities=[memory]).run("Orient.")
 
     (brief,) = data_parts(MemoryBriefPart, result.all_messages())
     assert "Local task" in brief.content
