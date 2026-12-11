@@ -11,9 +11,12 @@ plugins give a coding session:
   (`MemoryBriefPart`) before the run's prompt; only the short how-to-use-memory
   guidance is an instruction.
 - **References**: notes the caller names (permalinks or `memory://` URLs), each
-  read in full into its own data part (`ReferencedNotePart`). They have their own
-  budget, separate from the brief's cap. A reference that cannot be read, or does
-  not fit the budget, fails the run; it is never truncated.
+  read in full into its own data part (`ReferencedNotePart`). A reference may
+  name its project (`specs/...`, `memory://specs/...`, `<workspace>/specs/...`) and
+  is then read from that project, the reading the `bm_*` tools give
+  `<project>/path`; any other reference reads from the configured project. They
+  have their own budget, separate from the brief's cap. A reference that cannot be
+  read, or does not fit the budget, fails the run; it is never truncated.
 - **Checkpoint**: `write_checkpoint` writes one `coding_session` note from data the
   caller supplies; pass `checkpoint` to write it when a run finishes.
 - **Compaction**: after the agent's history is compacted, the agent is asked to
@@ -30,7 +33,7 @@ Install with `pip install 'basic-memory[pydantic-ai]'`.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from copy import copy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -62,6 +65,11 @@ from basic_memory.hooks.brief import (
     gather_brief_context,
     truncate_data,
 )
+from basic_memory.mcp.project_context_identifiers import (
+    identifier_path,
+    split_project_permalink_prefix,
+)
+from basic_memory.utils import generate_permalink
 
 AGENT_NAME = "pydantic-ai"
 # References are whole notes an agent was asked to work from, so they get far
@@ -174,6 +182,65 @@ class ReferenceBudgetExceeded(ValueError):
     """A referenced note does not fit what is left of the reference budget."""
 
 
+class AmbiguousReferenceProject(ValueError):
+    """A referenced note names a project that more than one workspace holds."""
+
+
+def reference_project(
+    reference: str,
+    projects: Sequence[Mapping[str, Any]],
+    default: str,
+) -> str:
+    """The project a reference names, or `default` when it names none.
+
+    A leading project segment reads from that project, the same reading the
+    `bm_*` tools give `<project>/path`: `specs/SPEC-94`, `memory://specs/SPEC-94`
+    and `<workspace>/specs/SPEC-94` all read from `specs`. Any other reference is
+    a note in `default`, the project the capability was configured with.
+
+    How many leading segments a project takes is a fact about the listed
+    projects, never about the string — 'Research/2026' is one project — so the
+    split is `split_project_permalink_prefix`'s. A reference that spells a bare
+    project name with nothing after it is a note title, not a project root, the
+    same rule `bm_read`'s own routing applies.
+
+    `projects` are `bm_project_list`'s JSON rows. A row also reachable as
+    `<workspace>/<project>` routes by that spelling, because a bare name is
+    unique only inside one workspace; when two rows share one, the reference is
+    ambiguous and raises rather than picking one.
+    """
+    # Every spelling a listed project answers to, mapped to the routing name
+    # that spelling is passed to the tools as.
+    spellings: dict[str, set[str]] = {}
+    for row in projects:
+        name: str = row["name"]
+        qualified_name: str | None = row["qualified_name"]
+        spellings.setdefault(generate_permalink(name), set()).add(qualified_name or name)
+        if qualified_name:
+            spellings.setdefault(generate_permalink(qualified_name), set()).add(qualified_name)
+
+    claimed = split_project_permalink_prefix(reference, spellings)
+    # Trigger: the reference names no project, or names one with nothing after it.
+    # Why: a bare project name is a title to look up, not a route; that is the
+    #      line bm_read's own prefix detection holds.
+    # Outcome: the note is read from the configured project.
+    if claimed is None or not claimed[1]:
+        return default
+    permalink, _ = claimed
+    routing_names = spellings[permalink]
+    # Trigger: one bare project name is listed by more than one workspace.
+    # Why: the reference does not say which one, and a bare name routes to
+    #      whichever workspace the server prefers — another project's data.
+    # Outcome: fail before the model is called, naming the spelling that works.
+    if len(routing_names) > 1:
+        candidates = ", ".join(sorted(routing_names))
+        raise AmbiguousReferenceProject(
+            f"Reference {reference!r} names project '{permalink}', which {len(routing_names)} "
+            f"workspaces hold ({candidates}). Spell it '<workspace>/<project>/...' to pick one."
+        )
+    return next(iter(routing_names))
+
+
 def fenced(lines: list[str]) -> str:
     """Graph text inside a code fence that outlasts any backtick run in it.
 
@@ -284,8 +351,10 @@ class BasicMemory(AbstractCapability[Any]):
 
     `server` is anything `MCPToolset` accepts: a URL (with `headers` for auth), a
     FastMCP server, or `local_server()`. `project` names the Basic Memory project
-    every call reads and writes. With `repository` (owner/name), the brief recalls
-    that repository's coding sessions and checkpoints can be written.
+    every call reads and writes, except that a reference may name its own project
+    (`specs/...`, `memory://specs/...`, `<workspace>/specs/...`); any other
+    reference reads from `project`. With `repository` (owner/name), the brief
+    recalls that repository's coding sessions and checkpoints can be written.
     `reference_budget` caps the characters all referenced notes may take together.
     `init_timeout` bounds connecting to the server, in seconds.
     """
@@ -404,14 +473,35 @@ class BasicMemory(AbstractCapability[Any]):
         text = truncate_data("\n".join(lines), MAX_BRIEF_CHARS)
         return MemoryBriefPart(content=fenced(text.splitlines()), source=OperatorSource())
 
+    async def _projects(self) -> list[Mapping[str, Any]]:
+        """The server's projects, as the rows of bm_project_list's JSON output."""
+        result = await self._call("bm_project_list", {"output_format": "json"})
+        projects: list[Mapping[str, Any]] = result["projects"]
+        return projects
+
     async def read_references(self) -> list[ReferencedNotePart]:
         """Read every referenced note in full, within the reference budget."""
         parts: list[ReferencedNotePart] = []
         remaining = self.reference_budget
+        # Trigger: some reference is path-shaped, so it may name a project.
+        # Why: a project segment can only lead a path, so a single-segment
+        #      reference is always a note in the configured project; listing the
+        #      projects for it would add a round trip to every run for nothing.
+        # Outcome: one bm_project_list per run at most, and none for
+        #      single-segment references.
+        projects = (
+            await self._projects()
+            if any("/" in identifier_path(reference) for reference in self.references)
+            else []
+        )
         for reference in self.references:
             result = await self._call(
                 "bm_read",
-                {"identifier": reference, "project": self.project, "output_format": "json"},
+                {
+                    "identifier": reference,
+                    "project": reference_project(reference, projects, self.project),
+                    "output_format": "json",
+                },
             )
             content: str = result["content"]
             # Trigger: this note would push the references past their budget.
