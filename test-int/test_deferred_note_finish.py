@@ -5,8 +5,8 @@ the linked-note read and the cached reads they make stale) to a finish scheduler
 tests hold that work, reorder it, drop it and run it late, against a real database and
 the production mutation dependencies. They pin what makes deferring it safe: the save
 does not wait for it, a newer save wins, the materialization index's rows survive a late
-hot refresh, a dropped item is repaired by the materialization index, and one-shot
-clients drain it before they exit.
+hot refresh, a dropped item is repaired by the materialization index, one-shot clients
+drain it before they exit, and a server's shutdown waits for it only so long.
 """
 
 import asyncio
@@ -28,6 +28,7 @@ from basic_memory.index.local_notes import LocalAcceptedNotePreparerFactory
 from basic_memory.index.note_content_materialization import (
     InProcessNoteFinishScheduler,
     drain_pending_materializations,
+    shut_down_note_finishes,
 )
 from basic_memory.indexing.accepted_note_mutation_runner import (
     AcceptedNoteMutationDependencies,
@@ -645,3 +646,60 @@ async def test_the_one_shot_drain_waits_for_deferred_post_commit_work(
 
     [body] = await body_snippets(session_maker, entity_id)
     assert "alphaword" in body
+
+
+# --- Server shutdown ---
+
+
+async def test_shutdown_lets_queued_post_commit_work_finish_within_its_timeout(
+    session_maker: SessionMaker,
+    finish_pool: None,
+) -> None:
+    finished: list[NoteFinishKey] = []
+
+    def finishing(key: NoteFinishKey) -> DeferredNoteFinish:
+        async def work(_session_maker: SessionMaker) -> None:
+            await asyncio.sleep(0)
+            finished.append(key)
+
+        return work
+
+    scheduler = pooled_scheduler(session_maker)
+    for key in [(1, 1), (1, 2), (1, 1)]:
+        await scheduler.schedule_note_finish(finishing(key), key=key)
+
+    await shut_down_note_finishes(timeout_seconds=5)
+
+    assert sorted(finished) == [(1, 1), (1, 1), (1, 2)]
+
+
+async def test_shutdown_cancels_post_commit_work_still_running_at_its_timeout(
+    session_maker: SessionMaker,
+    finish_pool: None,
+) -> None:
+    """Work past the timeout is cancelled, so it never runs against a closed engine."""
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    ran_after_cancel: list[str] = []
+
+    async def stuck(_session_maker: SessionMaker) -> None:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def queued_behind(_session_maker: SessionMaker) -> None:
+        ran_after_cancel.append("queued behind")  # pragma: no cover - must never run
+
+    scheduler = pooled_scheduler(session_maker)
+    # One note's items share a worker, so the second waits behind the stuck first.
+    await scheduler.schedule_note_finish(stuck, key=(1, 1))
+    await scheduler.schedule_note_finish(queued_behind, key=(1, 1))
+    await started.wait()
+
+    await shut_down_note_finishes(timeout_seconds=0.05)
+
+    assert cancelled.is_set()
+    assert ran_after_cancel == []

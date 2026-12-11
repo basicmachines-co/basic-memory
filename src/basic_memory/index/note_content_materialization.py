@@ -155,6 +155,7 @@ class _MaterializationWorkerPool:
     async def aclose(self) -> None:
         """Cancel workers and reset the pool (clean test teardown / shutdown)."""
         workers = self._workers
+        queues = self._queues
         self._workers = []
         self._queues = []
         self._loop = None
@@ -163,6 +164,11 @@ class _MaterializationWorkerPool:
         for worker in workers:
             with suppress(asyncio.CancelledError):
                 await worker
+        # Jobs no worker reached never run. Closing them keeps Python from warning
+        # that each coroutine was never awaited.
+        for queue in queues:
+            while not queue.empty():
+                queue.get_nowait().close()
 
 
 _materialization_pool = _MaterializationWorkerPool()
@@ -193,6 +199,26 @@ async def drain_pending_materializations() -> None:
     await _note_finish_pool.join()
     await _materialization_pool.join()
     await _vector_sync_pool.join()
+
+
+async def shut_down_note_finishes(*, timeout_seconds: float) -> None:
+    """Let saves' queued post-commit work finish for up to ``timeout_seconds``, then cancel it.
+
+    For a long-lived server that closes its database engines at shutdown and cannot wait
+    without bound. Call it before the engines close. A cancelled item loses only its
+    note's hot search row and graph publication: the pending publication marker keeps
+    readers from trusting the old graph, and the note's materialization index rewrites both.
+    """
+    try:
+        await asyncio.wait_for(_note_finish_pool.join(), timeout=timeout_seconds)
+    except TimeoutError:
+        logger.warning(
+            "Shutdown cancelled deferred note finishes still running after {}s; "
+            "each note's materialization index rewrites its search row and graph",
+            timeout_seconds,
+        )
+    finally:
+        await _note_finish_pool.aclose()
 
 
 # --- Deferred Post-Commit Work ---
