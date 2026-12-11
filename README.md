@@ -266,6 +266,25 @@ OpenClaw stays package-native and publishes from
 openclaw plugins install @basicmemory/openclaw-basic-memory
 ```
 
+### Pydantic AI
+
+Agents built on Pydantic AI get Basic Memory tools, a session brief, references,
+and checkpoints from one capability:
+
+```bash
+pip install 'basic-memory[pydantic-ai]'
+```
+
+```python
+from pydantic_ai import Agent
+from basic_memory.integrations.pydantic_ai import BasicMemory, local_server
+
+memory = BasicMemory(server=local_server(), project="main", repository="acme/widgets")
+agent = Agent("anthropic:claude-sonnet-5-5", capabilities=[memory])
+```
+
+See [docs/pydantic-ai.md](docs/pydantic-ai.md).
+
 ## Pick up where you left off
 
 https://github.com/user-attachments/assets/a55d8238-8dd0-454a-be4c-8860dbbd0ddc
