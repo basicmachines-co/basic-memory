@@ -217,16 +217,23 @@ async def test_list_directory_with_glob_keeps_directories(
     directory_service: DirectoryService,
     test_graph,
 ):
-    """Test that glob filtering does not exclude directories."""
-    result = await directory_service.list_directory(
+    """Folder callers can retain navigation directories despite the file glob."""
+    filtered = await directory_service.list_directory(
         dir_name="/",
         depth=1,
         file_name_glob="*.md",
     )
+    included = await directory_service.list_directory(
+        dir_name="/",
+        depth=1,
+        file_name_glob="*.md",
+        include_directories=True,
+    )
 
-    assert len(result.nodes) == 1
-    assert result.nodes[0].name == "test"
-    assert result.nodes[0].type == "directory"
+    assert filtered.nodes == []
+    assert len(included.nodes) == 1
+    assert included.nodes[0].name == "test"
+    assert included.nodes[0].type == "directory"
 
 
 @pytest.mark.asyncio
@@ -254,7 +261,9 @@ async def test_list_directory_with_glob_filter_recursive_depth(
     directory_service: DirectoryService, test_graph
 ):
     """Test that glob filtering preserves directories and matching files."""
-    result = await directory_service.list_directory(dir_name="/", depth=2, file_name_glob="*.md")
+    result = await directory_service.list_directory(
+        dir_name="/", depth=2, file_name_glob="*.md", include_directories=True
+    )
 
     # The "test" directory is retained even though its name doesn't match
     # "*.md"; matching Markdown files inside it are also included.
@@ -268,10 +277,7 @@ async def test_list_directory_with_glob_filter_recursive_depth(
         "Root.md",
     }
 
-    assert any(
-        node.type == "directory" and node.name == "test"
-        for node in result.nodes
-    )
+    assert any(node.type == "directory" and node.name == "test" for node in result.nodes)
 
 
 @pytest.mark.asyncio
