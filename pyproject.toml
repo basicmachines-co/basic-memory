@@ -215,14 +215,6 @@ source = "uv-dynamic-versioning"
 "skills/memory-tasks" = "basic_memory/data/tau/skills/memory-tasks"
 "skills/memory-notes" = "basic_memory/data/tau/skills/memory-notes"
 "skills/memory-schema" = "basic_memory/data/tau/skills/memory-schema"
-# The Codex plugin skills, for the Pydantic AI Harness `Skills` capability
-# (basic_memory.integrations.pydantic_ai.skills_directory). SKILL.md only: the
-# agents/ and assets/ folders are Codex UI metadata.
-"plugins/codex/skills/bm-checkpoint/SKILL.md" = "basic_memory/data/pydantic_ai/skills/bm-checkpoint/SKILL.md"
-"plugins/codex/skills/bm-decide/SKILL.md" = "basic_memory/data/pydantic_ai/skills/bm-decide/SKILL.md"
-"plugins/codex/skills/bm-orient/SKILL.md" = "basic_memory/data/pydantic_ai/skills/bm-orient/SKILL.md"
-"plugins/codex/skills/bm-remember/SKILL.md" = "basic_memory/data/pydantic_ai/skills/bm-remember/SKILL.md"
-"plugins/codex/skills/bm-writing/SKILL.md" = "basic_memory/data/pydantic_ai/skills/bm-writing/SKILL.md"
 "integrations/pi/extensions" = "basic_memory/data/pi/package/extensions"
 "integrations/pi/skills" = "basic_memory/data/pi/package/skills"
 "integrations/pi/skill-references" = "basic_memory/data/pi/package/skill-references"

@@ -1,26 +1,32 @@
 # Basic Memory for Pydantic AI agents
 
 `basic_memory.integrations.pydantic_ai.BasicMemory` is a Pydantic AI capability. It
-gives an agent what the Codex and Claude Code plugins give a coding session:
+gives an agent what the harness plugins give a coding session:
 
 - **Tools**: the `bm_*` tools of a Basic Memory MCP server.
-- **Brief**: each run's instructions start with the project's active tasks, open
-  decisions, and recent `coding_session` notes for the configured repository. The
-  SessionStart hook builds the same brief (`basic_memory.hooks.brief`). Graph text
-  is fenced as reference data, not instructions.
-- **References**: notes you name (permalinks or `memory://` URLs) are read in full
-  into the brief.
+- **Brief**: the project's active tasks, open decisions, and recent
+  `coding_session` notes for the configured repository, from the same queries as
+  the SessionStart hook (`basic_memory.hooks.brief`). They reach the model as data
+  (a `MemoryBriefPart` in a `<memory_brief>` frame) ahead of the run's prompt. The
+  run's instructions hold only the short guidance on how to use Basic Memory.
+- **References**: notes you name (permalinks or `memory://` URLs), each read in
+  full into its own data part (`ReferencedNotePart`, `<referenced_note>`).
+  References share a budget of their own, `reference_budget` (100,000 characters
+  by default), separate from the brief's 10,000-character cap. A note that does
+  not fit fails the run with `ReferenceBudgetExceeded`; it is never truncated.
 - **Checkpoint**: one `coding_session` note per
-  [`plugins/codex/schemas/coding-session.md`](../plugins/codex/schemas/coding-session.md),
+  [`integrations/shared/schemas/coding-session.md`](../integrations/shared/schemas/coding-session.md),
   from data you supply.
 - **Compaction**: after the agent's history is compacted, the agent is asked to
   write a checkpoint before it ends.
-- **Skills**: the plugin skills bm-orient, bm-checkpoint, bm-decide, bm-remember and
-  bm-writing, for the Pydantic AI Harness `Skills` capability.
+- **Skills**: the Basic Memory skills bm ships (`skills/memory-*`, the set the MCP
+  server serves as `skill://` resources), for the Pydantic AI Harness `Skills`
+  capability.
 
-Every Basic Memory call raises on failure. A reference that cannot be read, or a
-brief query the server refuses, fails the run. The CLI hooks fail open instead,
-because they run inside an interactive session.
+Every Basic Memory call raises on failure. A reference that cannot be read or does
+not fit its budget, or a brief query the server refuses, fails the run before the
+model is called. The CLI hooks fail open instead, because they run inside an
+interactive session.
 
 ## Install
 
@@ -61,6 +67,7 @@ memory = BasicMemory(
     project="engineering",
     repository="acme/widgets",
     references=["memory://tasks/add-widget-api"],
+    reference_budget=100_000,  # characters, across all references
     checkpoint=checkpoint,
 )
 
@@ -85,12 +92,12 @@ brief recalls tasks and decisions only.
 
 ## How the hooks map
 
-| Plugin (Codex / Claude Code) | Pydantic AI capability |
+| Plugin hook or piece | Pydantic AI capability |
 | --- | --- |
 | MCP server config | `get_toolset()`: an `MCPToolset` for `server` |
-| SessionStart brief | `for_run`: the brief becomes the run's instructions |
+| SessionStart brief | `for_run` reads it; `before_run` enqueues it as data placed before the prompt; `get_instructions()` is the guidance only |
 | Skills | `skills_directory()` for the Harness `Skills` capability |
-| bm-checkpoint | `write_checkpoint`, or `checkpoint=` in `after_run` |
+| Checkpoint | `write_checkpoint`, or `checkpoint=` in `after_run` |
 | Post-compaction checkpoint prompt | `after_model_request`: a request sent with a new `CompactionPart` enqueues the checkpoint instruction |
 
 The compaction check uses `after_model_request`, not an `on_event` listener for
