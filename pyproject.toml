@@ -85,9 +85,10 @@ documents = [
     # Footnote parsing for the document page-citation tests.
     "mdit-py-plugins>=0.6.1",
 ]
-# Basic Memory capability for Pydantic AI agents (basic_memory.integrations.pydantic_ai).
+# Basic Memory capability for Pydantic AI agents (basic_memory.integrations.pydantic_ai)
+# and `bm ci synthesize`, whose default model is Anthropic's.
 pydantic-ai = [
-    "pydantic-ai-slim>=2.80.0,<3",
+    "pydantic-ai-slim[anthropic]>=2.80.0,<3",
 ]
 
 [project.urls]
@@ -166,8 +167,8 @@ dev = [
     "markitdown[docx,pptx]>=0.1.7,<0.2",
     # Footnote parsing for the document page-citation tests.
     "mdit-py-plugins>=0.6.1",
-    # The Pydantic AI capability tests (basic_memory.integrations.pydantic_ai).
-    "pydantic-ai-slim>=2.80.0,<3",
+    # The Pydantic AI capability and `bm ci synthesize` tests.
+    "pydantic-ai-slim[anthropic]>=2.80.0,<3",
 ]
 
 [tool.hatch.version]

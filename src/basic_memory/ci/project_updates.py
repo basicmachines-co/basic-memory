@@ -1,17 +1,18 @@
-"""Project update capture helpers for GitHub Actions.
+"""Project update capture helpers: collect GitHub facts, synthesize, publish.
 
 Auto BM treats GitHub as the immutable source layer, the agent as the synthesis
-layer, and Basic Memory as the durable project-memory layer.
+layer, and Basic Memory as the durable project-memory layer. Collection works from
+a GitHub Actions event payload or, outside Actions, straight from the GitHub API.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,7 +22,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 PULL_REQUEST_MERGED = "pull_request_merged"
 PRODUCTION_DEPLOY_SUCCEEDED = "production_deploy_succeeded"
-DEFAULT_NOTE_FOLDER_TEMPLATE = "project-updates/github/{owner}/{repo}"
+DEFAULT_NOTE_FOLDER_TEMPLATE = "updates/{repo}"
+DEFAULT_GITHUB_API_URL = "https://api.github.com"
+DEFAULT_SYNTHESIS_MODEL = "anthropic:claude-sonnet-5-5"
 DEFAULT_CONFIG_PATH = ".github/basic-memory/config.yml"
 DEFAULT_WORKFLOW_PATH = ".github/workflows/basic-memory.yml"
 DEFAULT_PROMPT_PATH = ".github/basic-memory/memory-ci-capture.md"
@@ -125,6 +128,9 @@ class AgentSynthesis(BaseModel):
     follow_ups: list[str] = Field(default_factory=list)
     decision_candidates: list[str] = Field(default_factory=list)
     task_candidates: list[str] = Field(default_factory=list)
+    # How the work went (a wrong brief, missing context, a rule learned). Only the
+    # context can supply these: a devbox run writes them into the PR body.
+    process_notes: list[str] = Field(default_factory=list)
 
     @field_validator(
         "summary",
@@ -218,26 +224,113 @@ def _load_event_payload(event_path: Path) -> dict[str, Any]:
     return payload
 
 
+@dataclass(frozen=True)
+class GitHubApi:
+    """Read access to the GitHub REST API.
+
+    `base_url` is overridable because a Sprite reaches GitHub through a gateway,
+    and GitHub Enterprise serves the API elsewhere.
+    """
+
+    token: str
+    base_url: str = DEFAULT_GITHUB_API_URL
+
+    def get(self, path: str) -> list[Any] | dict[str, Any]:
+        request = urllib.request.Request(
+            f"{self.base_url.rstrip('/')}{path}",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self.token}",
+                "User-Agent": "basic-memory-ci",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            raise ValueError(f"GitHub API request failed ({exc.code}) for {path}: {body}") from exc
+        except urllib.error.URLError as exc:
+            raise ValueError(f"GitHub API request failed for {path}: {exc.reason}") from exc
+        if not isinstance(payload, (list, dict)):
+            raise ValueError(f"GitHub API response for {path} must be a JSON object or array")
+        return payload
+
+    def get_object(self, path: str) -> dict[str, Any]:
+        payload = self.get(path)
+        if not isinstance(payload, dict):
+            raise ValueError(f"GitHub API response for {path} must be a JSON object")
+        return payload
+
+    def get_list(self, path: str) -> list[Any]:
+        items: list[Any] = []
+        page = 1
+        while True:
+            separator = "&" if "?" in path else "?"
+            payload = self.get(f"{path}{separator}per_page=100&page={page}")
+            if not isinstance(payload, list):
+                raise ValueError(f"GitHub API response for {path} must be a JSON array")
+            items.extend(payload)
+            if len(payload) < 100:
+                return items
+            page += 1
+
+
 def collect_project_update_context(
     *,
     event_name: str,
     event_path: Path,
     config: ProjectUpdateConfig,
+    api: GitHubApi | None = None,
 ) -> ProjectUpdateContext:
-    """Normalize a GitHub Actions event into a project update context."""
+    """Normalize a GitHub Actions event into a project update context.
+
+    With `api`, a merged pull request also gets its files, commits, and linked
+    issues; without it, the context holds only what the event payload carries.
+    """
     payload = _load_event_payload(event_path)
     if event_name == "pull_request":
-        return _collect_pull_request_context(payload)
+        if payload.get("action") != "closed":
+            return ProjectUpdateContext(
+                eligible=False, skip_reason="pull request action was not closed"
+            )
+        return _pull_request_context(payload.get("pull_request"), payload.get("repository"), api)
     if event_name == "workflow_run":
-        return _collect_workflow_run_context(payload, config)
+        return _workflow_run_context(payload.get("workflow_run"), payload.get("repository"), config)
     return ProjectUpdateContext(
         eligible=False,
         skip_reason=f"unsupported GitHub event: {event_name}",
     )
 
 
-def _repo_fields(payload: dict[str, Any]) -> tuple[str | None, str | None]:
-    repo = payload.get("repository")
+# --- collect: GitHub API entry points (outside Actions) ---
+
+
+def fetch_pull_request_context(
+    *, repo: str, pr_number: int, api: GitHubApi
+) -> ProjectUpdateContext:
+    """Build a merged pull request's context from the GitHub API alone.
+
+    The REST pull request object is the same object a `pull_request` event
+    carries, so both paths normalize through `_pull_request_context`. The API has
+    no event action: a closed-and-merged PR is eligible whenever it is fetched.
+    """
+    pr = api.get_object(f"/repos/{repo}/pulls/{pr_number}")
+    base = pr.get("base")
+    repository = base.get("repo") if isinstance(base, dict) else None
+    return _pull_request_context(pr, repository, api)
+
+
+def fetch_workflow_run_context(
+    *, repo: str, run_id: int, config: ProjectUpdateConfig, api: GitHubApi
+) -> ProjectUpdateContext:
+    """Build a deploy workflow run's context from the GitHub API alone."""
+    run = api.get_object(f"/repos/{repo}/actions/runs/{run_id}")
+    return _workflow_run_context(run, run.get("repository"), config)
+
+
+def _repo_fields(repo: Any) -> tuple[str | None, str | None]:
     if not isinstance(repo, dict):
         return None, None
     full_name = repo.get("full_name")
@@ -270,43 +363,6 @@ def _linked_issues(*texts: str | None) -> list[str]:
                 seen.add(issue)
                 issues.append(issue)
     return issues
-
-
-def _github_api_get(path: str, token: str) -> list[Any] | dict[str, Any]:
-    request = urllib.request.Request(
-        f"https://api.github.com{path}",
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "User-Agent": "basic-memory-ci",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise ValueError(f"GitHub API request failed ({exc.code}) for {path}: {body}") from exc
-    except urllib.error.URLError as exc:
-        raise ValueError(f"GitHub API request failed for {path}: {exc.reason}") from exc
-    if not isinstance(payload, (list, dict)):
-        raise ValueError(f"GitHub API response for {path} must be a JSON object or array")
-    return payload
-
-
-def _github_api_get_list(path: str, token: str) -> list[Any]:
-    items: list[Any] = []
-    page = 1
-    while True:
-        separator = "&" if "?" in path else "?"
-        payload = _github_api_get(f"{path}{separator}per_page=100&page={page}", token)
-        if not isinstance(payload, list):
-            raise ValueError(f"GitHub API response for {path} must be a JSON array")
-        items.extend(payload)
-        if len(payload) < 100:
-            return items
-        page += 1
 
 
 def _text_or_none(value: Any) -> str | None:
@@ -369,18 +425,17 @@ def _issue_detail_from_github(raw: Any) -> LinkedIssueDetail | None:
     )
 
 
-def _enrich_pull_request_context(context: ProjectUpdateContext) -> ProjectUpdateContext:
-    token = os.environ.get("GITHUB_TOKEN")
-    if not token or not context.repo or context.pr_number is None:
+def _enrich_pull_request_context(
+    context: ProjectUpdateContext, api: GitHubApi
+) -> ProjectUpdateContext:
+    if not context.repo or context.pr_number is None:
         return context
 
     files = [
         file
         for file in (
             _changed_file_from_github(raw)
-            for raw in _github_api_get_list(
-                f"/repos/{context.repo}/pulls/{context.pr_number}/files", token
-            )
+            for raw in api.get_list(f"/repos/{context.repo}/pulls/{context.pr_number}/files")
         )
         if file is not None
     ]
@@ -388,9 +443,7 @@ def _enrich_pull_request_context(context: ProjectUpdateContext) -> ProjectUpdate
         commit
         for commit in (
             _commit_summary_from_github(raw)
-            for raw in _github_api_get_list(
-                f"/repos/{context.repo}/pulls/{context.pr_number}/commits", token
-            )
+            for raw in api.get_list(f"/repos/{context.repo}/pulls/{context.pr_number}/commits")
         )
         if commit is not None
     ]
@@ -399,9 +452,7 @@ def _enrich_pull_request_context(context: ProjectUpdateContext) -> ProjectUpdate
         number = _issue_number(issue)
         if number is None:
             continue
-        detail = _issue_detail_from_github(
-            _github_api_get(f"/repos/{context.repo}/issues/{number}", token)
-        )
+        detail = _issue_detail_from_github(api.get(f"/repos/{context.repo}/issues/{number}"))
         if detail is not None:
             issue_details.append(detail)
 
@@ -414,15 +465,9 @@ def _enrich_pull_request_context(context: ProjectUpdateContext) -> ProjectUpdate
     )
 
 
-def _collect_pull_request_context(payload: dict[str, Any]) -> ProjectUpdateContext:
-    pr = payload.get("pull_request")
+def _pull_request_context(pr: Any, repository: Any, api: GitHubApi | None) -> ProjectUpdateContext:
     if not isinstance(pr, dict):
         return ProjectUpdateContext(eligible=False, skip_reason="pull request payload missing")
-
-    if payload.get("action") != "closed":
-        return ProjectUpdateContext(
-            eligible=False, skip_reason="pull request action was not closed"
-        )
 
     if pr.get("merged") is not True:
         return ProjectUpdateContext(
@@ -430,7 +475,7 @@ def _collect_pull_request_context(payload: dict[str, Any]) -> ProjectUpdateConte
             skip_reason="pull request was closed without merging",
         )
 
-    repo, repo_url = _repo_fields(payload)
+    repo, repo_url = _repo_fields(repository)
     number = pr.get("number")
     title = pr.get("title") if isinstance(pr.get("title"), str) else None
     body = pr.get("body") if isinstance(pr.get("body"), str) else None
@@ -465,14 +510,19 @@ def _collect_pull_request_context(payload: dict[str, Any]) -> ProjectUpdateConte
             pr["changed_files"] if isinstance(pr.get("changed_files"), int) else None
         ),
     )
-    return _enrich_pull_request_context(context)
+    # Trigger: no GitHub token reached collect (an Actions run without GITHUB_TOKEN).
+    # Why: the event payload alone is still a valid, smaller context.
+    # Outcome: no files, commits, or linked issue details.
+    if api is None:
+        return context
+    return _enrich_pull_request_context(context, api)
 
 
-def _collect_workflow_run_context(
-    payload: dict[str, Any],
+def _workflow_run_context(
+    run: Any,
+    repository: Any,
     config: ProjectUpdateConfig,
 ) -> ProjectUpdateContext:
-    run = payload.get("workflow_run")
     if not isinstance(run, dict):
         return ProjectUpdateContext(eligible=False, skip_reason="workflow run payload missing")
 
@@ -490,7 +540,7 @@ def _collect_workflow_run_context(
             skip_reason=f"workflow '{workflow_name}' is not configured for project updates",
         )
 
-    repo, repo_url = _repo_fields(payload)
+    repo, repo_url = _repo_fields(repository)
     run_id = run.get("id")
     workflow_run_id = str(run_id) if run_id is not None else None
     environment = config.production_environments[0]
@@ -550,8 +600,13 @@ def build_project_update_note(
     context: ProjectUpdateContext,
     synthesis: AgentSynthesis,
     config: ProjectUpdateConfig | None = None,
+    delivers: str | None = None,
 ) -> ProjectUpdateNote:
-    """Build the final Basic Memory project update note."""
+    """Build the final Basic Memory project update note.
+
+    `delivers` is the permalink of the task note this work delivered; it becomes
+    a `delivers [[...]]` relation.
+    """
     if not context.eligible:
         raise ValueError(f"Cannot build a note for an ineligible context: {context.skip_reason}")
     if not context.source_event or not context.repo or not context.idempotency_key:
@@ -597,6 +652,7 @@ def build_project_update_note(
     _extend_list_section(sections, "Follow-Ups", synthesis.follow_ups)
     _extend_list_section(sections, "Decision Candidates", synthesis.decision_candidates)
     _extend_list_section(sections, "Task Candidates", synthesis.task_candidates)
+    _extend_list_section(sections, "Process Notes", synthesis.process_notes)
 
     source_links = []
     if context.source_url:
@@ -614,6 +670,9 @@ def build_project_update_note(
     ]
     sections.extend(["## Observations", *observations])
 
+    if delivers is not None:
+        sections.extend(["## Relations", f"- delivers [[{_task_link_target(delivers)}]]"])
+
     return ProjectUpdateNote(
         title=_note_title(context),
         directory=_note_directory(context, config),
@@ -621,6 +680,13 @@ def build_project_update_note(
         metadata=metadata,
         tags=["github", "project-update", context.source_event],
     )
+
+
+def _task_link_target(permalink: str) -> str:
+    target = permalink.strip().removeprefix("memory://")
+    if not target or "[" in target or "]" in target:
+        raise ValueError(f"delivers must be a task note permalink, got: {permalink!r}")
+    return target
 
 
 def _extend_list_section(sections: list[str], title: str, values: list[str]) -> None:
@@ -684,6 +750,7 @@ def render_agent_synthesis_schema() -> str:
         "follow_ups": {"type": "array", "items": {"type": "string"}},
         "decision_candidates": {"type": "array", "items": {"type": "string"}},
         "task_candidates": {"type": "array", "items": {"type": "string"}},
+        "process_notes": {"type": "array", "items": {"type": "string"}},
     }
     schema = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -759,6 +826,8 @@ Return only JSON that matches the provided AgentSynthesis schema:
 - `follow_ups`: concrete remaining work only.
 - `decision_candidates`: explicit product or architecture decisions only.
 - `task_candidates`: concrete future tasks only.
+- `process_notes`: how the work went (a wrong brief, missing context, a rule
+  learned), only when the PR body states them; otherwise an empty array.
 
 Use empty arrays only when a list truly has no grounded entries. This is project
 memory, not marketing copy and not a commit-by-commit changelog.
@@ -894,6 +963,7 @@ def schema_seed_specs() -> list[SchemaSeedSpec]:
                 "components_changed": "array, modules, workflows, commands, or services touched",
                 "complexity_introduced": "array, tradeoffs or new moving parts",
                 "refactors_or_removals": "array, cleanup, simplification, or deleted paths",
+                "process_notes?(array)": "string, how the work went, from the PR body",
                 "source": "string, source system such as github",
                 "source_event": ("string, pull_request_merged or production_deploy_succeeded"),
                 "repo": "string, owner/repository",

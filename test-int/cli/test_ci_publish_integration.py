@@ -59,7 +59,7 @@ def _synthesis_payload(**overrides: object) -> dict[str, object]:
     return payload
 
 
-def _publish(tmp_path: Path, project: str) -> Result:
+def _publish(tmp_path: Path, project: str, *extra: str) -> Result:
     """Collect a merged-PR event and publish its synthesis into `project`."""
     event_path = _write_pr_event(tmp_path / "event.json")
     context_path = tmp_path / "context.json"
@@ -79,7 +79,7 @@ def _publish(tmp_path: Path, project: str) -> Result:
         cli_app,
         [
             "ci", "publish", "--config", str(config_path), "--context", str(context_path),
-            "--synthesis", str(synthesis_path),
+            "--synthesis", str(synthesis_path), *extra,
         ],
     )  # fmt: skip
 
@@ -119,3 +119,13 @@ def test_publish_command_updates_the_note_with_the_same_idempotency_key(
     existing = Path(test_project.path) / "custom/project-updates/existing-pr-update.md"
     assert "Earlier summary." not in existing.read_text()
     assert len(list(Path(test_project.path).rglob("*.md"))) == 1
+
+
+def test_publish_command_links_the_delivered_task_note(
+    app, test_project, config_manager, tmp_path: Path
+) -> None:
+    result = _publish(tmp_path, test_project.name, "--delivers", "board/tasks/1731")
+
+    assert result.exit_code == 0, result.output
+    (update,) = (Path(test_project.path) / "updates/demo").glob("*.md")
+    assert update.read_text().rstrip().endswith("## Relations\n\n- delivers [[board/tasks/1731]]")
