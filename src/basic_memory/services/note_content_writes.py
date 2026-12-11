@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
+from functools import partial
 from types import TracebackType
 from typing import Literal, Protocol, assert_never
 from uuid import UUID
@@ -78,6 +79,31 @@ from basic_memory.services.note_write_outcomes import (
 AcceptedNoteChange = RuntimeAcceptedNoteChange[RuntimeNoteContentResponsePayload]
 # The dataclass uses slots, so its default lives on instances, not the class.
 STALE_BASE_CHECKSUM_MESSAGE = AcceptedNoteBaseChecksumConflict(db_checksum=None).message
+
+
+type NoteFinishKey = tuple[int, int]
+"""The (project_id, entity_id) of the note whose post-commit work is scheduled."""
+
+type DeferredNoteFinish = Callable[[async_sessionmaker[AsyncSession]], Awaitable[None]]
+"""One accepted note's post-commit work, run with a session maker its scheduler owns."""
+
+
+class NoteFinishScheduler(Protocol):
+    """Decide when an accepted note's post-commit derived work runs.
+
+    That work is the hot search refresh, the relation publication, the linked-note
+    read, and retiring the cached reads they made stale. None of it changes the save's
+    response, so a runtime may run it after the response returns. Work for one note
+    must run in the order it was scheduled (``key`` names the note), so a scheduler
+    that runs it later runs one note's work one item at a time.
+
+    The scheduler passes the work the session maker to use, and keeps it open until
+    the work returns: a request-scoped session maker can be gone by then.
+    """
+
+    async def schedule_note_finish(self, work: DeferredNoteFinish, *, key: NoteFinishKey) -> None:
+        """Run ``work`` now, or queue it and return."""
+        ...
 
 
 class NoteContentMutationFreshener(Protocol):
@@ -225,12 +251,20 @@ class NoteContentMutationService:
         content_freshener: NoteContentMutationFreshener | None = None,
         actor_resolver: NoteContentMutationActorResolver | None = None,
         read_cache: ReadCacheInvalidator | None = None,
+        finish_scheduler: NoteFinishScheduler | None = None,
     ) -> None:
+        """``finish_scheduler`` decides when post-commit work runs.
+
+        Without one, a save runs that work before it returns and retires its cached
+        reads once, as it always has. A runtime that wants saves to return at commit
+        passes a scheduler that runs the work afterwards.
+        """
         self.session_maker = session_maker
         self.mutation_dependencies = mutation_dependencies
         self.content_freshener = content_freshener
         self.actor_resolver = actor_resolver
         self.read_cache = read_cache
+        self.finish_scheduler = finish_scheduler
 
     async def on_accepted_mutation(
         self,
@@ -264,6 +298,8 @@ class NoteContentMutationService:
     async def _publish_relation_generation(
         self,
         publication: RelationGenerationPublication | None,
+        *,
+        session_maker: async_sessionmaker[AsyncSession],
     ) -> frozenset[str]:
         """Publish accepted graph intent after note-content commit.
 
@@ -291,7 +327,7 @@ class NoteContentMutationService:
             observation_repository=observation_repository,
             section_repository=section_repository,
             temporal_repository=temporal_repository,
-            session_maker=self.session_maker,
+            session_maker=session_maker,
         )
         outcome = await publisher.publish(
             entity_id=publication.entity_id,
@@ -302,27 +338,94 @@ class NoteContentMutationService:
         )
         return outcome.detached_note_ids
 
+    # --- Post-commit finish ---
+    # The accept transaction has committed and built the response. What follows is
+    # derived state: the hot search row, the published graph, and the cached reads
+    # they make stale. With a finish scheduler the save returns before that work runs.
+    # Nothing new is needed to repair the work if it never runs. The pending
+    # publication marker written at accept keeps readers from drawing graph
+    # conclusions, and the note's materialization index republishes the graph and
+    # rewrites its search rows.
+
     async def _finish_mutation(
         self,
         result: AcceptedNoteMutationResult,
         cache_change: ReadCacheChangeRecorder,
     ) -> AcceptedNoteChange:
-        """Run post-commit derived work, record what it made stale, expose the response."""
-        with logfire.span("note write finishes accepted mutation"):
-            return await self._finish_mutation_steps(result, cache_change)
+        """Record what the save made stale, run or schedule its post-commit work, respond.
 
-    async def _finish_mutation_steps(
+        The response was built inside the accept transaction, and no post-commit step
+        changes it.
+        """
+        with logfire.span("note write finishes accepted mutation"):
+            project_change = result.change.project_change
+            scheduler = self.finish_scheduler
+            # Trigger: no scheduler, or a mutation with no graph to publish (a delete
+            #   removed its search rows inside the accept transaction).
+            # Why: there is nothing worth deferring, and the inline path keeps the one
+            #   retire step these saves have always had.
+            # Outcome: the work runs now, and the cache scope retires all it touched.
+            if scheduler is None or project_change is None or result.relation_publication is None:
+                cache_change.record(await self._run_post_commit_work(result, self.session_maker))
+                return result.change
+
+            # The note's own cached reads are retired when the cache scope exits, before
+            # the response. The notes whose links the deferred work rewrites, and the
+            # note again, are retired when that work ends.
+            cache_change.record(
+                accepted_note_read_cache_change(
+                    project_change,
+                    identity_changed=result.identity_changed,
+                    linked_note_ids=frozenset(),
+                )
+            )
+            await scheduler.schedule_note_finish(
+                partial(self._finish_after_response, result, project_change.project_external_id),
+                key=(project_change.project_id, project_change.entity_id),
+            )
+            return result.change
+
+    async def _finish_after_response(
         self,
         result: AcceptedNoteMutationResult,
-        cache_change: ReadCacheChangeRecorder,
-    ) -> AcceptedNoteChange:
-        """The post-commit steps `_finish_mutation` times as one span."""
+        project_external_id: str,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> None:
+        """Run one save's post-commit work for a scheduler, then retire what it changed.
+
+        ``session_maker`` is the scheduler's, not the service's: the request that built
+        the service may have ended and released its own.
+        """
+        with logfire.span("note write runs deferred finish"):
+            read_cache = self.read_cache
+            if read_cache is None:
+                await self._run_post_commit_work(result, session_maker)
+                return
+            # A raise can follow a commit that no recorded change describes, so a failed
+            # run retires the whole project.
+            change = ReadCacheChange.whole_project()
+            try:
+                change = await self._run_post_commit_work(result, session_maker)
+            finally:
+                with logfire.span("note write invalidates read cache"):
+                    await finish_read_cache_invalidation(read_cache, project_external_id, change)
+
+    async def _run_post_commit_work(
+        self,
+        result: AcceptedNoteMutationResult,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> ReadCacheChange:
+        """Refresh the hot search row, publish the graph, and return what that made stale."""
+        publication = result.relation_publication
         if result.search_row is not None:
+            if publication is None:  # pragma: no cover - the runners set both or neither
+                raise RuntimeError("An accepted search row needs its publication's version")
             try:
                 with logfire.span("note write refreshes search index"):
                     await refresh_accepted_note_search_index(
-                        self.session_maker,
+                        session_maker,
                         row=result.search_row,
+                        accepted_version=publication.generation,
                         repositories=self.mutation_dependencies.write_repositories,
                     )
             except Exception:
@@ -339,37 +442,36 @@ class NoteContentMutationService:
         try:
             with logfire.span("note write publishes relations"):
                 detached_note_ids = await self._publish_relation_generation(
-                    result.relation_publication
+                    publication, session_maker=session_maker
                 )
         except Exception:
-            # Publication may have rewritten some links before failing, and which
-            # notes it reached is unknown.
-            cache_change.record(ReadCacheChange.whole_project())
-            publication = result.relation_publication
             # Trigger: derived graph publication fails after accepted content committed.
             # Why: failing the response would strand file materialization even though the
             # canonical DB write succeeded; a later index pass can republish the same generation.
             # Outcome: preserve the accepted change and surface the repairable failure in logs.
+            # Publication may have rewritten some links before failing, and which notes it
+            # reached is unknown, so the whole project is retired.
             logger.exception(
                 "Graph publication failed after accepted note commit; continuing "
                 "materialization: entity_id={} generation={}",
                 publication.entity_id if publication is not None else None,
                 publication.generation if publication is not None else None,
             )
-        else:
-            with logfire.span("note write reads linked notes"):
-                linked_note_ids = await self._linked_note_ids(result)
-            cache_change.record(
-                accepted_note_read_cache_change(
-                    result.change.project_change,
-                    identity_changed=result.identity_changed,
-                    detached_note_ids=detached_note_ids,
-                    linked_note_ids=linked_note_ids,
-                )
-            )
-        return result.change
+            return ReadCacheChange.whole_project()
+        with logfire.span("note write reads linked notes"):
+            linked_note_ids = await self._linked_note_ids(result, session_maker)
+        return accepted_note_read_cache_change(
+            result.change.project_change,
+            identity_changed=result.identity_changed,
+            detached_note_ids=detached_note_ids,
+            linked_note_ids=linked_note_ids,
+        )
 
-    async def _linked_note_ids(self, result: AcceptedNoteMutationResult) -> frozenset[str] | None:
+    async def _linked_note_ids(
+        self,
+        result: AcceptedNoteMutationResult,
+        session_maker: async_sessionmaker[AsyncSession],
+    ) -> frozenset[str] | None:
         """The notes whose rendered links show this note's old name or path.
 
         Only a move, a delete or a renaming update needs them. A delete captured
@@ -388,7 +490,7 @@ class NoteContentMutationService:
         repository = self.mutation_dependencies.write_repositories.relation_repository(
             project_change.project_id
         )
-        async with db.scoped_session(self.session_maker) as session:
+        async with db.scoped_session(session_maker) as session:
             return await repository.linked_note_ids(session, entity_id=project_change.entity_id)
 
     @asynccontextmanager

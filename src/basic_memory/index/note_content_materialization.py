@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine, Mapping
-from contextlib import nullcontext, suppress
+import contextvars
+from collections.abc import Callable, Coroutine, Mapping
+from contextlib import AbstractAsyncContextManager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 from loguru import logger
@@ -68,6 +70,7 @@ from basic_memory.read_cache import (
 from basic_memory.services.read_cache_changes import materialization_status_read_cache_change
 from basic_memory.schemas.response import ObservationResponse, RelationResponse
 from basic_memory.services.file_service import FileService
+from basic_memory.services.note_content_writes import DeferredNoteFinish, NoteFinishKey
 
 
 # The (project_id, entity_id) identity that pins all of one note's queued
@@ -97,10 +100,11 @@ class _MaterializationWorkerPool:
     materialized and is falsely flagged as conflicted.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, failure_message: str = "Local note materialization failed") -> None:
         self._queues: list[asyncio.Queue[Coroutine[Any, Any, object]]] = []
         self._workers: list[asyncio.Task[None]] = []
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._failure_message = failure_message
 
     def submit(
         self,
@@ -139,7 +143,7 @@ class _MaterializationWorkerPool:
             try:
                 await work
             except Exception:  # pragma: no cover - defensive worker guard
-                logger.exception("Local note materialization failed")
+                logger.exception(self._failure_message)
             finally:
                 queue.task_done()
 
@@ -168,20 +172,82 @@ _materialization_pool = _MaterializationWorkerPool()
 # like the materialization pool, so one note's embeds still run one at a time in
 # write order.
 _vector_sync_pool = _MaterializationWorkerPool()
+# Runs a save's post-commit work (hot search row, graph publication, cache retire)
+# after the save returns. Separate from the materialization pool, so a slow file write
+# never holds a save's search row back. Keyed by note like it, so one note's saves
+# finish in the order they were accepted.
+_note_finish_pool = _MaterializationWorkerPool(failure_message="Deferred note finish failed")
 
 
 async def drain_pending_materializations() -> None:
-    """Block until queued local materializations finish writing, indexing and embedding.
+    """Block until queued local note work finishes: post-commit work, files, indexes, embeds.
 
     One-shot clients (``bm tool write``, importers) return right after the
     accept enqueues the markdown write/index; without this drain the event loop can
     close before the worker writes the source-of-truth file, silently losing the
     write even though the API already reported it accepted. Long-lived servers keep
-    the loop alive and don't need it. Materializations queue the embeds, so the
-    materialization pool drains first.
+    the loop alive and don't need it. A save's post-commit work (its hot search row
+    and graph) is queued by the save itself, so it drains first; materializations
+    queue the embeds, so the materialization pool drains before the vector pool.
     """
+    await _note_finish_pool.join()
     await _materialization_pool.join()
     await _vector_sync_pool.join()
+
+
+# --- Deferred Post-Commit Work ---
+
+type NoteFinishSessionScope = Callable[
+    [], AbstractAsyncContextManager[async_sessionmaker[AsyncSession]]
+]
+"""Opens the session maker one deferred item uses, and holds it until the item ends."""
+
+
+@dataclass(frozen=True, slots=True)
+class InProcessNoteFinishScheduler:
+    """Run saves' post-commit work after they return, on this process's note-keyed pool.
+
+    The pool is bounded to ``workers`` items at once, and one note's items run one at
+    a time in the order its saves were accepted. Each item runs in a copy of the
+    context that queued it, so its spans stay in the save's trace. It runs inside
+    ``session_scope``, which supplies a session maker that stays open for the whole
+    item: a runtime whose session makers belong to one request opens its own there.
+
+    ``inline`` runs the item before the save returns, for tests that assert search and
+    graph state synchronously, the same rule local materialization follows.
+
+    A process that stops with items queued loses only their hot projections: the
+    pending publication marker and the note's materialization index repair them.
+    One-shot clients call ``drain_pending_materializations`` before they exit.
+    """
+
+    session_scope: NoteFinishSessionScope
+    workers: int
+    inline: bool = False
+
+    async def schedule_note_finish(self, work: DeferredNoteFinish, *, key: NoteFinishKey) -> None:
+        if self.inline:
+            await self._run(work)
+            return
+        _note_finish_pool.submit(
+            _run_in_context(contextvars.copy_context(), partial(self._run, work)),
+            workers=self.workers,
+            key=key,
+        )
+
+    async def _run(self, work: DeferredNoteFinish) -> None:
+        async with self.session_scope() as session_maker:
+            await work(session_maker)
+
+
+async def _run_in_context(
+    context: contextvars.Context,
+    work: Callable[[], Coroutine[Any, Any, None]],
+) -> None:
+    # A pool worker is a long-lived task carrying the context of whichever request
+    # started it. Running the item as a task of its own in the queuing context keeps
+    # its spans in that save's trace instead of the first request's.
+    await asyncio.create_task(work(), context=context)
 
 
 # --- Startup Recovery ---

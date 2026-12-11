@@ -239,6 +239,7 @@ async def test_accepted_search_refresh_that_lost_a_race_returns(session_maker) -
     await refresh_accepted_note_search_index(
         session_maker,
         row=row,
+        accepted_version=1,
         repositories=cast(AcceptedNoteWriteRepositories, repositories),
     )
 
@@ -252,5 +253,6 @@ async def test_accepted_search_refresh_raises_any_other_database_failure(session
         await refresh_accepted_note_search_index(
             session_maker,
             row=row,
+            accepted_version=1,
             repositories=cast(AcceptedNoteWriteRepositories, repositories),
         )

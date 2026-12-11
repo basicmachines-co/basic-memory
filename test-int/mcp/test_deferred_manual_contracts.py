@@ -67,6 +67,7 @@ async def production_client(
                 yield client
         finally:
             await settle_background_work()
+            await note_content_materialization._note_finish_pool.aclose()
             await note_content_materialization._materialization_pool.aclose()
             await note_content_materialization._vector_sync_pool.aclose()
 

@@ -1455,9 +1455,11 @@ async def test_delete_removes_the_note_and_returns_guarded_cleanup(
     # The accepted-note service writes the hot search row after the accept commits
     # (#1681); do the same so the delete has search rows to remove.
     assert created.search_row is not None
+    assert created.relation_publication is not None
     await refresh_accepted_note_search_index(
         session_maker,
         row=created.search_row,
+        accepted_version=created.relation_publication.generation,
         repositories=dependencies.write_repositories,
     )
     payload = created.change.payload
