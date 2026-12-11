@@ -541,7 +541,9 @@ async def test_accepted_generation_is_pending_before_publication_starts(
     _, session_maker = engine_factory
     observed: list[tuple[list[int | None], str | None, int | None]] = []
 
-    async def fail_before_publishing(self: NoteContentMutationService, publication: Any) -> None:
+    async def fail_before_publishing(
+        self: NoteContentMutationService, publication: Any, *, session_maker: Any
+    ) -> None:
         markers, _, gate_checksum = await _publication_state(
             session_maker, test_project, "notes/Unpublished.md"
         )

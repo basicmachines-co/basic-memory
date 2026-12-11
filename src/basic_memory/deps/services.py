@@ -11,6 +11,7 @@ behavior of its own:
 - local note-content, indexing, and background-scheduler runtimes
 """
 
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 from typing import Annotated
@@ -32,7 +33,10 @@ from basic_memory.deps.repositories import (
     SearchRepositoryV2ExternalDep,
 )
 from basic_memory.indexing.relation_resolution import RepositoryRelationResolutionRuntime
-from basic_memory.index.note_content_materialization import LocalNoteContentMaterializationProvider
+from basic_memory.index.note_content_materialization import (
+    InProcessNoteFinishScheduler,
+    LocalNoteContentMaterializationProvider,
+)
 from basic_memory.services.directory_deletes import DirectoryDeleteService
 from basic_memory.services.note_content_reads import NoteContentQueryService
 from basic_memory.services.project_readiness import ProjectReadinessService
@@ -362,6 +366,14 @@ async def get_note_content_mutation_service(
             session_maker=session_maker,
         ),
         read_cache=read_cache,
+        # A save returns at its commit; its search row, graph and the cached reads they
+        # change follow on the note-keyed pool. Tests run them inline, as they do
+        # materialization, so they can assert search and graph state synchronously.
+        finish_scheduler=InProcessNoteFinishScheduler(
+            session_scope=lambda: nullcontext(session_maker),
+            workers=app_config.materialization_workers,
+            inline=app_config.is_test_env,
+        ),
         lock_timeout_seconds=app_config.note_write_lock_timeout_seconds,
     )
 

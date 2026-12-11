@@ -205,9 +205,13 @@ async def test_an_accepted_write_and_an_index_refresh_overlap_without_failing(
     repositories = AcceptedNoteRepositories()
 
     async def accepted_write(version: int) -> None:
+        # The entity has no accepted note_content, so the version fence rolls each
+        # accepted refresh back. It checks after the delete and insert, so they still
+        # overlap the index refreshes exactly as a save's refresh would.
         await refresh_accepted_note_search_index(
             session_maker,
             row=accepted_note_search_row_from_entity(entity, search_content=_long_body(version)),
+            accepted_version=1,
             repositories=repositories,
         )
 
