@@ -5,10 +5,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import override, TYPE_CHECKING, Any, ClassVar, Dict, Literal, Optional, List
+from typing import override, TYPE_CHECKING, Annotated, Any, ClassVar, Dict, Literal, Optional, List
 
 from loguru import logger
-from pydantic import AliasChoices, BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field, TypeAdapter, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from basic_memory.config_migrations import (
@@ -60,6 +60,29 @@ class DatabaseBackend(str, Enum):
 DEFAULT_FASTEMBED_RERANK_MODEL = "jinaai/jina-reranker-v1-tiny-en"
 DEFAULT_FASTEMBED_EMBEDDING_BATCH_SIZE = 2
 DEFAULT_REMOTE_EMBEDDING_BATCH_SIZE = 64
+
+# How long an accepted note write waits on a database lock before giving up.
+DEFAULT_NOTE_WRITE_LOCK_TIMEOUT_SECONDS = 10.0
+NOTE_WRITE_LOCK_TIMEOUT_ENV = "BASIC_MEMORY_NOTE_WRITE_LOCK_TIMEOUT_SECONDS"
+NoteWriteLockTimeoutSeconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+def note_write_lock_timeout_seconds_from_environment() -> float:
+    """The note write lock timeout from the process environment, else the default.
+
+    A host that builds the note-content mutation service without passing its
+    config still honours ``BASIC_MEMORY_NOTE_WRITE_LOCK_TIMEOUT_SECONDS``, so the
+    limit can be turned off with an environment change alone. The name matches
+    in any letter case, as pydantic-settings matches it for the config field, and
+    the value is validated by the same rules as the field.
+    """
+    raw: str | None = None
+    for name, value in os.environ.items():
+        if name.upper() == NOTE_WRITE_LOCK_TIMEOUT_ENV:
+            raw = value
+    if raw is None:
+        return DEFAULT_NOTE_WRITE_LOCK_TIMEOUT_SECONDS
+    return TypeAdapter(NoteWriteLockTimeoutSeconds).validate_python(raw)
 
 
 def resolve_data_dir() -> Path:
@@ -248,6 +271,15 @@ class BasicMemoryConfig(BaseSettings):
         default=20,
         description="Maximum Redis connections used by standalone MCP read caching.",
         gt=0,
+    )
+
+    note_write_lock_timeout_seconds: NoteWriteLockTimeoutSeconds = Field(
+        default=DEFAULT_NOTE_WRITE_LOCK_TIMEOUT_SECONDS,
+        description=(
+            "Seconds an accepted note write waits on a PostgreSQL lock before it fails "
+            "with a retryable 503 instead of waiting for a client timeout. 0 turns the "
+            "limit off. SQLite ignores it."
+        ),
     )
 
     # Semantic search configuration

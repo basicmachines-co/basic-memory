@@ -362,6 +362,7 @@ async def get_note_content_mutation_service(
             session_maker=session_maker,
         ),
         read_cache=read_cache,
+        lock_timeout_seconds=app_config.note_write_lock_timeout_seconds,
     )
 
 
