@@ -259,8 +259,12 @@ async def test_cancelled_committed_create_finishes_real_redis_invalidation(
     @asynccontextmanager
     async def pause_after_commit(
         session_maker: async_sessionmaker[AsyncSession],
+        *,
+        lock_timeout_seconds: float = 0,
     ) -> AsyncIterator[AsyncSession]:
-        async with original_transaction(session_maker) as session:
+        async with original_transaction(
+            session_maker, lock_timeout_seconds=lock_timeout_seconds
+        ) as session:
             yield session
         transaction_committed.set()
         await hold_after_commit.wait()

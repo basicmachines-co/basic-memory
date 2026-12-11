@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from functools import partial
@@ -12,9 +12,11 @@ from uuid import UUID
 
 import logfire
 from loguru import logger
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
+from basic_memory.config_models import note_write_lock_timeout_seconds_from_environment
 from basic_memory.file_utils import ParseError, has_frontmatter, parse_frontmatter
 
 from basic_memory.indexing.accepted_note_mutation_runner import (
@@ -61,6 +63,12 @@ from basic_memory.read_cache import (
     finish_read_cache_invalidation,
 )
 from basic_memory.services.read_cache_changes import accepted_note_read_cache_change
+from basic_memory.services.note_write_lock_timeout import (
+    is_lock_not_available,
+    log_note_write_lock_holders,
+    note_write_lock_timeout_detail,
+    set_note_write_lock_timeout,
+)
 from basic_memory.schemas.base import Entity as EntitySchema
 from basic_memory.schemas.request import EditEntityRequest
 from basic_memory.repository.entity_repository import EntityRepository
@@ -155,9 +163,12 @@ class NoteContentMutationActorResolver(Protocol):
 
 
 # Route adapters place error.detail directly into the HTTP response body, so it
-# is either a plain message string or an already-serialized structured detail
-# (currently only the base-checksum conflict wire dict, issue #1445).
-type NoteContentMutationErrorDetail = str | dict[str, str | None]
+# is either a plain message string or an already-serialized structured detail:
+# the base-checksum conflict wire dict (issue #1445), or the retryable 503 a
+# write returns when it gives up waiting on a database lock.
+# A Mapping, not a dict: its value type is covariant, so a detail built as
+# dict[str, str | None] is still one.
+type NoteContentMutationErrorDetail = str | Mapping[str, str | int | bool | None]
 
 
 class NoteContentMutationServiceError(Exception):
@@ -229,14 +240,23 @@ class _TimedCommit[T]:
 @asynccontextmanager
 async def accepted_note_transaction(
     session_maker: async_sessionmaker[AsyncSession],
+    *,
+    lock_timeout_seconds: float = 0,
 ) -> AsyncIterator[AsyncSession]:
     """Open one DB transaction for an accepted note mutation.
 
     The commit is timed in its own span, so a slow commit can be told apart
     from the mutation work done before it.
+
+    A positive ``lock_timeout_seconds`` bounds every lock wait in the
+    transaction on PostgreSQL: the project row the journal-position claim
+    updates, the note's ``note_content`` row, and advisory locks. A wait past it
+    raises SQLSTATE 55P03 (see ``note_write_lock_timeout``). 0 waits without a
+    limit, and SQLite issues nothing.
     """
     async with session_maker() as session:
         async with _TimedCommit(session.begin()):
+            await set_note_write_lock_timeout(session, lock_timeout_seconds)
             yield session
 
 
@@ -252,12 +272,19 @@ class NoteContentMutationService:
         actor_resolver: NoteContentMutationActorResolver | None = None,
         read_cache: ReadCacheInvalidator | None = None,
         finish_scheduler: NoteFinishScheduler | None = None,
+        lock_timeout_seconds: float | None = None,
     ) -> None:
         """``finish_scheduler`` decides when post-commit work runs.
 
         Without one, a save runs that work before it returns and retires its cached
         reads once, as it always has. A runtime that wants saves to return at commit
         passes a scheduler that runs the work afterwards.
+
+        ``lock_timeout_seconds`` bounds how long an accept transaction waits on
+        a PostgreSQL lock before the write fails with a retryable 503. ``None``
+        reads ``BASIC_MEMORY_NOTE_WRITE_LOCK_TIMEOUT_SECONDS`` (10 s when unset),
+        so a host that does not pass its config can still turn it off; 0 turns
+        it off.
         """
         self.session_maker = session_maker
         self.mutation_dependencies = mutation_dependencies
@@ -265,6 +292,42 @@ class NoteContentMutationService:
         self.actor_resolver = actor_resolver
         self.read_cache = read_cache
         self.finish_scheduler = finish_scheduler
+        self.lock_timeout_seconds = (
+            note_write_lock_timeout_seconds_from_environment()
+            if lock_timeout_seconds is None
+            else lock_timeout_seconds
+        )
+
+    @asynccontextmanager
+    async def accept_transaction(
+        self,
+        *,
+        project_external_id: str,
+        mutation_kind: NoteContentMutationKind,
+    ) -> AsyncIterator[AsyncSession]:
+        """Open the accept transaction of one note write, with its lock timeout.
+
+        A write that waits past the lock timeout fails with a retryable 503
+        instead of hanging until a client timeout. Before raising, a fresh
+        session logs the database's long-running transactions, so the holder can
+        be found; the failed transaction has rolled back by then. Every other
+        error passes through unchanged.
+        """
+        try:
+            async with accepted_note_transaction(
+                self.session_maker, lock_timeout_seconds=self.lock_timeout_seconds
+            ) as session:
+                yield session
+        except DBAPIError as error:
+            if not is_lock_not_available(error):
+                raise
+            await log_note_write_lock_holders(
+                self.session_maker,
+                project_external_id=project_external_id,
+                mutation_kind=mutation_kind,
+                lock_timeout_seconds=self.lock_timeout_seconds,
+            )
+            raise NoteContentMutationServiceError(503, note_write_lock_timeout_detail()) from error
 
     async def on_accepted_mutation(
         self,
@@ -887,7 +950,9 @@ class NoteContentMutationService:
                 freshen_entity_external_id=freshen_entity_external_id,
             ) as cache_change:
                 with logfire.span("note write runs accept transaction"):
-                    async with accepted_note_transaction(self.session_maker) as session:
+                    async with self.accept_transaction(
+                        project_external_id=request.project_external_id, mutation_kind=kind
+                    ) as session:
                         with logfire.span(
                             "note write applies accepted {mutation_kind}", mutation_kind=kind
                         ):
@@ -981,7 +1046,9 @@ class NoteContentMutationService:
                     freshen_entity_external_id=entity_external_id,
                 ) as cache_change:
                     with logfire.span("note write runs accept transaction"):
-                        async with accepted_note_transaction(self.session_maker) as session:
+                        async with self.accept_transaction(
+                            project_external_id=project_external_id, mutation_kind="edit"
+                        ) as session:
                             with logfire.span(
                                 "note write applies accepted {mutation_kind}", mutation_kind="edit"
                             ):
@@ -1044,7 +1111,9 @@ class NoteContentMutationService:
                 project_external_id,
                 freshen_entity_external_id=entity_external_id,
             ) as cache_change:
-                async with accepted_note_transaction(self.session_maker) as session:
+                async with self.accept_transaction(
+                    project_external_id=project_external_id, mutation_kind="move"
+                ) as session:
                     result = await run_accepted_note_move(
                         session,
                         request=AcceptedNoteMoveMutation(
@@ -1100,7 +1169,9 @@ class NoteContentMutationService:
                 project_external_id,
                 freshen_entity_external_id=entity_external_id,
             ) as cache_change:
-                async with accepted_note_transaction(self.session_maker) as session:
+                async with self.accept_transaction(
+                    project_external_id=project_external_id, mutation_kind="delete"
+                ) as session:
                     result = await run_accepted_note_delete(
                         session,
                         request=AcceptedNoteDeleteMutation(

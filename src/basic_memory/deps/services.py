@@ -374,6 +374,7 @@ async def get_note_content_mutation_service(
             workers=app_config.materialization_workers,
             inline=app_config.is_test_env,
         ),
+        lock_timeout_seconds=app_config.note_write_lock_timeout_seconds,
     )
 
 
