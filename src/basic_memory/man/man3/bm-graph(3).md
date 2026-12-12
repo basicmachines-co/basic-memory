@@ -4,7 +4,7 @@ name: bm-graph
 section: 3
 type: manpage
 summary: read the nodes and resolved relations of one project
-generated: hand
+generated: registry
 tool: bm_graph
 ---
 
@@ -16,9 +16,13 @@ tool: bm_graph
 
 ## SYNOPSIS
 
-```python
-bm_graph(project="workspace/project")
 ```
+bm_graph(project)
+```
+
+## PARAMETERS
+
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
 
 ## DESCRIPTION
 

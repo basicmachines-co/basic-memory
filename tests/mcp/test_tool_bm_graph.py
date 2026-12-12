@@ -25,7 +25,8 @@ async def test_graph_contains_directed_edges_and_isolated_notes(
     server.tool(bm_graph)
     async with Client(server) as mcp_client:
         result = await mcp_client.call_tool("bm_graph", {"project": str(test_project.external_id)})
-    graph = GraphResponse.model_validate(result.structured_content)
+    assert result.structured_content is not None
+    graph = GraphResponse.model_validate(result.structured_content["result"])
     nodes = {node.file_path: node.external_id for node in graph.nodes}
     assert nodes.keys() == {"source.md", "target.md", "isolated.md"}
     assert graph.edges == [

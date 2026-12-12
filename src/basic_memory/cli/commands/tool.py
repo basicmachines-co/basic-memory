@@ -555,6 +555,9 @@ def context(
     identifier: Annotated[str, typer.Argument(help="Note or memory:// URL to start from")],
     depth: Annotated[Optional[int], typer.Option(help="Relation hops to follow (1-5)")] = None,
     since: Annotated[Optional[str], typer.Option(help="How far back: '7d', 'last week'")] = None,
+    all_time: Annotated[
+        bool, typer.Option("--all-time", help="Include relations of any age")
+    ] = False,
     max_related: Annotated[Optional[int], typer.Option(help="Most related results")] = None,
     compact: Annotated[bool, typer.Option("--compact", help="Omit bodies")] = False,
     page: PageOption = 1,
@@ -578,6 +581,7 @@ def context(
         identifier=identifier,
         depth=depth,
         since=since,
+        all_time=all_time,
         max_related=max_related,
         compact=compact,
         page=page,

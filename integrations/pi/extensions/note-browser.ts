@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { copyToClipboard, generateUnifiedPatch, getMarkdownTheme, getSelectListTheme } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Input, Markdown, SelectList, matchesKey, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
@@ -261,7 +262,14 @@ export async function browseNotes(
         if (typeof previewAction === "object" && previewAction.link) {
           const { target: destination, heading } = previewAction.link;
           try {
-            const followed = destination ? await client.read(project.id, destination) : note;
+            let identifier = destination;
+            if (destination.startsWith("./") || destination.startsWith("../")) {
+              identifier = posix.join(posix.dirname(note.path), destination);
+              if (identifier === ".." || identifier.startsWith("../")) {
+                throw new Error("The link leaves this project.");
+              }
+            }
+            const followed = identifier ? await client.read(project.id, identifier) : note;
             history.push({ note, position });
             note = followed;
             position = { offset: 0, diagramMode: "compact", anchor: heading };
