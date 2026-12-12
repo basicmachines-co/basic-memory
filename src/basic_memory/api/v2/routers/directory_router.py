@@ -109,7 +109,9 @@ async def list_directory(
     project_id: str = Path(..., description="Project external UUID"),
     dir_name: str = Query("/", description="Directory path to list"),
     depth: int = Query(1, ge=1, le=10, description="Recursion depth (1-10)"),
-    file_name_glob: str | None = Query(None, description="Glob pattern for filtering node names (files and directories)"),
+    file_name_glob: str | None = Query(
+        None, description="Glob pattern for filtering node names (files and directories)"
+    ),
     include_directories: bool = Query(
         False, description="Include directories even when they do not match the glob"
     ),
