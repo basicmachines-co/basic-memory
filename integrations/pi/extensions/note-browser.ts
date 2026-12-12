@@ -255,6 +255,8 @@ export async function browseNotes(
         if (previewAction === "search") {
           const entered = await askSearch();
           if (entered === undefined) continue;
+          fromGraph = false;
+          graphOrigin = undefined;
           query = entered.trim();
           searchSelection = undefined;
           break;
