@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { parseNoteContext } from "../extensions/bm-mcp.ts";
+import { parseNote, parseNoteContext } from "../extensions/bm-mcp.ts";
 import { frontmatterView, graphRelations, inspectNote, observationsView } from "../extensions/note-inspector.ts";
 import type { ProjectGraph } from "../extensions/project-graph.ts";
 
-const note = { title: "Roadmap", path: "roadmap.md", content: "---\r\ntitle: Roadmap\r\n# Keep this comment\r\n---\r\n\r\n# Roadmap\r\n" };
+const note = parseNote({ title: "Roadmap", frontmatter: { title: "Roadmap" }, file_path: "roadmap.md", content: "---\r\ntitle: Roadmap\r\n# Keep this comment\r\n---\r\n\r\n# Roadmap\r\n" });
 const graph: ProjectGraph = {
   nodes: [
     { id: "roadmap", title: "Roadmap", path: "roadmap.md" },
@@ -32,8 +32,8 @@ const payload = {
 };
 
 test("frontmatter view preserves authored YAML and excludes the Markdown body", () => {
-  assert.equal(frontmatterView(note.content), "```yaml\ntitle: Roadmap\n# Keep this comment\n```");
-  assert.equal(frontmatterView("# No frontmatter"), "This note has no YAML frontmatter.");
+  assert.equal(frontmatterView(note), "```yaml\ntitle: Roadmap\n# Keep this comment\n```");
+  assert.equal(frontmatterView(parseNote({ file_path: note.path, content: "# No frontmatter" })), "This note has no YAML frontmatter.");
 });
 
 test("context groups observations, preserves relation direction and names the old-server time limit", () => {
@@ -81,5 +81,5 @@ test("loads indexed data on demand and follows a relation from the exact graph",
 });
 
 test("the inspector does not treat prose between rules as YAML", () => {
-  assert.equal(frontmatterView("---\nKeep this paragraph.\n---\nTail"), "This note has no YAML frontmatter.");
+  assert.equal(frontmatterView(parseNote({ file_path: note.path, frontmatter: null, content: "---\nKeep this paragraph.\n---\nTail" })), "This note has no YAML frontmatter.");
 });

@@ -1,4 +1,3 @@
-import { openingFrontmatterEnd } from "./note-presentation.ts";
 import type { MemoryNote, NoteContext, ObservationItem, RelationItem } from "./bm-mcp.ts";
 import type { ProjectGraph } from "./project-graph.ts";
 
@@ -12,11 +11,9 @@ function singleLine(value: string): string {
   return value.replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/g, " ").trim();
 }
 
-export function frontmatterView(source: string): string {
-  const lines = source.replace(/^\uFEFF/, "").split(/\r?\n/);
-  const end = openingFrontmatterEnd(lines);
-  if (end < 0) return "This note has no YAML frontmatter.";
-  const yaml = lines.slice(1, end).join("\n");
+export function frontmatterView(note: MemoryNote): string {
+  if (!note.header) return "This note has no YAML frontmatter.";
+  const { yaml } = note.header;
   const ticks = (yaml.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 2);
   const fence = "`".repeat(ticks + 1);
   return `${fence}yaml\n${yaml}\n${fence}`;
@@ -63,7 +60,7 @@ export async function inspectNote(
     const selected = await ui.select(`Inspect ${title}`, ["Frontmatter", "Observations", "Relations", "Back to note"]);
     if (selected === undefined || selected === "Back to note") return;
     if (selected === "Frontmatter") {
-      await ui.preview(`Frontmatter · ${title}`, frontmatterView(note.content));
+      await ui.preview(`Frontmatter · ${title}`, frontmatterView(note));
       continue;
     }
     if (selected === "Observations") {

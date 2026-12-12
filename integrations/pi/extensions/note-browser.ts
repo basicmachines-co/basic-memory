@@ -201,9 +201,10 @@ export async function browseNotes(
         const editable = client.canWrite && note.checksum !== undefined;
         const preview = note.preview;
         const viewTitle = preview?.kind === "rendered" ? `${label(note.title)} — CoMark view` : label(note.title);
+        const body = note.header?.body ?? note.content;
         const markdown = preview?.kind === "rendered" ? preview.markdown : preview?.kind === "source"
-          ? `> ${preview.reason} Showing Markdown source.\n\n${note.content}` : note.content;
-        const presentation = presentNote(markdown, position.diagramMode, note.content);
+          ? `> ${preview.reason} Showing Markdown source.\n\n${body}` : body;
+        const presentation = presentNote(markdown, position.diagramMode, body);
         const reader = { ...position, links: presentation.links, diagrams: presentation.hasDiagrams, graph: Boolean(client.graph && ui.graph) };
         onState?.({ view: "note", project: project.id, folder: folder.path, note: note.path });
         let previewAction: ReaderAction;
