@@ -127,6 +127,7 @@ class _ConcreteRepo(SearchRepositoryBase):
         candidate_keys: Sequence[SearchIndexKey] | None = None,
         display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
+        exclude_projector_owned: bool = False,
         with_text: bool = True,
     ) -> list[SearchIndexRow]:
         return []

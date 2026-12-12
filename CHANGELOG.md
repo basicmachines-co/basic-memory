@@ -148,6 +148,16 @@ await bm_observations(
 )
 ```
 
+### Features
+
+- **`bm_recent` leaves out the wiki projector's own `index.md` and `log.md` by
+  default.** The projector rewrites them after every accepted change, so they filled
+  the recent list and made a project with no new notes look like the busiest one
+  (#2146). A file is left out only when it is the projector's (a reserved name plus the
+  projector's `generated` and `bm` frontmatter), so a note you named `index.md` still
+  appears. Pass `include_system=True` to `bm_recent` (or `include_system=true` to
+  `GET /v2/projects/{id}/memory/recent`) to list them as before.
+
 ## v1.1.0 (2026-12-06)
 
 Basic Memory 1.1 gives every MCP tool one operation: `bm_project` and `bm_schema` are

@@ -64,6 +64,10 @@ async def recent(
         ge=0,
         le=MAX_CONTEXT_RELATED_RESULTS,
     ),
+    include_system: bool = Query(
+        False,
+        description="Also list the wiki projector's own index.md and log.md.",
+    ),
 ) -> GraphContext:
     """Get recent activity context for a project.
 
@@ -77,6 +81,9 @@ async def recent(
         page: Page number for pagination
         page_size: Number of items per page
         max_related: Maximum related entities to include per item
+        include_system: Also list the files the wiki projector rewrites after every
+            accepted change (index.md, log.md). Left out by default so that churn does
+            not make a project look active.
 
     Returns:
         GraphContext with recent activity and related entities
@@ -117,6 +124,7 @@ async def recent(
                 limit=limit,
                 offset=offset,
                 max_related=max_related,
+                exclude_projector_owned=not include_system,
             )
         with logfire.span(
             "api.memory.recent_activity.shape_response",
