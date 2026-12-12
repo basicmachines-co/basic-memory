@@ -321,6 +321,19 @@ def plan_existing_note_content_reconciliation(
         and current.file_version == current.db_version
         and current.file_checksum == current.db_checksum
     )
+    # Trigger: an earlier observation was refused and recorded as an external change,
+    #   with no accepted change waiting to be written (file_version == db_version).
+    # Why: storage drifted, but the DB has nothing pending, so a newer storage edit is
+    #   still a valid successor of the accepted version. Deferring it would strand every
+    #   later sync-client edit behind one refused stale read (#2130).
+    # Outcome: such an observation may promote; the rollback guard still refuses bytes
+    #   that match a superseded accepted version. Materialization conflicts leave
+    #   file_version behind db_version and keep deferring.
+    storage_drifted_without_pending_change = (
+        current.file_write_status == "external_change_detected"
+        and current.file_version == current.db_version
+    )
+    file_state_is_stable = file_state_is_stable or storage_drifted_without_pending_change
     if not file_state_is_stable and not projector_note_never_reached_storage(current):
         return NoteContentReconciliationDeferred()
 

@@ -1,5 +1,5 @@
 import os
-from asyncio import Lock
+from asyncio import AbstractEventLoop, Lock, get_running_loop
 from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -54,7 +54,10 @@ class _PreparedLocalAsgiDatabase:
 
 
 _prepared_local_asgi_database_lock = RLock()
-_prepared_local_asgi_database_prepare_locks: dict["FastAPI", Lock] = {}
+# One prepare lock per app, for the loop it was made on. An asyncio lock binds to the
+# first loop that waits on it, and a process can run several loops (repeated
+# asyncio.run calls, one loop per test).
+_prepared_local_asgi_database_prepare_locks: dict["FastAPI", tuple[AbstractEventLoop, Lock]] = {}
 _prepared_local_asgi_databases: dict["FastAPI", _PreparedLocalAsgiDatabase] = {}
 
 
@@ -116,12 +119,16 @@ def _build_asgi_client(app: "FastAPI", timeout: Timeout) -> AsyncClient:
 
 def _get_prepared_local_asgi_database_prepare_lock(app: "FastAPI") -> Lock:
     """Get the async lock that serializes first-time DB preparation for an app."""
+    loop = get_running_loop()
     with _prepared_local_asgi_database_lock:
-        prepare_lock = _prepared_local_asgi_database_prepare_locks.get(app)
-        if prepare_lock is None:
-            prepare_lock = Lock()
-            _prepared_local_asgi_database_prepare_locks[app] = prepare_lock
-        return prepare_lock
+        held = _prepared_local_asgi_database_prepare_locks.get(app)
+        # Trigger: no lock yet, or the one held was made on another event loop.
+        # Why: waiting on a lock bound to another loop raises RuntimeError.
+        # Outcome: this loop gets a fresh lock; the old loop's lock is dropped.
+        if held is None or held[0] is not loop:
+            held = (loop, Lock())
+            _prepared_local_asgi_database_prepare_locks[app] = held
+        return held[1]
 
 
 @asynccontextmanager

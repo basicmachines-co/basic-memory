@@ -17,36 +17,23 @@ splitter = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(splitter)
 
 
-def test_partitions_are_balanced_disjoint_and_exhaustive() -> None:
-    files = [Path(f"tests/test_{index}.py") for index in range(6)]
-    durations = {f"{path}::test_example": float(index + 1) for index, path in enumerate(files)}
-    shards = splitter.split_files(files, durations, 3)
-    assert sorted(path for shard in shards for path in shard) == files
-    totals = [sum(durations[f"{path}::test_example"] for path in shard) for shard in shards]
-    assert totals == [7.0, 7.0, 7.0]
-    assert splitter.split_files(list(reversed(files)), durations, 3) == shards
-
-
-def test_new_files_are_included_and_obsolete_timings_are_ignored() -> None:
-    files = [Path("tests/test_known.py"), Path("tests/test_new.py")]
-    durations = {"tests/test_known.py::test_one": 5.0, "deleted.py::test_old": 1000.0}
-    assert splitter.split_files(files, durations, 2) == [[files[0]], [files[1]]]
-
-
-def test_cold_suite_balances_file_sizes(tmp_path: Path) -> None:
-    files = [tmp_path / f"test_{index}.py" for index in range(4)]
+def test_partitions_are_balanced_disjoint_and_exhaustive(tmp_path: Path) -> None:
+    files = [tmp_path / f"test_{index}.py" for index in range(6)]
     for index, path in enumerate(files):
         path.write_text("#" * (index + 1))
-    shards = splitter.split_files(files, {}, 2)
-    assert [sum(path.stat().st_size for path in shard) for shard in shards] == [5, 5]
+    shards = splitter.split_files(files, 3)
+    assert sorted(path for shard in shards for path in shard) == files
+    assert [sum(path.stat().st_size for path in shard) for shard in shards] == [7, 7, 7]
+    assert splitter.split_files(list(reversed(files)), 3) == shards
 
 
-def test_zero_duration_files_do_not_all_land_on_one_shard() -> None:
-    files = [Path(f"test_{index}.py") for index in range(4)]
-    durations = {f"{path}::test_one": 0.0 for path in files}
-    assert [len(shard) for shard in splitter.split_files(files, durations, 2)] == [2, 2]
+def test_empty_files_do_not_all_land_on_one_shard(tmp_path: Path) -> None:
+    files = [tmp_path / f"test_{index}.py" for index in range(4)]
+    for path in files:
+        path.write_text("")
+    assert [len(shard) for shard in splitter.split_files(files, 2)] == [2, 2]
     with pytest.raises(ValueError, match="positive"):
-        splitter.split_files(files, durations, 0)
+        splitter.split_files(files, 0)
 
 
 def test_cli_excludes_files_under_excluded_directories(tmp_path: Path) -> None:
@@ -124,7 +111,7 @@ def test_runner_preserves_abrupt_pytest_exit(tmp_path: Path, exit_code: int) -> 
     assert result.returncode == exit_code, result.stdout + result.stderr
 
 
-def test_shards_run_all_tests_without_testmon_or_tracing(tmp_path: Path) -> None:
+def test_shards_run_all_tests_without_tracing(tmp_path: Path) -> None:
     (tmp_path / "pytest.ini").write_text("[pytest]\n")
     for index in range(4):
         (tmp_path / f"test_{index}.py").write_text(
@@ -151,13 +138,10 @@ def test_shards_run_all_tests_without_testmon_or_tracing(tmp_path: Path) -> None
             )
             assert result.returncode == 0, result.stdout + result.stderr
             assert "2 passed" in result.stdout
-    assert not (tmp_path / ".testmondata").exists()
 
 
-def test_ci_has_no_dependency_selection_or_testmon_caches() -> None:
-    workflow_text = (ROOT / ".github/workflows/test.yml").read_text()
-    assert "testmon" not in workflow_text
-    workflow = yaml.safe_load(workflow_text)
+def test_ci_has_no_dependency_selection() -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/test.yml").read_text())
     assert "pytest-flags" not in workflow["jobs"]["changes"]["outputs"]
 
 
@@ -190,7 +174,7 @@ def test_just_preserves_quoted_pytest_arguments(tmp_path: Path) -> None:
         env={
             **os.environ,
             "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
-            "BASIC_MEMORY_PYTEST_FLAGS": "--import-mode=importlib --testmon-noselect",
+            "BASIC_MEMORY_PYTEST_FLAGS": "--import-mode=importlib --strict-markers",
         },
         capture_output=True,
         text=True,
@@ -198,52 +182,47 @@ def test_just_preserves_quoted_pytest_arguments(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "<first_case or second_case>" in result.stdout
-    assert "<--testmon-noselect>" in result.stdout
+    assert "<--strict-markers>" in result.stdout
 
 
-def test_refresh_records_the_environment_used_by_fast_test(tmp_path: Path) -> None:
+def test_fast_test_requires_test_paths() -> None:
+    result = subprocess.run(
+        ["just", "fast-test"], cwd=ROOT, capture_output=True, text=True, check=False
+    )
+    assert result.returncode != 0
+    assert "fast-test needs test paths" in result.stderr
+
+
+def test_fast_test_forwards_the_named_paths(tmp_path: Path) -> None:
     uv = tmp_path / "uv"
     uv.write_text('#!/bin/sh\nprintf "<%s>\\n" "$@"\n')
     uv.chmod(0o755)
-    outputs = []
-    for recipe in ["testmon-refresh", "fast-test"]:
-        result = subprocess.run(
-            ["just", recipe],
-            cwd=ROOT,
-            env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert result.returncode == 0, result.stderr
-        outputs.append(result.stdout)
-    assert "<--testmon-noselect>" in outputs[0]
-    assert "<--testmon-forceselect>" in outputs[1]
-    assert next(line for line in outputs[0].splitlines() if "--testmon-env=" in line) == next(
-        line for line in outputs[1].splitlines() if "--testmon-env=" in line
+    result = subprocess.run(
+        ["just", "fast-test", "tests/importers", "-k", "first_case or second_case"],
+        cwd=ROOT,
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
     )
+    assert result.returncode == 0, result.stderr
+    assert "<tests/importers>" in result.stdout
+    assert "<first_case or second_case>" in result.stdout
 
 
-def test_cli_smoke_ignores_incremental_selection_flags(tmp_path: Path) -> None:
+def test_cli_smoke_runs_the_exit_tests(tmp_path: Path) -> None:
     uv = tmp_path / "uv"
     uv.write_text('#!/bin/sh\nprintf "<%s>\\n" "$@"\n')
     uv.chmod(0o755)
     result = subprocess.run(
         ["just", "test-cli-smoke", "--durations=15"],
         cwd=ROOT,
-        env={
-            **os.environ,
-            "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
-            "BASIC_MEMORY_PYTEST_FLAGS": "--testmon --testmon-forceselect",
-        },
+        env={**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"},
         capture_output=True,
         text=True,
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    assert "<no:pytest-testmon>" in result.stdout
-    assert "<--testmon>" not in result.stdout
-    assert "<--testmon-forceselect>" not in result.stdout
     assert "<tests/cli/test_cli_tool_exit.py>" in result.stdout
     assert "<--durations=15>" in result.stdout
     workflow = yaml.safe_load((ROOT / ".github/workflows/test.yml").read_text())

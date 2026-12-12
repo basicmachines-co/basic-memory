@@ -51,13 +51,15 @@ The `app` fixture ensures FastAPI dependency overrides are active, and
 """
 
 import os
+import shutil
+import time
 from typing import AsyncGenerator, Generator, Literal
 
 import pytest
 import pytest_asyncio
 
 from fake_embeddings import use_fake_embeddings
-from postgres_test_server import configured_postgres_sync_url
+from postgres_test_server import configured_postgres_sync_url, pooled_test_engine
 from pathlib import Path
 from alembic import command
 from alembic.config import Config
@@ -69,6 +71,9 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.pool import NullPool
+from redis import Redis as SyncRedis
+from redis.exceptions import RedisError
+from testcontainers.core.container import DockerContainer
 from testcontainers.postgres import PostgresContainer
 
 from httpx import AsyncClient, ASGITransport
@@ -95,7 +100,7 @@ from basic_memory.deps import get_engine_factory, get_app_config
 
 # Import MCP tools so they're available for testing
 from basic_memory.mcp import tools  # noqa: F401
-from basic_memory.mcp.server import mcp as mcp_instance, set_project_delete_visibility
+from basic_memory.mcp.server import mcp as mcp_instance, set_tool_visibility
 
 
 # =============================================================================
@@ -317,13 +322,14 @@ async def engine_factory(
         # Trigger: full-stack MCP/CLI tests exercise sync/indexing code that can
         # recover from DB errors by rolling back and opening later scoped sessions.
         # Why: one savepoint-backed connection is too brittle for that flow.
-        # Outcome: reuse the engine, but reset rows/schema before each test and
-        # let app code use normal transaction boundaries.
+        # Outcome: reset rows/schema through the session-scoped engine, then give the
+        # test its own pooled engine with normal transaction boundaries.
         async_url = postgres_engine.url.render_as_string(hide_password=False)
         await _reset_postgres_integration_schema(postgres_engine, async_url)
 
+        test_engine = pooled_test_engine(async_url)
         session_maker = async_sessionmaker(
-            bind=postgres_engine,
+            bind=test_engine,
             class_=AsyncSession,
             expire_on_commit=False,
             autoflush=False,
@@ -339,17 +345,18 @@ async def engine_factory(
 
         # Set module-level state to prevent MCP lifespan from re-initializing
         # This ensures get_or_create_db() sees an existing engine and skips initialization
-        db._engine = postgres_engine
+        db._engine = test_engine
         db._session_maker = session_maker
 
         try:
-            yield postgres_engine, session_maker
+            yield test_engine, session_maker
         finally:
             # Clean up module-level state
-            if db._engine is postgres_engine:
+            if db._engine is test_engine:
                 db._engine = None
             if db._session_maker is session_maker:
                 db._session_maker = None
+            await test_engine.dispose()
 
     else:
         # SQLite: Create fresh database (fast with tmp files)
@@ -576,7 +583,7 @@ def project_delete_enabled(config_manager: ConfigManager) -> Generator[None, Non
     config.enable_project_delete = True
     config_manager.save_config(config)
     yield
-    set_project_delete_visibility(mcp_instance, False)
+    set_tool_visibility(mcp_instance, read_only=False, enable_project_delete=False)
 
 
 @pytest_asyncio.fixture
@@ -593,3 +600,56 @@ async def indexed_project(client: AsyncClient, test_project: Project) -> Project
 
     await ProjectClient(client).index(test_project.external_id, run_in_background=False)
     return test_project
+
+
+# =============================================================================
+# Redis (read cache and MCP Events)
+# =============================================================================
+
+
+def _wait_for_redis(url: str) -> None:
+    client = SyncRedis.from_url(
+        url,
+        socket_connect_timeout=0.1,
+        socket_timeout=0.1,
+    )
+    deadline = time.monotonic() + 10
+    last_error: RedisError | None = None
+    try:
+        while time.monotonic() < deadline:
+            try:
+                client.ping()
+                return
+            except RedisError as error:
+                last_error = error
+                time.sleep(0.05)
+    finally:
+        client.close()
+
+    raise RuntimeError("Redis test server did not become ready") from last_error
+
+
+@pytest.fixture(scope="session")
+def redis_url() -> Generator[str, None, None]:
+    """Use a configured Redis server or start a real Redis 8 testcontainer."""
+    configured_url = os.environ.get("BASIC_MEMORY_TEST_REDIS_URL")
+    if configured_url:
+        _wait_for_redis(configured_url)
+        yield configured_url
+        return
+
+    # GitHub's Windows runners cannot start the Linux Redis image through testcontainers.
+    # A configured URL still runs the same real-server suite on Windows when one is available.
+    if os.name == "nt":
+        pytest.skip("Set BASIC_MEMORY_TEST_REDIS_URL to run real Redis tests on Windows")
+
+    if shutil.which("docker") is None:
+        pytest.skip("Docker is required for real Redis integration tests")
+
+    image = os.environ.get("BASIC_MEMORY_TEST_REDIS_IMAGE", "redis:8.8-alpine")
+    with DockerContainer(image).with_exposed_ports(6379) as container:
+        host = container.get_container_host_ip()
+        port = container.get_exposed_port(6379)
+        url = f"redis://{host}:{port}/0"
+        _wait_for_redis(url)
+        yield url

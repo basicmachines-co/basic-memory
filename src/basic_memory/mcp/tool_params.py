@@ -41,7 +41,7 @@ DirectoryPath = Annotated[
         validation_alias=AliasChoices("path", "dir_name", "folder"),
         description=(
             "A directory in the project, e.g. 'specs' or 'specs/active'. '/' is the "
-            "project root; '<project>/path' addresses another project."
+            "project root; '<project>/path' must agree with the project parameter."
         ),
     ),
 ]

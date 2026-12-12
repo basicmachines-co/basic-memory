@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from typing import Self
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from basic_memory.indexing.embedding_index_planning import (
     EmbeddingIndexBatchJobRequest,
@@ -459,6 +459,9 @@ class ResolveRelationsJobPayload(BaseModel):
 
     project_id: int
     project_path: str
+    # Absent on rows queued before note-write jobs were scoped; those check the
+    # whole project, as they did when queued.
+    changed_since: AwareDatetime | None = None
 
     @classmethod
     def from_runtime_request(cls, request: ResolveRelationsJobRequest) -> Self:
@@ -466,6 +469,7 @@ class ResolveRelationsJobPayload(BaseModel):
         return cls(
             project_id=request.project_id,
             project_path=request.project_path,
+            changed_since=request.changed_since,
         )
 
     def to_runtime_request(self) -> ResolveRelationsJobRequest:
@@ -473,6 +477,7 @@ class ResolveRelationsJobPayload(BaseModel):
         return ResolveRelationsJobRequest(
             project_id=self.project_id,
             project_path=self.project_path,
+            changed_since=self.changed_since,
         )
 
     def runtime_job_request(

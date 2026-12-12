@@ -6,6 +6,7 @@ import sys
 from types import ModuleType, SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from basic_memory.config import BasicMemoryConfig
 import basic_memory.repository.embedding_provider_factory as embedding_provider_factory_module
@@ -14,7 +15,10 @@ from basic_memory.repository.embedding_provider_factory import (
     reset_embedding_provider_cache,
 )
 from basic_memory.repository.litellm_provider import LiteLLMEmbeddingProvider
-from basic_memory.repository.semantic_errors import SemanticDependenciesMissingError
+from basic_memory.repository.semantic_errors import (
+    SemanticDependenciesMissingError,
+    SemanticEmbeddingTransientError,
+)
 from typing import Any
 
 
@@ -337,7 +341,7 @@ async def test_litellm_provider_output_ordering(monkeypatch):
 
 
 def test_factory_selects_litellm_provider():
-    """Factory should select LiteLLMEmbeddingProvider for litellm config."""
+    """Factory should select LiteLLMEmbeddingProvider for litellm config with default batch_size=64."""
     config = BasicMemoryConfig(
         env="test",
         projects={"test": "/tmp/basic-memory-test"},
@@ -348,6 +352,22 @@ def test_factory_selects_litellm_provider():
     provider = create_embedding_provider(config)
     assert isinstance(provider, LiteLLMEmbeddingProvider)
     assert provider.model_name == "openai/text-embedding-3-small"
+    assert provider.batch_size == 64
+
+
+def test_factory_forwards_explicit_litellm_batch_size():
+    """Factory should forward explicit semantic_embedding_batch_size to LiteLLMEmbeddingProvider (#2156)."""
+    config = BasicMemoryConfig(
+        env="test",
+        projects={"test": "/tmp/basic-memory-test"},
+        default_project="test",
+        semantic_embedding_provider="litellm",
+        semantic_embedding_model="openai/text-embedding-3-small",
+        semantic_embedding_batch_size=24,
+    )
+    provider = create_embedding_provider(config)
+    assert isinstance(provider, LiteLLMEmbeddingProvider)
+    assert provider.batch_size == 24
 
 
 def test_factory_maps_default_model_for_litellm():
@@ -530,6 +550,110 @@ def test_factory_requires_litellm_dimensions_for_custom_models():
 
     with pytest.raises(ValueError, match="semantic_embedding_dimensions"):
         create_embedding_provider(config)
+
+
+def test_factory_forwards_semantic_embedding_timeout():
+    """Configured embedding timeout should reach the LiteLLM provider."""
+    config = BasicMemoryConfig(
+        env="test",
+        projects={"test": "/tmp/basic-memory-test"},
+        default_project="test",
+        semantic_embedding_provider="litellm",
+        semantic_embedding_timeout=7.5,
+    )
+
+    provider = create_embedding_provider(config)
+
+    assert isinstance(provider, LiteLLMEmbeddingProvider)
+    assert provider._timeout == 7.5
+
+
+def test_factory_cache_separates_semantic_embedding_timeouts():
+    """Configs differing only in timeout need distinct provider instances."""
+    shared_config = {
+        "env": "test",
+        "projects": {"test": "/tmp/basic-memory-test"},
+        "default_project": "test",
+        "semantic_embedding_provider": "litellm",
+    }
+
+    fast = create_embedding_provider(
+        BasicMemoryConfig(**shared_config, semantic_embedding_timeout=5.0)
+    )
+    slow = create_embedding_provider(
+        BasicMemoryConfig(**shared_config, semantic_embedding_timeout=45.0)
+    )
+
+    assert fast is not slow
+
+
+def test_semantic_embedding_timeout_defaults_to_30_seconds():
+    config = BasicMemoryConfig(env="test", projects={"test": "/tmp/basic-memory-test"})
+    assert config.semantic_embedding_timeout == 30.0
+
+
+@pytest.mark.parametrize("timeout", [0, -1.0])
+def test_semantic_embedding_timeout_must_be_positive(timeout):
+    with pytest.raises(ValidationError, match="semantic_embedding_timeout"):
+        BasicMemoryConfig(
+            env="test",
+            projects={"test": "/tmp/basic-memory-test"},
+            semantic_embedding_timeout=timeout,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["embed_query", "embed_documents"])
+async def test_litellm_provider_classifies_refused_connection(
+    closed_local_base_url: str, method: str
+):
+    """A refused connection to the embedding endpoint should become a typed transient error."""
+    litellm = pytest.importorskip("litellm")
+    # voyage/ routes through LiteLLM's own HTTP client, which makes one attempt;
+    # openai/ routes go through the OpenAI SDK and retry with backoff first.
+    provider = LiteLLMEmbeddingProvider(
+        model_name="voyage/voyage-4-large",
+        dimensions=3,
+        api_key="test-key",
+        api_base=closed_local_base_url,
+        timeout=5.0,
+    )
+
+    with pytest.raises(SemanticEmbeddingTransientError, match="voyage/voyage-4-large") as caught:
+        if method == "embed_query":
+            await provider.embed_query("offline query")
+        else:
+            await provider.embed_documents(["offline document"])
+
+    assert isinstance(caught.value.__cause__, litellm.APIConnectionError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("embedding_error_endpoint", [429, 500, 503], indirect=True)
+async def test_litellm_provider_classifies_transient_status_codes(embedding_error_endpoint: str):
+    """Rate limits and 5xx from a real endpoint should become a typed transient error."""
+    pytest.importorskip("litellm")
+    provider = LiteLLMEmbeddingProvider(
+        dimensions=3, api_key="test-key", api_base=embedding_error_endpoint
+    )
+
+    with pytest.raises(SemanticEmbeddingTransientError, match="text-embedding-3-small"):
+        await provider.embed_query("offline query")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("embedding_error_endpoint", [400], indirect=True)
+async def test_litellm_provider_passes_through_non_transient_errors(
+    embedding_error_endpoint: str,
+):
+    """Permanent provider errors such as bad requests should not be marked retryable."""
+    litellm = pytest.importorskip("litellm")
+    provider = LiteLLMEmbeddingProvider(
+        dimensions=3, api_key="test-key", api_base=embedding_error_endpoint
+    )
+
+    with pytest.raises(litellm.BadRequestError):
+        await provider.embed_query("query")
 
 
 def test_runtime_log_attrs():

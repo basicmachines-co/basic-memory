@@ -2,8 +2,8 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
-#     "basic-memory>=1.0.0",
-#     "fastmcp==4.2.6",
+#     "basic-memory>=1.1.0",
+#     "fastmcp==4.2.7",
 # ]
 # [tool.uv]
 # # Compile the hook env at install. Hosts such as the Claude desktop app set
@@ -12,7 +12,7 @@
 # compile-bytecode = true
 # # The released Basic Memory runtime still pins the beta. Use the stable
 # # version tested by core until the next runtime release carries this pin.
-# override-dependencies = ["fastmcp==4.2.6"]
+# override-dependencies = ["fastmcp==4.2.7"]
 # ///
 """SessionStart hook — the entire hook. All logic (settings resolution, the
 context brief, lifecycle-envelope capture) lives in the released basic-memory

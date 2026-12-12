@@ -38,7 +38,7 @@ The shell counterpart is ls(1).
 ## PARAMETERS
 
 - **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
-- **path** (string, optional, default: "/") — A directory in the project, e.g. 'specs' or 'specs/active'. '/' is the project root; '<project>/path' addresses another project.
+- **path** (string, optional, default: "/") — A directory in the project, e.g. 'specs' or 'specs/active'. '/' is the project root; '<project>/path' must agree with the project parameter.
 - **glob** (string | null, optional, default: None) — File-name glob, e.g. '*.md' or '*meeting*'.
 - **sort** (string | null, optional, default: None) — File order. Folders always come first.
 - **page** (integer, optional, default: 1) — Page number.

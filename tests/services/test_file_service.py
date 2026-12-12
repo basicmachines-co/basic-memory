@@ -377,3 +377,36 @@ async def test_directory_has_files_refuses_paths_outside_the_project(
 
     with pytest.raises(FileOperationError, match="outside the project"):
         await file_service.directory_has_files(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("original", "expected"),
+    [
+        (
+            "---\ntitle: Note\n---\n\n# Body\n\nText.\n",
+            "---\ntitle: Note\npermalink: notes/note\n---\n\n# Body\n\nText.\n",
+        ),
+        (
+            "---\ntitle: Note\n---\n    indented code\n\n",
+            "---\ntitle: Note\npermalink: notes/note\n---\n    indented code\n\n",
+        ),
+        (
+            "    indented code\nText.\n",
+            "---\npermalink: notes/note\n---\n\n    indented code\nText.\n",
+        ),
+    ],
+)
+async def test_update_frontmatter_keeps_body_bytes(
+    tmp_path: Path, file_service: FileService, original: str, expected: str
+):
+    """Adding a frontmatter field rewrites only the frontmatter block (#2125)."""
+    test_path = tmp_path / "note.md"
+    test_path.write_text(original, encoding="utf-8")
+
+    result = await file_service.update_frontmatter_with_result(
+        test_path, {"permalink": "notes/note"}
+    )
+
+    assert test_path.read_text(encoding="utf-8") == expected
+    assert result.content == expected

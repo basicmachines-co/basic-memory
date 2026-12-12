@@ -78,7 +78,7 @@ def _live(names: list[str], label: str) -> dict[str, str]:
 def test_publish_replaces_assets_and_prunes_stale_ones(archives: dict[str, Path]) -> None:
     release = FakeRelease(
         {
-            **_live([*CONTRACT, "memory-removed.zip"], "old"),
+            **_live([*CONTRACT, "memory-onboarding.zip"], "old"),
             # Left by a run that died midway.
             f"{STAGING}memory-notes.zip": "half-uploaded",
             f"{RETIRED}basic-memory.zip": "orphan",
@@ -94,7 +94,7 @@ def test_publish_replaces_assets_and_prunes_stale_ones(archives: dict[str, Path]
     "fail_on",
     [
         ("upload", f"{STAGING}basic-memory.zip"),
-        ("upload", f"{STAGING}memory-onboarding.zip"),
+        ("upload", f"{STAGING}memory-notes.zip"),
         ("rename", "basic-memory-chatgpt.zip"),
     ],
 )
@@ -114,7 +114,7 @@ def test_failed_publish_keeps_every_live_download(
 
 def test_a_failed_upload_changes_nothing_live(archives: dict[str, Path]) -> None:
     live = _live(list(CONTRACT), "old")
-    release = FakeRelease(live, fail_on=("upload", f"{STAGING}memory-onboarding.zip"))
+    release = FakeRelease(live, fail_on=("upload", f"{STAGING}memory-notes.zip"))
 
     with pytest.raises(RuntimeError):
         publish_skills_release.publish(release, archives)
@@ -123,7 +123,9 @@ def test_a_failed_upload_changes_nothing_live(archives: dict[str, Path]) -> None
 
 
 def test_next_run_recovers_from_an_interrupted_one(archives: dict[str, Path]) -> None:
-    release = FakeRelease(_live(list(CONTRACT), "old"), fail_on=("rename", "memory-onboarding.zip"))
+    release = FakeRelease(
+        _live(list(CONTRACT), "old"), fail_on=("rename", "basic-memory-chatgpt.zip")
+    )
     with pytest.raises(RuntimeError):
         publish_skills_release.publish(release, archives)
 
@@ -158,7 +160,7 @@ def test_next_run_restores_an_asset_left_renamed_aside(archives: dict[str, Path]
 
     # The next run fails too, at an upload. Recovery must already have put the
     # old archive back rather than deleting it as a leftover.
-    release.fail_on = ("upload", f"{STAGING}memory-onboarding.zip")
+    release.fail_on = ("upload", f"{STAGING}memory-notes.zip")
     release.failure = RuntimeError
     with pytest.raises(RuntimeError):
         publish_skills_release.publish(release, archives)
@@ -178,8 +180,8 @@ def test_archive_names_enforce_the_contract(tmp_path: Path) -> None:
         publish_skills_release.archive_names(
             paths(*CONTRACT) + paths("basic-memory.zip", folder="b")
         )
-    with pytest.raises(SystemExit, match="Missing contract assets: memory-onboarding.zip"):
-        publish_skills_release.archive_names(paths("basic-memory.zip", "basic-memory-chatgpt.zip"))
+    with pytest.raises(SystemExit, match="Missing contract assets: basic-memory-chatgpt.zip"):
+        publish_skills_release.archive_names(paths("basic-memory.zip"))
     with pytest.raises(SystemExit, match="reserved prefix"):
         publish_skills_release.archive_names(paths(*CONTRACT, f"{STAGING}x.zip"))
     with pytest.raises(SystemExit, match="No archives"):

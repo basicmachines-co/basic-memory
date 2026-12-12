@@ -125,8 +125,7 @@ stays pure markdown.
 
 On every push to `main` that touches the skills, `.github/workflows/publish-skills.yml`
 uploads every archive to the rolling `skills-latest` release. The Basic Memory web
-app links to `basic-memory.zip`, `basic-memory-chatgpt.zip`, and
-`memory-onboarding.zip` there by name, so don't rename them.
+app links to `basic-memory.zip` and `basic-memory-chatgpt.zip` there by name, so don't rename them.
 
 ### The combined `basic-memory` skill
 

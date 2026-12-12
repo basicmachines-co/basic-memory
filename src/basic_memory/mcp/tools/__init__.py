@@ -6,6 +6,7 @@ all tools with the MCP server.
 """
 
 # 1.0 tool surface (SPEC-35.2, #1827).
+from basic_memory.mcp.tools.changes import bm_changes
 from basic_memory.mcp.tools.context import bm_context
 from basic_memory.mcp.tools.delete import bm_delete
 from basic_memory.mcp.tools.edit import bm_edit
@@ -30,6 +31,7 @@ from basic_memory.mcp.tools.read import bm_read
 from basic_memory.mcp.tools.write import bm_write
 
 __all__ = [
+    "bm_changes",
     "bm_context",
     "bm_delete",
     "bm_edit",

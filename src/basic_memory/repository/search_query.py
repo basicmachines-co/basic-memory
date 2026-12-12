@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from basic_memory.repository.script_ngrams import ScriptTokenGroup, script_query_token_groups
 from basic_memory.schemas.search import SearchItemType, SearchRetrievalMode
 from basic_memory.temporal import TemporalFilter
 
@@ -35,27 +36,35 @@ class PreparedSearchQuery:
     exclude_projector_owned: bool = False
 
     @property
+    def filter_kinds(self) -> list[str]:
+        """The names of the predicates beyond the text that narrow the result set, sorted.
+
+        A bounded vocabulary (the field names), so telemetry can say which filter made
+        a search filtered without recording the filter's values (#3365).
+        """
+        present = {
+            "permalink": self.permalink,
+            "permalink_match": self.permalink_match,
+            "title": self.title,
+            "note_types": self.note_types,
+            "after_date": self.after_date,
+            "search_item_types": self.search_item_types,
+            "categories": self.categories,
+            "metadata_filters": self.metadata_filters,
+            "file_path_prefix": self.file_path_prefix,
+            "temporal": self.temporal,
+            "exclude_projector_owned": self.exclude_projector_owned,
+        }
+        return sorted(name for name, value in present.items() if value)
+
+    @property
     def has_filters(self) -> bool:
         """Whether any predicate beyond the text itself narrows the result set.
 
         Vector retrieval cannot evaluate these itself; when any is present it asks
         the full-text pass which of its candidates the filters admit.
         """
-        return any(
-            (
-                self.permalink,
-                self.permalink_match,
-                self.title,
-                self.note_types,
-                self.after_date,
-                self.search_item_types,
-                self.categories,
-                self.metadata_filters,
-                self.file_path_prefix,
-                self.temporal,
-                self.exclude_projector_owned,
-            )
-        )
+        return bool(self.filter_kinds)
 
 
 # Interrogative/function words contribute lexical noise when a strict
@@ -355,3 +364,20 @@ def relaxed_query_words(search_text: str | None) -> list[str] | None:
         return None
     pruned_words = [token for token in tokens if token not in RELAXATION_STOPWORDS]
     return _emit_relaxation_terms(pruned_words or tokens) or None
+
+
+def relaxed_script_token_groups(search_text: str | None) -> tuple[ScriptTokenGroup, ...] | None:
+    """Return the script token groups a failed strict query may OR together, or None.
+
+    Both backends read eligibility here so they widen exactly the same queries:
+
+    - the query must pass relaxed_query_words, so quoted, Boolean, numeric, and short
+      queries keep their strict script match;
+    - it must hold at least two distinct whitespace-delimited script tokens. Punctuation
+      such as ``適者/生存`` splits one token into several runs, and those stay required
+      together because the user did not separate them.
+    """
+    if not search_text or relaxed_query_words(search_text) is None:
+        return None
+    token_groups = script_query_token_groups(search_text.strip())
+    return token_groups if len(token_groups) >= 2 else None

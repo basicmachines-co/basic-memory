@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -67,6 +67,7 @@ from basic_memory.indexing.relation_resolution import (
 )
 from basic_memory.indexing.relation_persistence import RelationGenerationPublisher
 from basic_memory.models import Entity, Project, Relation
+from basic_memory.repository.entity_repository import NoteVersion
 from basic_memory.repository import (
     EntityRepository,
     MemoryTimeIndexRepository,
@@ -2616,7 +2617,7 @@ async def test_local_project_index_preserves_thematic_break_body_after_permalink
     persisted_content = thematic_path.read_bytes().decode("utf-8")
     normalized_content = persisted_content.replace("\r\n", "\n")
     assert f"permalink: {test_project.permalink}/notes/thematic-break" in persisted_content
-    assert normalized_content.endswith(original_content.rstrip())
+    assert normalized_content.endswith(original_content)
 
     async with db.scoped_session(session_maker) as session:
         entity = await entity_repository.get_by_file_path(session, "notes/thematic-break.md")
@@ -2700,6 +2701,11 @@ class RuntimeFactoryEntityRepository:
 
     async def find_by_id(self, session: AsyncSession, entity_id: int) -> Entity | None:
         return None
+
+    async def find_versions_updated_since(
+        self, session: AsyncSession, since: datetime
+    ) -> Sequence[NoteVersion]:
+        return ()
 
     async def get_all_file_paths(self, session: AsyncSession) -> Sequence[str]:
         return ()
@@ -2790,10 +2796,10 @@ class RuntimeFactoryRelationRepository:
     ) -> Sequence[UnresolvedRelation]:
         return ()
 
-    async def find_unresolved_relations_for_entity(
+    async def find_unresolved_relations_for_entities(
         self,
         session: AsyncSession,
-        entity_id: int,
+        entity_ids: Collection[int],
     ) -> Sequence[UnresolvedRelation]:
         return ()
 
@@ -2823,7 +2829,7 @@ class RuntimeFactoryRelationRepository:
         self,
         session: AsyncSession,
         *,
-        entity_id: int | None = None,
+        entity_ids: Collection[int] | None = None,
     ) -> Sequence[PendingRelationSearchRefresh]:
         return ()
 
@@ -2839,6 +2845,15 @@ class RuntimeFactoryLinkResolver:
     async def resolve_relation_targets(
         self,
         requests: Sequence[RelationTargetRequest],
+        *,
+        session: AsyncSession,
+    ) -> Mapping[RelationTargetRequest, ResolvedRelationTarget | None]:
+        return {request: None for request in requests}
+
+    async def resolve_relation_targets_among(
+        self,
+        requests: Sequence[RelationTargetRequest],
+        entities: Sequence[Entity],
         *,
         session: AsyncSession,
     ) -> Mapping[RelationTargetRequest, ResolvedRelationTarget | None]:

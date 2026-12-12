@@ -244,11 +244,11 @@ async def test_poison_markdown_reclassification_clears_note_only_state(
         refreshed_inbound = await relation_repository.select_by_id(session, inbound.id)
         poison_refreshes = await relation_repository.list_pending_search_refreshes(
             session,
-            entity_id=poison.id,
+            entity_ids=[poison.id],
         )
         source_refreshes = await relation_repository.list_pending_search_refreshes(
             session,
-            entity_id=source.id,
+            entity_ids=[source.id],
         )
 
     assert repaired is not None

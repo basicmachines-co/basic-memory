@@ -5,10 +5,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import override, TYPE_CHECKING, Any, ClassVar, Dict, Literal, Optional, List
+from typing import override, TYPE_CHECKING, Annotated, Any, ClassVar, Dict, Literal, Optional, List
 
 from loguru import logger
-from pydantic import AliasChoices, BaseModel, Field, model_validator
+from pydantic import AliasChoices, BaseModel, Field, TypeAdapter, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from basic_memory.config_migrations import (
@@ -58,6 +58,31 @@ class DatabaseBackend(str, Enum):
 # Default reranker model — a small local fastembed cross-encoder.
 # LiteLLM cannot route this name, so the litellm provider requires an explicit override.
 DEFAULT_FASTEMBED_RERANK_MODEL = "jinaai/jina-reranker-v1-tiny-en"
+DEFAULT_FASTEMBED_EMBEDDING_BATCH_SIZE = 2
+DEFAULT_REMOTE_EMBEDDING_BATCH_SIZE = 64
+
+# How long an accepted note write waits on a database lock before giving up.
+DEFAULT_NOTE_WRITE_LOCK_TIMEOUT_SECONDS = 10.0
+NOTE_WRITE_LOCK_TIMEOUT_ENV = "BASIC_MEMORY_NOTE_WRITE_LOCK_TIMEOUT_SECONDS"
+NoteWriteLockTimeoutSeconds = Annotated[float, Field(ge=0, allow_inf_nan=False)]
+
+
+def note_write_lock_timeout_seconds_from_environment() -> float:
+    """The note write lock timeout from the process environment, else the default.
+
+    A host that builds the note-content mutation service without passing its
+    config still honours ``BASIC_MEMORY_NOTE_WRITE_LOCK_TIMEOUT_SECONDS``, so the
+    limit can be turned off with an environment change alone. The name matches
+    in any letter case, as pydantic-settings matches it for the config field, and
+    the value is validated by the same rules as the field.
+    """
+    raw: str | None = None
+    for name, value in os.environ.items():
+        if name.upper() == NOTE_WRITE_LOCK_TIMEOUT_ENV:
+            raw = value
+    if raw is None:
+        return DEFAULT_NOTE_WRITE_LOCK_TIMEOUT_SECONDS
+    return TypeAdapter(NoteWriteLockTimeoutSeconds).validate_python(raw)
 
 
 def resolve_data_dir() -> Path:
@@ -248,6 +273,15 @@ class BasicMemoryConfig(BaseSettings):
         gt=0,
     )
 
+    note_write_lock_timeout_seconds: NoteWriteLockTimeoutSeconds = Field(
+        default=DEFAULT_NOTE_WRITE_LOCK_TIMEOUT_SECONDS,
+        description=(
+            "Seconds an accepted note write waits on a PostgreSQL lock before it fails "
+            "with a retryable 503 instead of waiting for a client timeout. 0 turns the "
+            "limit off. SQLite ignores it."
+        ),
+    )
+
     # Semantic search configuration
     semantic_vector_index: Literal["pgvector", "milvus"] = Field(
         default="pgvector",
@@ -326,19 +360,30 @@ class BasicMemoryConfig(BaseSettings):
         ),
     )
     # Trigger: full local rebuilds spend most of their time waiting behind shared
-    # embed flushes, not constructing vectors themselves.
-    # Why: smaller FastEmbed batches cut queue wait far more than they increase
-    # write overhead on real-world projects, which makes full reindex materially faster.
-    # Outcome: default to the smaller local/cloud-safe batch size we benchmarked as
-    # the current best end-to-end setting in the shared vector sync pipeline.
-    semantic_embedding_batch_size: int = Field(
-        default=2,
-        description="Batch size for embedding generation.",
+    # embed flushes, not constructing vectors themselves, whereas remote HTTP APIs
+    # pay per-request round-trip overhead.
+    # Why: smaller FastEmbed batches (2) cut local ONNX queue wait far more than
+    # they increase write overhead (#731), while remote providers (OpenAI, LiteLLM)
+    # need larger batches (64) to avoid 32x request amplification (#2156).
+    # Outcome: leave the raw config field None by default and resolve the
+    # provider-appropriate batch size at runtime unless explicitly overridden.
+    semantic_embedding_batch_size: int | None = Field(
+        default=None,
+        description=(
+            "Batch size for embedding generation. Uses provider defaults when unset "
+            "(2 for FastEmbed, 64 for OpenAI and LiteLLM)."
+        ),
         gt=0,
     )
     semantic_embedding_request_concurrency: int = Field(
         default=4,
         description="Maximum number of concurrent provider requests for batched embedding generation when the active provider supports request-level concurrency.",
+        gt=0,
+    )
+    semantic_embedding_timeout: float = Field(
+        default=30.0,
+        description="Maximum seconds allowed for each OpenAI or LiteLLM embedding request. "
+        "FastEmbed runs locally and ignores this setting.",
         gt=0,
     )
     semantic_embedding_document_input_type: str | None = Field(
@@ -369,9 +414,12 @@ class BasicMemoryConfig(BaseSettings):
             "Use with prefix-sensitive asymmetric embedding models."
         ),
     )
-    semantic_embedding_sync_batch_size: int = Field(
-        default=2,
-        description="Batch size for vector sync orchestration flushes.",
+    semantic_embedding_sync_batch_size: int | None = Field(
+        default=None,
+        description=(
+            "Batch size for vector sync orchestration flushes. Uses provider defaults "
+            "when unset (2 for FastEmbed, 64 for OpenAI and LiteLLM)."
+        ),
         gt=0,
     )
     semantic_postgres_prepare_concurrency: int = Field(
@@ -606,6 +654,45 @@ class BasicMemoryConfig(BaseSettings):
         ),
     )
 
+    mcp_events_poll_interval_ms: int = Field(
+        default=5000,
+        ge=1000,
+        description=(
+            "How long MCP Events clients that poll note.changed wait between polls, in "
+            "milliseconds. Push clients get each event as it is written. "
+            "Env: BASIC_MEMORY_MCP_EVENTS_POLL_INTERVAL_MS"
+        ),
+    )
+
+    mcp_events_redis_url: Optional[str] = Field(
+        default=None,
+        description=(
+            "Keep the MCP Events log in Redis (a stream per event type) instead of in "
+            "this process's memory. Every process pointed at the same Redis shares one "
+            "log, and subscription cursors survive restarts. Needs the redis extra. "
+            "Env: BASIC_MEMORY_MCP_EVENTS_REDIS_URL"
+        ),
+    )
+
+    mcp_events_max_events: int = Field(
+        default=10_000,
+        ge=1,
+        description=(
+            "How many recent events the MCP Events log keeps, across all projects. A "
+            "client away for longer resumes with truncated=true and catches up with "
+            "bm_changes. Env: BASIC_MEMORY_MCP_EVENTS_MAX_EVENTS"
+        ),
+    )
+
+    mcp_events_webhooks: bool = Field(
+        default=False,
+        description=(
+            "Offer webhook delivery (events/subscribe) for MCP Events. Off by default. "
+            "Webhook subscriptions need an MCP auth provider, and this server keeps them "
+            "in memory. Env: BASIC_MEMORY_MCP_EVENTS_WEBHOOKS"
+        ),
+    )
+
     enable_posix_tools: bool = Field(
         default=True,
         description=(
@@ -621,6 +708,21 @@ class BasicMemoryConfig(BaseSettings):
             "Offer the bm_project_delete tool to MCP clients. Off by default, so an "
             "assistant cannot remove a project unless you turn this on. "
             "Env: BASIC_MEMORY_ENABLE_PROJECT_DELETE"
+        ),
+    )
+
+    read_only: bool = Field(
+        default=False,
+        description=(
+            "Offer only the tools annotated readOnlyHint: true, hiding writes such as "
+            "bm_write, bm_edit, bm_move, bm_delete and bm_project_create. Indexing keeps "
+            "running, so notes written on disk still appear in search. Because indexing "
+            "keeps running, a read-only instance can still write to disk: the indexer "
+            "stamps permalink: frontmatter during sync, and it starts its own file watcher "
+            "and startup scan. When several MCP clients share one vault and only one of "
+            "them should write, also set BASIC_MEMORY_INDEX_CHANGES=false on the read-only "
+            "ones so only the primary client indexes. "
+            "Env: BASIC_MEMORY_READ_ONLY"
         ),
     )
 
@@ -1067,3 +1169,21 @@ class BasicMemoryConfig(BaseSettings):
     def data_dir_path(self) -> Path:
         """Get app state directory for config and default SQLite database."""
         return resolve_data_dir()
+
+    def _default_provider_embedding_batch_size(self) -> int:
+        provider_name = self.semantic_embedding_provider.strip().lower()
+        if provider_name == "fastembed":
+            return DEFAULT_FASTEMBED_EMBEDDING_BATCH_SIZE
+        return DEFAULT_REMOTE_EMBEDDING_BATCH_SIZE
+
+    def resolved_embedding_batch_size(self) -> int:
+        """Return the effective embedding batch size for the configured provider."""
+        if self.semantic_embedding_batch_size is not None:
+            return self.semantic_embedding_batch_size
+        return self._default_provider_embedding_batch_size()
+
+    def resolved_embedding_sync_batch_size(self) -> int:
+        """Return the effective vector sync flush batch size for the configured provider."""
+        if self.semantic_embedding_sync_batch_size is not None:
+            return self.semantic_embedding_sync_batch_size
+        return self._default_provider_embedding_batch_size()

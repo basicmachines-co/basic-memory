@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -13,16 +14,21 @@ from rich.console import Console
 
 from basic_memory.ci.project_updates import (
     DEFAULT_CONFIG_PATH,
+    DEFAULT_GITHUB_API_URL,
     DEFAULT_PROMPT_PATH,
     DEFAULT_SOUL_PATH,
+    DEFAULT_SYNTHESIS_MODEL,
     DEFAULT_WORKFLOW_PATH,
     AgentSynthesis,
+    GitHubApi,
     ProjectUpdateConfig,
     ProjectUpdateContext,
     ProjectUpdateNote,
     build_project_update_note,
     collect_project_update_context,
     detect_github_repo,
+    fetch_pull_request_context,
+    fetch_workflow_run_context,
     load_project_update_config,
     render_agent_synthesis_schema,
     render_capture_prompt,
@@ -159,25 +165,70 @@ def collect(
         Optional[Path],
         typer.Option("--event-path", help="GitHub event payload; defaults to GITHUB_EVENT_PATH"),
     ] = None,
+    repo: Annotated[
+        Optional[str],
+        typer.Option(
+            "--repo", help="owner/name: read the event from the GitHub API, not a payload"
+        ),
+    ] = None,
+    pr_number: Annotated[
+        Optional[int],
+        typer.Option("--pr", help="With --repo: the merged pull request number"),
+    ] = None,
+    workflow_run_id: Annotated[
+        Optional[int],
+        typer.Option("--workflow-run", help="With --repo: the deploy workflow run ID"),
+    ] = None,
+    api_url: Annotated[
+        Optional[str],
+        typer.Option(
+            "--api-url",
+            help=f"GitHub API base URL; defaults to GITHUB_API_URL, then {DEFAULT_GITHUB_API_URL}",
+        ),
+    ] = None,
 ) -> None:
-    """Normalize the current GitHub event into project update context JSON."""
+    """Normalize a GitHub event into project update context JSON.
+
+    In GitHub Actions it reads the event payload. Anywhere else, pass --repo with
+    --pr or --workflow-run and a token in GITHUB_TOKEN (or GH_TOKEN).
+    """
     try:
-        effective_event_name = event_name or os.environ.get("GITHUB_EVENT_NAME")
-        if not effective_event_name:
-            raise ValueError("Missing event name. Pass --event-name or set GITHUB_EVENT_NAME.")
-
-        event_path_value = event_path or (
-            Path(os.environ["GITHUB_EVENT_PATH"]) if os.environ.get("GITHUB_EVENT_PATH") else None
-        )
-        if event_path_value is None:
-            raise ValueError("Missing event payload. Pass --event-path or set GITHUB_EVENT_PATH.")
-
         config = load_project_update_config(config_path)
-        context = collect_project_update_context(
-            event_name=effective_event_name,
-            event_path=event_path_value,
-            config=config,
-        )
+        api = _github_api(api_url)
+
+        # Trigger: --repo names the event instead of an Actions payload.
+        # Why: devbox runs and local reruns have no GITHUB_EVENT_PATH.
+        # Outcome: the same context, built from GitHub API responses.
+        if repo is not None:
+            context = _collect_from_api(
+                repo=repo,
+                pr_number=pr_number,
+                workflow_run_id=workflow_run_id,
+                config=config,
+                api=api,
+            )
+        else:
+            if pr_number is not None or workflow_run_id is not None:
+                raise ValueError("--pr and --workflow-run need --repo owner/name.")
+            effective_event_name = event_name or os.environ.get("GITHUB_EVENT_NAME")
+            if not effective_event_name:
+                raise ValueError("Missing event name. Pass --event-name or set GITHUB_EVENT_NAME.")
+
+            event_path_value = event_path or (
+                Path(os.environ["GITHUB_EVENT_PATH"])
+                if os.environ.get("GITHUB_EVENT_PATH")
+                else None
+            )
+            if event_path_value is None:
+                raise ValueError(
+                    "Missing event payload. Pass --event-path or set GITHUB_EVENT_PATH."
+                )
+            context = collect_project_update_context(
+                event_name=effective_event_name,
+                event_path=event_path_value,
+                config=config,
+                api=api,
+            )
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(
             json.dumps(context.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
@@ -189,6 +240,66 @@ def collect(
         if not context.eligible:
             console.print(f"Skipped: {literal(context.skip_reason)}")
     except ValueError as exc:
+        console.print(f"[red]{literal(exc)}[/red]")
+        raise typer.Exit(1) from exc
+
+
+@ci_app.command()
+def synthesize(
+    context_path: Annotated[
+        Path,
+        typer.Option("--context", help="ProjectUpdateContext JSON from bm ci collect"),
+    ],
+    output: Annotated[
+        Path,
+        typer.Option("--out", help="Where to write AgentSynthesis JSON for bm ci publish"),
+    ],
+    model: Annotated[
+        str,
+        typer.Option("--model", help="Pydantic AI model name, provider:model"),
+    ] = DEFAULT_SYNTHESIS_MODEL,
+    base_url: Annotated[
+        Optional[str],
+        typer.Option("--base-url", help="Model API base URL, for a gateway"),
+    ] = None,
+    soul_path: Annotated[
+        Optional[Path],
+        typer.Option("--soul", help="Repository voice guide (SOUL.md) to shape the tone"),
+    ] = None,
+) -> None:
+    """Write the project update synthesis with a Pydantic AI agent.
+
+    The agent gets the context and nothing else: no tools, no Basic Memory
+    credentials. The model's API key comes from its provider's environment
+    variable (ANTHROPIC_API_KEY for the default model).
+    """
+    # Deferred: pydantic-ai is the optional basic-memory[pydantic-ai] extra, and
+    # importing it at module load would slow every CLI invocation (#886).
+    try:
+        from basic_memory.ci.synthesis import synthesis_model, synthesize_project_update
+    except ImportError as exc:
+        console.print(
+            "[red]bm ci synthesize needs the pydantic-ai extra: "
+            "pip install 'basic-memory[pydantic-ai]'[/red]"
+        )
+        raise typer.Exit(1) from exc
+
+    try:
+        context = ProjectUpdateContext.model_validate(_read_json(context_path))
+        if not context.eligible:
+            console.print(f"Auto BM skipped: {literal(context.skip_reason)}")
+            return
+        soul = soul_path.read_text(encoding="utf-8") if soul_path is not None else None
+        synthesis = asyncio.run(
+            synthesize_project_update(context, model=synthesis_model(model, base_url), soul=soul)
+        )
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(
+            json.dumps(synthesis.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        console.print(f"Wrote agent synthesis to {literal(output)}")
+    except (ValueError, ValidationError, OSError) as exc:
         console.print(f"[red]{literal(exc)}[/red]")
         raise typer.Exit(1) from exc
 
@@ -214,7 +325,7 @@ def publish(
     ],
     synthesis_path: Annotated[
         Path,
-        typer.Option("--synthesis", help="AgentSynthesis JSON produced by Codex"),
+        typer.Option("--synthesis", help="AgentSynthesis JSON from bm ci synthesize or Codex"),
     ],
     config_path: Annotated[
         Path,
@@ -224,6 +335,10 @@ def publish(
         False, "--local", help="Force local API routing (ignore cloud mode)"
     ),
     cloud: bool = typer.Option(False, "--cloud", help="Force cloud API routing"),
+    delivers: Annotated[
+        Optional[str],
+        typer.Option("--delivers", help="Permalink of the task note this work delivered"),
+    ] = None,
 ) -> None:
     """Publish an agent synthesis as an idempotent Basic Memory project update."""
     try:
@@ -235,7 +350,9 @@ def publish(
             return
 
         synthesis = AgentSynthesis.model_validate(_read_json(synthesis_path))
-        note = build_project_update_note(context=context, synthesis=synthesis, config=config)
+        note = build_project_update_note(
+            context=context, synthesis=synthesis, config=config, delivers=delivers
+        )
 
         with force_routing(local=local, cloud=cloud):
             result = run_with_cleanup(
@@ -399,6 +516,32 @@ def _write_generated_file(path: Path, content: str, *, force: bool) -> None:
         raise ValueError(f"{path} already exists; pass --force to overwrite")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def _github_api(api_url: str | None) -> GitHubApi | None:
+    """The GitHub API client the environment allows, or None without a token."""
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if not token:
+        return None
+    base_url = api_url or os.environ.get("GITHUB_API_URL") or DEFAULT_GITHUB_API_URL
+    return GitHubApi(token=token, base_url=base_url)
+
+
+def _collect_from_api(
+    *,
+    repo: str,
+    pr_number: int | None,
+    workflow_run_id: int | None,
+    config: ProjectUpdateConfig,
+    api: GitHubApi | None,
+) -> ProjectUpdateContext:
+    if api is None:
+        raise ValueError("--repo reads the GitHub API: set GITHUB_TOKEN or GH_TOKEN.")
+    if pr_number is not None and workflow_run_id is None:
+        return fetch_pull_request_context(repo=repo, pr_number=pr_number, api=api)
+    if workflow_run_id is not None and pr_number is None:
+        return fetch_workflow_run_context(repo=repo, run_id=workflow_run_id, config=config, api=api)
+    raise ValueError("With --repo, pass exactly one of --pr or --workflow-run.")
 
 
 def _read_json(path: Path) -> dict[str, Any]:

@@ -29,20 +29,26 @@ from basic_memory.services.initialization import initialize_app
 import logfire
 
 PROJECT_DELETE_TAG = "project-delete"
+WRITES_TAG = "writes"
 
 
-def set_project_delete_visibility(server: FastMCP, enabled: bool) -> None:
-    """Show or hide bm_project_delete.
+def set_tool_visibility(server: FastMCP, *, read_only: bool, enable_project_delete: bool) -> None:
+    """Show or hide the write tools and bm_project_delete.
 
-    The last visibility mark appended wins, so this is safe
-    to call at import, at each lifespan start, and in tests.
+    FastMCP applies visibility marks in order and the last matching mark wins.
+    bm_project_delete carries both tags, so its mark goes last and shows it only
+    when project delete is on and read-only mode is off. Every call sets both
+    marks, so it is safe at import, at each lifespan start, and in tests.
 
-    The mark goes on the local provider, which owns the tools, not on the server:
+    The marks go on the local provider, which owns the tools, not on the server:
     the Skills extension (resources/skills.py) refuses servers with server-level
     transforms, because a transform could hide or rename skill files after
     skills/list has already advertised their digests.
     """
-    server.local_provider.add_transform(Visibility(enabled, tags={PROJECT_DELETE_TAG}))
+    server.local_provider.add_transform(Visibility(not read_only, tags={WRITES_TAG}))
+    server.local_provider.add_transform(
+        Visibility(enable_project_delete and not read_only, tags={PROJECT_DELETE_TAG})
+    )
 
 
 async def _log_embedding_status(session_maker: async_sessionmaker[AsyncSession]) -> None:
@@ -111,10 +117,13 @@ async def lifespan(app: FastMCP):
     container = McpContainer.create()
     config = container.config
 
-    # Trigger: the enable_project_delete config flag (off by default).
-    # Why: deleting a project removes it for every client; only the user turns it on.
-    # Outcome: bm_project_delete is listed only then.
-    set_project_delete_visibility(app, config.enable_project_delete)
+    # Trigger: the enable_project_delete and read_only config flags (both off by default).
+    # Why: deleting a project removes it for every client, and a shared knowledge base
+    # may be read by agents that must not write to it; only the user turns either on.
+    # Outcome: bm_project_delete is listed only when enabled; read-only hides every write tool.
+    set_tool_visibility(
+        app, read_only=config.read_only, enable_project_delete=config.enable_project_delete
+    )
 
     standalone_redis_url = None if container.mode.is_cloud else config.redis_url
 
@@ -143,7 +152,7 @@ async def lifespan(app: FastMCP):
                     f"Semantic search: provider={config.semantic_embedding_provider}, "
                     f"model={config.semantic_embedding_model}, "
                     f"dimensions={config.semantic_embedding_dimensions or 'auto'}, "
-                    f"batch_size={config.semantic_embedding_batch_size}, "
+                    f"batch_size={config.resolved_embedding_batch_size()}, "
                     f"document_prefix_set={bool(config.semantic_embedding_document_prefix)}, "
                     f"query_prefix_set={bool(config.semantic_embedding_query_prefix)}"
                 )

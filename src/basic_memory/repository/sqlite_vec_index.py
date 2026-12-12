@@ -7,6 +7,7 @@ import json
 from collections.abc import Sequence
 
 from loguru import logger
+from opentelemetry import trace
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError as SAOperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -429,6 +430,8 @@ class SQLiteVecIndex:
         params: dict[str, object] = {"row_limit": limit, "chunks_per_row": chunks_per_row}
         vector_k = min(chunk_scan, SQLITE_VEC_MAX_K)
         candidates = self._candidates(query, params, projects, admission, vector_k=vector_k)
+        # Recorded before the query runs, as pgvector does, so a slow search names it.
+        trace.get_current_span().set_attribute("scan", "vec0")
         async with db.scoped_session(self._session_maker) as session:
             await self._ensure_loaded(session)
             result = await session.execute(text(collapse_to_rows_sql(candidates)), params)

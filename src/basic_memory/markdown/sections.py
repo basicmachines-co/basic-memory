@@ -240,7 +240,7 @@ class SectionSelector:
     """A parsed ``section=`` selector: path segments plus a duplicate index.
 
     ``raw`` keeps the caller's original spelling for error messages. ``literal``
-    is that spelling with the ``[n]`` suffix and one leading ATX prefix removed,
+    is that spelling with any parsed index and one leading ATX prefix removed,
     before ``/`` is treated as a separator. Bare selectors address duplicate
     index 0 (the first section with that path).
     """
@@ -249,11 +249,11 @@ class SectionSelector:
     segments: tuple[str, ...]
     duplicate_index: int
     literal: str
-    # True when the caller wrote the [n] suffix; edits need it to pick among duplicates.
+    # True when the suffix is interpreted as an index rather than heading text.
     indexed: bool = False
 
 
-def parse_section_selector(selector: str) -> SectionSelector | None:
+def parse_section_selector(selector: str, *, parse_index: bool = True) -> SectionSelector | None:
     """Parse a section selector, or return None when it is malformed.
 
     Accepted forms: ``"Decisions"``, ``"Auth/Decisions"`` (path form),
@@ -261,13 +261,6 @@ def parse_section_selector(selector: str) -> SectionSelector | None:
     segments like ``"## Auth"`` (leading hashes plus one space are stripped).
     """
     text = selector.strip()
-    duplicate_index = 0
-    suffix = _DUPLICATE_INDEX_SUFFIX.search(text)
-    indexed = suffix is not None
-    if suffix:
-        duplicate_index = int(suffix.group(1))
-        text = text[: suffix.start()].rstrip()
-
     # One leading ATX prefix is heading markup, not part of the heading text, so
     # "## Pros / Cons" matches that heading before "/" is read as a separator.
     literal = _ATX_HEADING_PREFIX.sub("", text, count=1).strip()
@@ -278,6 +271,18 @@ def parse_section_selector(selector: str) -> SectionSelector | None:
         if not cleaned:
             return None
         segments.append(cleaned)
+
+    # An index follows a heading name. In "Archive/[2026]" the entire last
+    # segment is the heading; "Archive/[2026][1]" selects its second occurrence.
+    last = segments[-1]
+    suffix = _DUPLICATE_INDEX_SUFFIX.search(last) if parse_index else None
+    duplicate_index = 0
+    indexed = False
+    if suffix and suffix.start() > 0:
+        duplicate_index = int(suffix.group(1))
+        indexed = True
+        segments[-1] = last[: suffix.start()].rstrip()
+        literal = literal.removesuffix(suffix.group()).rstrip()
     return SectionSelector(
         raw=selector,
         segments=tuple(segments),
@@ -464,6 +469,8 @@ def _find_section(
     sections: tuple[MarkdownSection, ...],
     selector: SectionSelector,
     note_title: str | None,
+    *,
+    for_edit: bool = False,
 ) -> tuple[MarkdownSection, str] | NoteSliceError:
     """Match a selector against scanned sections, returning the section and its label.
 
@@ -472,6 +479,14 @@ def _find_section(
     """
     note_label = f" in note '{note_title}'" if note_title else ""
     matches = _match_sections(sections, selector)
+    # Keep working duplicate selectors. If that occurrence doesn't exist, the
+    # suffix may be part of the heading itself, as in "Budget [2026]".
+    if selector.indexed and not any(
+        section.duplicate_index == selector.duplicate_index for section in matches
+    ):
+        literal = parse_section_selector(selector.raw, parse_index=False)
+        if literal is not None and (literal_matches := _match_sections(sections, literal)):
+            selector, matches = literal, literal_matches
     if not matches:
         available = ", ".join(_section_labels(sections)) or "(note has no headings)"
         return NoteSliceError(
@@ -483,6 +498,12 @@ def _find_section(
         return NoteSliceError(_ambiguity_message(selector.raw, note_label, distinct_paths))
 
     # All matches share one full path; document order equals duplicate_index order.
+    if for_edit and len(matches) > 1 and not selector.indexed:
+        choices = ", ".join(_section_labels(tuple(matches)))
+        return NoteSliceError(
+            f"Multiple sections found with header '{selector.raw}'{note_label}. "
+            f"Name one: {choices}."
+        )
     for section in matches:
         if section.duplicate_index == selector.duplicate_index:
             label = (
@@ -532,18 +553,10 @@ def locate_section(
     doc_lines = _split_lines(full_text)
     frontmatter_lines = _frontmatter_line_count(full_text)
     sections = scan_sections("\n".join(doc_lines[frontmatter_lines:]))
-    found = _find_section(sections, selector, note_title)
+    found = _find_section(sections, selector, note_title, for_edit=True)
     if isinstance(found, NoteSliceError):
         return found
     matched, label = found
-    twins = [section for section in sections if section.path == matched.path]
-    if len(twins) > 1 and not selector.indexed:
-        note_label = f" in note '{note_title}'" if note_title else ""
-        choices = ", ".join(f"{matched.heading_path}[{twin.duplicate_index}]" for twin in twins)
-        return NoteSliceError(
-            f"Multiple sections found with header '{selector.raw}'{note_label}. "
-            f"Name one: {choices}."
-        )
     position = sections.index(matched)
     following = sections[position + 1] if position + 1 < len(sections) else None
     subsections_start = (

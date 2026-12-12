@@ -58,6 +58,7 @@ class RuntimeAcceptedProjectNoteChange:
     actor_user_profile_id: UUID | None = None
     actor_kind: RuntimeNoteActorKind | None = None
     actor_name: RuntimeNoteActorName | None = None
+    note_type: str | None = None
 
     def __post_init__(self) -> None:
         if self.partition_position <= 0:

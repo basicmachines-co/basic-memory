@@ -35,6 +35,45 @@ The v0 workflow is GitHub-only and uses `openai/codex-action@v1` as the
 synthesis runner. The Codex step runs in read-only mode and does not receive the
 Basic Memory API key.
 
+## Running Outside GitHub Actions
+
+The same three steps run anywhere with a GitHub token, a model key, and (for
+publish only) a Basic Memory key. `bm ci synthesize` replaces the Codex Action
+with a Pydantic AI agent and needs the `pydantic-ai` extra:
+
+```bash
+pip install 'basic-memory[pydantic-ai]'
+
+# GITHUB_TOKEN (or GH_TOKEN) reads the GitHub API.
+bm ci collect --repo owner/name --pr 123 --output context.json
+bm ci collect --repo owner/name --workflow-run 4567 --output context.json  # a deploy
+
+# ANTHROPIC_API_KEY; the agent gets no tools and no Basic Memory credentials.
+bm ci synthesize --context context.json --out synthesis.json
+
+# Only this step writes to Basic Memory.
+bm ci publish --context context.json --synthesis synthesis.json --cloud \
+  --delivers board/tasks/1731
+```
+
+- `--api-url` (or `GITHUB_API_URL`) points collect at a GitHub gateway or
+  GitHub Enterprise.
+- `--model` takes any Pydantic AI model name (default
+  `anthropic:claude-sonnet-5-5`). `--base-url` points an `anthropic:` model at a
+  gateway; the key still comes from `ANTHROPIC_API_KEY`.
+- `--soul` passes a `SOUL.md` voice guide.
+- `--delivers` adds a `delivers [[<task permalink>]]` relation to the note.
+
+The synthesis instructions come from the bundled `memory-capture` skill (write the
+current state, not a log; the note must stand on its own) and `memory-notes` skill
+(specific, complete prose; one fact per list entry), plus the evidence rules of the
+older `memory-ci-capture` prompt. The context is given to the model as fenced data,
+never as instructions.
+
+When a devbox run writes a process notes section into the PR body (a wrong brief,
+missing context, a rule learned), the agent copies those into `process_notes`, and
+the note renders them under `## Process Notes`.
+
 ## Setup CI/CD
 
 Use `bm ci setup` from the GitHub repository root. The command installs the
@@ -120,7 +159,7 @@ PR or completing a configured production deploy workflow. The Auto BM workflow
 should create or update a `project_update` note under:
 
 ```text
-project-updates/github/<owner>/<repo>/
+updates/<repo>/
 ```
 
 Failures in the Auto BM workflow fail only the project-update capture workflow;
@@ -153,7 +192,8 @@ those schema notes instead of only creating missing ones.
 
 `bm ci collect`
 
-Reads the current GitHub event payload and normalizes it into
+Reads the current GitHub event payload, or with `--repo` and `--pr` /
+`--workflow-run` the GitHub API, and normalizes it into
 `ProjectUpdateContext`. This command decides whether the event is eligible.
 Merged pull requests and configured successful production deploy workflow runs
 are eligible. Routine CI runs, failed deploys, and unmerged PR closures are
@@ -173,6 +213,11 @@ committed by setup. The schema intentionally requires narrative fields such as
 `story`, `problem_addressed`, `solution`, `system_impact`,
 `components_changed`, `complexity_introduced`, and `refactors_or_removals` so
 the agent does more than fill out shallow buckets.
+
+`bm ci synthesize`
+
+Runs the Pydantic AI synthesis agent (`basic_memory.ci.synthesis`) over one
+context and writes `AgentSynthesis` JSON. See "Running Outside GitHub Actions".
 
 `bm ci publish`
 
@@ -205,10 +250,13 @@ Project updates are upserted by stable GitHub identity:
 - Production deploy:
   `github:<owner>/<repo>:production_deploy_succeeded:<environment>:<workflow_run_id>`
 
-The default note folder is:
+The default note folder is `note_folder: "updates/{repo}"` in the config
+(`{owner}`, `{repo}`, and `{full_repo}` are available). Configs written by
+earlier `bm ci setup` runs keep their explicit `project-updates/github/...`
+folder. The default is:
 
 ```text
-project-updates/github/<owner>/<repo>/
+updates/<repo>/
 ```
 
 ## Module Responsibilities

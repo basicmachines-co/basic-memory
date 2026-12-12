@@ -6,6 +6,7 @@ import math
 import sys
 from types import SimpleNamespace
 
+import openai
 import pytest
 
 from basic_memory.config import BasicMemoryConfig
@@ -23,7 +24,10 @@ from basic_memory.repository.embedding_provider import (
 from basic_memory.repository.fastembed_provider import FastEmbedEmbeddingProvider
 from basic_memory.repository.openai_provider import OpenAIEmbeddingProvider
 from basic_memory.repository.prefixing_provider import PrefixingEmbeddingProvider
-from basic_memory.repository.semantic_errors import SemanticDependenciesMissingError
+from basic_memory.repository.semantic_errors import (
+    SemanticDependenciesMissingError,
+    SemanticEmbeddingTransientError,
+)
 
 
 class _StubEmbeddingsApi:
@@ -178,6 +182,45 @@ async def test_openai_provider_missing_api_key_raises_error(monkeypatch):
     assert "OPENAI_API_KEY" in str(error.value)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("embedding_error_endpoint", "sdk_error"),
+    [
+        (429, openai.RateLimitError),
+        (500, openai.InternalServerError),
+        (503, openai.InternalServerError),
+    ],
+    indirect=["embedding_error_endpoint"],
+)
+async def test_openai_provider_classifies_transient_errors(
+    embedding_error_endpoint: str, sdk_error: type[openai.APIStatusError]
+):
+    """Rate limits and 5xx from a real endpoint should become a typed transient error."""
+    provider = OpenAIEmbeddingProvider(
+        model_name="text-embedding-3-small",
+        dimensions=3,
+        api_key="test-key",
+        base_url=embedding_error_endpoint,
+    )
+
+    with pytest.raises(SemanticEmbeddingTransientError, match="text-embedding-3-small") as caught:
+        await provider.embed_query("offline query")
+
+    assert isinstance(caught.value.__cause__, sdk_error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("embedding_error_endpoint", [400], indirect=True)
+async def test_openai_provider_passes_through_non_transient_errors(embedding_error_endpoint: str):
+    """Permanent errors such as bad requests should not be marked retryable."""
+    provider = OpenAIEmbeddingProvider(
+        dimensions=3, api_key="test-key", base_url=embedding_error_endpoint
+    )
+
+    with pytest.raises(openai.BadRequestError):
+        await provider.embed_query("query")
+
+
 def test_embedding_provider_factory_selects_fastembed_by_default():
     """Factory should select fastembed when provider is configured as fastembed."""
     config = BasicMemoryConfig(
@@ -212,6 +255,7 @@ def test_embedding_provider_factory_forwards_openai_api_configuration():
         semantic_embedding_provider="openai",
         semantic_embedding_api_base="https://embedding.example/v1",
         semantic_embedding_api_key="test-key",
+        semantic_embedding_timeout=12.5,
     )
 
     provider = create_embedding_provider(config)
@@ -219,6 +263,7 @@ def test_embedding_provider_factory_forwards_openai_api_configuration():
     assert isinstance(provider, OpenAIEmbeddingProvider)
     assert provider._base_url == "https://embedding.example/v1"
     assert provider._api_key == "test-key"
+    assert provider._timeout == 12.5
 
 
 @pytest.mark.parametrize(
@@ -341,6 +386,7 @@ def test_embedding_provider_factory_uses_provider_defaults_when_dimensions_not_s
     fastembed_provider = create_embedding_provider(fastembed_config)
     assert isinstance(fastembed_provider, FastEmbedEmbeddingProvider)
     assert fastembed_provider.dimensions == 384
+    assert fastembed_provider.batch_size == 2
 
     openai_config = BasicMemoryConfig(
         env="test",
@@ -351,6 +397,32 @@ def test_embedding_provider_factory_uses_provider_defaults_when_dimensions_not_s
     openai_provider = create_embedding_provider(openai_config)
     assert isinstance(openai_provider, OpenAIEmbeddingProvider)
     assert openai_provider.dimensions == 1536
+    assert openai_provider.batch_size == 64
+
+
+def test_embedding_provider_factory_forwards_explicit_batch_size_override():
+    """Explicit semantic_embedding_batch_size should override provider defaults (#2156)."""
+    openai_config = BasicMemoryConfig(
+        env="test",
+        projects={"test-project": "/tmp/basic-memory-test"},
+        default_project="test-project",
+        semantic_embedding_provider="openai",
+        semantic_embedding_batch_size=16,
+    )
+    openai_provider = create_embedding_provider(openai_config)
+    assert isinstance(openai_provider, OpenAIEmbeddingProvider)
+    assert openai_provider.batch_size == 16
+
+    fastembed_config = BasicMemoryConfig(
+        env="test",
+        projects={"test-project": "/tmp/basic-memory-test"},
+        default_project="test-project",
+        semantic_embedding_provider="fastembed",
+        semantic_embedding_batch_size=32,
+    )
+    fastembed_provider = create_embedding_provider(fastembed_config)
+    assert isinstance(fastembed_provider, FastEmbedEmbeddingProvider)
+    assert fastembed_provider.batch_size == 32
 
 
 def test_embedding_provider_factory_forwards_fastembed_runtime_knobs():

@@ -100,6 +100,12 @@ def mcp(
     import basic_memory.mcp.resources  # noqa: F401  # pragma: no cover
     import basic_memory.mcp.resources.skills  # noqa: F401  # pragma: no cover
     import basic_memory.mcp.resources.note_skills  # noqa: F401  # pragma: no cover
+    from basic_memory.mcp.events import register_default_note_events  # pragma: no cover
+    from basic_memory.mcp.server import mcp as live_mcp_server  # pragma: no cover
+
+    # This command is the local server's composition root: it registers the Events
+    # extension the config describes. Cloud registers its own instead.
+    register_default_note_events(live_mcp_server, ConfigManager().config)
 
     # Initialize logging for MCP (file only, stdout breaks protocol)
     init_mcp_logging()

@@ -36,6 +36,13 @@ class ProjectChange(BaseModel):
     )
     permalink: str = Field(description="The note's permalink after this change.")
     title: str = Field(description="The note's title after this change.")
+    note_type: str | None = Field(
+        default=None,
+        description=(
+            "The note's frontmatter type after this change, such as note or plan. "
+            "Null for changes recorded before the journal kept it."
+        ),
+    )
     file_path: str = Field(
         description=(
             "The note's file path, relative to the project root, after this change. "
@@ -73,6 +80,15 @@ class ProjectChange(BaseModel):
     actor_name: str | None = Field(
         default=None,
         description="The display name of the actor that made the change, when it was identified.",
+    )
+    user_id: str | None = Field(
+        default=None,
+        description=(
+            "The stable Basic Memory user id of the signed-in person who made the change, "
+            "the same id bm_whoami reports as user.id. It stays the same across every "
+            "credential that person uses. Null when no signed-in person made the change: "
+            "local writes, changes picked up from storage, and system writes."
+        ),
     )
 
 

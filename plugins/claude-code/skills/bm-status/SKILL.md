@@ -17,7 +17,7 @@ when a default is configured.
 ## Gather
 
 1. **CLI reachable?** Run `basic-memory --version`, then `bm --version`, then
-   `uvx --prerelease=allow basic-memory --version`. If no launcher resolves, report the CLI status as
+   `uvx basic-memory --version`. If no launcher resolves, report the CLI status as
    unavailable and continue with MCP/config checks. The plugin hooks can still use
    their uv-managed environment.
 

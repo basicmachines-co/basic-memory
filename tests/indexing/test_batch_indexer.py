@@ -8,12 +8,13 @@ from typing import override
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import os
+import re
 from pathlib import Path
 from textwrap import dedent
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 from basic_memory import db
 from basic_memory.file_utils import remove_frontmatter
@@ -667,6 +668,89 @@ async def test_batch_indexer_resolves_relations_and_refreshes_search(
     assert relation_rows.scalar_one() == 1
 
 
+# The link-identity snapshot is the only statement that selects exactly these columns.
+LINK_IDENTITY_SNAPSHOT = re.compile(
+    r"SELECT entity\.id, entity\.external_id, entity\.title, entity\.permalink, "
+    r"entity\.file_path\s+FROM entity\b"
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("note_count", [3, 12])
+async def test_batch_indexer_loads_one_link_snapshot_per_batch(
+    note_count,
+    app_config,
+    engine_factory,
+    entity_service,
+    entity_repository,
+    relation_repository,
+    search_service,
+    file_service,
+    project_config,
+):
+    """A batch resolves every note's links against one identity snapshot (#2256).
+
+    Resolving note by note reloaded every project note once per indexed note, so a
+    30K-note import read the entity table about 30K times.
+    """
+    engine, _ = engine_factory
+    files: dict[str, IndexInputFile] = {}
+    for index in range(note_count):
+        path = f"notes/note-{index:02d}.md"
+        await _create_file(
+            project_config.home / path,
+            dedent(
+                f"""
+                ---
+                title: Note {index:02d}
+                type: note
+                ---
+                # Note {index:02d}
+
+                - links_to [[Note {(index + 1) % note_count:02d}]]
+                - links_to [[Missing {index:02d}]]
+                """
+            ).strip(),
+        )
+        files[path] = await _load_input(file_service, path)
+
+    batch_indexer = _make_batch_indexer(
+        app_config,
+        entity_service,
+        entity_repository,
+        relation_repository,
+        search_service,
+        file_service,
+    )
+    result = await batch_indexer.index_files(files, max_concurrent=4)
+
+    snapshot_loads = 0
+
+    def count_snapshot_load(_conn, _cursor, statement: str, *_: object) -> None:
+        nonlocal snapshot_loads
+        if LINK_IDENTITY_SNAPSHOT.search(" ".join(statement.split())):
+            snapshot_loads += 1
+
+    event.listen(engine.sync_engine, "before_cursor_execute", count_snapshot_load)
+    try:
+        publication = await _claim_and_publish_relations(
+            batch_indexer,
+            result,
+            entity_repository=entity_repository,
+            relation_repository=relation_repository,
+            session_maker=search_service.session_maker,
+            max_concurrent=4,
+        )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", count_snapshot_load)
+
+    assert snapshot_loads == 1
+    # Each note's link to its neighbour resolves; each link to a missing note stays open.
+    assert publication.errors == ()
+    assert publication.relations_resolved == note_count
+    assert publication.relations_unresolved == note_count
+
+
 @pytest.mark.asyncio
 async def test_batch_indexer_drops_path_links_that_climb_out_of_the_project(
     app_config,
@@ -1282,7 +1366,7 @@ async def test_relation_publication_search_failure_leaves_retry_marker(
     async with db.scoped_session(search_service.session_maker) as session:
         pending_after_failure = await relation_repository.list_pending_search_refreshes(
             session,
-            entity_id=indexed.entity_id,
+            entity_ids=[indexed.entity_id],
         )
     assert [refresh.entity_id for refresh in pending_after_failure] == [indexed.entity_id]
     async with db.scoped_session(search_service.session_maker) as session:
@@ -1300,7 +1384,7 @@ async def test_relation_publication_search_failure_leaves_retry_marker(
     async with db.scoped_session(search_service.session_maker) as session:
         pending_after_retry = await relation_repository.list_pending_search_refreshes(
             session,
-            entity_id=indexed.entity_id,
+            entity_ids=[indexed.entity_id],
         )
     assert pending_after_retry == []
 
@@ -1376,7 +1460,7 @@ async def test_relation_search_refresh_skips_superseded_publication_generation(
     async with db.scoped_session(search_service.session_maker) as session:
         pending = await relation_repository.list_pending_search_refreshes(
             session,
-            entity_id=indexed.entity_id,
+            entity_ids=[indexed.entity_id],
         )
     assert [refresh.entity_id for refresh in pending] == [indexed.entity_id]
 
@@ -1446,7 +1530,7 @@ async def test_relation_search_refresh_requeues_generation_lost_during_write(
         async with db.scoped_session(search_service.session_maker) as session:
             observed = await relation_repository.list_pending_search_refreshes(
                 session,
-                entity_id=indexed.entity_id,
+                entity_ids=[indexed.entity_id],
             )
             await relation_repository.clear_pending_search_refreshes(
                 session,
@@ -1467,7 +1551,7 @@ async def test_relation_search_refresh_requeues_generation_lost_during_write(
     async with db.scoped_session(search_service.session_maker) as session:
         pending = await relation_repository.list_pending_search_refreshes(
             session,
-            entity_id=indexed.entity_id,
+            entity_ids=[indexed.entity_id],
         )
     assert [refresh.entity_id for refresh in pending] == [indexed.entity_id]
 
@@ -2035,3 +2119,64 @@ async def test_a_file_indexing_does_not_rewrite_has_no_sync_checksum(
     assert entity is not None
     assert entity.checksum == await file_service.compute_checksum(path)
     assert entity.sync_checksum is None
+
+
+@pytest.mark.asyncio
+async def test_forgotten_index_checksum_makes_scans_read_the_file_again(
+    app_config,
+    entity_service,
+    entity_repository,
+    relation_repository,
+    search_service,
+    file_service,
+    project_config,
+):
+    """An index that lost every relation generation must not leave a trusted checksum.
+
+    In production a note saved four times in eleven seconds finished its index pass with
+    superseded derived state, while the entity checksum already matched the newest object.
+    Every later scan and reindex then skipped the file and its search rows stayed stale
+    (#2130). Forgetting the checksum makes the next scan read the file again.
+    """
+    path = "notes/hot.md"
+    await _create_file(project_config.home / path, "# Hot\n\nstatus: done\n")
+    batch_indexer = _make_batch_indexer(
+        app_config,
+        entity_service,
+        entity_repository,
+        relation_repository,
+        search_service,
+        file_service,
+    )
+    indexer = build_local_markdown_file_indexer(
+        project_id=relation_repository.project_id,
+        file_service=file_service,
+        session_maker=search_service.session_maker,
+        entity_repository=entity_repository,
+        batch_indexer=batch_indexer,
+        search_service=search_service,
+    )
+    result = await indexer.index_file(path, source="index")
+    assert result.entity_id is not None
+    storage_checksum = await file_service.compute_checksum(path)
+
+    def plan(indexed):
+        return plan_file_changes(
+            storage_checksum_by_path={path: storage_checksum},
+            db_checksum_by_path=indexed,
+            all_db_paths=(path,),
+            move_candidates=(),
+        )
+
+    checksums = RepositoryIndexedFileChecksumSource(
+        session_maker=search_service.session_maker,
+        entity_repository=entity_repository,
+    )
+    assert plan(await checksums.load_indexed_file_checksums([path])).unchanged_files == [path]
+
+    await indexer.forget_indexed_checksum(result.entity_id)
+
+    scan = plan(await checksums.load_indexed_file_checksums([path]))
+    # A row without a checksum is incomplete, so the planner reads the file again.
+    assert scan.unchanged_files == []
+    assert scan.new_files == [path]

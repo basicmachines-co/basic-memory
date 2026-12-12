@@ -391,7 +391,7 @@ def loads_post(text: str, handler: BaseHandler | None = None) -> frontmatter.Pos
     return build_post(content, metadata)
 
 
-def dump_frontmatter(post: frontmatter.Post) -> str:
+def dump_frontmatter(post: frontmatter.Post, *, body_separator: str = "\n") -> str:
     """
     Serialize frontmatter.Post to markdown with Obsidian-compatible YAML format.
 
@@ -416,6 +416,8 @@ def dump_frontmatter(post: frontmatter.Post) -> str:
 
     Args:
         post: frontmatter.Post object to serialize
+        body_separator: Text inserted before a nonempty body. Use an empty string
+            when the body already contains the text following the closing fence.
 
     Returns:
         String containing markdown with properly formatted YAML frontmatter
@@ -436,7 +438,7 @@ def dump_frontmatter(post: frontmatter.Post) -> str:
 
     # Construct the final markdown with frontmatter
     if post.content:
-        return f"---\n{yaml_str}---\n\n{post.content}"
+        return f"---\n{yaml_str}---\n{body_separator}{post.content}"
     else:
         return f"---\n{yaml_str}---\n"
 

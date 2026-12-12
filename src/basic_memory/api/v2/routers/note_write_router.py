@@ -93,6 +93,7 @@ async def write_note(
                 user_profile_id=None,
                 source="api",
                 expected_checksum=data.expected_checksum,
+                replace_frontmatter=data.replace_frontmatter,
             )
         except NoteContentMutationServiceError as error:
             raise HTTPException(status_code=error.status_code, detail=error.detail) from error

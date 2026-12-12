@@ -13,6 +13,7 @@ from sqlalchemy.orm import aliased
 
 from basic_memory.models.project import AcceptedProjectNoteChange, Project
 from basic_memory.repository.repository import Repository
+from basic_memory.runtime.note_change_feed import stash_note_changes
 from basic_memory.runtime.project_partition import (
     RuntimeAcceptedProjectNoteChange,
     RuntimeProjectNoteOperation,
@@ -37,6 +38,7 @@ def _accepted_note_change_values(
         "note_external_id": change.note_external_id,
         "permalink": change.permalink,
         "title": change.title,
+        "note_type": change.note_type,
         "operation": change.operation.value,
         "file_path": change.file_path,
         "previous_file_path": change.previous_file_path,
@@ -244,6 +246,8 @@ class ProjectRepository(Repository[Project]):
         """Persist replayable accepted evidence in the mutation transaction."""
         session.add(AcceptedProjectNoteChange(**_accepted_note_change_values(change)))
         await session.flush()
+        # Events for the row go out after the transaction commits (#2244).
+        stash_note_changes(session, (change,))
 
     async def record_accepted_note_changes(
         self,
@@ -267,6 +271,8 @@ class ProjectRepository(Repository[Project]):
                 for change in changes
             ],
         )
+        # Events for the rows go out after the transaction commits (#2244).
+        stash_note_changes(session, changes)
 
     async def get_partition_position(
         self,

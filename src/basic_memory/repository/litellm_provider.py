@@ -19,7 +19,10 @@ from importlib import import_module
 from typing import Any
 
 from basic_memory.repository.embedding_provider import unit_normalized
-from basic_memory.repository.semantic_errors import SemanticDependenciesMissingError
+from basic_memory.repository.semantic_errors import (
+    SemanticDependenciesMissingError,
+    SemanticEmbeddingTransientError,
+)
 
 
 def _default_input_types(model_name: str) -> tuple[str | None, str | None]:
@@ -100,11 +103,11 @@ def _import_litellm() -> Any:
         raise SemanticDependenciesMissingError(
             "LiteLLM embeddings and reranking need the optional SDK. "
             "Install basic-memory[litellm], for example with "
-            '`uv tool install --force "basic-memory[litellm]" --prerelease=allow --python 3.14` or '
+            '`uv tool install --force "basic-memory[litellm]" --python 3.14` or '
             '`pip install "basic-memory[litellm]"`. '
             "Include any other extras you use in the same specification. "
             "For Homebrew-managed installations, launch an isolated process with "
-            '`uvx --python 3.14 --prerelease=allow --from "basic-memory[litellm]" bm` '
+            '`uvx --python 3.14 --from "basic-memory[litellm]" bm` '
             "instead of the Cellar executable."
         ) from exc
 
@@ -194,7 +197,24 @@ class LiteLLMEmbeddingProvider:
                 if input_type:
                     params["input_type"] = input_type
 
-                response = await litellm.aembedding(**params)
+                # Trigger: the hosted embedding endpoint is offline, overloaded, or slow.
+                # Why: raw LiteLLM exceptions surface as generic search failures, so
+                #      callers cannot tell a network outage from a bad query.
+                # Outcome: a typed transient error that the API maps to a retryable 503.
+                try:
+                    response = await litellm.aembedding(**params)
+                except (
+                    litellm.Timeout,
+                    litellm.APIConnectionError,
+                    litellm.RateLimitError,
+                    litellm.BadGatewayError,
+                    litellm.ServiceUnavailableError,
+                    litellm.InternalServerError,
+                ) as exc:
+                    raise SemanticEmbeddingTransientError(
+                        "Embedding provider is temporarily unavailable for model "
+                        f"{self.model_name!r}."
+                    ) from exc
 
             vectors_by_index: dict[int, list[float]] = {}
             for item in response.data:

@@ -7,7 +7,7 @@ from typing import override, Any, Dict, List, Optional
 from basic_memory.markdown.schemas import EntityFrontmatter, EntityMarkdown
 from basic_memory.importers.base import Importer
 from basic_memory.schemas.importer import ChatImportResult
-from basic_memory.importers.utils import clean_filename, format_timestamp
+from basic_memory.importers.utils import claim_import_path, clean_filename, format_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -47,16 +47,25 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
             # Ensure the destination folder exists
             await self.ensure_folder_exists(destination_folder)
 
-            conversations = source_data
+            # Claim paths in creation order so the earliest conversation keeps the
+            # plain date-and-title path whatever order the export lists them in.
+            conversations = sorted(
+                source_data,
+                key=lambda chat: (
+                    datetime.fromisoformat(chat["created_at"].replace("Z", "+00:00")),
+                    chat["uuid"],
+                ),
+            )
 
             # Process each conversation
             messages_imported = 0
             chats_imported = 0
             file_paths: list[str] = []
+            claimed_paths: dict[str, str] = {}
 
             for chat in conversations:
                 # Get name, providing default for unnamed conversations
-                chat_name = chat.get("name") or f"Conversation {chat.get('uuid', 'untitled')}"
+                chat_name = chat.get("name") or f"Conversation {chat['uuid']}"
                 date_prefix = datetime.fromisoformat(
                     chat["created_at"].replace("Z", "+00:00")
                 ).strftime("%Y%m%d")
@@ -66,6 +75,7 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
                     if destination_folder
                     else f"{date_prefix}-{clean_title}"
                 )
+                relative_path = claim_import_path(relative_path, chat["uuid"], claimed_paths)
                 permalink, file_path = self.build_import_paths(relative_path)
 
                 # Convert to entity
@@ -175,25 +185,41 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
             lines.append(f"### {msg['sender'].title()} ({ts})")
 
             # Handle message content
-            content = msg.get("text", "")
-            if msg.get("content"):
-                # Filter out None values before joining
-                content = " ".join(
-                    str(c.get("text", ""))
-                    for c in msg["content"]
-                    if c and c.get("text") is not None
-                )
+            # Trigger: Claude exports can carry non-text content blocks (thinking,
+            #          tool_use) alongside a populated top-level `text`, or set
+            #          `text` to null with an empty or absent `content` list.
+            # Why: unconditionally replacing `text` with joined `content` erases
+            #      replies when no block has text, and appending None crashes join.
+            # Outcome: prefer extracted text blocks when non-empty; otherwise fall
+            #          back to `text` or an empty string.
+            fallback_text = msg.get("text")
+            content = fallback_text if isinstance(fallback_text, str) else ""
+            raw_blocks = msg.get("content")
+            if isinstance(raw_blocks, list):
+                block_texts = [
+                    str(block["text"])
+                    for block in raw_blocks
+                    if isinstance(block, dict) and block.get("text") is not None
+                ]
+                joined_blocks = " ".join(block_texts)
+                if joined_blocks.strip():
+                    content = joined_blocks
             lines.append(content)
 
             # Handle attachments
-            attachments = msg.get("attachments", [])
-            for attachment in attachments:
-                if "file_name" in attachment:
-                    lines.append(f"\n**Attachment: {attachment['file_name']}**")
-                    if "extracted_content" in attachment:
-                        lines.append("```")
-                        lines.append(attachment["extracted_content"])
-                        lines.append("```")
+            attachments = msg.get("attachments")
+            if isinstance(attachments, list):
+                for attachment in attachments:
+                    if not isinstance(attachment, dict):
+                        continue
+                    file_name = attachment.get("file_name")
+                    if file_name:
+                        lines.append(f"\n**Attachment: {file_name}**")
+                        extracted_content = attachment.get("extracted_content")
+                        if extracted_content is not None:
+                            lines.append("```")
+                            lines.append(str(extracted_content))
+                            lines.append("```")
 
             # Add spacing between messages
             lines.append("")

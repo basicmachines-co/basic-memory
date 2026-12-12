@@ -858,6 +858,12 @@ def normalize_newlines(multiline: str) -> str:
     return re.sub(r"\r\n?|\n", os.linesep, multiline)
 
 
+def file_path_alias(file_path: Union[Path, str]) -> str:
+    """Return the forgiving filename alias used only after exact path lookup misses."""
+    normalized_path = unicodedata.normalize("NFC", Path(file_path).as_posix())
+    return normalized_path.casefold().replace("_", "-")
+
+
 def normalize_file_path_for_comparison(file_path: str) -> str:
     """Normalize a file path for conflict detection.
 

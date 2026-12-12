@@ -363,6 +363,7 @@ class RepositoryDirectoryDeleteAcceptanceStore:
                     Entity.title,
                     Entity.file_path,
                     Entity.content_type,
+                    Entity.note_type,
                 )
             )
         ).all()
@@ -439,6 +440,9 @@ class DirectoryDeletedEntityRow(Protocol):
     @property
     def content_type(self) -> str: ...
 
+    @property
+    def note_type(self) -> str: ...
+
 
 async def record_directory_delete_project_changes(
     session: AsyncSession,
@@ -491,6 +495,7 @@ async def record_directory_delete_project_changes(
             note_external_id=str(row.external_id),
             permalink=str(row.permalink),
             title=str(row.title),
+            note_type=str(row.note_type),
             operation=RuntimeProjectNoteOperation.deleted,
             file_path=str(row.file_path),
             previous_file_path=None,

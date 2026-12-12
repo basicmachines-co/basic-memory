@@ -40,6 +40,15 @@ class StaticLinkResolver:
         self.calls += len(requests)
         return {request: self.targets.get(request.link_text) for request in requests}
 
+    async def resolve_relation_targets_among(
+        self,
+        requests: Sequence[RelationTargetRequest],
+        entities: Sequence[Entity],
+        *,
+        session: AsyncSession,
+    ) -> Mapping[RelationTargetRequest, Entity | None]:
+        raise NotImplementedError("relation search retry tests run whole-project passes")
+
 
 @pytest.mark.asyncio
 async def test_clearing_observed_refresh_preserves_newer_work(
@@ -186,7 +195,7 @@ async def test_relation_refresh_retries_after_search_write_failure_and_runtime_r
         pending_refreshes = await relation_repository.list_pending_search_refreshes(session)
         filtered_refreshes = await relation_repository.list_pending_search_refreshes(
             session,
-            entity_id=source_id,
+            entity_ids=[source_id],
         )
     assert [(relation.from_id, relation.to_id) for relation in resolved_relations] == [
         (source_id, target_id)

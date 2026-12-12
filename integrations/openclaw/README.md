@@ -234,7 +234,6 @@ These skills ship with the plugin — no installation needed:
 - **memory-metadata-search** — query notes by frontmatter fields
 - **memory-notes** — guidance for writing well-structured notes
 - **memory-okf** — make a project ready for OKF export
-- **memory-onboarding** — guided setup of a new knowledge system
 - **memory-reflect** — periodic consolidation of recent notes into durable memory
 - **memory-research** — research synthesis into durable notes
 - **memory-schema** — schema lifecycle (infer, create, validate, diff)
@@ -285,7 +284,7 @@ Cloud extends local-first — still plain Markdown, still yours. [Start a free t
 
 ## Troubleshooting
 
-**`bm` not found** — Install uv, then restart the gateway. Or install manually: `uv tool install basic-memory --prerelease=allow` (the flag is required — basic-memory depends on a FastMCP pre-release, and without it uv silently installs an older release)
+**`bm` not found** — Install uv, then restart the gateway. Or install manually: `uv tool install basic-memory`
 
 **Search returns nothing** — Check that Basic Memory connected (look for `connected to BM` in logs). Verify files exist in the project directory.
 

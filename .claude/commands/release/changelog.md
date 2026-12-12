@@ -142,7 +142,7 @@ Example:
 
 ### Installation
 ```bash
-uv tool install basic-memory --prerelease=allow
+uv tool install basic-memory
 ```
 
 ### Known Issues

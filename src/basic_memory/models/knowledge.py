@@ -26,7 +26,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from basic_memory.models.base import Base
 from basic_memory.runtime.storage import RUNTIME_MARKDOWN_CONTENT_TYPE
-from basic_memory.utils import file_path_conflict_keys, generate_permalink
+from basic_memory.utils import file_path_alias, file_path_conflict_keys, generate_permalink
 
 
 # A markdown entity whose semantic embeddings do not reflect its current content: never
@@ -41,14 +41,22 @@ ENTITY_EMBEDDING_NOT_CURRENT_PREDICATE = (
 )
 
 
+# Entity columns derived from file_path; every write that sets file_path sets all of them.
+FILE_PATH_DERIVED_COLUMNS = ("file_path_key", "file_path_permalink", "file_path_alias")
+
+
 def file_path_conflict_columns(file_path: str) -> dict[str, str]:
-    """Return the derived entity columns that index ``file_path`` for conflict checks.
+    """Return the derived entity columns that index ``file_path`` for lookups.
 
     ORM writes get these from ``Entity``'s ``file_path`` validator. A Core statement that
     sets ``entity.file_path`` (bulk moves, ``update_fields``) must set these columns with it.
     """
     keys = file_path_conflict_keys(file_path)
-    return {"file_path_key": keys.path_key, "file_path_permalink": keys.permalink}
+    return {
+        "file_path_key": keys.path_key,
+        "file_path_permalink": keys.permalink,
+        "file_path_alias": file_path_alias(file_path),
+    }
 
 
 class Entity(Base):
@@ -88,6 +96,8 @@ class Entity(Base):
         # File path conflict checks look up one project's rows by either conflict key.
         Index("ix_entity_project_file_path_key", "project_id", "file_path_key"),
         Index("ix_entity_project_file_path_permalink", "project_id", "file_path_permalink"),
+        # A link that misses every exact match falls back to the forgiving filename alias.
+        Index("ix_entity_project_file_path_alias", "project_id", "file_path_alias"),
         # Search reports the oldest note whose embeddings are behind. Only those notes are
         # in this index, so the lookup reads a handful of rows however large the project.
         Index(
@@ -123,6 +133,9 @@ class Entity(Base):
     # values, which needs a migration that recomputes them.
     file_path_key: Mapped[str] = mapped_column(String, nullable=False)
     file_path_permalink: Mapped[str] = mapped_column(String, nullable=False)
+    # Derived from file_path by file_path_alias() in the same validator: the path casefolded
+    # with underscores read as hyphens. Links fall back to it after exact matches miss.
+    file_path_alias: Mapped[str] = mapped_column(String, nullable=False)
     # checksum of file
     checksum: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     # When indexing rewrote the file (frontmatter or permalink), the checksum of the file

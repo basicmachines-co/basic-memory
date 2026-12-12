@@ -4,6 +4,10 @@ Writers that know what they changed record a ``ReadCacheChange`` and retire only
 reads that depend on it. Writers that do not, and every failure path, retire the
 whole project: a partial commit we cannot describe must not stay hidden behind an
 older cached read.
+
+The scopes here also hold the note changes their operation commits, and publish them
+only after the retire step (#2248), so a subscriber that reads on an event gets the
+revision the event names.
 """
 
 import asyncio
@@ -20,6 +24,7 @@ from basic_memory.read_cache.contract import (
     ReadCacheInvalidationStatus,
     ReadCacheUnavailable,
 )
+from basic_memory.runtime.note_change_feed import holding_note_changes
 
 
 def _invalidation_scope(change: ReadCacheChange) -> str:
@@ -137,10 +142,11 @@ async def invalidate_cache(
     project_id: str,
 ) -> AsyncIterator[None]:
     """Retire one project's whole read cache when the enclosed operation exits."""
-    try:
-        yield
-    finally:
-        await finish_project_read_cache_invalidation(cache, project_id)
+    with holding_note_changes():
+        try:
+            yield
+        finally:
+            await finish_project_read_cache_invalidation(cache, project_id)
 
 
 @dataclass(slots=True)
@@ -164,9 +170,10 @@ async def invalidate_recorded_change(
     recorder may not yet describe that commit, so failure retires everything.
     """
     recorder = ReadCacheChangeRecorder()
-    try:
-        yield recorder
-    except BaseException:
-        await finish_project_read_cache_invalidation(cache, project_id)
-        raise
-    await finish_read_cache_invalidation(cache, project_id, recorder.change)
+    with holding_note_changes():
+        try:
+            yield recorder
+        except BaseException:
+            await finish_project_read_cache_invalidation(cache, project_id)
+            raise
+        await finish_read_cache_invalidation(cache, project_id, recorder.change)

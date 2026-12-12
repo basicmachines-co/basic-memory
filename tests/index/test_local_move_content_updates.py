@@ -76,13 +76,23 @@ def test_merged_frontmatter_markdown_updates_existing_frontmatter() -> None:
     assert "title: Original" in merged
     assert "permalink: new" in merged
     assert "permalink: old" not in merged
-    assert merged.endswith("# Body")
+    assert merged.endswith("---\n\n# Body\n")
+
+
+def test_merged_frontmatter_markdown_keeps_body_bytes() -> None:
+    """A move's permalink rewrite touches only the frontmatter block (#2125)."""
+    merged = merged_frontmatter_markdown(
+        "---\ntitle: Note\npermalink: old\n---\n    indented code\n\n",
+        {"permalink": "new"},
+    )
+
+    assert merged == "---\ntitle: Note\npermalink: new\n---\n    indented code\n\n"
 
 
 def test_merged_frontmatter_markdown_creates_frontmatter_when_missing() -> None:
     merged = merged_frontmatter_markdown("# Plain Body\n", {"permalink": "new"})
 
-    assert merged == "---\npermalink: new\n---\n\n# Plain Body"
+    assert merged == "---\npermalink: new\n---\n\n# Plain Body\n"
 
 
 def test_merged_frontmatter_markdown_treats_malformed_yaml_as_plain_markdown() -> None:

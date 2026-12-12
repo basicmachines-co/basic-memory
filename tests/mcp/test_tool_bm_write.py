@@ -195,6 +195,63 @@ async def test_overwrite_replaces_the_body_and_keeps_frontmatter_it_does_not_set
 
 
 @pytest.mark.asyncio
+async def test_replace_frontmatter_drops_keys_the_write_does_not_supply(client, test_project):
+    # A caller that owns the whole document opts out of the merge (#2242).
+    created = await write_json(
+        identifier="notes/a.md",
+        content="---\ntitle: A\nstatus: draft\nowner: sam\ntags:\n- old\n---\n\nOne",
+        project=test_project.name,
+    )
+
+    replaced = await write_json(
+        identifier="notes/a.md",
+        content="---\nstatus: final\n---\n\nTwo",
+        note_type="plan",
+        tags=["new"],
+        metadata={"reviewed": True},
+        overwrite=True,
+        replace_frontmatter=True,
+        project=test_project.name,
+    )
+
+    note = frontmatter.loads((Path(test_project.path) / "notes/a.md").read_text())
+    assert note.content == "Two"
+    assert "owner" not in note.metadata  # left out of the write, dropped
+    assert note.metadata == {
+        # Identity is always written; the permalink stays the note's own.
+        "title": "a",
+        "type": "plan",
+        "permalink": created["permalink"],
+        "status": "final",
+        "tags": ["new"],
+        "reviewed": True,
+    }
+    assert replaced["permalink"] == created["permalink"]
+
+
+@pytest.mark.asyncio
+async def test_replace_frontmatter_without_overwrite_leaves_an_existing_note(client, test_project):
+    await write_json(
+        identifier="notes/a.md",
+        content="---\nowner: sam\n---\n\nOne",
+        project=test_project.name,
+    )
+    path = Path(test_project.path) / "notes/a.md"
+    before = path.read_bytes()
+
+    with pytest.raises(ToolError, match="^ALREADY_EXISTS:"):
+        await bm_write(
+            identifier="notes/a.md",
+            content="Two",
+            overwrite=False,
+            replace_frontmatter=True,
+            project=test_project.name,
+        )
+
+    assert path.read_bytes() == before
+
+
+@pytest.mark.asyncio
 async def test_expected_checksum_replaces_only_the_revision_read(client, test_project):
     created = await write_json(identifier="notes/a.md", content="One", project=test_project.name)
 

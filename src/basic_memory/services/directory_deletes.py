@@ -20,6 +20,7 @@ from basic_memory.indexing.directory_delete_runner import (
     normalize_directory_delete_path,
     settle_directory_delete_project_changes,
 )
+from basic_memory.runtime.note_change_feed import holding_note_changes
 from basic_memory.read_cache import (
     ReadCacheInvalidator,
     finish_project_read_cache_invalidation,
@@ -74,30 +75,33 @@ class DirectoryDeleteService:
             directory=directory,
         )
         delete_may_have_committed = False
-        try:
-            # scoped_session enables `PRAGMA foreign_keys=ON` for SQLite; this bulk
-            # delete issues a Core DELETE on entity and relies on ON DELETE CASCADE
-            # for note_content/observations/relations, which a raw session_maker()
-            # connection (foreign_keys OFF by default) would leave orphaned.
-            async with db.scoped_session(self.session_maker) as session:
-                accepted = await accept_directory_delete(
-                    session,
-                    request=request,
-                    store=self.runtime.store,
-                    check_file_locks=self.runtime.check_file_locks,
-                )
-                delete_may_have_committed = bool(accepted.files)
-        except DirectoryDeleteRejected as error:
-            raise directory_delete_service_error_from_rejection(error.rejection) from error
-        finally:
-            if delete_may_have_committed and read_cache is not None:
-                # Acceptance commits entity and search deletion before storage cleanup.
-                # Finish the generation bump even when cancellation interrupts the
-                # transaction exit, then preserve that cancellation.
-                await finish_project_read_cache_invalidation(
-                    read_cache,
-                    project_external_id,
-                )
+        # The acceptance commits the deletes' journal rows; their note.changed events
+        # wait until the cached reads are retired (#2248).
+        with holding_note_changes():
+            try:
+                # scoped_session enables `PRAGMA foreign_keys=ON` for SQLite; this bulk
+                # delete issues a Core DELETE on entity and relies on ON DELETE CASCADE
+                # for note_content/observations/relations, which a raw session_maker()
+                # connection (foreign_keys OFF by default) would leave orphaned.
+                async with db.scoped_session(self.session_maker) as session:
+                    accepted = await accept_directory_delete(
+                        session,
+                        request=request,
+                        store=self.runtime.store,
+                        check_file_locks=self.runtime.check_file_locks,
+                    )
+                    delete_may_have_committed = bool(accepted.files)
+            except DirectoryDeleteRejected as error:
+                raise directory_delete_service_error_from_rejection(error.rejection) from error
+            finally:
+                if delete_may_have_committed and read_cache is not None:
+                    # Acceptance commits entity and search deletion before storage cleanup.
+                    # Finish the generation bump even when cancellation interrupts the
+                    # transaction exit, then preserve that cancellation.
+                    await finish_project_read_cache_invalidation(
+                        read_cache,
+                        project_external_id,
+                    )
 
         try:
             result = await finish_directory_delete_acceptance(

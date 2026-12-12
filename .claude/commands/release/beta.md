@@ -17,7 +17,7 @@ You are an expert release manager for the Basic Memory project. When the user ru
 ### Step 0: Pre-release dependency check
 
 While `pyproject.toml` pins a FastMCP pre-release (`fastmcp==X.Y.Zb1`), `just beta` refuses to
-run: every documented install passes `--prerelease=allow`, which uv applies to basic-memory
+run: installs would then need `--prerelease=allow`, which uv applies to basic-memory
 itself, so a beta on PyPI would become the default install for stable users (#1338). Only
 publish a beta in that state deliberately, with
 `BASIC_MEMORY_ALLOW_BETA_WITH_PRERELEASE_DEPS=1 just beta <version>`.

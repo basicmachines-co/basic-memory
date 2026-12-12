@@ -58,12 +58,25 @@ async def test_brief_search_reads_an_unknown_project_as_no_data(client, test_pro
 
 
 def test_session_start_never_imports_the_mcp_tool_stack(tmp_path: Path) -> None:
-    """Loading every tool and the MCP server cost a SessionStart its timeout (#2101)."""
+    """Loading every tool and the MCP server cost a SessionStart its timeout (#2101).
+
+    The probe calls the brief's search directly rather than through `_query`. `_query`
+    gives the search the hook's time budget and reads any failure as "no data", so a
+    cold first search that ran past the budget on a loaded CI runner looked the same as
+    a crash. This test proves the import boundary and that the search runs, not how
+    fast a cold search is, so it reports the search's time and lets any exception show
+    its traceback.
+    """
     probe = (
-        "import asyncio, sys\n"
+        "import asyncio, sys, time\n"
         "from basic_memory.cli.commands import hook\n"
-        "result = asyncio.run(hook._query(None, note_types=['decision']))\n"
-        "assert result is not None, 'the search did not run'\n"
+        "from basic_memory.config import ConfigManager\n"
+        "project = ConfigManager().config.default_project\n"
+        "started = time.perf_counter()\n"
+        "result = asyncio.run(hook._search_notes(project=project, note_types=['decision']))\n"
+        "print(f'search took {time.perf_counter() - started:.2f}s', file=sys.stderr)\n"
+        "assert isinstance(result, dict) and 'results' in result,"
+        " f'the search did not run: {result!r}'\n"
         "loaded = [m for m in ('basic_memory.mcp.tools', 'basic_memory.mcp.server',"
         " 'fastmcp.server') if m in sys.modules]\n"
         "assert not loaded, loaded\n"
@@ -75,5 +88,7 @@ def test_session_start_never_imports_the_mcp_tool_stack(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         env={**os.environ, **home},
+        # A backstop against a hung search, far above any time a slow runner needs.
+        timeout=300,
     )
     assert result.returncode == 0, result.stderr

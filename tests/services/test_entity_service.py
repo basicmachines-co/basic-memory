@@ -652,29 +652,27 @@ async def test_create_with_content(entity_service: EntityService, file_service: 
     file_path = file_service.get_entity_path(entity)
     file_content, _ = await file_service.read_file(file_path)
 
-    # assert file
-    # note the permalink value is corrected
-    expected = dedent("""
-        ---
-        title: Git Workflow Guide
-        type: test
-        permalink: git-workflow-guide
-        ---
-        
-        # Git Workflow Guide
-                
-        A guide to our [[Git]] workflow. This uses some ideas from [[Trunk Based Development]].
-        
-        ## Best Practices
-        Use branches effectively:
-        - [design] Keep feature branches short-lived #git #workflow (Reduces merge conflicts)
-        - implements [[Branch Strategy]] (Our standard workflow)
-        
-        ## Common Commands
-        See the [[Git Cheat Sheet]] for reference.
-
-        """).strip()
-    assert expected == file_content
+    # The permalink is corrected into canonical frontmatter; the body keeps its bytes,
+    # including the missing blank line after the closing fence and the trailing newline.
+    expected = (
+        "---\n"
+        "title: Git Workflow Guide\n"
+        "type: test\n"
+        "permalink: git-workflow-guide\n"
+        "---\n"
+        "# Git Workflow Guide\n"
+        "\n"
+        "A guide to our [[Git]] workflow. This uses some ideas from [[Trunk Based Development]].\n"
+        "\n"
+        "## Best Practices\n"
+        "Use branches effectively:\n"
+        "- [design] Keep feature branches short-lived #git #workflow (Reduces merge conflicts)\n"
+        "- implements [[Branch Strategy]] (Our standard workflow)\n"
+        "\n"
+        "## Common Commands\n"
+        "See the [[Git Cheat Sheet]] for reference.\n"
+    )
+    assert file_content == expected
 
 
 @pytest.mark.asyncio

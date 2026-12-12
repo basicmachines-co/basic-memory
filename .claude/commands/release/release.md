@@ -78,7 +78,7 @@ The GitHub Actions workflow (`.github/workflows/release.yml`) then:
 
 #### PyPI Publication
 1. Verify package published at: https://pypi.org/project/basic-memory/<version>/
-2. Test installation: `uv tool install basic-memory --prerelease=allow`
+2. Test installation: `uv tool install basic-memory`
 3. Verify installed version: `basic-memory --version`
 
 #### Homebrew Formula (Stable Releases Only)
@@ -156,6 +156,28 @@ After PyPI release is published, update the MCP registry:
    - Update social media if major release
    - Notify users via appropriate channels
 
+## Gotchas
+
+- **Do not tag releases by hand.** A bare `git tag vX.Y.Z` skips the in-code version bump.
+  Package metadata is still correct (uv-dynamic-versioning derives it from the git tag), but
+  `basic-memory --version` reports the previous release, which is what happened with
+  v0.21.2 → v0.21.3.
+- **Beta guard.** `just beta` refuses a beta whenever `pyproject.toml` pins a FastMCP
+  pre-release (`fastmcp==X.Y.ZbN`): installs then need `--prerelease=allow`, which uv also
+  applies to basic-memory itself, so a beta on PyPI would become the default install for
+  stable users. Override deliberately with `BASIC_MEMORY_ALLOW_BETA_WITH_PRERELEASE_DEPS=1`.
+  PyPI consumers install betas with `pip install basic-memory --pre`.
+- **Dry run.** `just release-dry-run vX.Y.Z` previews the consolidated version update without
+  writing files.
+- **No development builds on PyPI.** Installs made with `--prerelease=allow` (documented
+  through 1.0, and saved in older uv tool receipts) apply that flag to basic-memory itself, so a
+  `.devN` build on PyPI would outrank the stable release for those installs. To try unreleased
+  `main`, install from git:
+  `uv tool install "basic-memory @ git+https://github.com/basicmachines-co/basic-memory"`.
+  Keep any old `.dev` versions on PyPI yanked.
+- **Release workflow scope.** After the tag lands, the `Release` workflow also publishes the
+  OpenClaw npm package, alongside PyPI, the GitHub release, and Homebrew.
+
 ## Pre-conditions Check
 Before starting, verify:
 - [ ] All beta testing is complete
@@ -182,13 +204,13 @@ Before starting, verify:
 🚀 GitHub Actions: Completed
 
 Install with pip/uv:
-  uv tool install basic-memory --prerelease=allow
+  uv tool install basic-memory
 
 Install with Homebrew:
   brew install basicmachines-co/basic-memory/basic-memory
 
 Users can now upgrade:
-  uv tool upgrade basic-memory --prerelease=allow
+  uv tool upgrade basic-memory
   brew upgrade basic-memory
 ```
 

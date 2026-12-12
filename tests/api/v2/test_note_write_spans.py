@@ -5,10 +5,15 @@ resolution, freshening the stored file, the read-cache scope, the accept
 transaction, its commit, the post-commit work and the read-cache invalidation),
 so a trace shows where the
 write spent its time instead of one unexplained block.
+
+The post-commit work (search refresh, relation publication, linked-note read) runs
+under its own "deferred finish" span. Tests run it inline, inside the save; a
+production scheduler runs it after the save returns, in the same trace.
 """
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -16,8 +21,16 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 from logfire.testing import CaptureLogfire, capfire as capfire
 
+from basic_memory.deps import services as services_deps
 from basic_memory.deps.read_cache import get_read_cache
+from basic_memory.index import note_content_materialization
+from basic_memory.index.note_content_materialization import (
+    InProcessNoteFinishScheduler,
+    NoteFinishSessionScope,
+    drain_pending_materializations,
+)
 from basic_memory.read_cache import ReadCacheChange, ReadCacheInvalidationStatus
+from basic_memory.services import note_content_writes
 
 
 class RecordingReadCache:
@@ -49,6 +62,13 @@ def read_cache(app: FastAPI) -> RecordingReadCache:
 
 
 CACHE_SCOPE_SPAN = "note write scopes read cache changes"
+DEFERRED_SPAN = "note write runs deferred finish"
+# The post-commit steps, which run under the deferred finish span.
+DEFERRED_STEP_SPANS = (
+    "note write refreshes search index",
+    "note write publishes relations",
+    "note write reads linked notes",
+)
 # Steps every create, update and edit runs, whatever the runtime.
 SHARED_STEP_SPANS = {
     CACHE_SCOPE_SPAN,
@@ -57,6 +77,7 @@ SHARED_STEP_SPANS = {
     "note write runs accepted mutation hook",
     "note write commits accepted transaction",
     "note write finishes accepted mutation",
+    DEFERRED_SPAN,
     "note write refreshes search index",
     "note write publishes relations",
     "note write reads linked notes",
@@ -102,6 +123,18 @@ def _assert_accept_spans(
         inner = next(span for span in spans if span["name"] == inner_name)
         assert inner["start_time"] >= scope["start_time"], inner_name
         assert inner["end_time"] <= scope["end_time"], inner_name
+
+    _assert_deferred_nesting(spans)
+
+
+def _assert_deferred_nesting(spans: list[dict[str, Any]]) -> None:
+    """The post-commit steps sit under the deferred span, which the finish step started."""
+    finish = next(span for span in spans if span["name"] == "note write finishes accepted mutation")
+    deferred = next(span for span in spans if span["name"] == DEFERRED_SPAN)
+    assert deferred["parent"]["span_id"] == finish["context"]["span_id"]
+    for name in DEFERRED_STEP_SPANS:
+        step = next(span for span in spans if span["name"] == name)
+        assert step["parent"]["span_id"] == deferred["context"]["span_id"], name
 
 
 @pytest.mark.asyncio
@@ -164,3 +197,57 @@ async def test_rejected_write_skips_the_commit_span(
 
     current = await client.get(f"{v2_project_url}/knowledge/entities/{external_id}")
     assert current.status_code == 200, current.text
+
+
+@pytest.mark.asyncio
+async def test_deferred_post_commit_spans_end_after_the_save_in_its_trace(
+    monkeypatch: pytest.MonkeyPatch,
+    client: AsyncClient,
+    v2_project_url: str,
+    capfire: CaptureLogfire,
+) -> None:
+    """With a production scheduler the save's spans end first; its post-commit work follows."""
+    pool = note_content_materialization._MaterializationWorkerPool(
+        failure_message="Deferred note finish failed"
+    )
+    monkeypatch.setattr(note_content_materialization, "_note_finish_pool", pool)
+
+    def production_scheduler(
+        *, session_scope: NoteFinishSessionScope, workers: int, inline: bool
+    ) -> InProcessNoteFinishScheduler:
+        return InProcessNoteFinishScheduler(session_scope=session_scope, workers=workers)
+
+    monkeypatch.setattr(services_deps, "InProcessNoteFinishScheduler", production_scheduler)
+    gate = asyncio.Event()
+    refresh = note_content_writes.refresh_accepted_note_search_index
+
+    async def held_refresh(*args: Any, **kwargs: Any) -> bool:
+        await gate.wait()
+        return await refresh(*args, **kwargs)
+
+    monkeypatch.setattr(note_content_writes, "refresh_accepted_note_search_index", held_refresh)
+
+    capfire.exporter.clear()
+    created = await client.post(
+        f"{v2_project_url}/knowledge/entities",
+        json={"title": "Deferred", "directory": "notes", "content": "- [fact] later"},
+        params={"fast": False},
+    )
+    assert created.status_code == 202, created.text
+    # The save answered while its post-commit work was held, so no step span has ended.
+    names = {span["name"] for span in _spans(capfire)}
+    assert ROOT_SPAN in names
+    assert names.isdisjoint({DEFERRED_SPAN, *DEFERRED_STEP_SPANS})
+
+    gate.set()
+    await drain_pending_materializations()
+    await pool.aclose()
+
+    spans = _spans(capfire)
+    root = next(span for span in spans if span["name"] == ROOT_SPAN)
+    _assert_deferred_nesting(spans)
+    for name in (DEFERRED_SPAN, *DEFERRED_STEP_SPANS):
+        step = next(span for span in spans if span["name"] == name)
+        assert step["context"]["trace_id"] == root["context"]["trace_id"], name
+    publish = next(span for span in spans if span["name"] == "note write publishes relations")
+    assert publish["end_time"] > root["end_time"]

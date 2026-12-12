@@ -201,3 +201,68 @@ def test_import_conversation_with_none_text_values(tmp_path):
     content = conv_path.read_text(encoding="utf-8")
     assert "Valid text here" in content
     assert "More valid text" in content
+
+
+def test_import_conversation_with_null_fields_and_non_text_blocks(tmp_path):
+    """Handle null text/attachments/extracted_content and preserve text over thinking blocks (#2230)."""
+    conversation = {
+        "uuid": "test-uuid-2230",
+        "name": "Thinking And Null Fields",
+        "created_at": "2025-01-05T20:55:32.499880+00:00",
+        "updated_at": "2025-01-05T20:56:39.477600+00:00",
+        "chat_messages": [
+            {
+                "uuid": "msg-1",
+                "text": None,
+                "sender": "human",
+                "created_at": "2025-01-05T20:55:32.499880+00:00",
+                "content": [],
+                "attachments": None,
+            },
+            {
+                "uuid": "msg-2",
+                "text": "Final answer",
+                "sender": "assistant",
+                "created_at": "2025-01-05T20:55:40.123456+00:00",
+                "content": [
+                    {"type": "thinking", "thinking": "Step 1..."},
+                    {"type": "tool_use", "name": "search"},
+                ],
+                "attachments": [
+                    {"file_name": "diagram.png", "extracted_content": None},
+                    "malformed-entry",
+                    {"file_name": None, "extracted_content": "orphan"},
+                ],
+            },
+            {
+                "uuid": "msg-3",
+                "text": "Fallback summary",
+                "sender": "assistant",
+                "created_at": "2025-01-05T20:55:50.123456+00:00",
+                "content": [
+                    {"type": "text", "text": ""},
+                    {"type": "thinking", "thinking": "Done"},
+                ],
+            },
+        ],
+    }
+
+    json_file = tmp_path / "thinking_and_nulls.json"
+    json_file.write_text(json.dumps([conversation]), encoding="utf-8")
+
+    config = get_project_config()
+    config.home = tmp_path
+
+    result = runner.invoke(app, ["import", "claude", "conversations", str(json_file)])
+    assert result.exit_code == 0, result.output
+    assert "Imported 1 conversations" in result.output
+    assert "Containing 3 messages" in result.output
+
+    conv_path = tmp_path / "conversations/20250105-Thinking_And_Null_Fields.md"
+    assert conv_path.exists()
+    content = conv_path.read_text(encoding="utf-8")
+    assert "Final answer" in content
+    assert "Fallback summary" in content
+    assert "**Attachment: diagram.png**" in content
+    assert "**Attachment: None**" not in content
+    assert "```" not in content

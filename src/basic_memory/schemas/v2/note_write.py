@@ -14,6 +14,10 @@ class WriteNoteRequest(BaseModel):
     # Optimistic-concurrency precondition: the accepted db_checksum the caller last
     # read. The replacement lands only while the note at the path is that revision.
     expected_checksum: str | None = None
+    # The note is the whole document: on a replacement the written frontmatter is
+    # exactly what the note supplies, so a key it leaves out is deleted (#2242).
+    # A create has no stored keys to drop, so the flag changes nothing there.
+    replace_frontmatter: bool = False
 
     @model_validator(mode="after")
     def _expected_checksum_conditions_a_replacement(self) -> Self:

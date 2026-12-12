@@ -1,8 +1,9 @@
 """Moving notes into another project (#1842).
 
 A move across projects is a write in the target project followed by a delete in
-the source project. The moved note is a new note there: it gets a new id and its
-own version history, and links in either project are not rewritten.
+the source project. The moved note is a new note there: it gets a new id, a
+permalink for its new path, and its own version history. Links in either project
+are not rewritten.
 
 The source is deleted only after the copy is written, and only while it is still
 the revision that was copied. If that delete is refused (the note changed, or the
@@ -16,6 +17,14 @@ from typing import Any, assert_never
 
 from fastmcp.exceptions import ToolError
 
+from basic_memory.file_utils import (
+    ParseError,
+    build_post,
+    dump_frontmatter,
+    has_frontmatter,
+    parse_frontmatter,
+    remove_frontmatter,
+)
 from basic_memory.markdown.note_lock import LOCKED_NOTE_MESSAGE, note_is_locked
 from basic_memory.mcp.clients import DirectoryClient, KnowledgeClient
 from basic_memory.mcp.note_targets import ProjectTarget, resolve_note
@@ -151,7 +160,13 @@ async def _move_one(
         raise refusal("LOCKED", LOCKED_NOTE_MESSAGE, output_format=output_format)
 
     # --- Write the copy ---
-    copy = await _write_copy(target, destination_path, entity.title, content, output_format)
+    copy = await _write_copy(
+        target,
+        destination_path,
+        entity.title,
+        _without_permalink(content, entity.title),
+        output_format,
+    )
 
     # --- Delete the source ---
     try:
@@ -187,6 +202,34 @@ async def _move_one(
             project=source.project.external_id,
         ) from error
     return MovedNote(previous_file_path=file_path, file_path=copy.file_path)
+
+
+def _without_permalink(content: str, title: str) -> str:
+    """The note's markdown without its frontmatter `permalink`, body bytes untouched.
+
+    The permalink names the note's path in the source project, so in the target it
+    would resolve nowhere. Without one, the target assigns a permalink for the
+    note's new path, as it does for any new note.
+    """
+    if not has_frontmatter(content):
+        return content
+    try:
+        frontmatter = parse_frontmatter(content)
+    except ParseError:
+        # Fences around YAML that does not parse are indexed as body text, so the
+        # note has no permalink of its own to drop.
+        return content
+    if "permalink" not in frontmatter:
+        return content
+    del frontmatter["permalink"]
+    # Trigger: the permalink was the note's only frontmatter field.
+    # Why: an empty mapping dumps as the bare body, and the target would read a
+    # YAML-shaped block at the top of that body as the copy's frontmatter.
+    # Outcome: the fences stay, holding the title the target writes there anyway.
+    if not frontmatter:
+        frontmatter["title"] = title
+    body = remove_frontmatter(content, strip=False)
+    return dump_frontmatter(build_post(body, frontmatter), body_separator="")
 
 
 async def _write_copy(

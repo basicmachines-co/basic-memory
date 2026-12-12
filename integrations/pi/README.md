@@ -26,7 +26,7 @@ The package loads:
 
 ## Configuration
 
-Create `.pi/basic-memory.json` in a trusted project:
+Run `/skill:basic-memory-pi-setup` to list reachable projects, choose where to store Pi sessions, pick native MCP or CLI for regular memory work, and choose whether to use lifecycle hooks, automatic recall, or automatic capture. Or create `.pi/basic-memory.json` in a trusted project yourself:
 
 ```json
 {
@@ -41,7 +41,7 @@ Create `.pi/basic-memory.json` in a trusted project:
 
 Keys:
 
-- `transport`: `cli` or `mcp`. CLI is the default and needs only `bm` on PATH.
+- `transport`: `cli` (default) or `mcp` (legacy adapter mode). This setting does not control Pi's native MCP servers.
 - `bmPath`: path to the Basic Memory CLI, default `bm`.
 - `bmCommand`: optional argv array that overrides `bmPath` when the CLI needs a wrapper or prefix.
 - `project` / `projectId`: explicit Basic Memory routing. `projectId` wins when set.
@@ -49,7 +49,7 @@ Keys:
 - `recallTimeframe`: search window for recalls, default `7d`.
 - `useHookFlow`: use `bm hook --harness pi` for automatic lifecycle recall/capture, default `true`.
 - `autoRecall`: inject one bounded recall before the first agent turn, default `true`; requires `BASIC_MEMORY_PI_TRUST_WORKSPACE=1` before using workspace project mappings automatically.
-- `autoCapture`: capture after settled turns and before compaction, default `true`; requires `BASIC_MEMORY_PI_TRUST_WORKSPACE=1` before using workspace project mappings automatically.
+- `autoCapture`: capture after eligible settled turns and, with `useHookFlow: true`, before compaction. Defaults to `true`; requires `BASIC_MEMORY_PI_TRUST_WORKSPACE=1` before using workspace project mappings automatically.
 - `captureMinChars`: minimum session text before auto-capture, default `80`.
 - `mcpServerName`: runtime MCP server name in MCP mode, default `basic-memory`.
 
@@ -73,9 +73,19 @@ For normal installs, leave `bmPath` alone and make sure `bm` is on Pi's PATH. Wo
 - `bm_recall` — LLM-callable recall tool.
 - `bm_capture` — LLM-callable capture tool.
 
-## MCP mode
+## Native MCP on Pi 1.x
 
-MCP mode uses the existing `pi-mcp-adapter`; it does not implement a new MCP host.
+For regular memory work, connect Basic Memory through Pi's built-in MCP support. For example, add a project-local Cloud connection:
+
+```bash
+pi mcp add basic-memory-cloud --local --url https://cloud.basicmemory.com/mcp --exposure deferred
+```
+
+In a trusted Pi project, `/reload` to load the server and run `/mcp login basic-memory-cloud` if prompted. Keep `transport: "cli"` in `.pi/basic-memory.json` for the existing checkpoint commands and hooks. Native MCP works alongside `useHookFlow`, `autoRecall`, and `autoCapture`, but those settings still use `bm` and its own project routing and credentials. Pass the selected project explicitly when calling native MCP tools for Pi session notes.
+
+## Legacy adapter mode
+
+The extension's `transport: "mcp"` uses `pi-mcp-adapter` for runtime registration. The adapter replaces Pi's native MCP support, so don't install it if you're using built-in MCP.
 
 ```bash
 pi install npm:pi-mcp-adapter
@@ -90,7 +100,7 @@ Then set:
 }
 ```
 
-On `session_start`, the extension registers a session-scoped Basic Memory MCP server through the adapter's public runtime registration event. MCP mode requires an explicit project mapping and `BASIC_MEMORY_PI_TRUST_WORKSPACE=1` so model-facing tools cannot fall through to an unrelated global default project. If the adapter is not installed, Pi remains usable and the extension reports the missing dependency.
+On `session_start`, the extension registers a session-scoped Basic Memory MCP server through the adapter's public runtime registration event. MCP mode requires an explicit project mapping and `BASIC_MEMORY_PI_TRUST_WORKSPACE=1` so model-facing tools cannot fall through to an unrelated global default project. `useHookFlow` also works in this mode; it still runs `bm hook`, not MCP calls. If the adapter is not installed, Pi remains usable and the extension reports the missing dependency.
 
 ## Basic Memory skills
 

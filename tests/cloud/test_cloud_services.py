@@ -57,6 +57,7 @@ from basic_memory.services.note_content_writes import (
 
 # Note external ids are always UUIDs; read-cache changes name notes by them.
 NOTE_EXTERNAL_ID = "4f8c2c1e-3a51-4c2e-9d0b-7c3f2a1b5e60"
+SQLITE_BIND = SimpleNamespace(dialect=SimpleNamespace(name="sqlite"))
 
 
 class FakeSession:
@@ -68,6 +69,10 @@ class FakeSession:
 
     def begin(self) -> FakeSession:
         return self
+
+    def get_bind(self) -> SimpleNamespace:
+        # The accept transaction asks for the dialect before bounding lock waits.
+        return SQLITE_BIND
 
 
 class FakeSessionMaker:
@@ -526,6 +531,9 @@ async def test_note_content_mutation_service_publishes_graph_after_commit(monkey
 
         def begin(self) -> RecordingTransaction:
             return RecordingTransaction()
+
+        def get_bind(self) -> SimpleNamespace:
+            return SQLITE_BIND
 
     class RecordingSessionMaker:
         def __call__(self) -> RecordingSession:

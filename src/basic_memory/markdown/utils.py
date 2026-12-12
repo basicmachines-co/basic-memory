@@ -2,16 +2,20 @@
 
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Optional
 
-
-from frontmatter import Post
-
-from basic_memory.file_utils import has_frontmatter, remove_frontmatter, parse_frontmatter
+from basic_memory.file_utils import (
+    build_post,
+    dump_frontmatter,
+    has_frontmatter,
+    parse_frontmatter,
+    remove_frontmatter,
+)
 from basic_memory.markdown import EntityMarkdown
 from basic_memory.markdown.entity_parser import normalize_frontmatter_metadata
 from basic_memory.models import Entity
 from basic_memory.models import Observation as ObservationModel
+from basic_memory.schemas.base import Entity as EntitySchema
 from basic_memory.schemas.document import derive_document_note_external_id
 
 
@@ -92,45 +96,31 @@ def entity_model_from_markdown(
     return model
 
 
-async def schema_to_markdown(schema: Any) -> Post:
-    """
-    Convert schema to markdown Post object.
-
-    Args:
-        schema: Schema to convert (must have title, note_type, and permalink attributes)
-
-    Returns:
-        Post object with frontmatter metadata
-    """
-    # Extract content and metadata
+def schema_to_markdown(
+    schema: EntitySchema,
+    *,
+    permalink: str,
+    existing_metadata: dict[str, object] | None = None,
+) -> str:
+    """Render a note write with canonical frontmatter and the submitted body."""
     content = schema.content or ""
     entity_metadata = dict(schema.entity_metadata or {})
-
-    # if the content contains frontmatter, remove it and merge
+    body_separator = "\n"
     if has_frontmatter(content):
-        content_frontmatter = parse_frontmatter(content)
-        content = remove_frontmatter(content)
+        entity_metadata = {**parse_frontmatter(content), **entity_metadata}
+        content = remove_frontmatter(content, strip=False)
+        # The submitted body already includes any separator after the closing fence.
+        body_separator = ""
 
-        # Merge content frontmatter with entity metadata
-        # (entity_metadata takes precedence for conflicts)
-        content_frontmatter.update(entity_metadata)
-        entity_metadata = content_frontmatter
-
-    # Remove special fields for ordered frontmatter
-    for field in ["type", "title", "permalink"]:
+    for field in ("type", "title", "permalink"):
         entity_metadata.pop(field, None)
 
-    # Create Post with fields ordered by insert order
-    post = Post(
-        content,
-        title=schema.title,
-        type=schema.note_type,
-    )
-    # set the permalink if passed in
-    if schema.permalink:
-        post.metadata["permalink"] = schema.permalink
+    metadata: dict[str, object] = {"title": schema.title, "type": schema.note_type}
+    if permalink:
+        metadata["permalink"] = permalink
+    metadata.update(entity_metadata)
 
-    if entity_metadata:
-        post.metadata.update(entity_metadata)
+    if existing_metadata is not None:
+        metadata = {**existing_metadata, **metadata, "permalink": permalink}
 
-    return post
+    return dump_frontmatter(build_post(content, metadata), body_separator=body_separator)

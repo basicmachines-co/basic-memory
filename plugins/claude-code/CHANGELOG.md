@@ -92,6 +92,12 @@ Memory's durable graph**, rather than a memory layer of its own. See
 
 ### Changed
 
+- **`/basic-memory:bm-setup` is now `/basic-memory:bm-claude-code-setup`.** It configures
+  this plugin for a repository, and its old name collided with the Basic Memory
+  connector's own account setup (`basic-memory-setup`, served over MCP) in chats where
+  both are present. The SessionStart nudge, `bm install` message and docs use the new
+  name. The Codex plugin keeps `$bm-setup`.
+
 - **Hooks are now zero-logic uv scripts** (SPEC-55, #997). `session_start.py`
   and `pre_compact.py` are self-contained PEP 723 scripts run via
   `uv run --quiet --script`: uv resolves `basic-memory>=<floor>` (floor bumped

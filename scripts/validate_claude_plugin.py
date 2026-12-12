@@ -29,7 +29,7 @@ REQUIRED_HOOK_SCRIPTS = ("hooks/session_start.py", "hooks/pre_compact.py")
 REQUIRED_SCHEMAS = ("session.md", "coding-session.md", "decision.md", "task.md")
 # Skills the plugin ships as namespaced slash commands (/basic-memory:<name>).
 REQUIRED_SKILLS = (
-    "bm-setup",
+    "bm-claude-code-setup",
     "bm-orient",
     "bm-checkpoint",
     "bm-decide",
@@ -47,7 +47,7 @@ PROFILE_AWARE_SKILLS = (
     "bm-share",
 )
 REQUIRED_SKILL_TEXT: dict[str, tuple[str, ...]] = {
-    "bm-setup": (
+    "bm-claude-code-setup": (
         "captureEvents",
         '"captureEvents": true',
         "sessionProfile",

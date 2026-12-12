@@ -1,14 +1,17 @@
+import asyncio
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from basic_memory.cli.auth import CLIAuth
 from basic_memory.config import ProjectMode
 from basic_memory.mcp import async_client as async_client_module
 from basic_memory.services import initialization
 from basic_memory.mcp.async_client import (
+    _get_prepared_local_asgi_database_prepare_lock,
     get_client,
     get_cloud_control_plane_client,
     set_client_factory,
@@ -718,3 +721,23 @@ def test_routes_off_host_follows_get_client_precedence(monkeypatch, config_manag
 
     set_client_factory(factory)
     assert routes_off_host(cfg, ["local-notes"]) is True
+
+
+def test_the_prepare_lock_works_on_each_event_loop():
+    """An asyncio lock binds to the first loop that waits on it.
+
+    A process can run several loops (tests, repeated asyncio.run in the CLI). One
+    shared lock, contended on one loop, used to fail on the next.
+    """
+    app = FastAPI()
+
+    async def contend() -> None:
+        lock = _get_prepared_local_asgi_database_prepare_lock(app)
+        async with lock:
+            waiter = asyncio.create_task(lock.acquire())
+            await asyncio.sleep(0)
+        await waiter
+        lock.release()
+
+    asyncio.run(contend())
+    asyncio.run(contend())

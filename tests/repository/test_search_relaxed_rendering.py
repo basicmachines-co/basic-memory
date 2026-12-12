@@ -1,11 +1,22 @@
 """Relaxed-fallback rendering must survive the tokens the eligibility helper emits."""
 
 import sqlite3
+from datetime import datetime, timezone
 
 import pytest
+from sqlalchemy import text
 
-from basic_memory.repository.postgres_search_query import relaxed_tsquery_text
-from basic_memory.repository.sqlite_search_query import relaxed_fts_text
+from basic_memory.repository.postgres_search_query import (
+    PostgresFts,
+    compile_fts_filter,
+    relaxed_tsquery_text,
+)
+from basic_memory.repository.postgres_search_repository import PostgresSearchRepository
+from basic_memory.repository.script_ngrams import script_query_token_groups
+from basic_memory.repository.search_index_row import SearchIndexRow
+from basic_memory.repository.search_query import PreparedSearchQuery, relaxed_script_token_groups
+from basic_memory.repository.search_scope import ProjectScope
+from basic_memory.repository.sqlite_search_query import relaxed_fts_text, relaxed_script_fts_text
 
 CREATE_FTS = (
     "CREATE VIRTUAL TABLE t USING fts5("
@@ -140,3 +151,138 @@ def test_orthographic_joiners_are_not_duplicated_into_a_second_variant() -> None
     """
     relaxed = relaxed_fts_text("نمی‌خواهم دسترسی را لغو")
     assert relaxed == "نمی‌خواهم* OR دسترسی* OR را* OR لغو*"
+
+
+def test_sqlite_relaxed_script_text_ors_user_delimited_phrases() -> None:
+    assert relaxed_script_fts_text("適者 生存") == 'script_ngrams: ("適者" OR "生存")'
+    assert relaxed_script_fts_text("OpenAI 適者 生存") == (
+        ' AND (script_ngrams: ("適者" OR "生存"))'
+    )
+    assert relaxed_script_fts_text("適者生存") is None
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "適者/生存",
+        "SPEC 16 顯示器 邊緣",
+        "OpenAI GPT 適者/生存",
+        "OpenAI 適者 適者",
+    ],
+)
+def test_sqlite_script_relaxation_requires_eligible_distinct_token_groups(query: str) -> None:
+    assert relaxed_script_fts_text(query) is None
+
+
+def test_script_token_groups_keep_punctuation_runs_together_and_deduplicate() -> None:
+    assert script_query_token_groups("顯示器 邊緣/面板 磁感測") == (
+        (("顯示", "示器"),),
+        (("邊緣",), ("面板",)),
+        (("磁感", "感測"),),
+    )
+    assert script_query_token_groups("OpenAI 適者 適者") == ((("適者",),),)
+
+
+def test_sqlite_relaxed_script_text_keeps_each_token_group_intact() -> None:
+    assert relaxed_script_fts_text("顯示器 邊緣/面板 磁感測") == (
+        'script_ngrams: ("顯示 示器" OR ("邊緣" AND "面板") OR "磁感 感測")'
+    )
+
+
+def test_sqlite_relaxed_script_text_does_not_match_only_one_punctuation_run() -> None:
+    expression = relaxed_script_fts_text("顯示器 邊緣/面板 磁感測")
+    assert expression is not None
+
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.execute("CREATE VIRTUAL TABLE t USING fts5(script_ngrams)")
+        connection.execute("INSERT INTO t VALUES (?)", ("面板",))
+        assert (
+            connection.execute("SELECT rowid FROM t WHERE t MATCH ?", (expression,)).fetchall()
+            == []
+        )
+
+        connection.execute("INSERT INTO t VALUES (?)", ("邊緣 面板",))
+        assert connection.execute(
+            "SELECT rowid FROM t WHERE t MATCH ?", (expression,)
+        ).fetchall() == [(2,)]
+
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "適者/生存",
+        "SPEC 16 顯示器 邊緣",
+        "OpenAI GPT 適者/生存",
+        "OpenAI 適者 適者",
+    ],
+)
+def test_postgres_refuses_to_compile_ineligible_script_relaxation(query: str) -> None:
+    assert relaxed_script_token_groups(query) is None
+    with pytest.raises(ValueError, match="no script tokens eligible"):
+        compile_fts_filter(
+            ProjectScope.single(1),
+            PreparedSearchQuery(search_text=query),
+            allow_relaxed=True,
+            relaxed_script=True,
+        )
+
+
+def test_postgres_strict_script_predicate_is_unchanged_by_relaxation_eligibility() -> None:
+    """The first attempt runs the strict AND; only the retry compiles the OR of groups."""
+    query = PreparedSearchQuery(search_text="適者 生存")
+    plain = compile_fts_filter(ProjectScope.single(1), query)
+    strict = compile_fts_filter(ProjectScope.single(1), query, allow_relaxed=True)
+    relaxed = compile_fts_filter(
+        ProjectScope.single(1), query, allow_relaxed=True, relaxed_script=True
+    )
+
+    assert strict.where_clause == plain.where_clause
+    assert strict.params == plain.params
+    assert relaxed.where_clause != strict.where_clause
+    assert relaxed.params == strict.params
+
+
+@pytest.mark.asyncio
+async def test_postgres_script_retry_is_skipped_when_the_word_query_is_malformed(
+    search_repository, session_maker
+) -> None:
+    """A strict tsquery syntax error comes from the word text.
+
+    The script relaxation keeps that same word text, so retrying would fail the same
+    way. The search answers with no rows and leaves the caller's session usable.
+    """
+    if not isinstance(search_repository, PostgresSearchRepository):
+        pytest.skip("PostgreSQL raises tsquery syntax errors for malformed operands")
+
+    now = datetime.now(timezone.utc)
+    await search_repository.index_item(
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=2202,
+            type="entity",
+            file_path="notes/script-syntax-error.md",
+            title="Script syntax error",
+            content_stems="適者",
+            content_snippet="適者",
+            permalink="notes/script-syntax-error",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+
+    async with session_maker() as session:
+        results = await PostgresFts(session_maker).search(
+            ProjectScope.single(search_repository.project_id),
+            PreparedSearchQuery(search_text="foo<bar 適者 生存"),
+            limit=10,
+            offset=0,
+            allow_relaxed=True,
+            session=session,
+        )
+        assert (await session.execute(text("SELECT 1"))).scalar_one() == 1
+
+    assert results == []

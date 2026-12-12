@@ -11,7 +11,7 @@ import pytest
 import pytest_asyncio
 
 from fake_embeddings import use_fake_embeddings
-from postgres_test_server import configured_postgres_sync_url
+from postgres_test_server import configured_postgres_sync_url, pooled_test_engine
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import text
@@ -161,6 +161,8 @@ async def _reset_postgres_test_schema(engine: AsyncEngine, async_url: str) -> No
         CREATE_POSTGRES_SEARCH_INDEX_SCRIPT_NGRAMS_FTS,
         CREATE_POSTGRES_SEARCH_INDEX_METADATA,
         CREATE_POSTGRES_SEARCH_INDEX_PERMALINK,
+        CREATE_POSTGRES_SEARCH_INDEX_ENTITY_ID,
+        CREATE_POSTGRES_SEARCH_INDEX_RELATION_FROM_ID,
         CREATE_POSTGRES_SEARCH_INDEX_TABLE,
         CREATE_POSTGRES_SEARCH_VECTOR_CHUNKS_INDEX,
         CREATE_POSTGRES_SEARCH_VECTOR_CHUNKS_LOCATION_INDEX,
@@ -180,6 +182,8 @@ async def _reset_postgres_test_schema(engine: AsyncEngine, async_url: str) -> No
         await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_FTS_CHUNKS_SCRIPT_NGRAMS_INDEX)
         await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_METADATA)
         await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_PERMALINK)
+        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_ENTITY_ID)
+        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_RELATION_FROM_ID)
         await conn.execute(CREATE_POSTGRES_SEARCH_VECTOR_CHUNKS_TABLE)
         await conn.execute(CREATE_POSTGRES_SEARCH_VECTOR_CHUNKS_INDEX)
         await conn.execute(CREATE_POSTGRES_SEARCH_VECTOR_CHUNKS_LOCATION_INDEX)
@@ -231,6 +235,20 @@ def anyio_backend():
 def suppress_logfire_no_config_warning(monkeypatch) -> None:
     """Keep tests focused on behavior instead of Logfire bootstrap warnings."""
     monkeypatch.setenv("LOGFIRE_IGNORE_NO_CONFIG", "1")
+
+
+@pytest.fixture
+def loguru_to_logfire():
+    """Forward Loguru records to Logfire, as a process with telemetry enabled does.
+
+    Pair it with Logfire's ``capfire`` fixture to assert on what Logfire exports.
+    """
+    import logfire
+    from loguru import logger
+
+    handler_id = logger.add(**logfire.loguru_handler(), diagnose=False)
+    yield
+    logger.remove(handler_id)
 
 
 @pytest.fixture(autouse=True)
@@ -389,12 +407,14 @@ async def engine_factory(
         # roll back, and continue through new scoped sessions.
         # Why: binding every scoped session to one savepoint-backed connection can
         # leave that connection in PendingRollbackError state for later sessions.
-        # Outcome: keep the session-scoped engine, but use normal Postgres
-        # transaction semantics and reset rows/schema between tests.
+        # Outcome: reset rows/schema through the session-scoped engine, then give the
+        # test its own pooled engine with normal Postgres transaction semantics.
         await _reset_postgres_test_schema(postgres_engine, async_url)
 
+        test_engine = pooled_test_engine(async_url)
+
         session_maker = async_sessionmaker(
-            bind=postgres_engine,
+            bind=test_engine,
             class_=AsyncSession,
             expire_on_commit=False,
             autoflush=False,
@@ -412,16 +432,17 @@ async def engine_factory(
         # Some codepaths (e.g. app initialization / MCP lifespan) call db.get_or_create_db(),
         # which would otherwise create a separate engine and run migrations, conflicting with
         # our test-created schema (and causing DuplicateTableError).
-        db._engine = postgres_engine
+        db._engine = test_engine
         db._session_maker = session_maker
 
         try:
-            yield postgres_engine, session_maker
+            yield test_engine, session_maker
         finally:
-            if db._engine is postgres_engine:
+            if db._engine is test_engine:
                 db._engine = None
             if db._session_maker is session_maker:
                 db._session_maker = None
+            await test_engine.dispose()
     else:
         # SQLite mode
         db_type = DatabaseType.MEMORY

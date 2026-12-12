@@ -16,6 +16,7 @@ from basic_memory.deps import (
 from basic_memory.repository.semantic_errors import (
     RerankProviderContractError,
     RerankTransientError,
+    SemanticEmbeddingTransientError,
     SemanticDependenciesMissingError,
     SemanticSearchDisabledError,
 )
@@ -64,7 +65,7 @@ async def inspect_query(
         )
     except (SemanticSearchDisabledError, SemanticDependenciesMissingError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RerankTransientError as exc:
+    except (RerankTransientError, SemanticEmbeddingTransientError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except RerankProviderContractError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc

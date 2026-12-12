@@ -15,8 +15,11 @@ from basic_memory.repository.accepted_note_vector_cleanup import (
     ProjectIndexExternalVectorCleaner,
     delete_project_index_vector_rows,
 )
-from basic_memory.repository.postgres_fts_chunks import split_postgres_fts_chunks
-from basic_memory.repository.script_ngrams import build_script_ngrams
+from basic_memory.repository.postgres_fts_chunks import (
+    slice_postgres_fts_chunk_json_batches,
+    split_postgres_fts_chunks,
+)
+from basic_memory.repository.script_ngrams import build_script_ngrams, script_ngram_inputs
 
 type SearchIndexSqlValue = str | int | datetime | None
 type SearchIndexSqlParams = dict[str, SearchIndexSqlValue]
@@ -134,9 +137,11 @@ def accepted_note_search_insert_params(
     include_full_content_grams: bool,
 ) -> SearchIndexSqlParams:
     """Build SQL parameters for one accepted-note search row."""
-    script_texts = (row.title, row.content_stems)
-    if include_full_content_grams:
-        script_texts = (*script_texts, row.content_snippet)
+    script_texts = script_ngram_inputs(
+        row.title,
+        row.content_stems,
+        row.content_snippet if include_full_content_grams else None,
+    )
     return {
         "id": row.id,
         "title": row.title,
@@ -218,11 +223,13 @@ class AcceptedNoteSearchRepository:
                 "search_index_type": row.item_type,
             },
         )
-        chunks = await asyncio.to_thread(accepted_note_fts_chunk_params, row)
-        if chunks:
+        chunk_batches = await asyncio.to_thread(
+            lambda: slice_postgres_fts_chunk_json_batches(accepted_note_fts_chunk_params(row))
+        )
+        for chunks_json in chunk_batches:
             await session.execute(
                 INSERT_ACCEPTED_NOTE_FTS_CHUNKS_SQL,
-                {"project_id": row.project_id, "chunks": json.dumps(chunks)},
+                {"project_id": row.project_id, "chunks": chunks_json},
             )
 
     async def delete_entity(

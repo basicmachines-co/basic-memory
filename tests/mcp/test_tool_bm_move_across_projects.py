@@ -11,9 +11,14 @@ import pytest
 from fastapi import FastAPI
 from fastmcp.exceptions import ToolError
 
+from basic_memory.file_utils import remove_frontmatter
 from basic_memory.index.local_project import LocalProjectIndexRunner
 from basic_memory.mcp.clients import KnowledgeClient
-from basic_memory.mcp.cross_project_move import _files_under, move_note_across
+from basic_memory.mcp.cross_project_move import (
+    _files_under,
+    _without_permalink,
+    move_note_across,
+)
 from basic_memory.mcp.note_targets import ProjectTarget
 from basic_memory.mcp.project_context import ProjectPathRoute
 from basic_memory.mcp.tools import bm_move, bm_read, bm_write
@@ -81,6 +86,73 @@ async def test_a_note_moves_into_another_project(client, test_project, second_pr
     # A new note there: its own id; the source project no longer has it.
     assert await _note_id(client, second_project, "inbox/plan.md") != source_id
     assert await _missing(test_project, "notes/plan.md")
+
+
+@pytest.mark.asyncio
+async def test_a_moved_note_gets_a_permalink_in_the_destination(
+    client, test_project, second_project
+):
+    body = "\n# Plan\n\n  indented, trailing spaces   \n\tand a tab\n"
+    await _write(test_project, "notes/plan.md", f"{NOTE[:-1]}{body}")
+    source = await _read(test_project, "notes/plan.md")
+
+    await bm_move(
+        identifier="notes/plan.md",
+        destination="inbox/plan.md",
+        destination_project=second_project.name,
+        project=test_project.name,
+    )
+
+    moved = await _read(second_project, "inbox/plan.md")
+    # The source permalink would resolve in neither project; the destination
+    # assigns one for the note's new path, and it reaches the note.
+    assert moved["permalink"] != source["permalink"]
+    assert moved["frontmatter"]["permalink"] == moved["permalink"]
+    by_permalink = await _read(second_project, f"memory://{moved['permalink']}")
+    assert by_permalink["checksum"] == moved["checksum"]
+    # Dropping the permalink rewrites the frontmatter only; the body keeps its bytes.
+    assert remove_frontmatter(moved["content"], strip=False) == remove_frontmatter(
+        source["content"], strip=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_permalink_only_frontmatter_keeps_its_fences(
+    client, test_project, second_project, project_repository, session_maker
+):
+    # The body opens with a YAML-shaped block. Without the note's own fences it
+    # would be read as the copy's frontmatter and leave the body.
+    body = "\n---\nexample: value\n---\nBody\n"
+    (Path(test_project.path) / "notes").mkdir()
+    (Path(test_project.path) / "notes/plan.md").write_text(
+        f"---\npermalink: notes/plan\n---\n{body}", encoding="utf-8"
+    )
+    await LocalProjectIndexRunner(
+        project_repository=project_repository, session_maker=session_maker
+    ).index_project(test_project.id)
+
+    await bm_move(
+        identifier="notes/plan.md",
+        destination="inbox/plan.md",
+        destination_project=second_project.name,
+        project=test_project.name,
+    )
+
+    moved = await _read(second_project, "inbox/plan.md")
+    assert "example" not in moved["frontmatter"]
+    assert remove_frontmatter(moved["content"], strip=False) == body
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "# No frontmatter\n",
+        "---\ntitle: [unclosed\n---\n# Bad YAML\n",
+        "---\ntitle: Plan\n---\n# No permalink\n",
+    ],
+)
+def test_content_without_a_readable_permalink_is_copied_unchanged(content):
+    assert _without_permalink(content, "Plan") == content
 
 
 @pytest.mark.asyncio
@@ -339,7 +411,11 @@ async def test_a_directory_moves_note_by_note(client, test_project, second_proje
     assert result["destination"] == "imported/drafts"
     assert sorted(result["moved_files"]) == ["imported/drafts/a.md", "imported/drafts/deep/b.md"]
     assert result["failed"] == []
-    assert "# B" in (await _read(second_project, "imported/drafts/deep/b.md"))["content"]
+    moved = await _read(second_project, "imported/drafts/deep/b.md")
+    assert "# B" in moved["content"]
+    # Each note gets a permalink in the destination, as a single-note move does.
+    by_permalink = await _read(second_project, f"memory://{moved['permalink']}")
+    assert by_permalink["checksum"] == moved["checksum"]
     assert await _missing(test_project, "drafts/a.md")
     assert await _missing(test_project, "drafts/deep/b.md")
 

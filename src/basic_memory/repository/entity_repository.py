@@ -1,6 +1,5 @@
 """Repository for managing entities in the knowledge graph."""
 
-import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,15 +27,9 @@ from basic_memory.runtime.storage import (
     RUNTIME_MARKDOWN_CONTENT_TYPE,
     runtime_file_path_is_markdown_note,
 )
-from basic_memory.utils import file_path_conflict_keys
+from basic_memory.utils import ensure_timezone_aware, file_path_alias, file_path_conflict_keys
 
 type EntityMetadata = dict[str, Any] | None
-
-
-def file_path_alias(file_path: Union[Path, str]) -> str:
-    """Return the forgiving filename alias used only after exact path lookup misses."""
-    normalized_path = unicodedata.normalize("NFC", Path(file_path).as_posix())
-    return normalized_path.casefold().replace("_", "-")
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +47,25 @@ class AcceptedPendingEntityWrite:
     created_by: str | None
     last_updated_by: str | None
     external_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class NoteVersion:
+    """One note as of one write: the same id with a newer ``updated_at`` is a new version."""
+
+    entity_id: int
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class EntityLinkIdentity:
+    """The columns a link can name a note by, without the rest of the entity row."""
+
+    id: int
+    external_id: str
+    title: str
+    permalink: str | None
+    file_path: str
 
 
 class EntityRepository(Repository[Entity]):
@@ -226,19 +238,27 @@ class EntityRepository(Repository[Entity]):
         fallback only returns an entity when the forgiving alias is unique within the project;
         colliding files such as ``alpha-note.md`` and ``alpha_note.md`` remain unresolved.
         """
-        normalized_alias = file_path_alias(file_path)
+        # The alias is computed in Python and stored per row, because SQLite's lower() only
+        # folds ASCII while Postgres follows its collation. Matching the stored column is one
+        # indexed lookup; comparing in SQL or scanning every path per miss was not (#2256).
+        target_alias = file_path_alias(file_path)
 
-        # SQLite's lower() only folds ASCII while Postgres follows its configured collation.
-        # Compare the lightweight identity rows in Python so both backends apply the same
-        # Unicode casefolding rules. This path runs only after exact semantic/path matches miss;
-        # bulk relation resolution builds the equivalent project-wide index once instead.
-        query = self.select(Entity.id, Entity.file_path)
+        # Trigger: a row with an empty stored alias.
+        # Why: migration 0047 adds the column with DEFAULT '' while hosted app servers keep
+        # writing, so a row inserted by code that predates the column keeps '' until that
+        # note is next written. Matching only the stored alias would silently skip it.
+        # Outcome: those rows (normally none) are read through the same index and their
+        # alias is computed from file_path here.
+        query = self.select(Entity.id, Entity.file_path, Entity.file_path_alias).where(
+            Entity.file_path_alias.in_((target_alias, ""))
+        )
         result = await self.execute_query(session, query, use_query_options=False)
         matching_ids = [
             entity_id
-            for entity_id, stored_file_path in result.all()
-            if file_path_alias(stored_file_path) == normalized_alias
+            for entity_id, entity_file_path, stored_alias in result.all()
+            if (stored_alias or file_path_alias(entity_file_path)) == target_alias
         ]
+        # Only an alias that identifies exactly one file resolves.
         if len(matching_ids) != 1:
             return None
         return await self.get_by_id(
@@ -250,6 +270,31 @@ class EntityRepository(Repository[Entity]):
     # -------------------------------------------------------------------------
     # Lightweight methods for permalink resolution (no eager loading)
     # -------------------------------------------------------------------------
+
+    async def find_link_identities(self, session: AsyncSession) -> list[EntityLinkIdentity]:
+        """Return every note's link identity columns for one bulk-resolution snapshot.
+
+        Bulk link resolution needs only these five columns. Full rows carry metadata
+        and sync bookkeeping, which made each snapshot several times larger (#2256).
+        """
+        query = self.select(
+            Entity.id,
+            Entity.external_id,
+            Entity.title,
+            Entity.permalink,
+            Entity.file_path,
+        )
+        result = await self.execute_query(session, query, use_query_options=False)
+        return [
+            EntityLinkIdentity(
+                id=entity_id,
+                external_id=external_id,
+                title=title,
+                permalink=permalink,
+                file_path=file_path,
+            )
+            for entity_id, external_id, title, permalink, file_path in result.tuples().all()
+        ]
 
     async def permalink_exists(self, session: AsyncSession, permalink: str) -> bool:
         """Check if a permalink exists without loading the full entity.
@@ -345,6 +390,23 @@ class EntityRepository(Repository[Entity]):
 
         result = await self.execute_query(session, query, use_query_options=False)
         return list(result.scalars().all())
+
+    async def find_versions_updated_since(
+        self,
+        session: AsyncSession,
+        since: datetime,
+    ) -> list[NoteVersion]:
+        """Return the id and write time of every note updated at or after ``since``."""
+        # SQLite keeps local wall time without an offset (see Entity's timestamp
+        # validator), so compare in local time; PostgreSQL compares the instant.
+        query = self._add_project_filter(
+            select(Entity.id, Entity.updated_at).where(Entity.updated_at >= since.astimezone())
+        )
+        result = await self.execute_query(session, query, use_query_options=False)
+        return [
+            NoteVersion(entity_id=entity_id, updated_at=ensure_timezone_aware(updated_at))
+            for entity_id, updated_at in result.tuples().all()
+        ]
 
     async def get_permalink_to_file_path_map(self, session: AsyncSession) -> dict[str, str]:
         """Get a mapping of permalink -> file_path for all entities.

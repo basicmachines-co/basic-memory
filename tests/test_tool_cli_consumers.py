@@ -16,7 +16,7 @@ SHIPPED_REFERENCES = (
     "benchmarks/src/basic_memory_benchmarks/providers/bm_cloud.py",
     "src/basic_memory/man/bm.1",
     "skills/memory-literary-analysis/SKILL.md",
-    "plugins/claude-code/skills/bm-setup/SKILL.md",
+    "plugins/claude-code/skills/bm-claude-code-setup/SKILL.md",
     "integrations/pi/README.md",
     "integrations/pi/extensions/index.ts",
 )

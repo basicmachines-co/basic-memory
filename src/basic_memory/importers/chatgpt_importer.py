@@ -7,7 +7,7 @@ from typing import override, Any, Dict, List, Optional, Set
 from basic_memory.markdown.schemas import EntityFrontmatter, EntityMarkdown
 from basic_memory.importers.base import Importer
 from basic_memory.schemas.importer import ChatImportResult
-from basic_memory.importers.utils import clean_filename, format_timestamp
+from basic_memory.importers.utils import claim_import_path, clean_filename, format_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -15,6 +15,23 @@ logger = logging.getLogger(__name__)
 # never a pre-epoch value in any local timezone — Windows' CRT raises OSError
 # converting epoch-adjacent times through fromtimestamp/astimezone.
 UNKNOWN_DATE_SENTINEL = 86400.0
+
+
+def _is_hidden_message(message: dict[str, Any]) -> bool:
+    """Return whether a ChatGPT message is flagged as visually hidden."""
+    metadata = message.get("metadata")
+    return isinstance(metadata, dict) and bool(metadata.get("is_visually_hidden_from_conversation"))
+
+
+def _extract_part_text(part: Any) -> str | None:
+    """Extract displayable text from one entry of a ChatGPT `parts` array."""
+    if isinstance(part, str):
+        return part
+    if isinstance(part, dict):
+        text = part.get("text")
+        if isinstance(text, str):
+            return text
+    return None
 
 
 class ChatGPTImporter(Importer[ChatImportResult]):
@@ -51,12 +68,18 @@ class ChatGPTImporter(Importer[ChatImportResult]):
         try:  # pragma: no cover
             # Ensure the destination folder exists
             await self.ensure_folder_exists(destination_folder)
-            conversations = source_data
+            # Claim paths in creation order so the earliest conversation keeps the
+            # plain date-and-title path whatever order the export lists them in.
+            conversations = sorted(
+                source_data,
+                key=lambda chat: (self._resolve_timestamps(chat)[0], self._stable_id(chat)),
+            )
 
             # Process each conversation
             messages_imported = 0
             chats_imported = 0
             file_paths: list[str] = []
+            claimed_paths: dict[str, str] = {}
 
             for chat in conversations:
                 created_at, modified_at = self._resolve_timestamps(chat)
@@ -67,6 +90,9 @@ class ChatGPTImporter(Importer[ChatImportResult]):
                     f"{destination_folder}/{date_prefix}-{clean_title}"
                     if destination_folder
                     else f"{date_prefix}-{clean_title}"
+                )
+                relative_path = claim_import_path(
+                    relative_path, self._stable_id(chat), claimed_paths
                 )
                 permalink, file_path = self.build_import_paths(relative_path)
 
@@ -81,10 +107,8 @@ class ChatGPTImporter(Importer[ChatImportResult]):
                 msg_count = sum(
                     1
                     for node in chat["mapping"].values()
-                    if node.get("message")
-                    and not node.get("message", {})
-                    .get("metadata", {})
-                    .get("is_visually_hidden_from_conversation")
+                    if isinstance(node.get("message"), dict)
+                    and not _is_hidden_message(node["message"])
                 )
 
                 chats_imported += 1
@@ -161,16 +185,23 @@ class ChatGPTImporter(Importer[ChatImportResult]):
         title = conversation.get("title")
         if isinstance(title, str) and title.strip():
             return title
+        return f"Untitled conversation {self._stable_id(conversation)}"
+
+    def _stable_id(self, conversation: Dict[str, Any]) -> str:
+        """The conversation id, or the root message id when the export has none.
+
+        Every conversation needs one: it orders same-time conversations and keeps
+        colliding titles in separate files. OpenAI exports always carry an id and
+        a root node, so a conversation with neither is malformed and rejected.
+        """
         stable_id = (
             conversation.get("conversation_id")
             or conversation.get("id")
             or self._root_message_id(conversation)
         )
         if not stable_id:
-            raise ValueError(
-                "ChatGPT conversation has no title, conversation id, or root message id"
-            )
-        return f"Untitled conversation {stable_id}"
+            raise ValueError("ChatGPT conversation has no conversation id or root message id")
+        return stable_id
 
     def _root_message_id(self, conversation: Dict[str, Any]) -> str | None:
         """The id of the conversation's root node, which later messages never change."""
@@ -261,7 +292,7 @@ class ChatGPTImporter(Importer[ChatImportResult]):
         # Format each message
         for msg in messages:
             # Skip hidden messages
-            if msg.get("metadata", {}).get("is_visually_hidden_from_conversation"):
+            if _is_hidden_message(msg):
                 continue
 
             # Get author and timestamp
@@ -281,7 +312,7 @@ class ChatGPTImporter(Importer[ChatImportResult]):
 
         return "\n".join(lines)
 
-    def _get_message_content(self, message: Dict[str, Any]) -> str:  # pragma: no cover
+    def _get_message_content(self, message: Dict[str, Any]) -> str:
         """Extract clean message content.
 
         Args:
@@ -290,14 +321,27 @@ class ChatGPTImporter(Importer[ChatImportResult]):
         Returns:
             Cleaned message content.
         """
-        if not message or "content" not in message:
+        content = message.get("content")
+        if not isinstance(content, dict):
             return ""
 
-        content = message["content"]
-        if content.get("content_type") == "text":
-            return "\n".join(content.get("parts", []))
-        elif content.get("content_type") == "code":
-            return f"```{content.get('language', '')}\n{content.get('text', '')}\n```"
+        content_type = content.get("content_type")
+        # Trigger: ChatGPT exports encode plain and attachment-bearing turns as
+        #          "text" or "multimodal_text", where `parts` may mix strings with
+        #          structured asset/quote dicts or null entries.
+        # Why: calling "\n".join() directly on `parts` raises TypeError and aborts
+        #      the whole export, while ignoring "multimodal_text" drops user text.
+        # Outcome: preserve all textual parts and skip null or non-text objects.
+        if content_type in ("text", "multimodal_text"):
+            parts = content.get("parts")
+            if not isinstance(parts, list):
+                return ""
+            text_parts = [text for part in parts if (text := _extract_part_text(part)) is not None]
+            return "\n".join(text_parts)
+        if content_type == "code":
+            language = content.get("language") or ""
+            text = content.get("text") or ""
+            return f"```{language}\n{text}\n```"
         return ""
 
     def _traverse_messages(

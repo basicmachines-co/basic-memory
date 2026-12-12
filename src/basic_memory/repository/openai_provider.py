@@ -8,7 +8,10 @@ from typing import Any
 from urllib.parse import urlparse
 
 from basic_memory.repository.embedding_provider import unit_normalized
-from basic_memory.repository.semantic_errors import SemanticDependenciesMissingError
+from basic_memory.repository.semantic_errors import (
+    SemanticDependenciesMissingError,
+    SemanticEmbeddingTransientError,
+)
 
 
 # api.openai.com returns unit vectors, so vectors it produced never need re-embedding.
@@ -107,6 +110,10 @@ class OpenAIEmbeddingProvider:
             return []
 
         client = await self._get_client()
+        # Deferred like AsyncOpenAI in _get_client: importing the SDK adds ~300ms to
+        # every process start, and only API-backed embedding needs it.
+        import openai
+
         batches = [
             texts[start : start + self.batch_size]
             for start in range(0, len(texts), self.batch_size)
@@ -116,10 +123,25 @@ class OpenAIEmbeddingProvider:
 
         async def embed_batch(batch_index: int, batch: list[str]) -> None:
             async with semaphore:
-                response = await client.embeddings.create(
-                    model=self.model_name,
-                    input=batch,
-                )
+                # Trigger: the embedding endpoint is offline, overloaded, or slow.
+                # Why: raw SDK exceptions surface as generic search failures, so
+                #      callers cannot tell a network outage from a bad query.
+                # Outcome: a typed transient error that the API maps to a retryable 503.
+                # APITimeoutError subclasses APIConnectionError; InternalServerError is any 5xx.
+                try:
+                    response = await client.embeddings.create(
+                        model=self.model_name,
+                        input=batch,
+                    )
+                except (
+                    openai.APIConnectionError,
+                    openai.RateLimitError,
+                    openai.InternalServerError,
+                ) as exc:
+                    raise SemanticEmbeddingTransientError(
+                        "Embedding provider is temporarily unavailable for model "
+                        f"{self.model_name!r}."
+                    ) from exc
 
             vectors_by_index: dict[int, list[float]] = {}
             for item in response.data:

@@ -2313,6 +2313,24 @@ async def test_index_file_indexes_file_on_disk(
 
 
 @pytest.mark.asyncio
+async def test_index_file_keeps_the_file_checksum_off_a_note(
+    client: AsyncClient, v2_project_url, test_project: Project
+):
+    """A note's revision is `db_checksum`; `checksum` is only for files that are not notes."""
+    note_path = Path(test_project.path) / "incoming" / "checksum-note.md"
+    note_path.parent.mkdir(parents=True, exist_ok=True)
+    note_path.write_text("# Checksum Note\n", encoding="utf-8")
+
+    response = await client.post(
+        f"{v2_project_url}/knowledge/index-file",
+        json={"file_path": "incoming/checksum-note.md"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["checksum"] is None
+
+
+@pytest.mark.asyncio
 async def test_index_file_uses_event_indexer_not_sync_service(
     client: AsyncClient,
     v2_project_url,

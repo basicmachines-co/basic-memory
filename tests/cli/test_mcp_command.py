@@ -160,7 +160,7 @@ def _logged_messages(result: AutoUpdateResult) -> list[str]:
 
 
 def test_background_update_logs_a_major_release_announcement():
-    announcement = "Basic Memory 2.0.0 is a new major version, so it was not installed."
+    announcement = "Basic Memory 2.0.0 is a new minor or major version, so it was not installed."
     result = AutoUpdateResult(
         status=AutoUpdateStatus.UPDATE_AVAILABLE,
         source=InstallSource.UV_TOOL,

@@ -616,6 +616,27 @@ class NoteContentReconciler:
                 )
                 if not rollback_guard_allows_promotion(guard_outcome):
                     log_note_content_promotion(promotion_record)
+                    # Trigger: storage holds bytes of an older accepted version that the
+                    #   guard would not promote.
+                    # Why: leaving the row 'synced' hides the split between storage and
+                    #   the DB; nothing could find it and nothing repaired it (#2130).
+                    # Outcome: record the observed bytes as an external change, so health
+                    #   checks, operators and the stuck-note sweep can see it. A later read
+                    #   of the accepted bytes settles the row back to 'synced'. The write is
+                    #   version-guarded, so a newer accepted change is never relabeled.
+                    await self._note_content_repository.update_state_fields(
+                        session,
+                        entity.id,
+                        expected_db_version=expected_db_version,
+                        file_checksum=observed.checksum,
+                        file_write_status="external_change_detected",
+                        file_updated_at=observed.observed_at,
+                        last_materialization_error=(
+                            "Storage holds an older accepted version "
+                            f"(v{lineage.matched_accepted_db_version}); "
+                            f"accepted v{current_state.db_version} was kept"
+                        ),
+                    )
                     return NoteContentReconciliationResult.deferred()
                 applied_promotion_record = replace(promotion_record, new_db_version=plan.db_version)
 

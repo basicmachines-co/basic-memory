@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+import { captureUserText } from "./skill-prompt.ts";
+
 export interface SessionTurn {
   role: "user" | "assistant";
   text: string;
@@ -89,6 +91,21 @@ function stableCheckpointTitle(params: {
   return `Pi session ${params.now.toISOString().slice(0, 19).replace("T", " ")} — ${clip(params.openedWith, 48)}`;
 }
 
+/**
+ * The turns a checkpoint stores.
+ *
+ * A `/skill:<name>` session opens with the expanded SKILL.md body. Its first
+ * user turn is replaced with the request the person made, in the thread and in
+ * the opening line, so later recall matches the task rather than the skill
+ * text. Every other turn, and every ordinary prompt, is kept as written.
+ */
+export function captureTurns(turns: SessionTurn[]): SessionTurn[] {
+  const firstUserTurn = turns.findIndex((turn) => turn.role === "user");
+  return turns.map((turn, index) =>
+    index === firstUserTurn ? { ...turn, text: captureUserText(turn.text) } : turn,
+  );
+}
+
 export function buildCaptureDraft(params: {
   turns: SessionTurn[];
   cwd: string;
@@ -102,8 +119,8 @@ export function buildCaptureDraft(params: {
   if (userTurns.length === 0) return null;
 
   const now = new Date();
-  const openedWith = userTurns[0]?.text ?? "Pi session";
-  const thread = params.turns;
+  const openedWith = captureUserText(userTurns[0]?.text);
+  const thread = captureTurns(params.turns);
   const title = params.title?.trim() || stableCheckpointTitle({
     sessionId: params.sessionId,
     branchId: params.branchId,

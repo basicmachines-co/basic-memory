@@ -93,6 +93,7 @@ def _file_indexer(
     markdown_indexer.publish_relation_generation = AsyncMock(
         return_value=RelationPublishOutcome(generation_is_current=True)
     )
+    markdown_indexer.forget_indexed_checksum = AsyncMock()
     markdown_indexer.index_file = AsyncMock(
         return_value=FileIndexResult(
             indexed_bytes=0,
@@ -311,6 +312,9 @@ async def test_file_indexer_preserves_relations_when_file_lineage_is_deferred() 
 
     markdown_indexer.index_current_markdown_file.assert_awaited_once()
     markdown_indexer.publish_relation_generation.assert_not_awaited()
+    # A deferred file is older than the accepted version and materialization will
+    # replace it, so its checksum honestly names the bytes this pass parsed.
+    markdown_indexer.forget_indexed_checksum.assert_not_awaited()
     assert result.checksum == CHECKSUM
 
 
@@ -341,6 +345,7 @@ async def test_file_indexer_retries_when_generation_changes_before_relation_publ
     result = await file_indexer.index_markdown_file("notes/note.md")
 
     assert result.checksum == "current-checksum"
+    markdown_indexer.forget_indexed_checksum.assert_not_awaited()
     assert markdown_indexer.publish_relation_generation.await_count == 2
     assert markdown_indexer.publish_relation_generation.await_args_list[0].kwargs == {
         "generation": 3
@@ -401,6 +406,8 @@ async def test_file_indexer_reports_superseded_after_repeated_stale_indexes() ->
 
     assert markdown_indexer.index_current_markdown_file.await_count == 2
     assert result.content_superseded is True
+    # The stored checksum may name bytes the unpublished derived rows never saw (#2130).
+    markdown_indexer.forget_indexed_checksum.assert_awaited_once_with(42)
 
 
 @pytest.mark.asyncio

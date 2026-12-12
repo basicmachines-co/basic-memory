@@ -71,6 +71,11 @@ COMBINED_EXCLUDED = {
     "memory-literary-analysis",
 }
 
+# Left out of the ChatGPT/Codex combined skill only. Those hosts reach Basic Memory
+# Cloud, whose `bm_setup` tool runs a new user's setup. memory-start's "save one note,
+# don't offer a full setup" plan sent the model down a different path than the tool.
+CHATGPT_COMBINED_EXCLUDED = {"memory-start"}
+
 # Hand-written routing intents. A skill without one routes by its description,
 # so a new skill joins the combined skill with no code change.
 ROUTING_INTENTS = {
@@ -273,15 +278,16 @@ def routing_table(skill_dirs: list[Path]) -> str:
     return "\n".join(rows)
 
 
-def combined_skill_dirs(skill_dirs: list[Path]) -> list[Path]:
-    return [skill_dir for skill_dir in skill_dirs if skill_dir.name not in COMBINED_EXCLUDED]
+def combined_skill_dirs(skill_dirs: list[Path], flavor: Flavor) -> list[Path]:
+    excluded = COMBINED_EXCLUDED | (CHATGPT_COMBINED_EXCLUDED if flavor.openai else set())
+    return [skill_dir for skill_dir in skill_dirs if skill_dir.name not in excluded]
 
 
 def stage_combined_skill(
     skill_dirs: list[Path], dest: Path, flavor: Flavor, template: Path = COMBINED_TEMPLATE
 ) -> Path:
     """Stage `dest/basic-memory`: router SKILL.md plus generated references."""
-    included = combined_skill_dirs(skill_dirs)
+    included = combined_skill_dirs(skill_dirs, flavor)
     out = dest / COMBINED_NAME
     references = out / "references"
     references.mkdir(parents=True)

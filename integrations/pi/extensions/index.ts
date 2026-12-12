@@ -5,7 +5,8 @@ import { Type } from "typebox";
 
 import { BmCommandError, bmCommandParts, projectArgs, runBm, runBmJson } from "./bm-cli.ts";
 import { parseConfig, resolveConfigPath, type BasicMemoryPiConfig } from "./config.ts";
-import { buildCaptureDraft, extractSessionTurns } from "./session.ts";
+import { buildCaptureDraft, captureTurns, extractSessionTurns } from "./session.ts";
+import { deriveUserRequest } from "./skill-prompt.ts";
 
 interface SearchResponse {
   results?: Array<{
@@ -51,7 +52,7 @@ function hookPayload(ctx: ExtensionContext, trigger: string, entries?: unknown[]
     transcript_path: sessionFile(ctx),
     trigger,
     model: modelLabel(ctx),
-    turns: extractSessionTurns(entries ?? (ctx.sessionManager.getBranch() as unknown[])),
+    turns: captureTurns(extractSessionTurns(entries ?? (ctx.sessionManager.getBranch() as unknown[]))),
   });
 }
 
@@ -425,7 +426,7 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
       const content = cfg.useHookFlow
         ? await runHook(cfg, ctx, "session-start", "startup", ctx.signal)
         : hasProjectMapping()
-          ? await buildRecall(cfg, event.prompt, ctx.signal)
+          ? await buildRecall(cfg, deriveUserRequest(event.prompt), ctx.signal)
           : SETUP_GUIDANCE;
       if (!content) return;
       return { message: { customType: ENTRY_TYPE, content, display: true } };

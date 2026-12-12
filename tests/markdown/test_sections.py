@@ -226,6 +226,8 @@ def test_scan_crlf_terminators_round_trip_original_bytes():
         ("Auth/Decisions", ("Auth", "Decisions"), 0),
         ("Heading[1]", ("Heading",), 1),
         ("Auth/Decisions[2]", ("Auth", "Decisions"), 2),
+        ("[2]", ("[2]",), 0),
+        ("Plan/## [2026]", ("Plan", "[2026]"), 0),
         ("## Auth", ("Auth",), 0),
         ("# Auth / ### Decisions ", ("Auth", "Decisions"), 0),
         ("#tag", ("#tag",), 0),
@@ -250,7 +252,7 @@ def test_parse_section_selector_keeps_unsplit_literal_for_a_slash_heading():
     assert parsed.indexed
 
 
-@pytest.mark.parametrize("selector", ["", "   ", "A//B", "/Auth", "Auth/", "[2]", "A/ /B"])
+@pytest.mark.parametrize("selector", ["", "   ", "A//B", "/Auth", "Auth/", "A//[2]", "A/ /B"])
 def test_parse_section_selector_rejects_malformed_forms(selector):
     assert parse_section_selector(selector) is None
 
@@ -390,6 +392,60 @@ def test_slice_duplicate_headings_addressed_by_bracket_index():
     assert sliced.content == "## Auth\nsecond"
     assert sliced.section == "Spec/Auth[1]"
     assert (sliced.start_line, sliced.end_line) == (4, 5)
+
+
+@pytest.mark.parametrize("name", ["Budget [2026]", "Plan/Budget [2026]", "## Budget [2026]"])
+def test_numeric_suffix_in_heading_can_be_read_and_edited(name):
+    doc = "# Plan\n## Budget [2026]\nApproved for June."
+    selector = parse_section_selector(name)
+    assert selector is not None
+
+    assert _slice(doc, section=selector).content == "## Budget [2026]\nApproved for June."
+    span = locate_section(doc, selector)
+    assert isinstance(span, SectionSpan)
+    assert (span.heading, span.body_start, span.end) == ("Budget [2026]", 2, 3)
+
+
+def test_numeric_suffix_prefers_an_existing_index_then_tries_the_whole_heading():
+    doc = "# Item\nfirst\n# Item\nsecond\n# Item[1]\nliteral one\n# Item[2]\nliteral two"
+    for name, expected in [
+        ("Item[1]", "# Item\nsecond"),
+        ("Item[1][0]", "# Item[1]\nliteral one"),
+        ("Item[2]", "# Item[2]\nliteral two"),
+    ]:
+        selector = parse_section_selector(name)
+        assert selector is not None
+        assert _slice(doc, section=selector).content == expected
+
+
+def test_bracket_only_heading_uses_a_separate_index_for_duplicate_edits():
+    doc = "# Archive\n## [2026]\nfirst\n## [2026]\nsecond"
+    bare = parse_section_selector("[2026]")
+    qualified = parse_section_selector("Archive/[2026][1]")
+    assert bare is not None and qualified is not None
+
+    assert _slice(doc, section=bare).content == "## [2026]\nfirst"
+    error = locate_section(doc, bare)
+    assert isinstance(error, NoteSliceError)
+    assert "Archive/[2026][0], Archive/[2026][1]" in error.message
+    span = locate_section(doc, qualified)
+    assert isinstance(span, SectionSpan)
+    assert (span.body_start, span.end) == (4, 5)
+
+
+def test_duplicate_numeric_suffix_headings_require_an_index_for_edits():
+    doc = "# Budget [2026]\nfirst\n# Budget [2026]\nsecond"
+    bare = parse_section_selector("Budget [2026]")
+    second = parse_section_selector("Budget [2026][1]")
+    assert bare is not None and second is not None
+
+    assert _slice(doc, section=bare).content == "# Budget [2026]\nfirst"
+    error = locate_section(doc, bare)
+    assert isinstance(error, NoteSliceError)
+    assert "Name one: Budget [2026][0], Budget [2026][1]" in error.message
+    span = locate_section(doc, second)
+    assert isinstance(span, SectionSpan)
+    assert (span.body_start, span.end) == (3, 4)
 
 
 def test_slice_duplicate_index_out_of_range_reports_count():

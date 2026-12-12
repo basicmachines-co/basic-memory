@@ -361,7 +361,10 @@ async def test_import_claude_projects_invalid_file(
 async def test_import_memory_json(
     client: AsyncClient, tmp_path, memory_json_content, file_service, v2_project_url: str
 ):
-    """Test importing memory.json file via v2 endpoint."""
+    """Only relations with an imported source can be written to Markdown and counted."""
+    memory_json_content.append(
+        {"type": "relation", "from": "Missing Team", "to": "test_entity", "relationType": "owns"}
+    )
     # Create a test file
     json_file = tmp_path / "memory.json"
     with open(json_file, "w", encoding="utf-8") as f:
@@ -382,6 +385,7 @@ async def test_import_memory_json(
     assert result.success is True
     assert result.entities == 1
     assert result.relations == 1
+    assert result.import_count["relations"] == 1
 
     # Verify files were created
     entity_path = Path("test_memory_json") / "test" / "test_entity.md"
@@ -392,6 +396,7 @@ async def test_import_memory_json(
     assert "Test observation 1" in content
     assert "Test observation 2" in content
     assert "test_relation [[related_entity]]" in content
+    assert "owns [[test_entity]]" not in content
 
 
 @pytest.mark.asyncio

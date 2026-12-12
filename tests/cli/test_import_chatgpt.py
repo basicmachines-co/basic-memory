@@ -355,3 +355,135 @@ def test_import_chatgpt_untitled_conversations_without_ids_stay_distinct(
         "20250111-Untitled_conversation_root_a.md",
         "20250111-Untitled_conversation_root_b.md",
     ]
+
+
+def test_import_chatgpt_multimodal_and_null_fields(tmp_path):
+    """Import multimodal_text, mixed parts, null content/metadata, and code safely (#2230)."""
+    config = get_project_config()
+    config.home = tmp_path
+
+    conversation = {
+        "title": "Multimodal Export",
+        "conversation_id": "conv-multimodal-1",
+        "create_time": 1736616594.0,
+        "update_time": 1736616603.0,
+        "mapping": {
+            "root": {"id": "root", "parent": None, "message": None, "children": ["m1"]},
+            "m1": {
+                "id": "m1",
+                "parent": "root",
+                "message": {
+                    "id": "m1",
+                    "author": {"role": "user"},
+                    "create_time": 1736616594.0,
+                    "content": {
+                        "content_type": "multimodal_text",
+                        "parts": [
+                            {
+                                "content_type": "image_asset_pointer",
+                                "asset_pointer": "file-service://file-123",
+                            },
+                            "What is in this diagram?",
+                            {
+                                "content_type": "audio_transcription",
+                                "text": "And explain the arrows.",
+                            },
+                        ],
+                    },
+                    "metadata": None,
+                },
+                "children": ["m2"],
+            },
+            "m2": {
+                "id": "m2",
+                "parent": "m1",
+                "message": {
+                    "id": "m2",
+                    "author": {"role": "assistant"},
+                    "create_time": 1736616596.0,
+                    "content": {
+                        "content_type": "text",
+                        "parts": [None, {"content_type": "tether_quote"}, "Here is the breakdown."],
+                    },
+                    "metadata": {},
+                },
+                "children": ["m3"],
+            },
+            "m3": {
+                "id": "m3",
+                "parent": "m2",
+                "message": {
+                    "id": "m3",
+                    "author": {"role": "assistant"},
+                    "create_time": 1736616597.0,
+                    "content": {"content_type": "text", "parts": None},
+                    "metadata": None,
+                },
+                "children": ["m4"],
+            },
+            "m4": {
+                "id": "m4",
+                "parent": "m3",
+                "message": {
+                    "id": "m4",
+                    "author": {"role": "assistant"},
+                    "create_time": 1736616598.0,
+                    "content": None,
+                    "metadata": {},
+                },
+                "children": ["m5"],
+            },
+            "m5": {
+                "id": "m5",
+                "parent": "m4",
+                "message": {
+                    "id": "m5",
+                    "author": {"role": "assistant"},
+                    "create_time": 1736616599.0,
+                    "content": {"content_type": "code", "language": None, "text": None},
+                    "metadata": {},
+                },
+                "children": ["m6"],
+            },
+            "m6": {
+                "id": "m6",
+                "parent": "m5",
+                "message": {
+                    "id": "m6",
+                    "author": {"role": "assistant"},
+                    "create_time": 1736616600.0,
+                    "content": {"content_type": "thoughts", "thoughts": []},
+                    "metadata": {},
+                },
+                "children": ["m7"],
+            },
+            "m7": {
+                "id": "m7",
+                "parent": "m6",
+                "message": {
+                    "id": "m7",
+                    "author": {"role": "system"},
+                    "create_time": 1736616601.0,
+                    "content": {"content_type": "text", "parts": ["Hidden system note"]},
+                    "metadata": {"is_visually_hidden_from_conversation": True},
+                },
+                "children": [],
+            },
+        },
+    }
+    json_file = tmp_path / "conversations.json"
+    json_file.write_text(json.dumps([conversation]), encoding="utf-8")
+
+    result = runner.invoke(app, ["import", "chatgpt", str(json_file), "--folder", "chats"])
+    assert result.exit_code == 0, result.output
+    assert "Imported 1 conversations" in result.output
+    assert "Containing 6 messages" in result.output
+
+    expected_date = datetime.fromtimestamp(1736616594.0).astimezone().strftime("%Y%m%d")
+    conv_path = tmp_path / "chats" / f"{expected_date}-Multimodal_Export.md"
+    assert conv_path.exists()
+    content = conv_path.read_text(encoding="utf-8")
+    assert "What is in this diagram?\nAnd explain the arrows." in content
+    assert "Here is the breakdown." in content
+    assert "Hidden system note" not in content
+    assert "```None" not in content
