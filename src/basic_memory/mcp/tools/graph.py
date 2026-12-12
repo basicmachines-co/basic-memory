@@ -26,7 +26,7 @@ from basic_memory.schemas.v2.graph import GraphResponse
         "openWorldHint": False,
     },
 )
-async def bm_graph(*, project: ProjectParam, context: Context | None = None) -> GraphResponse:
+async def bm_graph(*, project: ProjectParam, context: Context | None = None) -> GraphResponse | str:
     """Load the project graph using the same project scope as note reads."""
     project_name, project_id = routing_arguments(parse_project(project))
     async with get_project_client(project_name, context, project_id=project_id) as (client, active):

@@ -228,11 +228,11 @@ test("opens an exact wiki link on behalf of the caller without showing the start
     async read(project, path) {
       assert.equal(project, "project-a");
       reads.push(path);
-      return path === note.path ? { ...note, content: "[[Release#Checklist|Launch plan]]" }
+      return path === note.path ? { ...note, content: "[[../guides/Release.md#Checklist|Launch plan]]" }
         : { title: "Release", path: "release.md", content: "## Checklist" };
     },
   }, { project: "Work/Plans", note: note.path, follow: "Launch plan" });
-  assert.deepEqual(reads, [note.path, "Release"]);
+  assert.deepEqual(reads, [note.path, "guides/Release.md"]);
 });
 
 test("styles CoMark chart sprites without changing their values or plain code blocks", () => {

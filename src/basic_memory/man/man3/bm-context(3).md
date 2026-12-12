@@ -19,7 +19,8 @@ verified: 0.24.1 mcp
 
 ```
 bm_context(identifier, project, depth=1, since="7d", all_time=False,
-           max_related=10, compact=False, page=1, page_size=10, output_format="json")
+           max_related=10, compact=False, page=1, page_size=10,
+           output_format="json")
 ```
 
 ## DESCRIPTION
