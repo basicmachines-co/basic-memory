@@ -226,7 +226,7 @@ async def test_local_wiki_waits_for_pending_accepted_change(
 
 
 @pytest.mark.asyncio
-async def test_local_wiki_refuses_user_owned_reserved_document(
+async def test_local_wiki_leaves_a_user_owned_reserved_document_alone(
     config_home,
     session_maker,
     test_project,
@@ -236,12 +236,33 @@ async def test_local_wiki_refuses_user_owned_reserved_document(
 
     inspection = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
 
-    assert inspection.state is LocalWikiState.conflicted
-    assert inspection.plan.writes == ()
-    assert [conflict.path for conflict in inspection.plan.result.conflicts] == ["index.md"]
-    with pytest.raises(LocalWikiWriteConflict, match="reserved-document conflicts"):
-        await apply_local_wiki_projection(inspection, session_maker=session_maker)
+    # The person's index is left alone and reported; every other page still builds.
+    assert inspection.state is LocalWikiState.uninitialized
+    assert [write.path for write in inspection.plan.writes] == ["log.md"]
+    assert [document.path for document in inspection.plan.result.user_documents] == ["index.md"]
+    assert inspection.plan.result.conflicts == ()
+    await apply_local_wiki_projection(inspection, session_maker=session_maker)
     assert existing.read_text(encoding="utf-8") == "# My hand-written index\n"
+
+    rebuilt = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+    assert rebuilt.state is LocalWikiState.current
+    assert rebuilt.plan.writes == ()
+
+
+@pytest.mark.asyncio
+async def test_local_wiki_is_current_when_both_root_pages_are_the_users(
+    config_home,
+    session_maker,
+    test_project,
+):
+    (config_home / "index.md").write_text("# My index\n", encoding="utf-8")
+    (config_home / "log.md").write_text("# My log\n", encoding="utf-8")
+
+    inspection = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+
+    # Nothing is left for the Wiki to write, so validation must be able to pass.
+    assert inspection.plan.writes == ()
+    assert inspection.state is LocalWikiState.current
 
 
 @pytest.mark.asyncio
@@ -398,7 +419,9 @@ bm:
 
     inspection = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
 
-    assert inspection.state is LocalWikiState.conflicted
+    # A stamped page with non-canonical casing is never rewritten: it is skipped.
+    assert [document.path for document in inspection.plan.result.user_documents] == ["index.md"]
+    assert "index.md" not in {write.path for write in inspection.plan.writes}
 
 
 @pytest.mark.asyncio
@@ -411,7 +434,8 @@ async def test_local_wiki_treats_malformed_reserved_frontmatter_as_unowned(
 
     inspection = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
 
-    assert inspection.state is LocalWikiState.conflicted
+    assert [document.path for document in inspection.plan.result.user_documents] == ["index.md"]
+    assert "index.md" not in {write.path for write in inspection.plan.writes}
 
 
 @pytest.mark.asyncio
