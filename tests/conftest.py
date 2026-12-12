@@ -237,6 +237,20 @@ def suppress_logfire_no_config_warning(monkeypatch) -> None:
     monkeypatch.setenv("LOGFIRE_IGNORE_NO_CONFIG", "1")
 
 
+@pytest.fixture
+def loguru_to_logfire():
+    """Forward Loguru records to Logfire, as a process with telemetry enabled does.
+
+    Pair it with Logfire's ``capfire`` fixture to assert on what Logfire exports.
+    """
+    import logfire
+    from loguru import logger
+
+    handler_id = logger.add(**logfire.loguru_handler(), diagnose=False)
+    yield
+    logger.remove(handler_id)
+
+
 @pytest.fixture(autouse=True)
 def isolate_routing_env(monkeypatch) -> None:
     """Prevent command-routing env flags from leaking across tests."""

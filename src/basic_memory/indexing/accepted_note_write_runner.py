@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Any, Protocol
 
 from loguru import logger
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -555,22 +555,87 @@ def accepted_note_search_row_from_entity(
     )
 
 
+class _AcceptedSearchRowSuperseded(Exception):
+    """The accepted version a hot search row describes is no longer the one to show."""
+
+
+async def accepted_version_awaits_its_file(
+    session: AsyncSession,
+    *,
+    project_id: ProjectId,
+    entity_id: RuntimeEntityId,
+    accepted_version: RuntimeNoteContentVersion,
+) -> bool:
+    """Whether ``accepted_version`` is still the note's version and its file is not written.
+
+    Materialization publishes ``file_version`` for a version before it indexes that
+    version's file, and the index then rewrites every search row of the note. So while
+    this holds, no index of this version has written search rows yet.
+    """
+    awaiting = await session.scalar(
+        select(NoteContent.entity_id).where(
+            NoteContent.project_id == project_id,
+            NoteContent.entity_id == entity_id,
+            NoteContent.db_version == accepted_version,
+            or_(
+                NoteContent.file_version.is_(None),
+                NoteContent.file_version < accepted_version,
+            ),
+        )
+    )
+    return awaiting is not None
+
+
 async def refresh_accepted_note_search_index(
     session_maker: async_sessionmaker[AsyncSession],
     *,
     row: AcceptedNoteSearchRow,
+    accepted_version: RuntimeNoteContentVersion,
     repositories: AcceptedNoteWriteRepositories,
-) -> None:
+) -> bool:
     """Refresh the hot accepted-note search row in its own transaction, after the accept.
 
     The row is derived state, so it is written after note_content commits rather than
     inside the accept transaction: a refresh that fails there would roll back the
     canonical write with it (#1681).
+
+    The refresh can run well after the accept, so it is fenced by ``accepted_version``
+    and returns whether it kept its row. The row holds the note body only, and writing
+    it deletes every other search row of the note first. Two later states must win:
+
+    - a newer accepted version, whose own refresh describes the newer content;
+    - this version's materialization index, which writes the observation and relation
+      rows too. Materialization publishes ``file_version`` before that index starts.
+
+    The check runs after the rows are written, in the same transaction, and the
+    transaction rolls back when it fails. Checking first would leave a window in which
+    the index commits between the check and the write, and the write would delete the
+    index's rows with nothing left to rewrite them. Checking last closes it: on SQLite
+    the write holds the database's only write lock, and on Postgres each statement
+    reads the latest commits, so an index that committed first is always seen. The
+    check is a plain read of ``note_content``; it takes no row lock.
     """
     repository = repositories.search_repository(row.project_id)
     try:
         async with db.scoped_session(session_maker) as session:
             await repository.refresh_entity(session, row)
+            if not await accepted_version_awaits_its_file(
+                session,
+                project_id=row.project_id,
+                entity_id=row.entity_id,
+                accepted_version=accepted_version,
+            ):
+                # Raising rolls the refresh back inside scoped_session.
+                raise _AcceptedSearchRowSuperseded
+    except _AcceptedSearchRowSuperseded:
+        logger.debug(
+            "Accepted-note search refresh superseded; keeping the newer search rows: "
+            "entity_id={} project_id={} accepted_version={}",
+            row.entity_id,
+            row.project_id,
+            accepted_version,
+        )
+        return False
     except DBAPIError as error:
         # Trigger: an index refresh of the same entity overlapped this one on Postgres
         #   and won (deadlock, or search_index_pkey on the concurrent insert).
@@ -587,6 +652,8 @@ async def refresh_accepted_note_search_index(
             row.project_id,
             race,
         )
+        return False
+    return True
 
 
 async def delete_accepted_note_search_index(
