@@ -250,6 +250,22 @@ async def test_local_wiki_leaves_a_user_owned_reserved_document_alone(
 
 
 @pytest.mark.asyncio
+async def test_local_wiki_is_current_when_both_root_pages_are_the_users(
+    config_home,
+    session_maker,
+    test_project,
+):
+    (config_home / "index.md").write_text("# My index\n", encoding="utf-8")
+    (config_home / "log.md").write_text("# My log\n", encoding="utf-8")
+
+    inspection = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+
+    # Nothing is left for the Wiki to write, so validation must be able to pass.
+    assert inspection.plan.writes == ()
+    assert inspection.state is LocalWikiState.current
+
+
+@pytest.mark.asyncio
 async def test_local_wiki_checks_every_reserved_path_before_writing(
     config_home,
     session_maker,

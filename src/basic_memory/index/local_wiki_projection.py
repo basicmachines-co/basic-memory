@@ -132,12 +132,15 @@ async def inspect_local_wiki_projection(
         raise ValueError(
             "Wiki reserved paths are ignored by project rules: " + ", ".join(ignored_destinations)
         )
-    # A person's own root index.md is left alone, so the root log.md is then the
-    # only page that shows the Wiki was built.
-    root_initialized = any(
-        document.path in RESERVED_WIKI_FILENAMES and document.projector_owned
+    # The Wiki is built once neither root page is missing. A root page that is a
+    # person's own note is left alone and counts as present, so a project whose root
+    # index.md and log.md are both the person's can still reach `current`.
+    root_pages = {
+        document.path.casefold()
         for document in snapshot.reserved_documents
-    )
+        if "/" not in document.path
+    }
+    root_initialized = root_pages >= RESERVED_WIKI_FILENAMES
     if plan.result.conflicts or plan.result.identity_collisions:
         state = LocalWikiState.conflicted
     elif plan.result.pending_materialization:
