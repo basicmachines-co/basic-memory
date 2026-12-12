@@ -1,7 +1,7 @@
 """Schema resolver for Basic Memory.
 
 Finds the applicable schema for a note using a priority-based resolution order:
-  1. Inline schema  -> frontmatter['schema'] is a dict
+  1. Inline schema (non-schema notes only) -> frontmatter['schema'] is a dict
   2. Explicit ref    -> frontmatter['schema'] is a string (entity name or permalink)
   3. Implicit by type -> frontmatter['type'] matches a schema note's entity field
   4. No schema       -> returns None (perfectly fine)
@@ -54,7 +54,7 @@ async def resolve_schema(
     """Resolve the schema for a note based on its frontmatter.
 
     Resolution order:
-    1. Inline schema (frontmatter['schema'] is a dict) - parsed directly
+    1. Inline field definitions on ordinary notes are parsed directly
     2. Explicit reference (frontmatter['schema'] is a string) - looked up via search_fn
     3. Implicit by type (frontmatter['type']) - searches for schema note with matching entity
     4. No schema - returns None
@@ -93,11 +93,9 @@ async def resolve_schema_with_source[Source](
     """
     schema_value = note_frontmatter.get("schema")
 
-    # --- 1. Inline schema ---
-    # Trigger: schema field is a dict (the Picoschema definition lives in this note)
-    # Why: inline schemas are self-contained, no lookup needed
-    # Outcome: parse and return immediately
-    if isinstance(schema_value, dict):
+    # A definition belongs to its target entity. Leave schema notes eligible
+    # for a separate definition governing the schema type itself.
+    if note_frontmatter.get("type") != "schema" and isinstance(schema_value, dict):
         return ResolvedSchema(
             _schema_from_inline(schema_value, note_frontmatter), inline_source, kind="inline"
         )
@@ -115,7 +113,7 @@ async def resolve_schema_with_source[Source](
             )
 
     # --- 3. Implicit by type ---
-    # Trigger: no schema field, but the note has a type field
+    # Trigger: no inline or explicit match, but the note has a type field
     # Why: convention — a note with type: Person looks for a schema with entity: Person
     # Outcome: search for a schema note whose entity matches the note's type
     note_type = note_frontmatter.get("type")
