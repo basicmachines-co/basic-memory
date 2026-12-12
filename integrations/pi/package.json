@@ -57,5 +57,8 @@
     "pack:dry-run": "npm pack --dry-run",
     "prepack": "npm run fetch-skills",
     "release:check": "npm run fetch-skills && npm run check-types && npm test && npm pack --dry-run"
+  },
+  "dependencies": {
+    "yaml": "2.9.0"
   }
 }

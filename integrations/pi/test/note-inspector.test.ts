@@ -79,3 +79,7 @@ test("loads indexed data on demand and follows a relation from the exact graph",
   assert.match(previews[1] ?? "", /## decision/);
   assert.equal(graphRelations(graph, "unknown.md"), undefined);
 });
+
+test("the inspector does not treat prose between rules as YAML", () => {
+  assert.equal(frontmatterView("---\nKeep this paragraph.\n---\nTail"), "This note has no YAML frontmatter.");
+});

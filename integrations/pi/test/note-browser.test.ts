@@ -528,3 +528,14 @@ test("searching from a graph node opens results without returning to the graph",
   }, { project: "Plans", graph: "project" }, state => views.push(state.view));
   assert.deepEqual(views, ["project", "graph", "note", "search"]);
 });
+
+test("opening rules preserve prose, malformed YAML and navigable links", () => {
+  for (const block of ["# Important\nKeep this paragraph. [[Plan]]", "invalid: [\nSee [[Plan]]"]) {
+    const view = presentNote(`---\n${block}\n---\nVisible tail`);
+    assert.ok(view.markdown.startsWith("---\n"));
+    assert.deepEqual(view.links.map(link => link.target), ["Plan"]);
+  }
+  const view = presentNote('---\nexample: "[[Hidden]]"\n---\nBody');
+  assert.equal(view.markdown, "Body");
+  assert.deepEqual(view.links, []);
+});
