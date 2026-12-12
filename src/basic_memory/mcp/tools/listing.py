@@ -70,6 +70,7 @@ async def bm_list(
             list_path,
             depth=1,
             file_name_glob=glob,
+            include_directories=True,
             sort=sort,
             page=page,
             page_size=page_size,
