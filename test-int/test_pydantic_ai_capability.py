@@ -186,6 +186,74 @@ async def test_an_unreadable_reference_fails_the_run(mcp_server, app, test_proje
     assert model.requests == []
 
 
+async def seed_specs_project(memory: BasicMemory, tmp_path: Path) -> None:
+    """Add a `specs` project and one note at `notes/spec-94` in both projects."""
+    await memory._call(
+        "bm_project_create",
+        {"name": "specs", "path": str(tmp_path.parent / (tmp_path.name + "-specs"))},
+    )
+    for project, marker in (("specs", "SpecsOnlyMarker"), (memory.project, "ConfiguredOnlyMarker")):
+        await memory._call(
+            "bm_write",
+            {
+                "project": project,
+                "title": "Spec 94",
+                "directory": "notes",
+                "content": marker,
+                "output_format": "json",
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_project_qualified_references_read_that_project(
+    mcp_server, app, test_project, tmp_path
+):
+    seeding = BasicMemory(server=mcp_server, project=test_project.name)
+    await seed_specs_project(seeding, tmp_path)
+    references = ["specs/notes/spec-94", "memory://specs/notes/spec-94", "specs/Spec 94"]
+    memory = BasicMemory(server=mcp_server, project=test_project.name, references=references)
+
+    result = await Agent(FunctionModel(recorder()), capabilities=[memory]).run("Read the spec.")
+
+    notes = data_parts(ReferencedNotePart, result.all_messages())
+    assert [note.reference for note in notes] == references
+    for note in notes:
+        assert "SpecsOnlyMarker" in note.content
+        assert "ConfiguredOnlyMarker" not in note.content
+
+
+@pytest.mark.asyncio
+async def test_an_unqualified_reference_reads_the_configured_project(
+    mcp_server, app, test_project, tmp_path
+):
+    seeding = BasicMemory(server=mcp_server, project=test_project.name)
+    await seed_specs_project(seeding, tmp_path)
+    memory = BasicMemory(server=mcp_server, project=test_project.name, references=["notes/spec-94"])
+
+    result = await Agent(FunctionModel(recorder()), capabilities=[memory]).run("Read the spec.")
+
+    (note,) = data_parts(ReferencedNotePart, result.all_messages())
+    assert "ConfiguredOnlyMarker" in note.content
+    assert "SpecsOnlyMarker" not in note.content
+
+
+@pytest.mark.asyncio
+async def test_an_unresolved_project_qualified_reference_fails_the_run(
+    mcp_server, app, test_project, tmp_path
+):
+    seeding = BasicMemory(server=mcp_server, project=test_project.name)
+    await seed_specs_project(seeding, tmp_path)
+    memory = BasicMemory(
+        server=mcp_server, project=test_project.name, references=["specs/no-such-note"]
+    )
+    model = recorder()
+
+    with pytest.raises(ToolError):
+        await Agent(FunctionModel(model), capabilities=[memory]).run("Read the spec.")
+    assert model.requests == []
+
+
 @pytest.mark.asyncio
 async def test_agent_calls_basic_memory_tools(mcp_server, app, test_project):
     memory = BasicMemory(server=mcp_server, project=test_project.name)

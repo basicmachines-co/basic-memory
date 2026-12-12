@@ -10,7 +10,12 @@ gives an agent what the harness plugins give a coding session:
   (a `MemoryBriefPart` in a `<memory_brief>` frame) ahead of the run's prompt. The
   run's instructions hold only the short guidance on how to use Basic Memory.
 - **References**: notes you name (permalinks or `memory://` URLs), each read in
-  full into its own data part (`ReferencedNotePart`, `<referenced_note>`).
+  full into its own data part (`ReferencedNotePart`, `<referenced_note>`). A
+  reference may name its project — `specs/...`, `memory://specs/...`,
+  `<workspace>/specs/...` — and is then read from that project, the same reading
+  the `bm_*` tools give `<project>/path`; any other reference reads from
+  `project`. A bare project name is a note title, not a route, and a name two
+  workspaces hold raises `AmbiguousReferenceProject` rather than picking one.
   References share a budget of their own, `reference_budget` (100,000 characters
   by default), separate from the brief's 10,000-character cap. A note that does
   not fit fails the run with `ReferenceBudgetExceeded`; it is never truncated.
@@ -66,7 +71,8 @@ memory = BasicMemory(
     headers={"Authorization": "Bearer bmc_..."},  # leave out where a gateway adds auth
     project="engineering",
     repository="acme/widgets",
-    references=["memory://tasks/add-widget-api"],
+    # A reference may name its project: this one reads from project `specs`.
+    references=["memory://tasks/add-widget-api", "specs/SPEC-94"],
     reference_budget=100_000,  # characters, across all references
     checkpoint=checkpoint,
 )
