@@ -437,3 +437,33 @@ def test_ready_registers_and_shutdown_unregisters_the_live_provider(bm, tmp_path
     p.shutdown()
     assert bm._home_key(tmp_path) not in bm._live_providers
     assert bm._live_provider_for(tmp_path) is None
+
+
+def test_filtered_recall_through_provider(bm):
+    provider, actor = _provider(bm)
+    actor.call.return_value = '{"results":[]}'
+    search = next(t for t in provider.get_tool_schemas() if t["name"] == "bm_search")
+    params = search["parameters"]
+    scope = {
+        "items": ["observation"],
+        "categories": ["decision"],
+        "path": "design",
+        "filters": {"approved": False},
+        "since": "30d",
+        "note_types": ["meeting"],
+    }
+    for criteria in (scope, dict(scope, query="cache")):
+        result = provider.handle_tool_call("bm_search", dict(criteria, limit=4, project="work"))
+        assert json.loads(result) == {"results": []}
+        tool, payload = actor.call.call_args.args[:2]
+        assert tool == "bm_search"
+        assert payload == dict(criteria, project="work", page_size=4)
+        assert criteria.keys() <= params["properties"].keys()
+        assert set(params.get("required", [])) <= criteria.keys()
+
+
+def test_search_needs_more_than_routing_and_pagination(bm):
+    provider, actor = _provider(bm)
+    result = provider.handle_tool_call("bm_search", {"filters": {}, "limit": 5})
+    assert "error" in json.loads(result)
+    actor.call.assert_not_called()
