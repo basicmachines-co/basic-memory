@@ -31,6 +31,8 @@ class PreparedSearchQuery:
     temporal: TemporalFilter | None = None
     retrieval_mode: SearchRetrievalMode = SearchRetrievalMode.FTS
     min_similarity: float | None = None
+    # Leave the wiki projector's own index.md and log.md out (bm_recent's default).
+    exclude_projector_owned: bool = False
 
     @property
     def has_filters(self) -> bool:
@@ -51,6 +53,7 @@ class PreparedSearchQuery:
                 self.metadata_filters,
                 self.file_path_prefix,
                 self.temporal,
+                self.exclude_projector_owned,
             )
         )
 

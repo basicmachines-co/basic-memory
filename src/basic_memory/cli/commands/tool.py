@@ -651,6 +651,13 @@ def recent(
     ] = None,
     page: PageOption = 1,
     page_size: PageSizeOption = 10,
+    include_system: Annotated[
+        bool,
+        typer.Option(
+            "--include-system",
+            help="Also list the wiki projector's own index.md and log.md",
+        ),
+    ] = False,
     project: ProjectOption = None,
     json_output: JsonOption = False,
     local: LocalOption = False,
@@ -662,6 +669,7 @@ def recent(
 
     bm tool recent --since 3d
     bm tool recent --project research --items note
+    bm tool recent --include-system
     """
     from basic_memory.mcp.tools import bm_recent
 
@@ -671,6 +679,7 @@ def recent(
         items=items,
         page=page,
         page_size=page_size,
+        include_system=include_system,
         project=project,
         json_output=json_output,
         local=local,

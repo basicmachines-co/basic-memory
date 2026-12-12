@@ -19,14 +19,16 @@ from basic_memory.runtime.project_partition import (
     RuntimeProjectNoteOperation,
 )
 from basic_memory.runtime.storage import RUNTIME_MARKDOWN_FILE_SUFFIXES
+from basic_memory.runtime.wiki_projector_identity import (
+    RESERVED_WIKI_FILENAMES,
+    WIKI_PROFILE,
+    WIKI_PROJECTOR_NAME,
+)
 
 OKF_VERSION = "0.2"
-WIKI_PROFILE = "wiki/1"
 WIKI_PROJECTOR_VERSION = "wiki/1.0.0"
-WIKI_PROJECTOR_NAME = "Basic Memory Wiki Projector"
 WIKI_PROJECTOR_SOURCE = NOTE_SOURCE_WIKI_PROJECTOR
 WIKI_LOG_ENTRY_LIMIT = 25
-RESERVED_WIKI_FILENAMES = frozenset({"index.md", "log.md"})
 WINDOWS_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{number}" for number in range(1, 10)}

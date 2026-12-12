@@ -182,8 +182,14 @@ class ContextService:
         offset=0,
         max_related: int = 10,
         include_observations: bool = True,
+        exclude_projector_owned: bool = False,
     ) -> ContextResult:
-        """Build rich context from a memory:// URI."""
+        """Build rich context from a memory:// URI.
+
+        ``exclude_projector_owned`` applies to the recent-activity listing (no
+        ``memory_url``): it leaves the wiki projector's own index.md and log.md out.
+        A memory URL names what the caller asked for, so it is never filtered.
+        """
         logger.debug(
             f"Building context for URI: '{memory_url}' depth: '{depth}' since: '{since}' limit: '{limit}' offset: '{offset}'  max_related: '{max_related}'"
         )
@@ -276,6 +282,7 @@ class ContextService:
                         after_date=since,
                         limit=fetch_limit,
                         offset=offset,
+                        exclude_projector_owned=exclude_projector_owned,
                     )
 
             has_more = len(primary) > limit

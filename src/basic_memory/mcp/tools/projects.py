@@ -126,6 +126,15 @@ async def bm_recent(
     items: Items = None,
     page: Page = 1,
     page_size: PageSize = 10,
+    include_system: Annotated[
+        bool,
+        Field(
+            description=(
+                "Also list the wiki projector's own index.md and log.md, which it rewrites "
+                "after every change. Left out by default."
+            )
+        ),
+    ] = False,
     output_format: OutputFormat = "text",
     context: Context | None = None,
 ) -> str | dict[str, Any]:
@@ -140,6 +149,7 @@ async def bm_recent(
         project_id=project_id,
         output_format=output_format,
         context=context,
+        include_system=include_system,
     )
     # Text is returned as rendered. JSON has one shape, as bm_search has: rows with
     # paging, or no rows plus the reason the miss is not final (a project that was never

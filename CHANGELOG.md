@@ -14,6 +14,16 @@
   are now stored exactly as written. Old keys in `config.json` are ignored. To format
   notes, run your formatter from your editor, or over the project folder yourself.
 
+### Features
+
+- **`bm_recent` leaves out the wiki projector's own `index.md` and `log.md` by
+  default.** The projector rewrites them after every accepted change, so they filled
+  the recent list and made a project with no new notes look like the busiest one
+  (#2146). A file is left out only when it is the projector's (a reserved name plus the
+  projector's `generated` and `bm` frontmatter), so a note you named `index.md` still
+  appears. Pass `include_system=True` to `bm_recent` (or `include_system=true` to
+  `GET /v2/projects/{id}/memory/recent`) to list them as before.
+
 ### Bug Fixes
 
 - **A workspace-qualified project or a cloud external ID now reaches that cloud

@@ -19,6 +19,13 @@ from basic_memory.repository.note_type_filters import (
     SQLITE_NOTE_TYPE_VALUE,
     build_note_type_predicate,
 )
+from basic_memory.repository.projector_owned_filters import (
+    POSTGRES_PROJECTOR_GENERATED_BY,
+    POSTGRES_PROJECTOR_PROFILE,
+    SQLITE_PROJECTOR_GENERATED_BY,
+    SQLITE_PROJECTOR_PROFILE,
+    build_projector_owned_exclusion,
+)
 from basic_memory.repository.search_index_row import SearchIndexKey, SearchIndexRow
 from basic_memory.repository.search_query import PreparedSearchQuery
 from basic_memory.repository.search_scope import ProjectScope
@@ -42,16 +49,22 @@ class FilterDialect:
 
     note_type_value: str
     after_date_condition: str
+    projector_generated_by: str
+    projector_profile: str
 
 
 SQLITE_FILTER_DIALECT = FilterDialect(
     note_type_value=SQLITE_NOTE_TYPE_VALUE,
     # datetime() normalizes both sides so ISO strings of mixed precision compare as instants.
     after_date_condition="datetime(search_index.updated_at) > datetime(:after_date)",
+    projector_generated_by=SQLITE_PROJECTOR_GENERATED_BY,
+    projector_profile=SQLITE_PROJECTOR_PROFILE,
 )
 POSTGRES_FILTER_DIALECT = FilterDialect(
     note_type_value=POSTGRES_NOTE_TYPE_VALUE,
     after_date_condition="search_index.updated_at > :after_date",
+    projector_generated_by=POSTGRES_PROJECTOR_GENERATED_BY,
+    projector_profile=POSTGRES_PROJECTOR_PROFILE,
 )
 
 
@@ -343,5 +356,17 @@ def shared_filter_conditions(
     # temporal_filters for the overlap rule and why the subquery is non-correlated.
     if query.temporal is not None:
         conditions.append(build_temporal_predicate(query.temporal, params, scope=scope))
+
+    # The projector rewrites index.md and log.md after every accepted change; see
+    # projector_owned_filters for the ownership rule and why it reads the entity.
+    if query.exclude_projector_owned:
+        conditions.append(
+            build_projector_owned_exclusion(
+                params,
+                scope=scope,
+                generated_by_value=dialect.projector_generated_by,
+                profile_value=dialect.projector_profile,
+            )
+        )
 
     return conditions

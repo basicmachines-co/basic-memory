@@ -118,6 +118,7 @@ class SearchRepository(Protocol):
         *,
         candidate_keys: Sequence[SearchIndexKey] | None = None,
         trace: SearchTraceCollector | None = None,
+        exclude_projector_owned: bool = False,
     ) -> List[SearchIndexRow]:
         """Search across indexed content."""
         ...

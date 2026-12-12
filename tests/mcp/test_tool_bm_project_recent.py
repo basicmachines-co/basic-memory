@@ -330,3 +330,84 @@ def test_a_next_page_is_named():
     out = _format(activity)
 
     assert "Showing 1 items (page 1). Use page=2 to see more." in out
+
+
+# --- #2146: projector-owned files ---
+
+
+async def _write_projector_and_user_files(
+    test_project, entity_repository, search_service, file_service
+) -> None:
+    from pathlib import Path
+
+    projector = {
+        "generated": {"by": "Basic Memory Wiki Projector", "at": "2026-11-20T00:00:00Z"},
+        "bm": {"profile": "wiki/1", "source_watermark": "3"},
+    }
+    files = [
+        ("Daily standup", "notes/standup.md", None),
+        ("Project index", "index.md", projector),
+        ("Project log", "log.md", projector),
+        ("My own index", "guides/index.md", {"title": "My own index"}),
+    ]
+    for index, (title, file_path, metadata) in enumerate(files):
+        path = Path(test_project.path) / file_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        await file_service.write_file(path, f"# {title}\n")
+        entity_data: dict[str, Any] = {
+            "title": title,
+            "note_type": "note",
+            "content_type": "text/markdown",
+            "file_path": file_path,
+            "checksum": f"bm-recent-{index}",
+        }
+        if metadata is not None:
+            entity_data["entity_metadata"] = metadata
+        async with db.scoped_session(search_service.session_maker) as session:
+            entity = await entity_repository.create(session, entity_data)
+        await search_service.index_entity(entity)
+
+
+@pytest.mark.asyncio
+async def test_projector_files_are_left_out_by_default(
+    client, test_project, entity_repository, search_service, file_service
+):
+    await _write_projector_and_user_files(
+        test_project, entity_repository, search_service, file_service
+    )
+
+    rows = await recent_rows(test_project.name, page_size=50)
+    text = await recent_text(test_project.name, page_size=50)
+
+    assert {row["file_path"] for row in rows} == {"notes/standup.md", "guides/index.md"}
+    assert "Daily standup" in text
+    assert "My own index" in text
+    assert "Project index" not in text
+    assert "Project log" not in text
+
+
+@pytest.mark.asyncio
+async def test_include_system_lists_projector_files(
+    client, test_project, entity_repository, search_service, file_service
+):
+    await _write_projector_and_user_files(
+        test_project, entity_repository, search_service, file_service
+    )
+
+    rows = await recent_rows(test_project.name, page_size=50, include_system=True)
+
+    assert {row["file_path"] for row in rows} == {
+        "notes/standup.md",
+        "index.md",
+        "log.md",
+        "guides/index.md",
+    }
+
+
+@pytest.mark.asyncio
+async def test_include_system_is_part_of_the_published_schema(client, test_project):
+    async with Client(mcp) as mcp_client:
+        tools = await mcp_client.list_tools()
+    schema = next(tool for tool in tools if tool.name == "bm_recent").input_schema
+    assert schema["properties"]["include_system"]["type"] == "boolean"
+    assert schema["properties"]["include_system"]["default"] is False
