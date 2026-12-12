@@ -13,7 +13,7 @@ const originalView = "\n# Plan\n\nFirst draft.\n";
 const original = frontmatter + originalView;
 const draft = original.replace("First draft.", "Edited by the user.");
 const checksum = createHash("sha256").update(original).digest("hex");
-const response = { title: "Plan", file_path: "notes/plan.md", content: original, revision_checksum: checksum };
+const response = { title: "Plan", frontmatter: { title: "Plan" }, file_path: "notes/plan.md", content: original, revision_checksum: checksum };
 const note = parseNote(response);
 
 function client(save: MemoryClient["save"]): MemoryClient {
@@ -203,7 +203,7 @@ test("follows a wiki link in the same project, restores reader position, and rep
       assert.equal(project, "project-a");
       if (path === "Release") assert.equal(sourcePath, note.path);
       assert.ok(path === note.path || path === "Release");
-      return path === note.path ? { ...note, content: "[[Release#Checklist]]" }
+      return path === note.path ? { ...note, header: undefined, content: "[[Release#Checklist]]" }
         : { title: "Release", path: "release.md", content: "## Checklist" };
     },
   }, { project: "Work/Plans", note: note.path }, (state) => states.push(state)), "Closed the Basic Memory browser.");
@@ -229,7 +229,7 @@ test("opens an exact wiki link on behalf of the caller without showing the start
     async read(project, path) {
       assert.equal(project, "project-a");
       reads.push(path);
-      return path === note.path ? { ...note, content: "[[../guides/Release.md#Checklist|Launch plan]]" }
+      return path === note.path ? { ...note, header: undefined, content: "[[../guides/Release.md#Checklist|Launch plan]]" }
         : { title: "Release", path: "release.md", content: "## Checklist" };
     },
   }, { project: "Work/Plans", note: note.path, follow: "Launch plan" });
@@ -529,13 +529,20 @@ test("searching from a graph node opens results without returning to the graph",
   assert.deepEqual(views, ["project", "graph", "note", "search"]);
 });
 
-test("opening rules preserve prose, malformed YAML and navigable links", () => {
-  for (const block of ["# Important\nKeep this paragraph. [[Plan]]", "invalid: [\nSee [[Plan]]"]) {
-    const view = presentNote(`---\n${block}\n---\nVisible tail`);
-    assert.ok(view.markdown.startsWith("---\n"));
-    assert.deepEqual(view.links.map(link => link.target), ["Plan"]);
+test("only server-confirmed frontmatter is omitted from the reader and link list", async () => {
+  const content = '---\nexample: "[[Plan]]"\n---\nBody';
+  for (const frontmatter of [null, undefined, { example: "[[Plan]]" }]) {
+    const selected = parseNote({ ...response, content, frontmatter });
+    await browseNotes({
+      ...ui([]),
+      async preview(_title, markdown, _editable, _figures, reader) {
+        assert.equal(markdown.startsWith("---"), !frontmatter);
+        assert.deepEqual(reader?.links.map(link => link.target), frontmatter ? [] : ["Plan"]);
+        return "quit";
+      },
+    }, {
+      ...client(async () => assert.fail("unexpected save")),
+      read: async () => selected,
+    }, { project: "Plans", note: note.path });
   }
-  const view = presentNote('---\nexample: "[[Hidden]]"\n---\nBody');
-  assert.equal(view.markdown, "Body");
-  assert.deepEqual(view.links, []);
 });

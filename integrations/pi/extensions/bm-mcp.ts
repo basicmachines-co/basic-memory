@@ -27,6 +27,7 @@ export interface FolderPage {
 export interface MemoryNote extends NoteReference {
   content: string;
   permalink?: string;
+  header?: { yaml: string; body: string };
   checksum?: string;
   url?: string;
   preview?: { kind: "rendered"; markdown: string } | { kind: "source"; reason: string };
@@ -76,6 +77,16 @@ export function parseNote(response: unknown): MemoryNote {
     throw new Error("Basic Memory did not return a Markdown note.");
   }
   const content = note.content;
+  // bm_read has already parsed the opening block. Preserve the exact YAML for
+  // inspection and the complete input for edits, even on a dependency-free install.
+  let header: MemoryNote["header"];
+  if (record(note.frontmatter)) {
+    const lines = content.split(/\r?\n/);
+    const end = lines.findIndex((line, i) => i > 0 && line.trim() === "---");
+    if (lines[0]?.trim() === "---" && end > 0) {
+      header = { yaml: lines.slice(1, end).join("\n"), body: lines.slice(end + 1).join("\n") };
+    }
+  }
   const checksum = string(note.revision_checksum) ?? string(note.checksum);
   const summary = record(note.review_summary);
   const hasReviewHistory = summary !== undefined
@@ -90,6 +101,7 @@ export function parseNote(response: unknown): MemoryNote {
     path,
     title: string(note.title) ?? path,
     content,
+    header,
     permalink: string(note.permalink),
     checksum: editable ? checksum : undefined,
     url: string(note.web_app_url),
