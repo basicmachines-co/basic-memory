@@ -12,6 +12,12 @@ from basic_memory.picoschema import ResolvedSchema, SchemaCandidate, resolve_sch
     ("frontmatter", "queries", "expected_source"),
     [
         ({"schema": {"local": "string"}, "type": "person"}, [], "inline-note"),
+        # A schema note's dict defines other notes, so it resolves by its own type.
+        (
+            {"schema": {"local": "string"}, "type": "schema", "entity": "person"},
+            ["schema"],
+            "selected-schema",
+        ),
         ({"schema": "explicit", "type": "person"}, ["explicit"], "selected-schema"),
         ({"schema": "missing", "type": "person"}, ["missing", "person"], "selected-schema"),
         ({"type": "person"}, ["person"], "selected-schema"),

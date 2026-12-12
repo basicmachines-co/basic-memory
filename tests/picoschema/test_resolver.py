@@ -37,6 +37,16 @@ class TestInlineSchema:
         mock_search_fn.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_schema_note_is_not_its_own_inline_schema(self, mock_search_fn):
+        frontmatter = {
+            "type": "schema",
+            "entity": "widget",
+            "schema": {"owner": "string"},
+        }
+        assert await resolve_schema(frontmatter, mock_search_fn) is None
+        mock_search_fn.assert_called_once_with("schema")
+
+    @pytest.mark.asyncio
     async def test_inline_schema_uses_type_for_entity(self, mock_search_fn):
         frontmatter = {
             "type": "CustomType",
