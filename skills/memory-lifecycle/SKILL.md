@@ -120,10 +120,16 @@ the body unchanged:
 bm_edit(
   identifier="tasks/completed/quarterly-report.md",
   command="set_metadata",
-  metadata={"status": "completed", "completed": "2026-02-22"},
+  metadata={"status": "done", "completed": "2026-02-22"},
   project="<project>",
 )
 ```
+
+Use the status values the note's own type defines. If its type has a schema with a
+`status` enum (the schema note lives at `schema/<Type>.md`), set that enum's terminal
+value: a Task from memory-tasks is `done` (or `abandoned`), never `completed`, so it
+stays valid against its schema and still matches searches for `status: done`. Only a
+type without such a schema takes a free word like `completed`.
 
 If the note also carries a `- [status]` observation, update it too (for example with
 `find_replace` on `- [status] active`).
@@ -135,7 +141,7 @@ Report what was done concisely:
 ```
 Marked complete: Quarterly Report
   Moved to: tasks/completed/quarterly-report.md
-  Status: completed
+  Status: done
 ```
 
 ## Edge Cases

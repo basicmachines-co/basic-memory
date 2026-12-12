@@ -11,7 +11,9 @@ from markdown_it import MarkdownIt
 import pytest
 
 from basic_memory.indexing.wiki_projector import (
+    USER_DOCUMENT_REASON,
     WikiChangeOperation,
+    WikiProjectionConflict,
     WikiProjectionReason,
     WikiProjectionRequest,
     WikiProjectionPlan,
@@ -26,6 +28,7 @@ from basic_memory.indexing.wiki_projector import (
     WikiSourceNote,
     WIKI_LOG_ENTRY_LIMIT,
     affected_wiki_scopes,
+    is_projector_document,
     plan_wiki_folder_creation,
     plan_wiki_projection,
     wiki_source_path_problem,
@@ -793,21 +796,60 @@ def test_pending_materialization_defers_all_bytes_without_advancing_output() -> 
     assert plan.result.state == WikiProjectionState.partial
 
 
-def test_user_claimed_reserved_path_is_a_conflict_not_a_write() -> None:
+def test_a_users_own_index_is_left_alone_and_every_other_page_projects() -> None:
     claimed = _reserved("guides/index.md", b"# User index\n", owned=False)
+    baseline = plan_wiki_projection(_request(), _snapshot())
 
     plan = plan_wiki_projection(
         _request(),
         _snapshot(reserved_documents=(claimed,)),
     )
 
-    assert plan.writes == ()
-    assert plan.result.conflicts[0].path == "guides/index.md"
-    assert plan.result.output_watermark == 2
-    assert plan.result.state == WikiProjectionState.conflicted
+    # Only the page the person's note occupies is left out; one such note used to
+    # refuse the whole plan, which left the project with no Wiki at all.
+    written = {write.path for write in plan.writes}
+    assert "guides/index.md" not in written
+    assert written == {write.path for write in baseline.writes} - {"guides/index.md"}
+    assert plan.result.user_documents == (
+        WikiProjectionConflict(path="guides/index.md", reason=USER_DOCUMENT_REASON),
+    )
+    assert plan.result.warnings == (f"Wiki skipped guides/index.md: {USER_DOCUMENT_REASON}",)
+    assert plan.result.conflicts == ()
+    assert plan.result.output_watermark == 3
+    assert plan.result.state == WikiProjectionState.current
+    # The parent index does not link to a generated page that was not written.
+    root_index = next(write for write in plan.writes if write.path == "index.md")
+    assert b"guides/index" not in root_index.content
 
 
-def test_user_claimed_reserved_path_matches_case_insensitively() -> None:
+def test_a_users_own_index_is_not_also_an_identity_collision() -> None:
+    claimed = _reserved("guides/index.md", b"# User index\n", owned=False)
+    # A runtime that journals every accepted save records the person's note too, and
+    # its permalink is the identity a generated guides/index.md would take.
+    saved = WikiSourceChange(
+        partition_position=2,
+        operation=WikiChangeOperation.created,
+        path="guides/index.md",
+        permalink="guides/index",
+        title="User index",
+        accepted_at=ACCEPTED_AT,
+        materialized=True,
+        source="mcp",
+    )
+    snapshot = _snapshot(reserved_documents=(claimed,))
+
+    plan = plan_wiki_projection(
+        _request(),
+        replace(snapshot, changes=(saved, *snapshot.changes)),
+    )
+
+    assert plan.result.identity_collisions == ()
+    assert [document.path for document in plan.result.user_documents] == ["guides/index.md"]
+    assert plan.result.state == WikiProjectionState.current
+    assert plan.writes
+
+
+def test_a_users_own_index_matches_case_insensitively() -> None:
     claimed = _reserved("guides/Index.md", b"# User index\n", owned=False)
 
     plan = plan_wiki_projection(
@@ -815,10 +857,48 @@ def test_user_claimed_reserved_path_matches_case_insensitively() -> None:
         _snapshot(reserved_documents=(claimed,)),
     )
 
-    assert plan.writes == ()
-    assert plan.result.conflicts[0].path == "guides/index.md"
-    assert plan.result.output_watermark == 2
-    assert plan.result.state == WikiProjectionState.conflicted
+    assert "guides/index.md" not in {write.path for write in plan.writes}
+    assert [document.path for document in plan.result.user_documents] == ["guides/index.md"]
+    assert plan.result.state == WikiProjectionState.current
+
+
+def test_a_users_own_log_keeps_the_folders_index() -> None:
+    claimed = _reserved("guides/log.md", b"# My log\n", owned=False)
+
+    plan = plan_wiki_projection(
+        _request(),
+        _snapshot(reserved_documents=(claimed,)),
+    )
+
+    written = {write.path for write in plan.writes}
+    assert "guides/log.md" not in written
+    assert "guides/index.md" in written
+    assert [document.path for document in plan.result.user_documents] == ["guides/log.md"]
+
+
+@pytest.mark.parametrize(
+    ("path", "content", "owned"),
+    [
+        ("guides/index.md", None, True),
+        # Non-canonical casing is never rewritten, whatever the stamp says.
+        ("guides/Index.md", None, False),
+        ("guides/notes.md", None, False),
+        ("guides/index.md", b"# My own index\n", False),
+        ("guides/index.md", b"---\ngenerated:\n  by: Someone Else\n---\n# Index\n", False),
+        ("guides/index.md", b"---\n: [unclosed\n---\n", False),
+        ("guides/index.md", b"\xff\xfe", False),
+    ],
+)
+def test_a_page_is_the_projectors_by_its_stamp(
+    path: str, content: bytes | None, owned: bool
+) -> None:
+    generated = next(
+        write.content
+        for write in plan_wiki_projection(_request(), _snapshot()).writes
+        if write.path == "guides/index.md"
+    )
+
+    assert is_projector_document(path, generated if content is None else content) is owned
 
 
 def test_projector_only_advance_preserves_complete_projection_bytes() -> None:

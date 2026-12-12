@@ -29,7 +29,7 @@ affected page at most once, not `N` times.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from enum import StrEnum
@@ -39,7 +39,11 @@ from pathlib import PurePosixPath, PureWindowsPath
 import re
 import unicodedata
 
+import frontmatter
+import yaml
+
 from basic_memory.utils import portable_path_key
+from basic_memory.yaml_policy import SimpleYamlHandler
 from basic_memory.runtime.note_object_metadata import NOTE_SOURCE_WIKI_PROJECTOR
 from basic_memory.runtime.project_partition import (
     ACCEPTED_STORAGE_CHANGE_SOURCE,
@@ -310,6 +314,9 @@ class WikiProjectionResult:
     pending_materialization: tuple[int, ...]
     scope_collisions: tuple[WikiScopeCollision, ...] = ()
     identity_collisions: tuple[WikiProjectionConflict, ...] = ()
+    # Reserved paths where a person's own note is stored. The Wiki leaves the note
+    # alone and projects every other page, so these do not make the run conflicted.
+    user_documents: tuple[WikiProjectionConflict, ...] = ()
 
     @property
     def state(self) -> WikiProjectionState:
@@ -330,6 +337,33 @@ class WikiProjectionPlan:
     writes: tuple[WikiProjectionWrite, ...]
     unchanged_paths: tuple[str, ...]
     result: WikiProjectionResult
+
+
+USER_DOCUMENT_REASON = "a note the Wiki did not write is stored at this reserved path"
+
+
+def is_projector_document(path: str, content: bytes) -> bool:
+    """Whether the index.md or log.md at ``path`` is a page the Wiki Projector wrote.
+
+    The page's own frontmatter stamp decides, not who saved it last: a generated page
+    that was synced, copied or re-saved by another writer is still the projector's.
+    Non-canonical casing (`Index.md`) is never the projector's: rewriting it portably
+    could create a second file on Linux while macOS and Windows replace the first.
+    """
+    if PurePosixPath(path).name not in RESERVED_WIKI_FILENAMES:
+        return False
+    try:
+        metadata, _ = frontmatter.parse(content.decode("utf-8"), handler=SimpleYamlHandler())
+    except (UnicodeDecodeError, yaml.YAMLError):
+        return False
+    generated = metadata.get("generated")
+    basic_memory = metadata.get("bm")
+    return (
+        isinstance(generated, Mapping)
+        and generated.get("by") == WIKI_PROJECTOR_NAME
+        and isinstance(basic_memory, Mapping)
+        and basic_memory.get("profile") == WIKI_PROFILE
+    )
 
 
 def affected_wiki_scopes(*paths: str | None) -> tuple[str, ...]:
@@ -491,12 +525,28 @@ def _plan_wiki_projection(
         for source in snapshot.skipped_sources
         if source.permalink is not None
     )
+    existing_by_path = {
+        portable_path_key(document.path): document for document in snapshot.reserved_documents
+    }
+    # Trigger: a person's own note is stored at a path the Wiki would write
+    #   (their `guides/index.md`).
+    # Why: the note is theirs, so the Wiki never replaces it. Refusing the whole plan
+    #   for it left the project with no Wiki at all, and every later change started
+    #   another run that could write nothing.
+    # Outcome: only that page is left out, as for an identity collision; every other
+    #   page projects and the watermark advances.
+    user_document_keys = {
+        key for key, document in existing_by_path.items() if not document.projector_owned
+    }
     identity_collisions = tuple(
         WikiProjectionConflict(
             path=reserved_paths_by_permalink[key],
             reason="generated document identity belongs to a source note or accepted change",
         )
         for key in sorted(source_permalink_keys & reserved_paths_by_permalink.keys())
+        # The note stored at the path holds that identity itself. It is reported once,
+        # as the person's document, and is not also a collision to resolve.
+        if portable_path_key(reserved_paths_by_permalink[key]) not in user_document_keys
     )
     skipped_identity_paths = {portable_path_key(conflict.path) for conflict in identity_collisions}
     for scope in (*scopes, *retained_scope_ancestors):
@@ -519,20 +569,11 @@ def _plan_wiki_projection(
     projected_scopes = tuple(
         sorted({*note_scopes, *scopes, *retained_scope_ancestors} - colliding_scopes)
     )
-    existing_by_path = {
-        portable_path_key(document.path): document for document in snapshot.reserved_documents
-    }
-    collision_warnings = (
-        tuple(collision.message for collision in scope_collisions)
-        + tuple(
-            f"Wiki skipped {conflict.path}: {conflict.reason}" for conflict in identity_collisions
-        )
-        + _skipped_source_warnings(snapshot)
-    )
+    skipped_output_paths = skipped_identity_paths | user_document_keys
     projected_scopes = tuple(
         scope
         for scope in projected_scopes
-        if portable_path_key(_reserved_path(scope, "index.md")) not in skipped_identity_paths
+        if portable_path_key(_reserved_path(scope, "index.md")) not in skipped_output_paths
     )
     log_changes = _log_worthy_changes(changes)
     rendered: dict[str, bytes] = {}
@@ -551,41 +592,24 @@ def _plan_wiki_projection(
             source_watermark=request.through_partition_position,
         )
 
+    user_documents = tuple(
+        WikiProjectionConflict(path=path, reason=USER_DOCUMENT_REASON)
+        for path in sorted(rendered)
+        if portable_path_key(path) in user_document_keys
+    )
     rendered = {
         path: content
         for path, content in rendered.items()
-        if portable_path_key(path) not in skipped_identity_paths
+        if portable_path_key(path) not in skipped_output_paths
     }
-    conflicts = tuple(
-        WikiProjectionConflict(
-            path=path,
-            reason="reserved path is not owned by the Wiki Projector",
+    collision_warnings = (
+        tuple(collision.message for collision in scope_collisions)
+        + tuple(
+            f"Wiki skipped {conflict.path}: {conflict.reason}"
+            for conflict in (*identity_collisions, *user_documents)
         )
-        for path in sorted(rendered)
-        if (existing := existing_by_path.get(portable_path_key(path))) is not None
-        and not existing.projector_owned
+        + _skipped_source_warnings(snapshot)
     )
-    if conflicts:
-        # Indexes and logs describe one project watermark. Writing only the
-        # unblocked paths would publish a mixed projection that no ledger
-        # watermark could honestly represent, so conflict is all-or-nothing.
-        return WikiProjectionPlan(
-            request=request,
-            writes=(),
-            unchanged_paths=(),
-            result=WikiProjectionResult(
-                source_watermark=request.through_partition_position,
-                output_watermark=snapshot.current_output_watermark,
-                created=0,
-                updated=0,
-                unchanged=0,
-                conflicts=conflicts,
-                warnings=collision_warnings,
-                pending_materialization=(),
-                scope_collisions=scope_collisions,
-                identity_collisions=identity_collisions,
-            ),
-        )
 
     writes: list[WikiProjectionWrite] = []
     unchanged_paths: list[str] = []
@@ -631,6 +655,7 @@ def _plan_wiki_projection(
             pending_materialization=(),
             scope_collisions=scope_collisions,
             identity_collisions=identity_collisions,
+            user_documents=user_documents,
         ),
     )
 

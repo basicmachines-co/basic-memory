@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 
 from basic_memory.cli.commands import hook as hook_module
 from basic_memory.cli.main import app as cli_app
+from basic_memory.hooks.brief import MAX_FENCE_RUN
 
 runner = CliRunner()
 
@@ -398,7 +399,7 @@ def test_session_start_bounds_fence_for_absurd_backtick_run(
     out = result.stdout
     assert len(out) <= hook_module.MAX_BRIEF_CHARS + 1
     # The bounded fence (run cap + 1) opens and closes the block — boundary held.
-    fence = "`" * (hook_module._MAX_FENCE_RUN + 1)
+    fence = "`" * (MAX_FENCE_RUN + 1)
     assert out.count(fence) == 2
 
 
