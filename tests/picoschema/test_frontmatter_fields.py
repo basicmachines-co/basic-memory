@@ -1,9 +1,13 @@
 """Schema fields are satisfied by a frontmatter key or an observation category (#1973).
 
 Frontmatter is checked first. Inference and drift count frontmatter keys as fields.
+Declared frontmatter types are checked against the raw YAML values (#2202).
 """
 
+from datetime import date, datetime
 from typing import Any
+
+import pytest
 
 from basic_memory.picoschema.diff import diff_schema
 from basic_memory.picoschema.inference import (
@@ -12,7 +16,7 @@ from basic_memory.picoschema.inference import (
     frontmatter_values,
     infer_schema,
 )
-from basic_memory.picoschema.parser import SchemaDefinition, SchemaField
+from basic_memory.picoschema.parser import SchemaDefinition, SchemaField, ValidationMode
 from basic_memory.picoschema.validator import validate_note
 
 Obs = ObservationData
@@ -106,6 +110,148 @@ def test_a_missing_field_names_both_places_it_can_live():
         "Missing required field: attendees "
         "(expected attendees: in frontmatter or a [attendees] observation)"
     ]
+
+
+# --- Declared types (#2202) ---
+
+
+def _fm_schema(
+    *frontmatter_fields: SchemaField,
+    validation_mode: ValidationMode = "warn",
+) -> SchemaDefinition:
+    return SchemaDefinition(
+        entity="pilot",
+        version=1,
+        fields=[],
+        validation_mode=validation_mode,
+        frontmatter_fields=list(frontmatter_fields),
+    )
+
+
+DESCRIPTION = SchemaField(name="description", type="string", required=False)
+
+
+def test_a_numeric_value_does_not_satisfy_a_declared_string():
+    """The #2202 report: `description: 123` used to be stringified into a pass."""
+    result = validate_note("pilot", _fm_schema(DESCRIPTION), [], [], {"description": 123})
+
+    [field_result] = result.field_results
+    assert field_result.status == "type_mismatch"
+    assert result.passed is True
+    assert result.warnings == [
+        "Frontmatter key 'description' has invalid type: integer (expected string)"
+    ]
+    # The report still shows what was found, stringified.
+    assert field_result.values == ["123"]
+
+
+def test_strict_mode_reports_a_type_mismatch_as_an_error():
+    schema = _fm_schema(DESCRIPTION, validation_mode="strict")
+
+    result = validate_note("pilot", schema, [], [], {"description": 123})
+
+    assert result.passed is False
+    assert result.warnings == []
+    assert result.errors == [
+        "Frontmatter key 'description' has invalid type: integer (expected string)"
+    ]
+
+
+def test_a_scalar_does_not_satisfy_a_declared_array():
+    topics = SchemaField(name="topics", type="string", required=False, is_array=True)
+
+    result = validate_note("pilot", _fm_schema(topics), [], [], {"topics": "single"})
+
+    assert result.field_results[0].status == "type_mismatch"
+    assert result.warnings == [
+        "Frontmatter key 'topics' has invalid type: string (expected array of string)"
+    ]
+
+
+def test_array_item_types_are_checked():
+    tags = SchemaField(name="tags", type="string", required=True, is_array=True)
+
+    result = validate_note("pilot", _fm_schema(tags), [], [], {"tags": ["infra", 5]})
+
+    assert result.field_results[0].status == "type_mismatch"
+    assert result.warnings == [
+        "Frontmatter key 'tags' has invalid array item type(s): 5 (expected string)"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("value", "declared_type", "found"),
+    [
+        (True, "string", "boolean"),
+        (123, "string", "integer"),
+        (1.5, "integer", "number"),
+        (["a"], "string", "array"),
+        ({"a": 1}, "string", "object"),
+        (date(2025, 1, 5), "integer", "date"),
+        (datetime(2025, 1, 5, 10, 30), "integer", "datetime"),
+    ],
+)
+def test_a_type_mismatch_names_the_value_type_found(value, declared_type, found):
+    field = SchemaField(name="description", type=declared_type, required=False)
+
+    result = validate_note("pilot", _fm_schema(field), [], [], {"description": value})
+
+    assert result.field_results[0].status == "type_mismatch"
+    assert f"invalid type: {found} (expected {declared_type})" in result.warnings[0]
+
+
+@pytest.mark.parametrize(
+    ("value", "declared_type"),
+    [
+        ("a", "string"),
+        (4, "integer"),
+        (1.5, "number"),
+        (True, "boolean"),
+        ({"nested": True}, "any"),
+        (date(2025, 1, 5), "string"),
+    ],
+)
+def test_valid_scalar_types_are_present(value, declared_type):
+    field = SchemaField(name="description", type=declared_type, required=True)
+
+    result = validate_note("pilot", _fm_schema(field), [], [], {"description": value})
+
+    assert result.field_results[0].status == "present"
+    assert result.warnings == []
+
+
+def test_a_list_of_strings_satisfies_a_declared_array():
+    topics = SchemaField(name="topics", type="string", required=True, is_array=True)
+
+    result = validate_note("pilot", _fm_schema(topics), [], [], {"topics": ["a", "b"]})
+
+    assert result.field_results[0].status == "present"
+    assert result.field_results[0].values == ["a", "b"]
+    assert result.warnings == []
+
+
+def test_tags_shorthand_satisfies_a_declared_array():
+    """A bare `tags: a,b` string is note-format shorthand, not a scalar-for-array error."""
+    tags = SchemaField(name="tags", type="string", required=True, is_array=True)
+
+    result = validate_note("pilot", _fm_schema(tags), [], [], {"tags": "infra,hiring"})
+
+    [field_result] = result.field_results
+    assert field_result.status == "present"
+    assert field_result.values == ["infra", "hiring"]
+    assert result.warnings == []
+
+
+def test_empty_values_stay_present_because_cardinality_is_not_checked():
+    """Non-empty checks are documented as out of scope, so "" and [] still pass."""
+    schema = _fm_schema(
+        DESCRIPTION, SchemaField(name="topics", type="string", required=False, is_array=True)
+    )
+
+    result = validate_note("pilot", schema, [], [], {"description": "", "topics": []})
+
+    assert [fr.status for fr in result.field_results] == ["present", "present"]
+    assert result.warnings == []
 
 
 def test_frontmatter_values_skip_nulls():

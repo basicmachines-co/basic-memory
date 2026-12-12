@@ -35,6 +35,13 @@ satisfies `attendees: integer`, and a `- [attendees]` observation is used only
 when the key is absent. Enum checks apply to either. A field whose type is
 another note type is satisfied by relations.
 
+A schema note's `settings.frontmatter` rules also check the declared scalar and
+array types against the values the note actually wrote, so `description: 123`
+does not satisfy `description: string`. A bare `tags: a, b` string is
+intentional shorthand and is read as the list it stands for. A mismatch is a
+warning, or an error in `strict` mode. Empty values and cardinality are not
+checked.
+
 A type with no schema, or no notes, is a `NOT_FOUND` error that says how to
 create one.
 
