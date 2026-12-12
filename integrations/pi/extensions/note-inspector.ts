@@ -1,3 +1,4 @@
+import { openingFrontmatterEnd } from "./note-presentation.ts";
 import type { MemoryNote, NoteContext, ObservationItem, RelationItem } from "./bm-mcp.ts";
 import type { ProjectGraph } from "./project-graph.ts";
 
@@ -13,8 +14,7 @@ function singleLine(value: string): string {
 
 export function frontmatterView(source: string): string {
   const lines = source.replace(/^\uFEFF/, "").split(/\r?\n/);
-  const end = lines[0]?.trimEnd() === "---"
-    ? lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)\s*$/.test(line)) : -1;
+  const end = openingFrontmatterEnd(lines);
   if (end < 0) return "This note has no YAML frontmatter.";
   const yaml = lines.slice(1, end).join("\n");
   const ticks = (yaml.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 2);

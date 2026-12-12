@@ -1,3 +1,5 @@
+import { isMap, parseDocument } from "yaml";
+
 export interface WikiTarget {
   target: string;
   heading?: string;
@@ -84,6 +86,15 @@ export function drawMermaid(source: string, expanded = false): string | undefine
   return figure.join("\n");
 }
 
+export function openingFrontmatterEnd(lines: string[]): number {
+  if (lines[0]?.trim() !== "---") return -1;
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === "---");
+  if (end < 0) return -1;
+  // Inspect the YAML syntax tree without expanding aliases or reserializing the source.
+  const doc = parseDocument(lines.slice(1, end).join("\n"));
+  return !doc.errors.length && (doc.contents === null || isMap(doc.contents)) ? end : -1;
+}
+
 export function presentNote(markdown: string, diagramMode: DiagramMode = "compact", source = markdown): NotePresentation {
   const links: WikiTarget[] = [];
   let hasDiagrams = false;
@@ -91,7 +102,7 @@ export function presentNote(markdown: string, diagramMode: DiagramMode = "compac
     const lines = input.split("\n");
     const rendered: string[] = [];
     // YAML may contain link examples, but isn't part of the note body.
-    const frontmatterEnd = lines[0]?.trim() === "---" ? lines.findIndex((line, index) => index > 0 && line.trim() === "---") : -1;
+    const frontmatterEnd = openingFrontmatterEnd(lines);
     for (let index = frontmatterEnd + 1; index < lines.length; index++) {
       const line = lines[index] ?? "";
       const fence = FENCE.exec(line);
