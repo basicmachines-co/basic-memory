@@ -1,0 +1,36 @@
+---
+title: bm-graph(3)
+name: bm-graph
+section: 3
+type: manpage
+summary: read the nodes and resolved relations of one project
+generated: registry
+tool: bm_graph
+---
+
+# bm-graph(3)
+
+## NAME
+
+**bm_graph** — read a Basic Memory project graph
+
+## SYNOPSIS
+
+```
+bm_graph(project)
+```
+
+## PARAMETERS
+
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
+
+## DESCRIPTION
+
+Returns `nodes` with project-relative file paths, titles, note types, and external IDs, and `edges` with directed source and target IDs and relation types. The result includes isolated indexed entities but excludes unresolved forward references and note bodies. `project` is required and accepts a name, qualified workspace/project, or project external ID.
+
+Use this for a full-project visualization. Prefer `bm_context` when you only need to explore one note or a small neighborhood.
+
+## SEE ALSO
+
+- see_also [[bm-context(3)]]
+- see_also [[bm-read(3)]]

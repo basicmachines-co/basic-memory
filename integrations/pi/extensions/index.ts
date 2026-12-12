@@ -5,6 +5,7 @@ import { Type } from "typebox";
 
 import { BmCommandError, bmCommandParts, projectArgs, runBm, runBmJson } from "./bm-cli.ts";
 import { parseConfig, resolveConfigPath, type BasicMemoryPiConfig } from "./config.ts";
+import { registerNoteBrowser } from "./note-browser.ts";
 import { buildCaptureDraft, captureTurns, extractSessionTurns } from "./session.ts";
 import { deriveUserRequest } from "./skill-prompt.ts";
 
@@ -326,6 +327,7 @@ async function captureSession(
 }
 
 export default function basicMemoryPi(pi: ExtensionAPI): void {
+  registerNoteBrowser(pi);
   let cfg: BasicMemoryPiConfig = parseConfig();
   let configError: string | undefined;
   let mcpRegistration: { dispose(): Promise<void> } | undefined;
@@ -426,7 +428,7 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
       const content = cfg.useHookFlow
         ? await runHook(cfg, ctx, "session-start", "startup", ctx.signal)
         : hasProjectMapping()
-          ? await buildRecall(cfg, deriveUserRequest(event.prompt), ctx.signal)
+          ? await buildRecall(cfg, "prompt" in event ? deriveUserRequest(event.prompt) : undefined, ctx.signal)
           : SETUP_GUIDANCE;
       if (!content) return;
       return { message: { customType: ENTRY_TYPE, content, display: true } };
