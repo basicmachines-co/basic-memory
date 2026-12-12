@@ -111,20 +111,45 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": (
             "Search the Basic Memory knowledge graph for notes, decisions, observations. "
             "Use it before answering questions about prior work, since the answer may "
-            "already be documented. Returns ranked notes; follow up with bm_read for "
-            "full content."
+            "already be documented. By default, returns ranked notes. Use bm_read for full content."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Search terms (semantic + full-text)."},
+                "query": {
+                    "type": "string",
+                    "description": "Search terms (semantic + full-text). Omit to search by filters.",
+                },
+                "filters": {
+                    "type": "object",
+                    "description": "Match note frontmatter, e.g. {'status': 'open'}.",
+                },
+                "note_types": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Match frontmatter types, e.g. ['meeting'].",
+                },
+                "items": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": ["note", "observation", "relation"]},
+                    "description": "Kinds of results to return. Defaults to notes.",
+                },
+                "categories": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Match observation categories exactly, e.g. ['decision'].",
+                },
+                "path": {"type": "string", "description": "Search this folder and its subfolders."},
+                "since": {
+                    "type": "string",
+                    "description": "Search since a date or timeframe, e.g. '7d'.",
+                },
                 "limit": {
                     "type": "integer",
                     "description": "Max results (default 10).",
                     "default": 10,
                 },
             },
-            "required": ["query"],
         },
     },
     {
@@ -999,7 +1024,11 @@ def _translate_args(
             )
 
     if hermes_tool == "bm_search":
-        out["query"] = args["query"]
+        search_keys = ("query", "filters", "note_types", "items", "categories", "path", "since")
+        criteria = {key: args[key] for key in search_keys if args.get(key) is not None}
+        if not criteria:
+            raise KeyError("query or search filters")
+        out.update(criteria)
         if "limit" in args and args["limit"] is not None:
             out["page_size"] = int(args["limit"])
     elif hermes_tool == "bm_read":
