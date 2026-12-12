@@ -48,6 +48,7 @@ EXPECTED_TOOL_SIGNATURES: dict[str, list[str]] = {
         "include_content",
         "output_format",
         "project",
+        "source_path",
     ],
     "bm_edit": [
         "identifier",

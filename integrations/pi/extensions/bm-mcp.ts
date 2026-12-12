@@ -156,7 +156,8 @@ export interface MemoryClient {
   graph?(project: string): Promise<ProjectGraph>;
   listFolder(project: string, path: string, page: number): Promise<FolderPage>;
   search(project: string, query: string): Promise<NoteReference[]>;
-  read(project: string, path: string): Promise<MemoryNote>;
+  supportsSourcePath?: boolean;
+  read(project: string, path: string, sourcePath?: string): Promise<MemoryNote>;
   context?(project: string, note: MemoryNote): Promise<NoteContext>;
   canWrite: boolean;
   save(project: string, note: MemoryNote, content: string): Promise<void>;
@@ -240,10 +241,12 @@ export function memoryClient(ctx: McpToolContext, server: string, signal?: Abort
         return path && /\.md$|\.markdown$/i.test(path) ? [{ path, title: string(item?.title) ?? path }] : [];
       });
     },
-    async read(project, path) {
+    supportsSourcePath: supports("bm_read", "source_path"),
+    async read(project, path, sourcePath) {
       const scope = {
         project,
         identifier: path,
+        ...(sourcePath && supports("bm_read", "source_path") ? { source_path: sourcePath } : {}),
         ...(supports("bm_read", "intent") ? { intent: INTENT } : {}),
       };
       const source = record(await call("bm_read", {

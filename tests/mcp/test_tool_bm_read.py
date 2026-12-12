@@ -663,3 +663,15 @@ async def test_verbatim_custom_permalink_beats_a_folder_named_like_the_project(
     payload = await read_json(f"{project}/{project}/foo.md", project=project)
 
     assert payload["content"].rstrip().endswith("The permalink owner")
+
+
+@pytest.mark.asyncio
+async def test_read_link_uses_the_source_folder(client, test_project):
+    project = test_project.name
+    await _write(project, "Release", "Root copy", directory="")
+    await _write(project, "Release", "Nearby copy", directory="plans")
+    await _write(project, "Start", "[[Release]]", directory="plans")
+    for link in ("Release", "./Release.md", "../plans/Release.md"):
+        result = await read_json(link, source_path="plans/Start.md", project=project)
+        assert result["file_path"] == "plans/Release.md"
+        assert "Nearby copy" in result["content"]

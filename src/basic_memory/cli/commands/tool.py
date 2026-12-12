@@ -145,6 +145,9 @@ def call_tool(
 @tool_app.command("read")
 def read(
     identifier: Annotated[str, typer.Argument(help="Path, permalink, memory:// URL, or title")],
+    source_path: Annotated[
+        Optional[str], typer.Option(help="Note path to resolve a wiki link from")
+    ] = None,
     section: Annotated[Optional[str], typer.Option(help="A heading to read")] = None,
     start_line: Annotated[Optional[int], typer.Option(help="First line (1-based)")] = None,
     end_line: Annotated[Optional[int], typer.Option(help="Last line, inclusive")] = None,
@@ -171,6 +174,7 @@ def read(
     run_tool(
         bm_read,
         identifier=identifier,
+        source_path=source_path,
         section=section,
         start_line=start_line,
         end_line=end_line,
