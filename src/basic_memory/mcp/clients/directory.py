@@ -49,6 +49,7 @@ class DirectoryClient:
         *,
         depth: int = 1,
         file_name_glob: Optional[str] = None,
+        include_directories: bool = False,
         sort: DirectorySortOrder | None = None,
         page: int = 1,
         page_size: int = DEFAULT_DIRECTORY_PAGE_SIZE,
@@ -58,7 +59,8 @@ class DirectoryClient:
         Args:
             dir_name: Directory path to list (default: root)
             depth: How deep to traverse (default: 1)
-            file_name_glob: Optional glob pattern to filter files
+            file_name_glob: Optional glob pattern to filter node names (files and directories)
+            include_directories: Include directories even when they do not match the glob
             sort: Optional title or updated-time ordering for files
             page: One-indexed result page
             page_size: Number of nodes per page
@@ -79,6 +81,8 @@ class DirectoryClient:
         }
         if file_name_glob:
             params["file_name_glob"] = file_name_glob
+        if include_directories:
+            params["include_directories"] = True
         if sort is not None:
             params["sort"] = sort
 
