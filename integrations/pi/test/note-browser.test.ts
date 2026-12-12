@@ -505,3 +505,26 @@ test("cannot overwrite partial, projected, generated, or reviewed note content",
     { ...response, review_summary: { pending_suggestions: 1 } },
   ]) assert.equal(parseNote(unsafe).checksum, undefined);
 });
+
+test("searching from a graph node opens results without returning to the graph", async () => {
+  const node = { id: "plan", title: note.title, path: note.path };
+  const views: string[] = [];
+  await browseNotes({
+    ...ui(["Close browser"]),
+    async graph() {
+      assert.equal(views.filter(view => view === "graph").length, 1);
+      return node;
+    },
+    async preview() { return "search"; },
+    async input() { return "rollout"; },
+  }, {
+    ...client(async () => assert.fail("unexpected save")),
+    async graph() { return { nodes: [node], edges: [] }; },
+    async search(project, query) {
+      assert.equal(project, "project-a");
+      assert.equal(query, "rollout");
+      return [note];
+    },
+  }, { project: "Plans", graph: "project" }, state => views.push(state.view));
+  assert.deepEqual(views, ["project", "graph", "note", "search"]);
+});
