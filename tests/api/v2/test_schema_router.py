@@ -1632,3 +1632,40 @@ async def test_frontmatter_satisfies_schema_fields_in_validate_infer_and_diff(
     drift = await client.get(f"{v2_project_url}/schema/diff/meeting")
     assert drift.status_code == 200
     assert drift.json()["dropped_fields"] == []
+
+
+@pytest.mark.asyncio
+async def test_schema_fields_only_constrain_instances(
+    client: AsyncClient, v2_project_url: str, entity_service, search_service
+) -> None:
+    for kind, metadata in [
+        (
+            "schema",
+            {
+                "entity": "invoice",
+                "schema": {"currency": "string"},
+                "settings": {"validation": "strict"},
+            },
+        ),
+        ("invoice", {}),
+    ]:
+        note, _ = await entity_service.create_or_update_entity(
+            EntitySchema(
+                title=f"Sample {kind}",
+                directory="finance",
+                note_type=kind,
+                entity_metadata=metadata,
+                content="No currency specified.",
+            )
+        )
+        await search_service.index_entity(note)
+
+    endpoint = f"{v2_project_url}/schema/validate"
+    report = await client.post(endpoint, params={"note_type": "invoice"})
+    assert report.status_code == 200
+    assert report.json()["error_count"] == 1
+    definitions = await client.post(endpoint, params={"note_type": "schema"})
+    assert definitions.status_code == 200
+    assert definitions.json()["total_entities"] == 1
+    assert definitions.json()["total_notes"] == 0
+    assert definitions.json()["error_count"] == 0
