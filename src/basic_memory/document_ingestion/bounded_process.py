@@ -13,7 +13,12 @@ its output contract, and the error types its callers see.
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import Sequence
+from functools import partial
+
+from anyio import CancelScope
+from anyio.from_thread import start_blocking_portal
 
 
 class BoundedProcessError(RuntimeError):
@@ -58,36 +63,84 @@ async def run_bounded_process(
     :class:`BoundedProcessError` subclass for every failure mode so the caller
     can name the failure in its own domain terms.
     """
+    run = partial(_run_on_current_loop, argv, stdin_bytes, timeout_seconds, max_output_bytes)
     try:
-        process = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        return await run()
+    except BoundedProcessSpawnError:
+        # Windows uses a selector loop for SQLite. Only the extractor and its
+        # pipes need a proactor loop, which the portal owns until the child exits.
+        proactor = getattr(asyncio, "ProactorEventLoop", None)
+        if proactor is None:
+            raise
+
+    portal_manager = start_blocking_portal(backend_options={"loop_factory": proactor})
+    opening = asyncio.create_task(asyncio.to_thread(portal_manager.__enter__))
+    try:
+        portal = await asyncio.shield(opening)
+        return await asyncio.wrap_future(portal.start_task_soon(run))
+    finally:
+        exc_type, exc, traceback = sys.exc_info()
+
+        async def close_portal() -> None:
+            # Startup may still be in flight. Pair every successful enter with
+            # an exit, and join the portal thread off the caller's event loop.
+            await opening
+            await asyncio.to_thread(portal_manager.__exit__, exc_type, exc, traceback)
+
+        # AnyIO shields its own scopes, but an asyncio caller may cancel us
+        # again during cleanup. Keep ownership until the worker slot is free.
+        with CancelScope(shield=True):
+            closing = asyncio.create_task(close_portal())
+            interrupted = None
+            while not closing.done():
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError as cancellation:
+                    interrupted = cancellation
+            closing.result()
+            if interrupted is not None:
+                raise interrupted
+
+
+async def _spawn_worker(
+    argv: Sequence[str],
+) -> tuple[asyncio.subprocess.Process, asyncio.SubprocessTransport]:
+    # Keep the transport so cancellation can close our pipes independently of
+    # any writers that inherited the child's handles.
+    loop = asyncio.get_running_loop()
+    transport, protocol = await loop.subprocess_exec(
+        partial(asyncio.subprocess.SubprocessStreamProtocol, limit=_PIPE_CHUNK_BYTES, loop=loop),
+        *argv,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    return asyncio.subprocess.Process(transport, protocol, loop), transport
+
+
+async def _run_on_current_loop(
+    argv: Sequence[str], stdin_bytes: bytes, timeout_seconds: float, max_output_bytes: int
+) -> bytes:
+    try:
+        process, transport = await _spawn_worker(argv)
     except NotImplementedError as error:
-        # Trigger: the running loop cannot spawn subprocesses. Basic Memory
-        # installs the selector loop on Windows for aiosqlite (see db.py),
-        # and that loop has no subprocess transport.
-        # Outcome: a named error instead of a bare NotImplementedError.
         raise BoundedProcessSpawnError(
-            "child process needs an event loop with subprocess support; "
-            "Basic Memory runs the selector loop on Windows"
+            "child process needs an event loop with subprocess support"
         ) from error
     try:
         async with asyncio.timeout(timeout_seconds):
             stdout, stderr = await _communicate_capped(process, stdin_bytes, cap=max_output_bytes)
     except asyncio.CancelledError:
-        await kill_and_wait(process)
+        await kill_and_wait(process, transport)
         raise
     except TimeoutError as error:
-        await kill_and_wait(process)
+        await kill_and_wait(process, transport)
         raise BoundedProcessTimeoutError(
             "child process exceeded the configured deadline"
         ) from error
     except BoundedProcessOutputLimitError:
         # A pipe crossed its ceiling while the child may still be writing.
-        await kill_and_wait(process)
+        await kill_and_wait(process, transport)
         raise
 
     if process.returncode != 0:
@@ -99,16 +152,23 @@ async def run_bounded_process(
     return stdout
 
 
-async def kill_and_wait(process: asyncio.subprocess.Process) -> None:
-    """Terminate and reap one child before releasing worker capacity."""
-    if process.returncode is None:
-        try:
-            process.kill()
-        except ProcessLookupError:
-            # The child can exit between the returncode check and the signal.
-            # Waiting still reaps it and preserves the caller's original outcome.
-            pass
-    await process.wait()
+async def kill_and_wait(
+    process: asyncio.subprocess.Process, transport: asyncio.SubprocessTransport
+) -> None:
+    """Close the parent's pipes and reap the direct child before releasing its slot."""
+    with CancelScope(shield=True):
+        if process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                # The child exited between the returncode check and the signal.
+                pass
+        # Cleanup discards output. Close our endpoints even if another process
+        # holds a writer, so wait() can finish as soon as the direct child exits.
+        for fd in (0, 1, 2):
+            if (pipe := transport.get_pipe_transport(fd)) is not None:
+                pipe.close()
+        await process.wait()
 
 
 # Read pipes in modest chunks so the ceiling applies as bytes arrive rather than
