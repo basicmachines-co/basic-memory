@@ -146,7 +146,7 @@ async def test_project_relative_targets_are_allowed(client, test_project, target
 async def test_other_resolution_failures_pass_through(client, test_project, monkeypatch):
     # A failure that is not a 404 (here: no HTTP cause at all) must not be reported
     # as "not found".
-    async def failing_resolve(self, identifier, *, strict=False):
+    async def failing_resolve(self, identifier, **options):
         raise ToolError("backend unavailable")
 
     monkeypatch.setattr(KnowledgeClient, "resolve_entity_response", failing_resolve)
