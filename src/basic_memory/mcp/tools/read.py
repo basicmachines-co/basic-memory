@@ -90,6 +90,13 @@ async def bm_read(
     output_format: OutputFormat = "text",
     *,
     project: ProjectParam,
+    source_path: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            description="Project-relative path of the note containing this wiki link. Prefer matches near that note.",
+        ),
+    ] = None,
     context: Context | None = None,
 ) -> str | dict[str, Any] | ImageContent | EmbeddedResource:
     """Read one note or file."""
@@ -119,7 +126,9 @@ async def bm_read(
     async with open_project_target(
         identifier, project, context, kind="identifier", output_format=output_format
     ) as target:
-        note = await resolve_note(target, identifier, output_format=output_format)
+        note = await resolve_note(
+            target, identifier, source_path=source_path, output_format=output_format
+        )
         knowledge_client = KnowledgeClient(target.client, target.project.external_id)
 
         # --- Metadata only ---

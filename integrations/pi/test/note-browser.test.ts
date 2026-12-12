@@ -199,8 +199,9 @@ test("follows a wiki link in the same project, restores reader position, and rep
     },
   }, {
     ...client(async () => assert.fail("unexpected save")),
-    async read(project, path) {
+    async read(project, path, sourcePath) {
       assert.equal(project, "project-a");
+      if (path === "Release") assert.equal(sourcePath, note.path);
       assert.ok(path === note.path || path === "Release");
       return path === note.path ? { ...note, content: "[[Release#Checklist]]" }
         : { title: "Release", path: "release.md", content: "## Checklist" };
@@ -374,7 +375,7 @@ test("uses the full native MCP envelope and sends a checksum-guarded overwrite",
   const context: Parameters<typeof memoryClient>[0] = {
     tools: [
       { name: `${server}__bm_project_list`, parameters: Type.Object({}) },
-      { name: `${server}__bm_read`, parameters: Type.Object({ review_mode: Type.String() }) },
+      { name: `${server}__bm_read`, parameters: Type.Object({ review_mode: Type.String(), source_path: Type.Optional(Type.String()) }) },
       { name: `${server}__bm_write`, parameters: Type.Object({ expected_checksum: Type.String() }) },
     ].map((tool) => ({ ...tool, label: tool.name, description: tool.name, execute: async () => assert.fail() })),
     async executeTool(name, args) {
@@ -423,7 +424,7 @@ test("uses the full native MCP envelope and sends a checksum-guarded overwrite",
   const references = [{ title: "Plan", path: "notes/plan.md" }];
   assert.deepEqual(await bm.search(project.id, ""), references);
   assert.deepEqual(await bm.search(project.id, "plan"), references);
-  const selected = await bm.read(project.id, "notes/plan.md");
+  const selected = await bm.read(project.id, "Plan", "notes/start.md");
   await bm.save(project.id, selected, draft);
   assert.deepEqual(calls.slice(1), [
     { name: `${server}__bm_list`, args: {
@@ -436,7 +437,7 @@ test("uses the full native MCP envelope and sends a checksum-guarded overwrite",
       project: "project-a", items: ["note"], page_size: 30, query: "plan", compact: true, output_format: "json",
     } },
     { name: `${server}__bm_read`, args: {
-      project: "project-a", identifier: "notes/plan.md", include_frontmatter: true,
+      project: "project-a", identifier: "Plan", source_path: "notes/start.md", include_frontmatter: true,
       review_mode: "raw", output_format: "json",
     } },
     { name: `${server}__bm_write`, args: {

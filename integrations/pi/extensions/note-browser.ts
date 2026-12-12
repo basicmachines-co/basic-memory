@@ -263,13 +263,13 @@ export async function browseNotes(
           const { target: destination, heading } = previewAction.link;
           try {
             let identifier = destination;
-            if (destination.startsWith("./") || destination.startsWith("../")) {
+            if (!client.supportsSourcePath && (destination.startsWith("./") || destination.startsWith("../"))) {
               identifier = posix.join(posix.dirname(note.path), destination);
               if (identifier === ".." || identifier.startsWith("../")) {
                 throw new Error("The link leaves this project.");
               }
             }
-            const followed = identifier ? await client.read(project.id, identifier) : note;
+            const followed = identifier ? await client.read(project.id, identifier, note.path) : note;
             history.push({ note, position });
             note = followed;
             position = { offset: 0, diagramMode: "compact", anchor: heading };
