@@ -7,12 +7,9 @@ from datetime import datetime
 from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
-from typing import Mapping
 
-import frontmatter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-import yaml
 
 from basic_memory import db
 from basic_memory.file_utils import write_file_atomic_bytes
@@ -20,8 +17,6 @@ from basic_memory.ignore_utils import load_gitignore_patterns, should_ignore_pat
 from basic_memory.index.local_project import scan_local_project_index_files
 from basic_memory.indexing.wiki_projector import (
     RESERVED_WIKI_FILENAMES,
-    WIKI_PROFILE,
-    WIKI_PROJECTOR_NAME,
     WIKI_PROJECTOR_VERSION,
     WikiChangeOperation,
     WikiProjectionPlan,
@@ -33,6 +28,7 @@ from basic_memory.indexing.wiki_projector import (
     WikiSourceChange,
     WikiSourceNote,
     is_projector_change,
+    is_projector_document,
     plan_wiki_projection,
     wiki_source_path_problem,
 )
@@ -40,7 +36,6 @@ from basic_memory.markdown import EntityParser
 from basic_memory.models import AcceptedProjectNoteChange, Project
 from basic_memory.runtime.storage import runtime_file_path_is_markdown_note
 from basic_memory.utils import build_file_path_permalink, ensure_timezone_aware
-from basic_memory.yaml_policy import SimpleYamlHandler
 
 
 class LocalWikiState(StrEnum):
@@ -137,8 +132,10 @@ async def inspect_local_wiki_projection(
         raise ValueError(
             "Wiki reserved paths are ignored by project rules: " + ", ".join(ignored_destinations)
         )
+    # A person's own root index.md is left alone, so the root log.md is then the
+    # only page that shows the Wiki was built.
     root_initialized = any(
-        document.path.casefold() == "index.md" and document.projector_owned
+        document.path in RESERVED_WIKI_FILENAMES and document.projector_owned
         for document in snapshot.reserved_documents
     )
     if plan.result.conflicts or plan.result.identity_collisions:
@@ -321,7 +318,7 @@ async def _load_local_wiki_snapshot(
         # In an unportable folder, a projector-owned index.md or log.md has no
         # identity of its own to keep. A user-written one is a note like any other
         # and falls through to keep its permalink reserved.
-        if problem is not None and is_reserved and _is_projector_owned(relative_path, content):
+        if problem is not None and is_reserved and is_projector_document(relative_path, content):
             skipped_sources.append(WikiSkippedSource(path=relative_path, reason=problem))
             continue
         if is_reserved and problem is None:
@@ -330,7 +327,7 @@ async def _load_local_wiki_snapshot(
                     path=relative_path,
                     checksum=sha256(content).hexdigest(),
                     content=content,
-                    projector_owned=_is_projector_owned(relative_path, content),
+                    projector_owned=is_projector_document(relative_path, content),
                 )
             )
             continue
@@ -431,24 +428,4 @@ async def _load_local_wiki_snapshot(
         changes=tuple(changes),
         reserved_documents=tuple(reserved_documents),
         skipped_sources=tuple(skipped_sources),
-    )
-
-
-def _is_projector_owned(relative_path: str, content: bytes) -> bool:
-    # Non-canonical casing is unsafe to rewrite portably: Linux could create a
-    # second file while macOS/Windows replace the first one.
-    path = PurePosixPath(relative_path)
-    if path.name not in RESERVED_WIKI_FILENAMES:
-        return False
-    try:
-        metadata, _ = frontmatter.parse(content.decode("utf-8"), handler=SimpleYamlHandler())
-    except (UnicodeDecodeError, yaml.YAMLError):
-        return False
-    generated = metadata.get("generated")
-    basic_memory = metadata.get("bm")
-    return (
-        isinstance(generated, Mapping)
-        and generated.get("by") == WIKI_PROJECTOR_NAME
-        and isinstance(basic_memory, Mapping)
-        and basic_memory.get("profile") == WIKI_PROFILE
     )
