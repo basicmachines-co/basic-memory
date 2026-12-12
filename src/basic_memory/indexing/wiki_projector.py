@@ -525,12 +525,28 @@ def _plan_wiki_projection(
         for source in snapshot.skipped_sources
         if source.permalink is not None
     )
+    existing_by_path = {
+        portable_path_key(document.path): document for document in snapshot.reserved_documents
+    }
+    # Trigger: a person's own note is stored at a path the Wiki would write
+    #   (their `guides/index.md`).
+    # Why: the note is theirs, so the Wiki never replaces it. Refusing the whole plan
+    #   for it left the project with no Wiki at all, and every later change started
+    #   another run that could write nothing.
+    # Outcome: only that page is left out, as for an identity collision; every other
+    #   page projects and the watermark advances.
+    user_document_keys = {
+        key for key, document in existing_by_path.items() if not document.projector_owned
+    }
     identity_collisions = tuple(
         WikiProjectionConflict(
             path=reserved_paths_by_permalink[key],
             reason="generated document identity belongs to a source note or accepted change",
         )
         for key in sorted(source_permalink_keys & reserved_paths_by_permalink.keys())
+        # The note stored at the path holds that identity itself. It is reported once,
+        # as the person's document, and is not also a collision to resolve.
+        if portable_path_key(reserved_paths_by_permalink[key]) not in user_document_keys
     )
     skipped_identity_paths = {portable_path_key(conflict.path) for conflict in identity_collisions}
     for scope in (*scopes, *retained_scope_ancestors):
@@ -553,19 +569,6 @@ def _plan_wiki_projection(
     projected_scopes = tuple(
         sorted({*note_scopes, *scopes, *retained_scope_ancestors} - colliding_scopes)
     )
-    existing_by_path = {
-        portable_path_key(document.path): document for document in snapshot.reserved_documents
-    }
-    # Trigger: a person's own note is stored at a path the Wiki would write
-    #   (their `guides/index.md`).
-    # Why: the note is theirs, so the Wiki never replaces it. Refusing the whole plan
-    #   for it left the project with no Wiki at all, and every later change started
-    #   another run that could write nothing.
-    # Outcome: only that page is left out, as for an identity collision; every other
-    #   page projects and the watermark advances.
-    user_document_keys = {
-        key for key, document in existing_by_path.items() if not document.projector_owned
-    }
     skipped_output_paths = skipped_identity_paths | user_document_keys
     projected_scopes = tuple(
         scope

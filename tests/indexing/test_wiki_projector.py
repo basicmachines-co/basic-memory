@@ -822,6 +822,33 @@ def test_a_users_own_index_is_left_alone_and_every_other_page_projects() -> None
     assert b"guides/index" not in root_index.content
 
 
+def test_a_users_own_index_is_not_also_an_identity_collision() -> None:
+    claimed = _reserved("guides/index.md", b"# User index\n", owned=False)
+    # A runtime that journals every accepted save records the person's note too, and
+    # its permalink is the identity a generated guides/index.md would take.
+    saved = WikiSourceChange(
+        partition_position=2,
+        operation=WikiChangeOperation.created,
+        path="guides/index.md",
+        permalink="guides/index",
+        title="User index",
+        accepted_at=ACCEPTED_AT,
+        materialized=True,
+        source="mcp",
+    )
+    snapshot = _snapshot(reserved_documents=(claimed,))
+
+    plan = plan_wiki_projection(
+        _request(),
+        replace(snapshot, changes=(saved, *snapshot.changes)),
+    )
+
+    assert plan.result.identity_collisions == ()
+    assert [document.path for document in plan.result.user_documents] == ["guides/index.md"]
+    assert plan.result.state == WikiProjectionState.current
+    assert plan.writes
+
+
 def test_a_users_own_index_matches_case_insensitively() -> None:
     claimed = _reserved("guides/Index.md", b"# User index\n", owned=False)
 
