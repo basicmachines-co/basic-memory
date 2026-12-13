@@ -168,7 +168,25 @@ def _configure_embedding_runtime(
     return app_config, project_index, printed_lines
 
 
-def test_reindex_defaults_to_incremental_search_and_embeddings(monkeypatch):
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        # Bare `reindex` refreshes search and embeddings incrementally.
+        ([], {"search": True, "embeddings": True, "full": False, "project": None}),
+        # `--full` widens the same default pair to a full rebuild.
+        (["--full"], {"search": True, "embeddings": True, "full": True, "project": None}),
+        # `--search` narrows a full rebuild to search rows only.
+        (
+            ["--full", "--search"],
+            {"search": True, "embeddings": False, "full": True, "project": None},
+        ),
+        # `--embeddings` narrows to embeddings without leaving incremental mode.
+        (["--embeddings"], {"search": False, "embeddings": True, "full": False, "project": None}),
+    ],
+)
+def test_reindex_maps_flags_to_reindex_options(
+    monkeypatch, argv: list[str], expected: dict[str, object]
+) -> None:
     app_config = _stub_app_config()
     _configure_reindex_cli(monkeypatch, app_config)
     captured: dict[str, object] = {}
@@ -187,103 +205,10 @@ def test_reindex_defaults_to_incremental_search_and_embeddings(monkeypatch):
     monkeypatch.setattr(db_cmd, "_reindex", _stub_reindex)
     monkeypatch.setattr(db_cmd, "run_with_cleanup", lambda coro: asyncio.run(coro))
 
-    result = runner.invoke(app, ["reindex"])
+    result = runner.invoke(app, ["reindex", *argv])
 
     assert result.exit_code == 0
-    assert captured == {
-        "app_config": app_config,
-        "search": True,
-        "embeddings": True,
-        "full": False,
-        "project": None,
-    }
-
-
-def test_reindex_full_runs_full_search_and_embeddings(monkeypatch):
-    app_config = _stub_app_config()
-    _configure_reindex_cli(monkeypatch, app_config)
-    captured: dict[str, object] = {}
-
-    async def _stub_reindex(app_config, *, search: bool, embeddings: bool, full: bool, project):
-        captured.update(
-            {
-                "search": search,
-                "embeddings": embeddings,
-                "full": full,
-                "project": project,
-            }
-        )
-
-    monkeypatch.setattr(db_cmd, "_reindex", _stub_reindex)
-    monkeypatch.setattr(db_cmd, "run_with_cleanup", lambda coro: asyncio.run(coro))
-
-    result = runner.invoke(app, ["reindex", "--full"])
-
-    assert result.exit_code == 0
-    assert captured == {
-        "search": True,
-        "embeddings": True,
-        "full": True,
-        "project": None,
-    }
-
-
-def test_reindex_full_search_runs_search_only(monkeypatch):
-    app_config = _stub_app_config()
-    _configure_reindex_cli(monkeypatch, app_config)
-    captured: dict[str, object] = {}
-
-    async def _stub_reindex(app_config, *, search: bool, embeddings: bool, full: bool, project):
-        captured.update(
-            {
-                "search": search,
-                "embeddings": embeddings,
-                "full": full,
-                "project": project,
-            }
-        )
-
-    monkeypatch.setattr(db_cmd, "_reindex", _stub_reindex)
-    monkeypatch.setattr(db_cmd, "run_with_cleanup", lambda coro: asyncio.run(coro))
-
-    result = runner.invoke(app, ["reindex", "--full", "--search"])
-
-    assert result.exit_code == 0
-    assert captured == {
-        "search": True,
-        "embeddings": False,
-        "full": True,
-        "project": None,
-    }
-
-
-def test_reindex_embeddings_only_preserves_incremental_default(monkeypatch):
-    app_config = _stub_app_config()
-    _configure_reindex_cli(monkeypatch, app_config)
-    captured: dict[str, object] = {}
-
-    async def _stub_reindex(app_config, *, search: bool, embeddings: bool, full: bool, project):
-        captured.update(
-            {
-                "search": search,
-                "embeddings": embeddings,
-                "full": full,
-                "project": project,
-            }
-        )
-
-    monkeypatch.setattr(db_cmd, "_reindex", _stub_reindex)
-    monkeypatch.setattr(db_cmd, "run_with_cleanup", lambda coro: asyncio.run(coro))
-
-    result = runner.invoke(app, ["reindex", "--embeddings"])
-
-    assert result.exit_code == 0
-    assert captured == {
-        "search": False,
-        "embeddings": True,
-        "full": False,
-        "project": None,
-    }
+    assert captured == {"app_config": app_config, **expected}
 
 
 @pytest.mark.asyncio

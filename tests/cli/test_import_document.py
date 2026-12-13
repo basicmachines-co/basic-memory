@@ -77,24 +77,33 @@ def test_import_document_reports_the_written_notes(mock_import: AsyncMock) -> No
     assert routing_seen == ["true"]
 
 
+@pytest.mark.parametrize(
+    ("path", "failure", "expected_message"),
+    [
+        # Usage errors surface as Typer reports them.
+        (
+            "docs/missing.docx",
+            typer.BadParameter("File not found: docs/missing.docx"),
+            "Error: File not found: docs/missing.docx",
+        ),
+        # Extraction/runtime failures get the import-specific prefix.
+        (
+            "docs/plan.docx",
+            RuntimeError("Office document extraction exceeded the deadline"),
+            "Error during import: Office document extraction exceeded the deadline",
+        ),
+    ],
+)
 @patch("basic_memory.cli.commands.import_document.import_document", new_callable=AsyncMock)
-def test_import_document_reports_a_bad_path(mock_import: AsyncMock) -> None:
-    mock_import.side_effect = typer.BadParameter("File not found: docs/missing.docx")
+def test_import_document_reports_failures(
+    mock_import: AsyncMock, path: str, failure: Exception, expected_message: str
+) -> None:
+    mock_import.side_effect = failure
 
-    result = runner.invoke(cli_app, ["import", "document", "docs/missing.docx"])
+    result = runner.invoke(cli_app, ["import", "document", path])
 
     assert result.exit_code == 1
-    assert "Error: File not found: docs/missing.docx" in result.output
-
-
-@patch("basic_memory.cli.commands.import_document.import_document", new_callable=AsyncMock)
-def test_import_document_reports_extraction_failures(mock_import: AsyncMock) -> None:
-    mock_import.side_effect = RuntimeError("Office document extraction exceeded the deadline")
-
-    result = runner.invoke(cli_app, ["import", "document", "docs/plan.docx"])
-
-    assert result.exit_code == 1
-    assert "Error during import: Office document extraction exceeded the deadline" in result.output
+    assert expected_message in result.output
 
 
 # --- Wiring ---
