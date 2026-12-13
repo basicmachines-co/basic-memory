@@ -1,6 +1,7 @@
 """`bm schema` against a real project: each command calls its schema tool end to end."""
 
 import json
+from pathlib import Path
 from typing import Any
 
 from typer.testing import CliRunner, Result
@@ -147,7 +148,15 @@ def test_infer_renders_table_and_json(app, test_project, config_manager) -> None
 
 
 def test_infer_threshold_and_save(app, test_project, config_manager) -> None:
-    write_people(test_project)
+    """--save writes schema/<type>.md with the fields the threshold kept."""
+    write_note(
+        test_project, "people/Alice.md", person_note("Alice", "- [name] Alice\n- [role] Eng\n")
+    )
+    write_note(
+        test_project,
+        "people/Bob.md",
+        person_note("Bob", "- [role] Eng\n- [role] Ops\n- [hobby] Chess\n- [hobby] Go\n"),
+    )
     # A third person keeps hobby at 1 note in 3, between the two thresholds below.
     write_note(test_project, "people/Cy.md", person_note("Cy", "- [name] Cy\n- [role] Eng\n"))
 
@@ -157,7 +166,87 @@ def test_infer_threshold_and_save(app, test_project, config_manager) -> None:
     saved = bm_schema("infer", "person", "--threshold", "0.5", "--save")
     assert saved.exit_code == 0, saved.output
     assert "excluded" in saved.stdout
-    assert "--save not yet implemented" in saved.stdout
+    assert "Saved schema to schema/person.md" in saved.stdout
+
+    written = (Path(test_project.path) / "schema" / "person.md").read_text()
+    assert "hobby" not in written
+    assert "role" in written
+    assert "name" in written
+
+
+def test_infer_save_then_validate(app, test_project, config_manager) -> None:
+    """The saved note uses the schema contract the resolver and validate read."""
+    write_note(
+        test_project, "people/Alice.md", person_note("Alice", "- [name] Alice\n- [role] Eng\n")
+    )
+    write_note(test_project, "people/Bob.md", person_note("Bob", "- [name] Bob\n- [role] Eng\n"))
+
+    saved = bm_schema("infer", "person", "--save")
+    assert saved.exit_code == 0, saved.output
+
+    data = bm_schema_json("validate", "person")
+
+    assert data["note_type"] == "person"
+    assert data["total_notes"] == 2
+    assert data["error_count"] == 0
+
+
+def test_infer_save_refuses_second_run_unchanged(app, test_project, config_manager) -> None:
+    """A second --save refuses, because a second schema note would be silently ignored."""
+    write_note(test_project, "people/Alice.md", person_note("Alice", "- [name] Alice\n"))
+    first = bm_schema("infer", "person", "--save")
+    assert first.exit_code == 0, first.output
+    schema_file = Path(test_project.path) / "schema" / "person.md"
+    before = schema_file.read_text()
+
+    second = bm_schema("infer", "person", "--save")
+
+    assert second.exit_code == 1
+    assert "already has a schema note" in second.stderr
+    assert schema_file.read_text() == before
+
+
+def test_infer_save_never_overwrites_note_at_path(app, test_project, config_manager) -> None:
+    """A note already sitting at schema/<type>.md is left alone, whoever wrote it."""
+    write_note(test_project, "people/Alice.md", person_note("Alice", "- [name] Alice\n"))
+    write_note(test_project, "schema/person.md", person_note("Alice", "- [name] Alice\n"))
+    schema_file = Path(test_project.path) / "schema" / "person.md"
+    before = schema_file.read_text()
+
+    saved = bm_schema("infer", "person", "--save")
+
+    assert saved.exit_code == 1
+    assert "already exists" in saved.stderr
+    assert schema_file.read_text() == before
+
+
+def test_infer_save_rejects_unsafe_type(app, test_project, config_manager) -> None:
+    """A type that cannot name a file in schema/ is refused before anything is written."""
+    write_note(test_project, "people/Alice.md", person_note("Alice", "- [name] Alice\n"))
+
+    for note_type in ("ci/cd", "../escape"):
+        refused = bm_schema("infer", note_type, "--save")
+        assert refused.exit_code == 1
+        assert note_type in refused.output
+
+    assert not (Path(test_project.path) / "schema").exists()
+
+    # Inferring the same type without --save is untouched.
+    plain = bm_schema("infer", "ci/cd")
+    assert plain.exit_code == 0, plain.output
+    assert "No notes found of type 'ci/cd'" in plain.stdout
+
+
+def test_infer_save_keeps_json_on_stdout(app, test_project, config_manager) -> None:
+    """--json keeps stdout parseable: the saved path is reported on stderr."""
+    write_note(test_project, "people/Alice.md", person_note("Alice", "- [name] Alice\n"))
+
+    result = bm_schema("infer", "person", "--save", "--json")
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["note_type"] == "person"
+    assert (Path(test_project.path) / "schema/person.md").exists()
+    assert "Saved schema to schema/person.md" in result.stderr
 
 
 def test_infer_without_notes_prints_message(app, test_project, config_manager) -> None:

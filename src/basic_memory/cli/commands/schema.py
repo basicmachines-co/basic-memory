@@ -26,8 +26,32 @@ from basic_memory.cli.markup import literal
 
 console = Console()
 
+# Where `bm schema infer --save` puts a schema note. The resolver never looks at the
+# folder, only at `type: schema` and `entity`, so the directory is a convention.
+SCHEMA_DIRECTORY = "schema"
+
 schema_app = typer.Typer(help="Schema management commands")
 app.add_typer(schema_app, name="schema")
+
+
+def _schema_note_identifier(note_type: str) -> str:
+    """The note path an inferred schema for `note_type` is saved at.
+
+    A note type names one file, so a type that cannot be a file name directly under
+    `schema/` is refused rather than turned into a nested folder or an escaped path.
+    """
+    # A type of only dots (".", "..", "...") is a relative-path token on some platforms.
+    if (
+        not note_type.strip()
+        or set(note_type) == {"."}
+        or any(character in note_type for character in ("/", "\\", "~"))
+        or any(ord(character) < 32 for character in note_type)
+    ):
+        raise ValueError(
+            f"note type {note_type!r} cannot name a file in {SCHEMA_DIRECTORY}/; "
+            "it must be a single file name, with no folder and no control character"
+        )
+    return f"{SCHEMA_DIRECTORY}/{note_type}.md"
 
 
 # --- Rendering helpers ---
@@ -149,6 +173,70 @@ def _render_diff_output(data: dict[str, Any]) -> None:
             console.print(f"  ~ {literal(change)}")
 
 
+# --- Saving an inferred schema ---
+
+
+async def _save_inferred_schema(report: dict[str, Any], *, project: str, threshold: float) -> str:
+    """Write an inference report as a schema note; return the path actually written.
+
+    The note carries the same frontmatter contract the schema resolver and validate
+    read (`type: schema`, `entity`, `version`, `schema`, `settings.validation`), so the
+    YAML is serialized by the note-write machinery rather than built here.
+    """
+    # Deferred: loading the MCP tool stack at module import slows CLI startup (#886).
+    from basic_memory.mcp.refusals import Refusal, refusal
+    from basic_memory.mcp.tools import bm_schema_diff, bm_write
+
+    # The report's type is already canonical (normalize_note_type), so `Person` and
+    # `person` both save to one file.
+    note_type = report["note_type"]
+    identifier = _schema_note_identifier(note_type)
+
+    # Trigger: the project already holds a schema note for this type.
+    # Why: the resolver takes the oldest schema note for a type, so a second note is
+    #      ignored — the save would report success and change nothing.
+    # Outcome: refuse before writing, leaving the existing schema untouched.
+    try:
+        drift = await bm_schema_diff(note_type=note_type, project=project, output_format="json")
+    except Refusal as refused:
+        if refused.code != "NOT_FOUND":
+            raise
+        # NOT_FOUND here means "no schema for this type": _diff raises the same code
+        # when the type has no notes, but the report we are saving analyzed some.
+        drift = None
+    if drift is not None:
+        raise refusal(
+            "ALREADY_EXISTS",
+            f"note type '{note_type}' already has a schema note; nothing was written",
+            output_format="text",
+        )
+
+    written = await bm_write(
+        content=(
+            f"# {note_type}\n\n"
+            f"Inferred schema for `{note_type}` notes, from "
+            f"{report['notes_analyzed']} notes at threshold {threshold:g}.\n"
+        ),
+        identifier=identifier,
+        note_type="schema",
+        metadata={
+            "entity": note_type,
+            "version": 1,
+            "schema": report["suggested_schema"],
+            "settings": {"validation": "warn"},
+        },
+        # Explicit, so a user's write_note_overwrite_default cannot turn this into a
+        # replacement, and never expected_checksum, which would imply overwrite.
+        overwrite=False,
+        output_format="json",
+        project=project,
+        context=None,
+    )
+    # output_format="json" guarantees a dict return
+    assert isinstance(written, dict)
+    return str(written["file_path"])
+
+
 # --- Commands ---
 
 
@@ -246,7 +334,9 @@ def infer(
     threshold: float = typer.Option(
         0.25, "--threshold", help="Minimum frequency for optional fields (0-1)"
     ),
-    save: bool = typer.Option(False, "--save", help="Save inferred schema to schema/ directory"),
+    save: bool = typer.Option(
+        False, "--save", help="Save inferred schema to schema/ (never overwrites an existing one)"
+    ),
     json_output: bool = typer.Option(False, "--json", help="Output in JSON format"),
     local: bool = typer.Option(
         False, "--local", help="Force local API routing (ignore cloud mode)"
@@ -261,6 +351,9 @@ def infer(
     Fields present in 95%+ of notes become required. Fields above the
     threshold (default 25%) become optional. Fields below threshold are excluded.
 
+    Use --save to write the schema to schema/<type>.md; an existing schema is
+    never overwritten, and a type that already has a schema note is refused.
+
     Use --json for machine-readable output.
     Use --local to force local routing when cloud mode is enabled.
     Use --cloud to force cloud routing when cloud mode is disabled.
@@ -270,6 +363,12 @@ def infer(
 
     try:
         validate_routing_flags(local, cloud)
+        # Trigger: --save with a type that cannot name a file in schema/.
+        # Why: refusing here keeps the command from calling any tool, so nothing is
+        #      written and inferring such a type without --save still works.
+        # Outcome: the command exits 1 naming the type.
+        if save:
+            _schema_note_identifier(note_type)
         project_name = project_or_default(project)
 
         with force_routing(local=local, cloud=cloud):
@@ -299,10 +398,24 @@ def infer(
             _render_infer_table(result)
 
         if save:
-            console.print(
-                f"\n[yellow]--save not yet implemented. "
-                f"Copy the schema above into schema/{literal(note_type)}.md[/yellow]"
-            )
+            # Deferred: refusals and the cleanup wrapper load the MCP stack and DB (#886).
+            from basic_memory.cli.commands.command_utils import run_with_cleanup
+            from basic_memory.mcp.refusals import Refusal
+
+            try:
+                with force_routing(local=local, cloud=cloud):
+                    saved_path = run_with_cleanup(
+                        _save_inferred_schema(result, project=project_name, threshold=threshold)
+                    )
+            except Refusal as refused:
+                # The refusal's message alone: its MCP "Try instead" hint is not shell advice.
+                typer.echo(f"Schema not saved: {refused.message}", err=True)
+                raise typer.Exit(1)
+            if json_output:
+                # stdout stays exactly the report, so a --json caller keeps parsing it.
+                typer.echo(f"Saved schema to {saved_path}", err=True)
+            else:
+                console.print(f"\n[green]Saved schema to {literal(saved_path)}[/green]")
     except ValueError as e:
         console.print(f"[red]Error: {literal(e)}[/red]")
         raise typer.Exit(1)
