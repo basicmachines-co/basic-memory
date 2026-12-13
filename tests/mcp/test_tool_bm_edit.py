@@ -6,6 +6,7 @@ These run the real ASGI stack through the shared `client` fixture.
 from pathlib import Path
 from typing import Any
 
+import asyncio
 import httpx
 import pytest
 from fastmcp import Client
@@ -759,3 +760,61 @@ async def test_a_refused_keyed_edit_leaves_no_receipt(client, test_project):
 
     assert retried["replayed"] is False
     assert (await body(project_name)).count("late tail") == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_identical_keyed_appends_apply_the_text_once(client, test_project):
+    project_name = test_project.name
+    await _seed(project_name)
+
+    async def attempt() -> dict[str, Any]:
+        return await edit_json(
+            identifier="notes/plan.md",
+            command="append",
+            content="race tail",
+            idempotency_key="race-the-append",
+            project=project_name,
+        )
+
+    results = await asyncio.gather(attempt(), attempt(), return_exceptions=True)
+
+    applied = [result for result in results if isinstance(result, dict)]
+    refused = [result for result in results if isinstance(result, ToolError)]
+    assert len(applied) + len(refused) == 2
+    # The loser either replays the winner's outcome or is told the key is in flight.
+    assert all("IN_PROGRESS" in str(error) for error in refused)
+    assert applied
+    if len(applied) == 2:
+        assert sorted(result["replayed"] for result in applied) == [False, True]
+    assert (await body(project_name)).count("race tail") == 1
+
+
+@pytest.mark.asyncio
+async def test_reusing_an_edit_key_against_another_note_is_refused(client, test_project):
+    project_name = test_project.name
+    await _seed(project_name)
+    await bm_write(
+        identifier="notes/other.md",
+        content="---\ntitle: Other\n---\n\n## Log\n",
+        project=project_name,
+    )
+
+    await edit_json(
+        identifier="notes/plan.md",
+        command="append",
+        content="same tail",
+        idempotency_key="one-note-at-a-time",
+        project=project_name,
+    )
+
+    # Same key and same payload, but another entity: a different request.
+    with pytest.raises(ToolError, match="IDEMPOTENCY_KEY_REUSED"):
+        await bm_edit(
+            identifier="notes/other.md",
+            command="append",
+            content="same tail",
+            idempotency_key="one-note-at-a-time",
+            project=project_name,
+        )
+
+    assert "same tail" not in (await bm_read("notes/other.md", project=project_name))

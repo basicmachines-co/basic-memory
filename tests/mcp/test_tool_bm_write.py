@@ -6,17 +6,21 @@ These run the real ASGI stack through the shared `client` fixture.
 from pathlib import Path
 from typing import Any
 
+import asyncio
 import frontmatter
 import httpx
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
+from sqlalchemy import select
 
+from basic_memory import db
 from basic_memory.mcp.clients import KnowledgeClient
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.similar_notes import SimilarNote, similar_notes_query
 from basic_memory.mcp.tools import bm_edit, bm_read, bm_write
 from basic_memory.mcp.tools import write as write_module
+from basic_memory.models.write_receipt import WriteReceipt
 from basic_memory.schemas.search import SimilarityFloor
 from basic_memory.schemas.v2.note_write import NoteLocked, NoteTargetMoved
 
@@ -777,3 +781,130 @@ async def test_reusing_a_write_key_for_another_payload_is_refused(client, test_p
         )
 
     assert "Different" not in (await bm_read("notes/keyed.md", project=test_project.name))
+
+
+@pytest.mark.asyncio
+async def test_a_raised_keyed_write_releases_its_receipt(client, test_project):
+    project_name = test_project.name
+
+    # Unparsable frontmatter fails inside the write transaction, after the key is claimed.
+    with pytest.raises(ToolError):
+        await bm_write(
+            identifier="notes/x.md",
+            content="---\ntitle: [unclosed\n---\n\nbody\n",
+            idempotency_key="raise-then-retry",
+            project=project_name,
+        )
+
+    # The claim was released, so the corrected retry runs as a first call instead of
+    # answering IN_PROGRESS for the takeover window or reusing a refusal.
+    retried = await write_json(
+        identifier="notes/x.md",
+        content="# X\n",
+        idempotency_key="raise-then-retry",
+        project=project_name,
+    )
+
+    assert retried["action"] == "created"
+    assert retried["replayed"] is False
+
+
+@pytest.mark.asyncio
+async def test_reusing_a_write_key_against_another_target_is_refused(client, test_project):
+    project_name = test_project.name
+
+    await write_json(
+        identifier="notes/one.md",
+        content="# Same\n",
+        idempotency_key="one-at-a-time",
+        project=project_name,
+    )
+
+    # Same key and same content, but another file path: a different request.
+    with pytest.raises(ToolError, match="IDEMPOTENCY_KEY_REUSED"):
+        await bm_write(
+            identifier="notes/two.md",
+            content="# Same\n",
+            idempotency_key="one-at-a-time",
+            project=project_name,
+        )
+
+    # Refused means refused: the other path was not written.
+    with pytest.raises(ToolError):
+        await bm_read("notes/two.md", project=project_name)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_identical_keyed_writes_answer_once(client, test_project):
+    project_name = test_project.name
+
+    async def attempt() -> dict[str, Any]:
+        return await write_json(
+            identifier="notes/race.md",
+            content="# Race\n",
+            idempotency_key="race-the-write",
+            project=project_name,
+        )
+
+    results = await asyncio.gather(attempt(), attempt(), return_exceptions=True)
+
+    written = [result for result in results if isinstance(result, dict)]
+    refused = [result for result in results if isinstance(result, ToolError)]
+    assert len(written) + len(refused) == 2
+    # The loser either replays the winner's outcome or is told the key is in flight.
+    assert all("IN_PROGRESS" in str(error) for error in refused)
+    assert written
+    if len(written) == 2:
+        assert sorted(result["replayed"] for result in written) == [False, True]
+    assert str(await bm_read("notes/race.md", project=project_name)).count("# Race") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_refused_keyed_write_records_no_receipt(client, test_project, session_maker):
+    project_name = test_project.name
+    await write_json(identifier="notes/refused.md", content="# First\n", project=project_name)
+
+    # Different content, no overwrite, so the write refuses after claiming the key.
+    with pytest.raises(ToolError, match="ALREADY_EXISTS"):
+        await write_json(
+            identifier="notes/refused.md",
+            content="# Second\n",
+            idempotency_key="refused-then-retried",
+            project=project_name,
+        )
+
+    # A refusal records nothing, so the next caller of the key is never handed an empty
+    # outcome to replay.
+    async with db.scoped_session(session_maker) as session:
+        receipts = await session.execute(
+            select(WriteReceipt).where(WriteReceipt.idempotency_key == "refused-then-retried")
+        )
+        assert receipts.scalars().all() == []
+
+    # The corrected retry runs instead of replaying a refusal.
+    retried = await write_json(
+        identifier="notes/refused.md",
+        content="# Second\n",
+        overwrite=True,
+        idempotency_key="refused-then-retried",
+        project=project_name,
+    )
+
+    assert retried["action"] == "updated"
+    assert retried["replayed"] is False
+
+    # The retry did record its own receipt, which shows the query above read the same
+    # database the app writes to.
+    async with db.scoped_session(session_maker) as session:
+        recorded = (
+            (
+                await session.execute(
+                    select(WriteReceipt).where(
+                        WriteReceipt.idempotency_key == "refused-then-retried"
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert [(row.status, row.operation) for row in recorded] == [("done", "write")]
