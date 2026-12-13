@@ -273,6 +273,36 @@ async def test_after_date_uses_updated_at(search_service):
 
 
 @pytest.mark.asyncio
+async def test_text_mode_quoted_cjk_substring(search_service):
+    """A quoted all-script phrase finds a contiguous substring in text mode.
+
+    The word channel reads an unsegmented run as one token, so the quote only matched a
+    run that started with the phrase; the script channel answers the substring mid-run.
+    """
+    project_id = search_service.repository.project_id
+    now = datetime.now(timezone.utc)
+    row = SearchIndexRow(
+        project_id=project_id,
+        id=99003,
+        type="entity",
+        file_path="test/quoted-cjk.md",
+        title="進化ノート",
+        content_stems="演化適者生存理論",
+        content_snippet="演化適者生存理論",
+        permalink="test/quoted-cjk",
+        created_at=now,
+        updated_at=now,
+    )
+    await search_service.repository.index_item(row)
+
+    results = await search_service.search(
+        SearchQuery(text='"適者生存"', retrieval_mode=SearchRetrievalMode.FTS)
+    )
+
+    assert [result.permalink for result in results] == ["test/quoted-cjk"]
+
+
+@pytest.mark.asyncio
 async def test_search_type(search_service, test_graph):
     """`note_types` scopes results to notes of a type, not to entity rows.
 

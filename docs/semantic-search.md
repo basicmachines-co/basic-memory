@@ -227,6 +227,14 @@ Thai, Lao, Tibetan, Myanmar, and Khmer text on both SQLite and Postgres. For exa
 matches the middle of `适者生存`, while a query with the characters in a different order does
 not. Mixed queries such as `OpenAI 适者生存` require both the word and script terms.
 
+Quoted script phrases and script Boolean expressions use that same channel, so every operand
+matches as a contiguous substring. `"適者生存"` finds the phrase mid-run and at the end of a run,
+and `適者 OR 天擇`, `適者 AND 生存`, `適者 NOT 天擇`, and `(適者 OR 天擇) AND 生存` combine
+operands the way the operators read. Quoting is limited to one unspaced run: a quoted phrase
+with a space or punctuation inside it keeps whole-word semantics, as does any expression that
+mixes Latin and script text or starts with a lone `NOT`. Wildcards and adjacent operands with
+no operator between them also keep the word path.
+
 There is no language, tokenizer, or embedding setting to enable. New and edited notes are indexed
 automatically. After upgrading an existing local project, run `bm reindex --full --search` once
 to force every existing note through search indexing and populate its script terms. Hosted Cloud

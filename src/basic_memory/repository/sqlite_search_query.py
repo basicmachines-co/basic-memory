@@ -17,7 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.repository.metadata_filters import build_sqlite_json_path, parse_metadata_filters
-from basic_memory.repository.script_ngrams import analyze_script_query
+from basic_memory.repository.script_ngrams import (
+    ScriptExpression,
+    ScriptExpressionOperator,
+    analyze_script_query,
+)
 from basic_memory.repository.search_filters import (
     AFTER_DATE_ORDER_BY,
     SQLITE_FILTER_DIALECT,
@@ -224,6 +228,32 @@ def prepare_search_term(term: str, is_prefix: bool = True) -> str:
     return prepare_single_term(term, is_prefix)
 
 
+# FTS5 spells the parsed operators itself, so only these fixed tokens reach the statement.
+_SCRIPT_EXPRESSION_TOKENS: dict[ScriptExpressionOperator, str] = {
+    ScriptExpressionOperator.AND: "AND",
+    ScriptExpressionOperator.OR: "OR",
+    # FTS5's NOT is binary and binds tighter than AND, as the parser assumes.
+    ScriptExpressionOperator.NOT: "NOT",
+    ScriptExpressionOperator.LPAREN: "(",
+    ScriptExpressionOperator.RPAREN: ")",
+}
+
+
+def _script_expression_fts(expression: ScriptExpression) -> str:
+    """Render a parsed all-script expression as an FTS5 Boolean query.
+
+    Each operand is one phrase of its ordered grams, so it matches only contiguous index
+    terms. Nothing but those grams and the fixed operator tokens is emitted, so user text
+    never becomes FTS5 syntax.
+    """
+    return " ".join(
+        _SCRIPT_EXPRESSION_TOKENS[part]
+        if isinstance(part, ScriptExpressionOperator)
+        else f'"{" ".join(part)}"'
+        for part in expression
+    )
+
+
 def _relaxed_fts_term(word: str) -> str:
     """Render one relaxed word as an FTS5-safe prefix expression.
 
@@ -324,8 +354,15 @@ def compile_fts_filter(
                     f"content_stems: ({prepared_text}) OR "
                     f"content_snippet: ({prepared_text}))"
                 )
-            script_phrases = " AND ".join(
-                f'"{" ".join(phrase)}"' for phrase in script_query.gram_phrases
+            # Trigger: the whole query parsed as script operands joined by operators.
+            # Why: a quoted or explicit Boolean operand has to keep the script channel's
+            #      substring semantics instead of whole-token word matching.
+            # Outcome: the expression renders its own AND/OR/NOT structure; every other
+            #      query keeps the AND across its ordered phrases.
+            script_phrases = (
+                _script_expression_fts(script_query.expression)
+                if script_query.expression is not None
+                else " AND ".join(f'"{" ".join(phrase)}"' for phrase in script_query.gram_phrases)
             )
             script_clause = f"script_ngrams: ({script_phrases})"
             params["script_text"] = (
