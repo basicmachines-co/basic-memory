@@ -18,11 +18,6 @@ from basic_memory.config import (
     ProjectMode,
     has_cloud_credentials,
 )
-from basic_memory.runtime.api_container import (
-    ApiContainer,
-    has_installed_container,
-    installed_container,
-)
 
 if TYPE_CHECKING:
     # FastAPI is only needed when a request routes through the local ASGI
@@ -259,8 +254,15 @@ async def _open_standalone_read_cache(resources: AsyncExitStack) -> None:
     cache. A plain CLI process has none, so without this its writes and project
     deletes would leave entries a running MCP server keeps serving.
     """
-    # Imported on first local-ASGI use so CLI startup never pays for Redis (#886).
+    # Imported on first local-ASGI use so CLI startup never pays for Redis or
+    # SQLAlchemy: the neutral container imports ``basic_memory.db``, and every CLI
+    # command module imports this module at import time (#886).
     from basic_memory.read_cache.lifecycle import open_redis_read_cache
+    from basic_memory.runtime.api_container import (
+        ApiContainer,
+        has_installed_container,
+        installed_container,
+    )
 
     if has_installed_container():
         return
