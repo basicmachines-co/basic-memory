@@ -666,34 +666,56 @@ def _incoming_titles(graph: dict[str, Any]) -> set[str]:
 async def test_a_move_that_leaves_an_incoming_link_unresolved_reports_pending(
     client, test_project, monkeypatch
 ):
-    """The plan must say "still settling" instead of showing zero backlinks."""
+    """The plan must say "still settling" instead of showing zero backlinks.
+
+    Uses the #500 fixture: both notes pin a stable permalink in frontmatter and the
+    task links the plan by that permalink, so the link survives the move and the
+    only thing that changes is whether resolution has run.
+    """
     held = HeldResolution(monkeypatch)
     project = test_project.name
+    plan_permalink = f"{project}/plans/fixture"
+    task_permalink = f"{project}/tasks/fixture"
 
     plan = await bm_write(
-        identifier="plans/Fixture Plan.md",
-        content="# Fixture Plan\n\nWhat we intend to build.\n",
+        identifier="plans/Fixture.md",
+        content=(
+            "---\n"
+            "title: Fixture Plan\n"
+            f"permalink: {plan_permalink}\n"
+            "---\n\n"
+            "# Fixture Plan\n\nWhat we intend to build.\n"
+        ),
         output_format="json",
         project=project,
     )
     task = await bm_write(
-        identifier="tasks/active/Fixture Task.md",
-        content="# Fixture Task\n\n- depends_on [[Fixture Plan]]\n",
+        identifier="tasks/active/Fixture.md",
+        content=(
+            "---\n"
+            "title: Fixture Task\n"
+            f"permalink: {task_permalink}\n"
+            "---\n\n"
+            f"# Fixture Task\n\n- depends_on [[{plan_permalink}]]\n"
+        ),
         output_format="json",
         project=project,
     )
     assert isinstance(plan, dict) and isinstance(task, dict)
+    # The fixture only reproduces #2206 if the target note keeps its pinned permalink,
+    # because that is the text the task's relation names.
+    assert plan["permalink"] == plan_permalink
 
     # Negative control, pre-publication: the settled link is a visible backlink.
-    settled = await context_json(identifier="plans/Fixture Plan.md", depth=1, project=project)
+    settled = await context_json(identifier=plan_permalink, depth=1, project=project)
     assert _incoming_titles(settled) == {"Fixture Task"}
     assert settled["relations_pending"] is False
 
     # --- The move publishes the note's relations before resolution catches up ---
     held.holding = True
     moved = await bm_move(
-        identifier="tasks/active/Fixture Task.md",
-        destination="tasks/completed/Fixture Task.md",
+        identifier="tasks/active/Fixture.md",
+        destination="tasks/completed/Fixture.md",
         expected_checksum=task["checksum"],
         output_format="json",
         project=project,
@@ -701,21 +723,20 @@ async def test_a_move_that_leaves_an_incoming_link_unresolved_reports_pending(
     assert isinstance(moved, dict)
     assert held.held, "the move did not reach relation resolution"
 
-    pending = await context_json(identifier="plans/Fixture Plan.md", depth=1, project=project)
+    pending = await context_json(identifier=plan_permalink, depth=1, project=project)
     assert pending["metadata"]["primary_count"] == 1
+    assert pending["results"][0]["primary_result"]["permalink"] == plan_permalink
     assert _incoming_titles(pending) == set()
     assert pending["relations_pending"] is True
 
     # Compact JSON carries the flag and still omits note bodies.
-    compact = await context_json(
-        identifier="plans/Fixture Plan.md", depth=1, compact=True, project=project
-    )
+    compact = await context_json(identifier=plan_permalink, depth=1, compact=True, project=project)
     assert compact["relations_pending"] is True
     assert "content" not in compact["results"][0]["primary_result"]
 
     # Text output says what to do about it.
     text = await bm_context(
-        identifier="plans/Fixture Plan.md", depth=1, output_format="text", project=project
+        identifier=plan_permalink, depth=1, output_format="text", project=project
     )
     assert isinstance(text, str)
     assert "Graph still settling" in text
@@ -724,7 +745,7 @@ async def test_a_move_that_leaves_an_incoming_link_unresolved_reports_pending(
     # --- Resolution catches up: the backlink appears and the flag clears ---
     await held.settle()
 
-    resolved = await context_json(identifier="plans/Fixture Plan.md", depth=1, project=project)
+    resolved = await context_json(identifier=plan_permalink, depth=1, project=project)
     assert _incoming_titles(resolved) == {"Fixture Task"}
     assert resolved["relations_pending"] is False
 

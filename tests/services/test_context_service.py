@@ -907,15 +907,22 @@ async def test_build_context_reports_relations_pending_until_resolution(
 async def test_build_context_ignores_links_no_pass_could_drain(
     context_service,
     entity_service,
+    relation_repository,
     search_service,
+    session_maker,
     test_project: Project,
 ):
     """A dangling or ambiguous target never makes a returned note look pending.
 
     Anything reported as pending must be drainable by a resolution pass, or a
-    caller retries forever. A link to a note that does not exist, and a title
-    two notes share, are the two permanent cases.
+    caller retries forever. A link to a note that does not exist, a title two
+    notes share, a row a newer generation superseded, and a row another project
+    owns are the four permanent cases.
     """
+    from basic_memory.repository.relation_repository import (
+        AcceptedRelationWrite,
+        RelationRepository,
+    )
     from basic_memory.schemas.base import Entity as EntitySchema
 
     copies = []
@@ -954,40 +961,304 @@ async def test_build_context_ignores_links_no_pass_could_drain(
     )
     assert lonely.metadata.relations_pending is False
 
+    # --- A superseded generation: a newer publication already owns the source ---
+    # The resolver only drains a row at the source's current generation, so a row
+    # left behind by an in-flight publication is not pending forever.
+    carrier, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="Stale Carrier",
+            note_type="note",
+            directory="coffee",
+            content="# Stale Carrier\n\nNo links of its own.\n",
+        )
+    )
+    await _set_note_content_generation(session_maker, source_entity=carrier, generation=1)
+    async with db.scoped_session(session_maker) as session:
+        await relation_repository.upsert_relation_generation(
+            session,
+            entity_id=carrier.id,
+            generation=1,
+            relations=[AcceptedRelationWrite("mentions", brewing.permalink, None)],
+        )
+
+    # Positive control: at its own generation the row is drainable, so it is pending.
+    live = await context_service.build_context(
+        memory_url.validate_strings(f"memory://{brewing.permalink}"), depth=1
+    )
+    assert live.metadata.relations_pending is True
+
+    await _set_note_content_generation(session_maker, source_entity=carrier, generation=2)
+    superseded = await context_service.build_context(
+        memory_url.validate_strings(f"memory://{brewing.permalink}"), depth=1
+    )
+    assert superseded.metadata.relations_pending is False
+
+    # --- Another project publishing the same target text ---
+    # The probe is project-scoped, so a foreign row never names this project's note.
+    async with db.scoped_session(session_maker) as session:
+        other_project = Project(name="other-project", path="/other-project")
+        session.add(other_project)
+        await session.flush()
+        other_project_id = other_project.id
+        other_source = Entity(
+            project_id=other_project_id,
+            title="Other Source",
+            note_type="note",
+            permalink="other/source",
+            file_path="other/Source.md",
+            content_type="text/markdown",
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
+        )
+        session.add(other_source)
+        await session.flush()
+        other_source_id = other_source.id
+
+    await _set_note_content_generation(
+        session_maker, source_entity=other_source, generation=1, project=other_project
+    )
+    async with db.scoped_session(session_maker) as session:
+        await RelationRepository(project_id=other_project_id).upsert_relation_generation(
+            session,
+            entity_id=other_source_id,
+            generation=1,
+            relations=[AcceptedRelationWrite("mentions", brewing.permalink, None)],
+        )
+
+    foreign = await context_service.build_context(
+        memory_url.validate_strings(f"memory://{brewing.permalink}"), depth=1
+    )
+    assert foreign.metadata.relations_pending is False
+
+
+async def _set_note_content_generation(
+    session_maker,
+    *,
+    source_entity: Entity,
+    generation: int,
+    project: Project | None = None,
+) -> None:
+    """Create or advance the authoritative generation for one relation source."""
+    from basic_memory.models.knowledge import NoteContent
+
+    async with db.scoped_session(session_maker) as session:
+        note_content = await session.get(NoteContent, source_entity.id)
+        if note_content is None:
+            session.add(
+                NoteContent(
+                    entity_id=source_entity.id,
+                    project_id=source_entity.project_id,
+                    external_id=source_entity.external_id,
+                    file_path=source_entity.file_path,
+                    markdown_content=f"# Generation {generation}\n",
+                    db_version=generation,
+                    db_checksum=f"checksum-{generation}",
+                    file_write_status="synced",
+                )
+            )
+            return
+        note_content.markdown_content = f"# Generation {generation}\n"
+        note_content.db_version = generation
+        note_content.db_checksum = f"checksum-{generation}"
+
 
 @pytest.mark.asyncio
-async def test_incoming_edges_pending_needs_a_note_to_check(context_service, test_project):
-    """Only note rows can carry a name a link targets: nothing else costs a query."""
-    from datetime import datetime, timezone
+async def test_context_graph_and_pending_share_one_snapshot(
+    context_service,
+    entity_service,
+    relation_repository,
+    entity_repository,
+    search_service,
+    app_config,
+    project_repository,
+    session_maker,
+    test_project: Project,
+    monkeypatch,
+):
+    """The traversal and the pending verdict see one snapshot, even with zero rows.
 
-    from basic_memory.repository.search_index_row import SearchIndexRow
-    from basic_memory.schemas.search import SearchItemType
+    A resolution can commit between two reads; if the traversal ran first and the
+    pending probe second, that interleaving reads as "no backlinks, not pending" —
+    a false complete. This forces that exact interleaving: the resolution commits
+    while the traversal statement is in flight, and the single read must still
+    report an empty graph that is *pending* (#2206, #4614).
+    """
+    from basic_memory.indexing.relation_resolution import RepositoryRelationResolutionRuntime
+    from basic_memory.repository.note_content_repository import NoteContentRepository
+    from basic_memory.schemas.base import Entity as EntitySchema
+    from basic_memory.services.bulk_link_resolver import BulkLinkResolver
 
-    now = datetime.now(timezone.utc)
+    plan, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="Fixture Plan",
+            note_type="plan",
+            directory="plans",
+            content="# Fixture Plan\n",
+        )
+    )
+    task, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="Fixture Task",
+            note_type="task",
+            directory="tasks/active",
+            content="# Fixture Task\n\n- depends_on [[Fixture Plan]]\n",
+        )
+    )
 
-    def row(row_type: str, *, permalink: str | None, title: str | None) -> SearchIndexRow:
-        return SearchIndexRow(
+    resolution = RepositoryRelationResolutionRuntime(
+        session_maker=session_maker,
+        relation_repository=relation_repository,
+        entity_repository=entity_repository,
+        note_content_repository=NoteContentRepository(project_id=test_project.id),
+        target_resolver=BulkLinkResolver(
+            entity_repository=entity_repository,
+            app_config=app_config,
+            project_repository=project_repository,
+        ),
+        entity_indexer=search_service,
+    )
+    await resolution.resolve_relations()
+
+    async with db.scoped_session(session_maker) as session:
+        relations = await relation_repository.find_all(session)
+        (relation,) = [row for row in relations if row.to_id == plan.id]
+
+    # --- The publication window: the edge is written, its target is not wired ---
+    async with db.scoped_session(session_maker) as session:
+        unwired = await session.get(Relation, relation.id)
+        assert unwired is not None
+        unwired.to_id = None
+
+    plan_url = memory_url.validate_strings(f"memory://{plan.permalink}")
+    original_execute_query = context_service.search_repository.execute_query
+    resolution_ran = False
+
+    async def resolve_while_the_read_is_in_flight(query, params=None):
+        nonlocal resolution_ran
+        # Trigger: the traversal statement runs while the edge is still unwired.
+        # Why: this is the interleaving a resolution commit produces under Read
+        #   Committed; the guard is set before awaiting so resolution cannot recurse.
+        # Outcome: whatever the read reports must come from one snapshot.
+        trigger = "WITH RECURSIVE entity_graph" in str(query) and not resolution_ran
+        if trigger:
+            resolution_ran = True
+        result = await original_execute_query(query, params=params)
+        if trigger:
+            await resolution.resolve_relations()
+        return result
+
+    monkeypatch.setattr(
+        context_service.search_repository, "execute_query", resolve_while_the_read_is_in_flight
+    )
+
+    interleaved = await context_service.build_context(plan_url, depth=1, max_related=100)
+    assert resolution_ran is True
+    assert interleaved.results[0].related_results == []
+    assert interleaved.metadata.relations_pending is True
+
+    # --- A settled read sees the backlink and clears the flag ---
+    settled = await context_service.build_context(plan_url, depth=1, max_related=100)
+    assert {row.id for row in settled.results[0].related_results if row.type == "entity"} == {
+        task.id
+    }
+    assert settled.metadata.relations_pending is False
+
+
+@pytest.mark.asyncio
+async def test_context_graph_read_is_one_index_served_statement(
+    context_service, test_graph, engine_factory, db_backend, session_maker, test_project: Project
+):
+    """The traversal and the pending probe are one statement, and it is not a scan.
+
+    Two statements allow a resolution to commit between them (#4614). The probe
+    must also stay cheaper than a walk of every relation in the project, so this
+    reads the plan and checks that unrelated resolved relations change nothing.
+    """
+    from sqlalchemy import event
+
+    engine, _ = engine_factory
+    url = memory_url.validate_strings(f"memory://{test_graph['root'].permalink}")
+
+    def capture(statements: list[tuple[str, object]]):
+        def record(*args: object) -> None:
+            statement = str(args[2])
+            # Connection setup (PRAGMA foreign_keys) is not part of the read's cost.
+            if statement.lstrip().upper().startswith("PRAGMA"):
+                return
+            statements.append((statement, args[3]))
+
+        event.listen(engine.sync_engine, "before_cursor_execute", record)
+        return record
+
+    async def read_and_record() -> list[tuple[str, object]]:
+        statements: list[tuple[str, object]] = []
+        listener = capture(statements)
+        try:
+            await context_service.build_context(url, depth=1, max_related=100)
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", listener)
+        return statements
+
+    baseline = await read_and_record()
+    traversals = [row for row in baseline if "WITH RECURSIVE entity_graph" in row[0]]
+    assert len(traversals) == 1, [statement for statement, _ in baseline]
+
+    # Unrelated, fully resolved relations in the same project must cost nothing.
+    async with db.scoped_session(session_maker) as session:
+        noise_source = Entity(
             project_id=test_project.id,
-            id=1,
-            type=row_type,
-            file_path="notes/Some Note.md",
-            permalink=permalink,
-            title=title,
-            created_at=now,
-            updated_at=now,
+            title="Noise Source",
+            note_type="note",
+            permalink="test/noise-source",
+            file_path="test/Noise Source.md",
+            content_type="text/markdown",
+            created_at=datetime.now(UTC),
+            updated_at=datetime.now(UTC),
         )
+        session.add(noise_source)
+        await session.flush()
+        for index in range(200):
+            target = Entity(
+                project_id=test_project.id,
+                title=f"Noise Target {index}",
+                note_type="note",
+                permalink=f"test/noise-target-{index}",
+                file_path=f"test/Noise Target {index}.md",
+                content_type="text/markdown",
+                created_at=datetime.now(UTC),
+                updated_at=datetime.now(UTC),
+            )
+            session.add(target)
+            await session.flush()
+            session.add(
+                Relation(
+                    project_id=test_project.id,
+                    from_id=noise_source.id,
+                    to_id=target.id,
+                    to_name=target.permalink,
+                    relation_type="relates_to",
+                )
+            )
 
-    # An observation or relation primary row names no note to look for.
-    assert (
-        await context_service._incoming_edges_pending(
-            [row(SearchItemType.OBSERVATION.value, permalink=None, title=None)]
-        )
-        is False
-    )
-    # A note row with no title still matches on its permalink.
-    assert (
-        await context_service._incoming_edges_pending(
-            [row(SearchItemType.ENTITY.value, permalink="notes/some-note", title=None)]
-        )
-        is False
-    )
+    scaled = await read_and_record()
+    assert len(scaled) == len(baseline), [statement for statement, _ in scaled]
+
+    # The plan has to name the relation table through an index, never a full scan.
+    statement, parameters = traversals[0]
+    async with engine.connect() as connection:
+        if db_backend == "postgres":
+            # Tiny test tables make a sequential scan the cheapest plan; turning it
+            # off shows whether an index could serve the query at all.
+            await connection.exec_driver_sql("SET enable_seqscan = off")
+            plan_rows = await connection.exec_driver_sql(f"EXPLAIN {statement}", parameters)
+            plan = "\n".join(str(row[-1]) for row in plan_rows.all())
+            await connection.exec_driver_sql("RESET enable_seqscan")
+            assert "Seq Scan on relation" not in plan, plan
+            assert "Index Scan" in plan or "Bitmap Index Scan" in plan, plan
+        else:
+            plan_rows = await connection.exec_driver_sql(
+                f"EXPLAIN QUERY PLAN {statement}", parameters
+            )
+            plan = "\n".join(str(row[-1]) for row in plan_rows.all())
+            assert "SCAN r" not in plan, plan
+            assert "SEARCH r USING INDEX" in plan, plan
