@@ -56,6 +56,57 @@ class ContextResultRow:
         self.created_at = ensure_timezone_aware(self.created_at)
 
 
+@dataclass(frozen=True, slots=True)
+class RelatedTraversal:
+    """One traversal statement's rows and the pending-incoming-link verdict.
+
+    Both come from the same statement on purpose: read separately they can
+    straddle a resolution commit and report "no backlinks, not pending".
+    """
+
+    results: List[ContextResultRow]
+    relations_pending: bool
+
+
+# Trigger: a publication rewrites a relation's target id to NULL and a later
+#   resolution pass fills it in, so the traversal cannot see that edge (#2206).
+# Why: the probe has to run inside the traversal statement, because a second
+#   statement can observe a resolution commit the first one missed.
+# Outcome: one predicate, spelled out from RelationRepository's
+#   current_relation_generation_predicate plus LEGACY_RELATION_GENERATION, that
+#   both backends and both query builders share. `s` is a seed note and `r` an
+#   unresolved relation row.
+PENDING_INCOMING_LINK_PREDICATE = """
+    (
+        r.to_name = s.permalink
+        OR r.to_name = s.file_path
+        OR (
+            r.to_name = s.title
+            AND (
+                SELECT COUNT(*) FROM entity titled
+                WHERE titled.project_id = :project_id AND titled.title = s.title
+            ) = 1
+        )
+    )
+    AND (
+        EXISTS (
+            SELECT 1 FROM note_content nc
+            WHERE nc.project_id = :project_id
+              AND nc.entity_id = r.from_id
+              AND nc.db_version = r.generation
+        )
+        OR (
+            r.generation = 0
+            AND NOT EXISTS (
+                SELECT 1 FROM note_content nc
+                WHERE nc.project_id = :project_id
+                  AND nc.entity_id = r.from_id
+            )
+        )
+    )
+"""
+
+
 @dataclass
 class ContextResultItem:
     """A hierarchical result containing a primary item with its observations and related items."""
@@ -82,6 +133,9 @@ class ContextMetadata:
     # Whether related results may include entities from other projects. Response
     # shaping reads it so hydration never names an entity traversal did not allow.
     cross_project: bool = True
+    # Whether an incoming link to a returned note is written but not yet resolved.
+    # Interior flag: response shaping forwards it, readiness and pagination ignore it.
+    relations_pending: bool = False
 
 
 @dataclass
@@ -291,10 +345,18 @@ class ContextService:
                 action="build_context",
                 phase="find_related",
             ):
-                related = await self.find_related(
+                traversal = await self.find_related_and_pending(
                     type_id_pairs, max_depth=depth, since=since, max_results=max_related
                 )
+            related = traversal.results
             logger.debug(f"Found {len(related)} related results")
+
+            # Trigger: the edge target is still NULL because resolution has not run
+            #   (#2206, seen through #500, #4255, #4398).
+            # Why: traversal and pending are one statement; split in two, a
+            #   resolution commit between them reads as a false complete.
+            # Outcome: "still settling" comes from the snapshot that produced the rows.
+            relations_pending = traversal.relations_pending if (memory_url and primary) else False
 
             entity_ids = []
             for result in primary:
@@ -331,6 +393,7 @@ class ContextService:
                 total_relations=sum(1 for r in related if r.type == SearchItemType.RELATION),
                 has_more=has_more,
                 cross_project=self.cross_project_traversal,
+                relations_pending=relations_pending,
             )
 
             with logfire.span(
@@ -378,14 +441,14 @@ class ContextService:
 
             return ContextResult(results=context_results, metadata=metadata)
 
-    async def find_related(
+    async def find_related_and_pending(
         self,
         type_id_pairs: List[Tuple[str, int]],
         max_depth: int = 1,
         since: Optional[datetime] = None,
         max_results: int = 10,
-    ) -> List[ContextResultRow]:
-        """Find items connected through relations.
+    ) -> RelatedTraversal:
+        """Find items connected through relations, and whether an incoming link is unwired.
 
         Uses recursive CTE to find:
         - Connected entities
@@ -400,14 +463,14 @@ class ContextService:
         max_depth = max_depth * 2
 
         if not type_id_pairs:
-            return []
+            return RelatedTraversal(results=[], relations_pending=False)
 
         # Extract entity IDs from type_id_pairs for the optimized query
         entity_ids = [i for t, i in type_id_pairs if t == "entity"]
 
         if not entity_ids:
             logger.debug("No entity IDs found in type_id_pairs")
-            return []
+            return RelatedTraversal(results=[], relations_pending=False)
 
         logger.debug(
             f"Finding connected items for {len(entity_ids)} entities with depth {max_depth}"
@@ -511,9 +574,28 @@ class ContextService:
                 root_id=row.root_id,
                 created_at=row.created_at,
             )
+            # A seed with no related rows still carries the flag, but its left-joined
+            # columns are NULL and it is not a result.
             for row in rows
+            if row.type is not None
         ]
-        return context_rows
+        return RelatedTraversal(
+            results=context_rows,
+            relations_pending=any(bool(row.relations_pending) for row in rows),
+        )
+
+    async def find_related(
+        self,
+        type_id_pairs: List[Tuple[str, int]],
+        max_depth: int = 1,
+        since: Optional[datetime] = None,
+        max_results: int = 10,
+    ) -> List[ContextResultRow]:
+        """Find items connected through relations."""
+        traversal = await self.find_related_and_pending(
+            type_id_pairs, max_depth=max_depth, since=since, max_results=max_results
+        )
+        return traversal.results
 
     def _build_postgres_query(  # pragma: no cover
         self,
@@ -647,30 +729,78 @@ class ContextService:
                 )
             )
             {timeframe_condition}
+        ),
+        limited AS (
+            -- Materialize and filter
+            SELECT DISTINCT
+                type,
+                id,
+                title,
+                permalink,
+                file_path,
+                from_id,
+                to_id,
+                relation_type,
+                to_name,
+                content,
+                category,
+                entity_id,
+                MIN(depth) as depth,
+                root_id,
+                created_at
+            FROM entity_graph
+            WHERE depth > 0
+            GROUP BY type, id, title, permalink, file_path, from_id, to_id,
+                     relation_type, to_name, content, category, entity_id, root_id, created_at
+            ORDER BY depth, type, id
+            LIMIT :max_results
+        ),
+        -- Trigger: the read must say "still settling" even when the seed has no
+        --   visible related rows.
+        -- Why: an inner join to limited drops that seed, losing the pending signal
+        --   exactly when it matters (#4614).
+        -- Outcome: seeds anchor the result, limited and pending left-join onto it.
+        seeds AS (
+            SELECT e.id AS root_id, e.permalink, e.file_path, e.title
+            FROM entity e
+            WHERE e.id IN ({entity_id_values})
+            {seed_project_filter}
+        ),
+        unresolved AS (
+            -- Trigger: only an unwired row can be pending.
+            -- Why: probing by project alone walks every relation in the project on
+            --   every context read (#4614); the target index is the narrow set.
+            -- Outcome: the probe visits unresolved rows, not the project's graph.
+            SELECT r.to_name, r.from_id, r.generation
+            FROM relation r
+            WHERE r.project_id = :project_id AND r.to_id IS NULL
+        ),
+        pending AS (
+            SELECT DISTINCT s.root_id
+            FROM seeds s
+            JOIN unresolved r ON {PENDING_INCOMING_LINK_PREDICATE}
         )
-        -- Materialize and filter
-        SELECT DISTINCT
-            type,
-            id,
-            title,
-            permalink,
-            file_path,
-            from_id,
-            to_id,
-            relation_type,
-            to_name,
-            content,
-            category,
-            entity_id,
-            MIN(depth) as depth,
-            root_id,
-            created_at
-        FROM entity_graph
-        WHERE depth > 0
-        GROUP BY type, id, title, permalink, file_path, from_id, to_id,
-                 relation_type, to_name, content, category, entity_id, root_id, created_at
-        ORDER BY depth, type, id
-        LIMIT :max_results
+        SELECT
+            l.type,
+            l.id,
+            l.title,
+            l.permalink,
+            l.file_path,
+            l.from_id,
+            l.to_id,
+            l.relation_type,
+            l.to_name,
+            l.content,
+            l.category,
+            l.entity_id,
+            l.depth,
+            l.root_id,
+            l.created_at,
+            CASE WHEN p.root_id IS NULL THEN FALSE ELSE TRUE END AS relations_pending
+        FROM seeds s
+        LEFT JOIN limited l ON l.root_id = s.root_id
+        LEFT JOIN pending p ON p.root_id = s.root_id
+        ORDER BY l.depth, l.type, l.id
        """)
 
     def _build_sqlite_query(
@@ -788,27 +918,75 @@ class ContextService:
             WHERE eg.depth < :max_depth
             AND instr(eg.entity_path, ',' || e.id || ',') = 0
             {timeframe_condition}
+        ),
+        limited AS (
+            SELECT DISTINCT
+                type,
+                id,
+                title,
+                permalink,
+                file_path,
+                from_id,
+                to_id,
+                relation_type,
+                to_name,
+                content,
+                category,
+                entity_id,
+                MIN(depth) as depth,
+                root_id,
+                created_at
+            FROM entity_graph
+            WHERE depth > 0
+            GROUP BY type, id, title, permalink, file_path, from_id, to_id,
+                     relation_type, to_name, content, category, entity_id, root_id, created_at
+            ORDER BY depth, type, id
+            LIMIT :max_results
+        ),
+        -- Trigger: the read must say "still settling" even when the seed has no
+        --   visible related rows.
+        -- Why: an inner join to limited drops that seed, losing the pending signal
+        --   exactly when it matters (#4614).
+        -- Outcome: seeds anchor the result, limited and pending left-join onto it.
+        seeds AS (
+            SELECT e.id AS root_id, e.permalink, e.file_path, e.title
+            FROM entity e
+            WHERE e.id IN ({entity_id_values})
+            {seed_project_filter}
+        ),
+        unresolved AS (
+            -- Trigger: only an unwired row can be pending.
+            -- Why: probing by project alone walks every relation in the project on
+            --   every context read (#4614); ix_relation_to_id is the narrow set.
+            -- Outcome: the probe visits unresolved rows, not the project's graph.
+            SELECT r.to_name, r.from_id, r.generation
+            FROM relation r INDEXED BY ix_relation_to_id
+            WHERE r.project_id = :project_id AND r.to_id IS NULL
+        ),
+        pending AS (
+            SELECT DISTINCT s.root_id
+            FROM seeds s
+            JOIN unresolved r ON {PENDING_INCOMING_LINK_PREDICATE}
         )
-        SELECT DISTINCT
-            type,
-            id,
-            title,
-            permalink,
-            file_path,
-            from_id,
-            to_id,
-            relation_type,
-            to_name,
-            content,
-            category,
-            entity_id,
-            MIN(depth) as depth,
-            root_id,
-            created_at
-        FROM entity_graph
-        WHERE depth > 0
-        GROUP BY type, id, title, permalink, file_path, from_id, to_id,
-                 relation_type, to_name, content, category, entity_id, root_id, created_at
-        ORDER BY depth, type, id
-        LIMIT :max_results
+        SELECT
+            l.type,
+            l.id,
+            l.title,
+            l.permalink,
+            l.file_path,
+            l.from_id,
+            l.to_id,
+            l.relation_type,
+            l.to_name,
+            l.content,
+            l.category,
+            l.entity_id,
+            l.depth,
+            l.root_id,
+            l.created_at,
+            CASE WHEN p.root_id IS NULL THEN 0 ELSE 1 END AS relations_pending
+        FROM seeds s
+        LEFT JOIN limited l ON l.root_id = s.root_id
+        LEFT JOIN pending p ON p.root_id = s.root_id
+        ORDER BY l.depth, l.type, l.id
        """)

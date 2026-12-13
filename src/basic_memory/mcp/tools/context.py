@@ -171,6 +171,20 @@ def _format_context_markdown(graph: GraphContext, project: str, *, compact: bool
         f" | depth={meta.depth} | project: {project}*"
     )
 
+    # Trigger: the graph reported an unwired incoming link to a rendered note.
+    # Why: an empty Relations/Related block above then means "not yet", and a
+    #   caller that reads it as "none" concludes from a gap in derived state.
+    # Outcome: retry guidance, kept out of the pagination footer so a page with
+    #   has_more still says it.
+    if graph.relations_pending:
+        parts.append("")
+        parts.append(
+            "**Graph still settling:** at least one note that links here has not been "
+            "resolved yet, so a missing backlink above does not mean this note has "
+            "none. Call bm_context again in a moment before concluding anything about "
+            "incoming links."
+        )
+
     return "\n".join(parts)
 
 
@@ -183,7 +197,10 @@ def _format_context_markdown(graph: GraphContext, project: str, *, compact: bool
         "path, permalink, memory:// URL, or a pattern such as 'specs/*'. `since` limits "
         "related results to recent changes; all_time removes the time filter. "
         "`compact` returns the graph without note "
-        "bodies; read chosen notes with bm_read."
+        "bodies; read chosen notes with bm_read. When `relations_pending` is true, a "
+        "link that names a returned note has been written but not resolved yet: a "
+        "missing backlink is not proof the note has none. Retry shortly instead of "
+        "concluding or sleeping."
     ),
     tags={"navigation"},
     annotations={

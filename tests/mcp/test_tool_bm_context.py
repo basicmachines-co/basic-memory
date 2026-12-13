@@ -11,8 +11,9 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
+from basic_memory.indexing.batch_indexer import BatchIndexer
 from basic_memory.mcp.server import mcp
-from basic_memory.mcp.tools import bm_context, bm_read, bm_write
+from basic_memory.mcp.tools import bm_context, bm_move, bm_read, bm_write
 from basic_memory.mcp.tools.context import (
     _compact_context_labels,
     _format_context_markdown,
@@ -620,3 +621,152 @@ async def test_a_folder_named_like_the_project_is_still_a_folder(client, test_pr
     assert isinstance(text, str)
     assert f"path: {project}/graph/Nested.md" in text
     assert "Root" not in text
+
+
+# --- relations_pending: an unwired incoming link is not "no backlinks" (#2206) ---
+
+
+class HeldResolution:
+    """Publish a relation generation but hold the resolution pass.
+
+    The #2206 window: a move republishes the note's relations, setting each
+    ``relation.to_id`` to NULL, and the inline resolution that fills them back in
+    runs right after. Holding that pass reproduces the gap deterministically,
+    with no sleeps; ``settle`` then runs the real resolution for the held notes.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.holding = False
+        self.held: list[tuple[BatchIndexer, list[int]]] = []
+        original = BatchIndexer.resolve_relation_targets
+        self._original = original
+
+        async def resolve_relation_targets(indexer, entity_ids):
+            if self.holding:
+                self.held.append((indexer, list(entity_ids)))
+                return 0, 0
+            return await original(indexer, entity_ids)
+
+        monkeypatch.setattr(BatchIndexer, "resolve_relation_targets", resolve_relation_targets)
+
+    async def settle(self) -> None:
+        self.holding = False
+        held, self.held = self.held, []
+        for indexer, entity_ids in held:
+            await self._original(indexer, entity_ids)
+
+
+def _incoming_titles(graph: dict[str, Any]) -> set[str]:
+    return {
+        row["title"] for row in graph["results"][0]["related_results"] if row["type"] == "entity"
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_move_that_leaves_an_incoming_link_unresolved_reports_pending(
+    client, test_project, monkeypatch
+):
+    """The plan must say "still settling" instead of showing zero backlinks.
+
+    Uses the #500 fixture: both notes pin a stable permalink in frontmatter and the
+    task links the plan by that permalink, so the link survives the move and the
+    only thing that changes is whether resolution has run.
+    """
+    held = HeldResolution(monkeypatch)
+    project = test_project.name
+    plan_permalink = f"{project}/plans/fixture"
+    task_permalink = f"{project}/tasks/fixture"
+
+    plan = await bm_write(
+        identifier="plans/Fixture.md",
+        content=(
+            "---\n"
+            "title: Fixture Plan\n"
+            f"permalink: {plan_permalink}\n"
+            "---\n\n"
+            "# Fixture Plan\n\nWhat we intend to build.\n"
+        ),
+        output_format="json",
+        project=project,
+    )
+    task = await bm_write(
+        identifier="tasks/active/Fixture.md",
+        content=(
+            "---\n"
+            "title: Fixture Task\n"
+            f"permalink: {task_permalink}\n"
+            "---\n\n"
+            f"# Fixture Task\n\n- depends_on [[{plan_permalink}]]\n"
+        ),
+        output_format="json",
+        project=project,
+    )
+    assert isinstance(plan, dict) and isinstance(task, dict)
+    # The fixture only reproduces #2206 if the target note keeps its pinned permalink,
+    # because that is the text the task's relation names.
+    assert plan["permalink"] == plan_permalink
+
+    # Negative control, pre-publication: the settled link is a visible backlink.
+    settled = await context_json(identifier=plan_permalink, depth=1, project=project)
+    assert _incoming_titles(settled) == {"Fixture Task"}
+    assert settled["relations_pending"] is False
+
+    # --- The move publishes the note's relations before resolution catches up ---
+    held.holding = True
+    moved = await bm_move(
+        identifier="tasks/active/Fixture.md",
+        destination="tasks/completed/Fixture.md",
+        expected_checksum=task["checksum"],
+        output_format="json",
+        project=project,
+    )
+    assert isinstance(moved, dict)
+    assert held.held, "the move did not reach relation resolution"
+
+    pending = await context_json(identifier=plan_permalink, depth=1, project=project)
+    assert pending["metadata"]["primary_count"] == 1
+    assert pending["results"][0]["primary_result"]["permalink"] == plan_permalink
+    assert _incoming_titles(pending) == set()
+    assert pending["relations_pending"] is True
+
+    # Compact JSON carries the flag and still omits note bodies.
+    compact = await context_json(identifier=plan_permalink, depth=1, compact=True, project=project)
+    assert compact["relations_pending"] is True
+    assert "content" not in compact["results"][0]["primary_result"]
+
+    # Text output says what to do about it.
+    text = await bm_context(
+        identifier=plan_permalink, depth=1, output_format="text", project=project
+    )
+    assert isinstance(text, str)
+    assert "Graph still settling" in text
+    assert "before concluding anything about incoming links" in text
+
+    # --- Resolution catches up: the backlink appears and the flag clears ---
+    await held.settle()
+
+    resolved = await context_json(identifier=plan_permalink, depth=1, project=project)
+    assert _incoming_titles(resolved) == {"Fixture Task"}
+    assert resolved["relations_pending"] is False
+
+
+@pytest.mark.asyncio
+async def test_dangling_links_and_notes_without_relations_never_report_pending(
+    client, test_project
+):
+    """Only a link some pass could drain counts: broken links do not stick."""
+    project = test_project.name
+
+    await bm_write(
+        identifier="notes/Broken Link.md",
+        content="# Broken Link\n\n- mentions [[No Such Note]]\n",
+        project=project,
+    )
+    await bm_write(
+        identifier="notes/Lonely.md", content="# Lonely\n\nNo links at all.\n", project=project
+    )
+
+    broken = await context_json(identifier="notes/Broken Link.md", project=project)
+    assert broken["relations_pending"] is False
+    lonely = await context_json(identifier="notes/Lonely.md", project=project)
+    assert lonely["relations_pending"] is False

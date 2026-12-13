@@ -39,6 +39,12 @@ notes with bm_read. Output defaults to JSON because the result is a graph; text
 output names each note's path and ends with the next-page call when there is
 one.
 
+JSON and compact JSON carry `relations_pending`. It is true when a note that
+links to a returned note has been written but its target is not resolved yet, so
+a missing backlink is not proof that the note has none. It never means
+pagination (`has_more`) or index or embedding readiness. Retry shortly rather
+than concluding "no backlinks": do not sleep, and do not reindex.
+
 ## PARAMETERS
 
 - **identifier** (string, required) — Where to start: a note path, permalink, memory:// URL, or a pattern such as 'specs/*'. A path or pattern is inside the project you name, so do not repeat the project name in it.
