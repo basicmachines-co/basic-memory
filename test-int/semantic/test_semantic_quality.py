@@ -84,6 +84,16 @@ def _retrieval_modes(combo: SearchCombo) -> list[SearchRetrievalMode]:
 @pytest.mark.asyncio
 @pytest.mark.semantic
 @pytest.mark.benchmark
+# Trigger: the postgres-fastembed combo seeds 240 notes through Postgres + FastEmbed and
+# runs 48 queries, which is the most expensive item in the semantic suite.
+# Why: measured 93 s serial and 85-88 s with two xdist workers on a fast runner; CI's
+# runners take roughly twice as long on the sibling combos, so this one outlasts the
+# suite-wide 120 s default (pyproject.toml), and pytest-timeout's thread method then kills
+# the xdist worker: the job reports "worker crashed while running" with no failure and
+# passes on rerun (CI jobs 151204130038 and 151205943177 both died 120 s into this test).
+# Outcome: a 300 s ceiling keeps the default for every other test and still fails a real
+# stall well inside the 45 min job timeout.
+@pytest.mark.timeout(300)
 @pytest.mark.parametrize("combo", ALL_COMBOS, ids=[c.name for c in ALL_COMBOS])
 async def test_semantic_quality(
     combo: SearchCombo,
