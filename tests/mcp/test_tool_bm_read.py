@@ -712,3 +712,15 @@ async def test_a_path_shaped_title_still_resolves_by_title(client, test_project)
 
     assert payload["content"].rstrip().endswith("The titled note")
     assert payload["file_path"] == "bar.md"
+
+
+@pytest.mark.asyncio
+async def test_read_link_uses_the_source_folder(client, test_project):
+    project = test_project.name
+    await _write(project, "Release", "Root copy", directory="")
+    await _write(project, "Release", "Nearby copy", directory="plans")
+    await _write(project, "Start", "[[Release]]", directory="plans")
+    for link in ("Release", "./Release.md", "../plans/Release.md"):
+        result = await read_json(link, source_path="plans/Start.md", project=project)
+        assert result["file_path"] == "plans/Release.md"
+        assert "Nearby copy" in result["content"]

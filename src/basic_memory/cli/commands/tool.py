@@ -145,6 +145,9 @@ def call_tool(
 @tool_app.command("read")
 def read(
     identifier: Annotated[str, typer.Argument(help="Path, permalink, memory:// URL, or title")],
+    source_path: Annotated[
+        Optional[str], typer.Option(help="Note path to resolve a wiki link from")
+    ] = None,
     section: Annotated[Optional[str], typer.Option(help="A heading to read")] = None,
     start_line: Annotated[Optional[int], typer.Option(help="First line (1-based)")] = None,
     end_line: Annotated[Optional[int], typer.Option(help="Last line, inclusive")] = None,
@@ -171,6 +174,7 @@ def read(
     run_tool(
         bm_read,
         identifier=identifier,
+        source_path=source_path,
         section=section,
         start_line=start_line,
         end_line=end_line,
@@ -555,6 +559,9 @@ def context(
     identifier: Annotated[str, typer.Argument(help="Note or memory:// URL to start from")],
     depth: Annotated[Optional[int], typer.Option(help="Relation hops to follow (1-5)")] = None,
     since: Annotated[Optional[str], typer.Option(help="How far back: '7d', 'last week'")] = None,
+    all_time: Annotated[
+        bool, typer.Option("--all-time", help="Include relations of any age")
+    ] = False,
     max_related: Annotated[Optional[int], typer.Option(help="Most related results")] = None,
     compact: Annotated[bool, typer.Option("--compact", help="Omit bodies")] = False,
     page: PageOption = 1,
@@ -578,6 +585,7 @@ def context(
         identifier=identifier,
         depth=depth,
         since=since,
+        all_time=all_time,
         max_related=max_related,
         compact=compact,
         page=page,

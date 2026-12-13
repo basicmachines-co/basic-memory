@@ -62,6 +62,18 @@ async def test_name_glob_searches_recursively(client, test_project):
 
 
 @pytest.mark.asyncio
+async def test_name_glob_includes_matching_directories_only(client, test_project):
+    await _seed(test_project.name)
+
+    payload = await find_json(path="/", name="tasks", project=test_project.name)
+
+    assert payload["total"] == 1
+    assert len(payload["nodes"]) == 1
+    assert payload["nodes"][0]["name"] == "tasks"
+    assert payload["nodes"][0]["type"] == "directory"
+
+
+@pytest.mark.asyncio
 async def test_depth_bounds_the_recursion(client, test_project):
     await _seed(test_project.name)
 
@@ -82,7 +94,21 @@ async def test_listing_text_continues_with_a_bm_find_call(client, test_project):
 
 
 @pytest.mark.asyncio
+async def test_name_glob_paginates_only_matching_files(client, test_project):
+    await _seed(test_project.name)
+    await bm_write(title="Needle", directory="", content="# Needle", project=test_project.name)
+
+    payload = await find_json(path="/", name="Needle*", page_size=1, project=test_project.name)
+
+    assert payload["total"] == 1
+    assert [node["name"] for node in payload["nodes"]] == ["Needle.md"]
+    assert payload["has_more"] is False
+
+
+@pytest.mark.asyncio
 async def test_no_matches(client, test_project):
+    await _seed(test_project.name)
+
     text = await find_text(path="/", name="*.nothing", project=test_project.name)
 
     assert text == "No files under '/' matching '*.nothing'."
@@ -144,6 +170,17 @@ async def test_frontmatter_query_with_no_matches(client, test_project):
     text = await find_text(filters={"status": "blocked"}, project=test_project.name)
 
     assert text == "No notes under '/' match the filters."
+
+
+@pytest.mark.asyncio
+async def test_empty_later_frontmatter_page_points_back_to_page_one(client, test_project):
+    await _seed(test_project.name)
+
+    text = await find_text(
+        path="tasks", filters={"status": "active"}, page=2, page_size=1, project=test_project.name
+    )
+
+    assert text == "No results on page 2. Try page 1."
 
 
 # --- Refusals ---

@@ -185,6 +185,7 @@ class DirectoryService:
         dir_name: str = "/",
         depth: int = 1,
         file_name_glob: Optional[str] = None,
+        include_directories: bool = False,
         sort: DirectorySortOrder | None = None,
         page: int = 1,
         page_size: int = DEFAULT_DIRECTORY_PAGE_SIZE,
@@ -194,7 +195,8 @@ class DirectoryService:
         Args:
             dir_name: Directory path to list (default: root "/")
             depth: Recursion depth (1 = immediate children only)
-            file_name_glob: Glob pattern for filtering file names
+            file_name_glob: Optional glob pattern to filter node names (files and directories)
+            include_directories: Include directories even when they do not match the glob
             sort: Optional title or updated-time ordering for files
             page: One-indexed result page
             page_size: Number of nodes per page
@@ -244,7 +246,9 @@ class DirectoryService:
 
         # Collect nodes with depth and glob filtering
         result: list[DirectoryNode] = []
-        self._collect_nodes_recursive(target_node, result, depth, file_name_glob, 0)
+        self._collect_nodes_recursive(
+            target_node, result, depth, file_name_glob, include_directories, 0
+        )
 
         if sort is None:
             # Omitting sort is a compatibility contract: existing callers retain the
@@ -398,6 +402,7 @@ class DirectoryService:
         result: List[DirectoryNode],
         max_depth: int,
         file_name_glob: Optional[str],
+        include_directories: bool,
         current_depth: int,
     ) -> None:
         """Recursively collect nodes with depth and glob filtering."""
@@ -405,14 +410,21 @@ class DirectoryService:
             return
 
         for child in node.children:
-            # The glob gates inclusion in the results only. Recursion below must not
-            # be gated by it: directory names rarely match file globs (e.g. "test"
-            # vs "*.md"), and pruning here would hide every file beneath them.
-            if not file_name_glob or fnmatch.fnmatch(child.name, file_name_glob):
+            # Folder listings can retain navigation nodes; searches apply the glob to both kinds.
+            if (
+                (child.type == "directory" and include_directories)
+                or not file_name_glob
+                or fnmatch.fnmatch(child.name, file_name_glob)
+            ):
                 result.append(child)
 
             # Recurse into subdirectories if we haven't reached max depth
             if child.type == "directory" and current_depth < max_depth:
                 self._collect_nodes_recursive(
-                    child, result, max_depth, file_name_glob, current_depth + 1
+                    child,
+                    result,
+                    max_depth,
+                    file_name_glob,
+                    include_directories,
+                    current_depth + 1,
                 )

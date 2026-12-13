@@ -162,6 +162,7 @@ async def resolve_note(
     try_instead: str | None = None,
     expected_checksum: str | None = None,
     unchanged: str = "",
+    source_path: str | None = None,
 ) -> EntityResolveResponse:
     """Resolve the routed target to its note, exactly.
 
@@ -198,6 +199,7 @@ async def resolve_note(
         return await knowledge_client.resolve_entity_response(
             target.route.path,
             strict=True,
+            source_path=source_path,
             literal_path=(
                 not target.route.stripped and not identifier.strip().startswith("memory://")
             ),

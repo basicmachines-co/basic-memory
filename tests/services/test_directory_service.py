@@ -213,6 +213,30 @@ async def test_list_directory_with_glob_filter(directory_service: DirectoryServi
 
 
 @pytest.mark.asyncio
+async def test_list_directory_with_glob_keeps_directories(
+    directory_service: DirectoryService,
+    test_graph,
+):
+    """Folder callers can retain navigation directories despite the file glob."""
+    filtered = await directory_service.list_directory(
+        dir_name="/",
+        depth=1,
+        file_name_glob="*.md",
+    )
+    included = await directory_service.list_directory(
+        dir_name="/",
+        depth=1,
+        file_name_glob="*.md",
+        include_directories=True,
+    )
+
+    assert filtered.nodes == []
+    assert len(included.nodes) == 1
+    assert included.nodes[0].name == "test"
+    assert included.nodes[0].type == "directory"
+
+
+@pytest.mark.asyncio
 async def test_list_directory_with_markdown_filter(directory_service: DirectoryService, test_graph):
     """Test listing directory with markdown file filter."""
     result = await directory_service.list_directory(dir_name="/test", file_name_glob="*.md")
@@ -236,20 +260,24 @@ async def test_list_directory_with_specific_file_filter(
 async def test_list_directory_with_glob_filter_recursive_depth(
     directory_service: DirectoryService, test_graph
 ):
-    """Test that a glob filter excludes non-matching directories without pruning traversal."""
-    result = await directory_service.list_directory(dir_name="/", depth=2, file_name_glob="*.md")
+    """Test that glob filtering preserves directories and matching files."""
+    result = await directory_service.list_directory(
+        dir_name="/", depth=2, file_name_glob="*.md", include_directories=True
+    )
 
-    # The "test" directory does not match "*.md", so it is excluded from the
-    # results themselves but still traversed for the matching files inside it.
+    # The "test" directory is retained even though its name doesn't match
+    # "*.md"; matching Markdown files inside it are also included.
     file_names = {node.name for node in result.nodes}
     assert file_names == {
+        "test",
         "Connected Entity 1.md",
         "Connected Entity 2.md",
         "Deep Entity.md",
         "Deeper Entity.md",
         "Root.md",
     }
-    assert all(node.type == "file" for node in result.nodes)
+
+    assert any(node.type == "directory" and node.name == "test" for node in result.nodes)
 
 
 @pytest.mark.asyncio

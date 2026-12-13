@@ -957,6 +957,48 @@ async def test_diff_with_schema_note(
 
 
 @pytest.mark.asyncio
+async def test_diff_note_type_containing_slash(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """A note type with "/" (e.g. "CI/CD") reaches the diff route instead of a 404."""
+    schema_entity, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="CI/CD Schema",
+            directory="schemas",
+            note_type="schema",
+            entity_metadata={
+                "entity": "CI/CD",
+                "version": 1,
+                "schema": {"name": "string"},
+            },
+            content="# CI/CD schema\n",
+        )
+    )
+    await search_service.index_entity(schema_entity)
+    pipeline, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="Pipeline",
+            directory="ops",
+            note_type="CI/CD",
+            entity_metadata={"name": "Pipeline", "owner": "ops"},
+            content="# Pipeline\n",
+        )
+    )
+    await search_service.index_entity(pipeline)
+
+    response = await client.get(f"{v2_project_url}/schema/diff/CI%2FCD")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["note_type"] == "CI/CD"
+    assert data["schema_found"] is True
+
+
+@pytest.mark.asyncio
 async def test_diff_invalid_mode_returns_client_error(
     client: AsyncClient,
     test_project: Project,
@@ -1632,3 +1674,40 @@ async def test_frontmatter_satisfies_schema_fields_in_validate_infer_and_diff(
     drift = await client.get(f"{v2_project_url}/schema/diff/meeting")
     assert drift.status_code == 200
     assert drift.json()["dropped_fields"] == []
+
+
+@pytest.mark.asyncio
+async def test_schema_fields_only_constrain_instances(
+    client: AsyncClient, v2_project_url: str, entity_service, search_service
+) -> None:
+    for kind, metadata in [
+        (
+            "schema",
+            {
+                "entity": "invoice",
+                "schema": {"currency": "string"},
+                "settings": {"validation": "strict"},
+            },
+        ),
+        ("invoice", {}),
+    ]:
+        note, _ = await entity_service.create_or_update_entity(
+            EntitySchema(
+                title=f"Sample {kind}",
+                directory="finance",
+                note_type=kind,
+                entity_metadata=metadata,
+                content="No currency specified.",
+            )
+        )
+        await search_service.index_entity(note)
+
+    endpoint = f"{v2_project_url}/schema/validate"
+    report = await client.post(endpoint, params={"note_type": "invoice"})
+    assert report.status_code == 200
+    assert report.json()["error_count"] == 1
+    definitions = await client.post(endpoint, params={"note_type": "schema"})
+    assert definitions.status_code == 200
+    assert definitions.json()["total_entities"] == 1
+    assert definitions.json()["total_notes"] == 0
+    assert definitions.json()["error_count"] == 0

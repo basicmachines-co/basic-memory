@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
+from unittest.mock import Mock
 
 import pytest
+
+from basic_memory.document_ingestion import bounded_process
 
 
 class FakeStdin:
@@ -65,6 +69,8 @@ class FakeProcess:
             raise ProcessLookupError
         self.killed = True
         self.returncode = -9
+        self.stdout.feed_eof()
+        self.stderr.feed_eof()
 
     async def wait(self) -> int:
         self.waited = True
@@ -72,9 +78,8 @@ class FakeProcess:
 
 
 def install_fake_process(monkeypatch: pytest.MonkeyPatch, process: FakeProcess) -> None:
-    async def create_subprocess(*args: object, **kwargs: object) -> FakeProcess:
-        _ = kwargs
-        process.argv = args
-        return process
+    async def spawn_worker(argv: Sequence[str]) -> tuple[FakeProcess, Mock]:
+        process.argv = tuple(argv)
+        return process, Mock(spec=asyncio.SubprocessTransport)
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess)
+    monkeypatch.setattr(bounded_process, "_spawn_worker", spawn_worker)
