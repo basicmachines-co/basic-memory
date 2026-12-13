@@ -1,6 +1,7 @@
 """Integration test for `bm status --wait` against a real local project."""
 
 import json
+import time
 
 from typer.testing import CliRunner
 
@@ -28,14 +29,20 @@ def test_status_wait_returns_once_indexed(app, app_config, test_project, config_
     )
     assert write_result.exit_code == 0, write_result.output
 
-    # --wait is a compatibility flag in the event-index flow and returns immediately.
-    result = runner.invoke(cli_app, ["status", "--wait", "--json"])
+    # --wait polls until every readiness stage settles. The short --timeout keeps a
+    # regression cheap: a stage that never drains fails here in five seconds instead of
+    # passing after the 30s default.
+    started = time.monotonic()
+    result = runner.invoke(cli_app, ["status", "--wait", "--json", "--timeout", "5"])
+    elapsed = time.monotonic() - started
 
     assert result.exit_code == 0, result.output
     start = result.output.index("{")
     data = json.loads(result.output[start:])
     assert data["total_files"] == 1
     assert data["observed_files"][0]["path"] == "test-notes/Wait Test Note.md"
+    assert data["readiness"]["phase"] == "idle", data["readiness"]
+    assert elapsed < 3.0, data["readiness"]
 
 
 def test_unindexed_status_counts_files_without_hashing(

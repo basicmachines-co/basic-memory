@@ -405,7 +405,10 @@ async def get_project_index_runner(
     return LocalProjectIndexRunner(
         project_repository=project_repository,
         session_maker=session_maker,
-        runtime_factory=LocalProjectIndexRuntimeFactory(read_cache=read_cache),
+        runtime_factory=LocalProjectIndexRuntimeFactory(
+            read_cache=read_cache,
+            session_maker=session_maker,
+        ),
     )
 
 
@@ -417,6 +420,7 @@ async def get_project_index_observer(
     return LocalProjectIndexRunner(
         project_repository=project_repository,
         session_maker=session_maker,
+        runtime_factory=LocalProjectIndexRuntimeFactory(session_maker=session_maker),
     )
 
 

@@ -733,9 +733,17 @@ class LocalProjectIndexRuntimeFactory:
     read_max_concurrent: int = 8
     index_max_concurrent: int = 8
     read_cache: ReadCacheInvalidator | None = None
+    # Trigger: the composition root already serves requests on its own session maker.
+    # Why: the runtime must read the database the caller wrote to, not a second engine
+    # rebuilt from config (see build_local_index_project_dependencies).
+    # Outcome: forwarded to the provider; None keeps the config-derived engine.
+    session_maker: async_sessionmaker[AsyncSession] | None = None
 
     async def dependencies_for_project(self, project: Project) -> LocalIndexProjectDependencies:
-        return await self.dependency_provider.dependencies_for_project(project)
+        return await self.dependency_provider.dependencies_for_project(
+            project,
+            session_maker=self.session_maker,
+        )
 
     def runtime_from_dependencies(
         self,
