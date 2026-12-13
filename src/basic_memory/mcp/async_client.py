@@ -18,6 +18,11 @@ from basic_memory.config import (
     ProjectMode,
     has_cloud_credentials,
 )
+from basic_memory.runtime.api_container import (
+    ApiContainer,
+    has_installed_container,
+    installed_container,
+)
 
 if TYPE_CHECKING:
     # FastAPI is only needed when a request routes through the local ASGI
@@ -255,11 +260,6 @@ async def _open_standalone_read_cache(resources: AsyncExitStack) -> None:
     deletes would leave entries a running MCP server keeps serving.
     """
     # Imported on first local-ASGI use so CLI startup never pays for Redis (#886).
-    from basic_memory.api.container import (
-        ApiContainer,
-        has_installed_container,
-        installed_container,
-    )
     from basic_memory.read_cache.lifecycle import open_redis_read_cache
 
     if has_installed_container():

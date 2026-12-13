@@ -137,8 +137,9 @@ async def _resolve_scope(request: Request) -> ReadCacheScope | None:
 
     container = getattr(request.app.state, "container", None)
     if container is None:
-        # Deferred import avoids api.app -> container -> read_cache circular imports.
-        from basic_memory.api.container import resolve_container
+        # Deferred import: only a request without a host-installed container needs
+        # the composition root.
+        from basic_memory.runtime.api_container import resolve_container
 
         container = resolve_container()
     cache_backend: RedisReadCache | None = container.read_cache

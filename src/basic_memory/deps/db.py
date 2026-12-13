@@ -38,14 +38,15 @@ async def get_engine_factory(
     # Fallback for non-API contexts (CLI): config comes from the composition
     # root rather than a ConfigManager read here.
     logger.debug("Using fallback database connection for non-API context")
-    # Deferred import: importing basic_memory.api at module scope re-enters this
-    # package via api.app -> routers -> deps and fails as a circular import.
-    from basic_memory.api.container import resolve_container
+    # Deferred import: only the non-API fallback needs the composition root, and
+    # importing it here would pull config, database and read-cache wiring into
+    # every deps import.
+    from basic_memory.runtime.api_container import resolve_container
 
     app_config = resolve_container().config
     engine, session_maker = await db.get_or_create_db(app_config.database_path)
     # Deferred import for the same reason as resolve_container above: the
-    # services layer is reached through api.app -> routers -> deps.
+    # services layer is only reached on this borrowed-database fallback.
     from basic_memory.services.initialization import reconcile_projects_with_config_once
 
     # No server lifespan ran initialize_app() for this process, so seed

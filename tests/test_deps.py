@@ -6,8 +6,8 @@ import pytest
 from fastapi import FastAPI, HTTPException, Request
 from httpx import ASGITransport, AsyncClient
 
-from basic_memory.api import container as container_module
-from basic_memory.api.container import ApiContainer, resolve_container
+from basic_memory.runtime.api_container import ApiContainer, resolve_container
+from basic_memory.runtime import api_container as container_module
 from basic_memory.deps import (
     AppConfigDep,
     ReadCacheDep,

@@ -86,7 +86,7 @@ from testcontainers.postgres import PostgresContainer
 
 from httpx import AsyncClient, ASGITransport
 
-import basic_memory.api.container as api_container_module
+import basic_memory.runtime.api_container as api_container_module
 from basic_memory import db
 from basic_memory.config import (
     BasicMemoryConfig,
