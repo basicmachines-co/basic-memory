@@ -26,16 +26,18 @@ from basic_memory.schemas.memory import memory_url_path
 
 @mcp.tool(
     name="bm_delete",
-    title="Delete note",
+    title="Delete note or folder",
     description=(
         "Delete a Basic Memory note (`identifier`) or a directory (`path`). A directory "
         "delete removes every file under it and needs `recursive=true`. Pass "
         "`expected_checksum` (from bm_read) to delete a note only if it is still the "
-        "revision you read. A note that does not exist is an error. This cannot be undone."
+        "revision you read. A note that does not exist is an error. This cannot be undone. "
+        "`output_format='json'` returns action beside the deleted note's title and "
+        "file_path, or the directory's path, total_files and deleted_files."
     ),
     tags={"notes", WRITES_TAG},
     annotations={
-        "title": "Delete note",
+        "title": "Delete note or folder",
         "readOnlyHint": False,
         "destructiveHint": True,
         "idempotentHint": True,

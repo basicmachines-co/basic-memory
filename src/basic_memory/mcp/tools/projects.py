@@ -42,7 +42,11 @@ Workspace = Annotated[
 @mcp.tool(
     name="bm_project_list",
     title="List projects",
-    description="List the Basic Memory projects you can reach, grouped by workspace.",
+    description=(
+        "List the Basic Memory projects you can reach, grouped by workspace. "
+        "`output_format='json'` returns the projects with the default_project, and the "
+        "constrained_project when the server is pinned to one."
+    ),
     tags={"projects"},
     annotations={
         "title": "List projects",
@@ -65,7 +69,9 @@ async def bm_project_list(
     title="Create project",
     description=(
         "Create a Basic Memory project named `name` whose notes live in the folder `path`. "
-        "In Cloud, `workspace` picks the workspace that holds it."
+        "In Cloud, `workspace` picks the workspace that holds it. "
+        "`output_format='json'` returns name, external_id, path, is_default, created, "
+        "already_exists and indexing."
     ),
     tags={"projects", WRITES_TAG},
     annotations={
@@ -114,7 +120,9 @@ async def bm_project_create(
     title="Recent changes",
     description=(
         "What changed lately in a Basic Memory project: notes, observations or relations "
-        "modified within `since`, newest first, paged."
+        "modified within `since`, newest first, paged. `output_format='json'` returns "
+        "results with page, page_size and has_more, or results: [] with guidance when a "
+        "project was never indexed."
     ),
     tags={"projects"},
     annotations={

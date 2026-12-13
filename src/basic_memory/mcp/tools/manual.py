@@ -24,16 +24,18 @@ from basic_memory.mcp.tool_params import OutputFormat
 
 @mcp.tool(
     name="bm_man",
-    title="Manual",
+    title="Read manual",
     description=(
         "Read the Basic Memory manual. With no arguments, the index of every page. "
         "`page` reads one page: 'bm-search(3)' for an MCP tool, 'grep(1)' for a shell "
         "command; a tool name such as 'bm_search' works too. `query` lists the pages "
-        "that mention every word given, like `man -k`."
+        "that mention every word given, like `man -k`. `output_format='json'` returns "
+        "the page's content beside its page, summary and tool, or the query's results, "
+        "or the pages index."
     ),
     tags={"navigation"},
     annotations={
-        "title": "Manual",
+        "title": "Read manual",
         "readOnlyHint": True,
         "destructiveHint": False,
         "idempotentHint": True,

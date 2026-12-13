@@ -42,10 +42,10 @@ The shell counterpart is find(1).
 - **name** (string | null, optional, default: None) — File-name glob, e.g. '*.md'. Not with `filters`.
 - **filters** (object | null, optional, default: None) — Frontmatter filters as {field: condition}. Nested fields use dot notation ("schema.confidence"). A condition is a value for equality ({"status": "draft"}), null for absent-or-null ({"owner": null}), a list for contains-all ({"tags": ["a", "b"]}), or an operator object with $gt, $gte, $lt, $lte, $in, $between, $contains or $exists, e.g. {"priority": {"$in": ["high"]}}. Several operators on one field AND together.
 - **fields** (array | null, optional, default: None) — Frontmatter fields to return per note (dot paths allowed), e.g. ["title", "priority"]. Needs `filters`.
-- **depth** (integer, optional, default: 10) — Folder levels to search (1-10).
-- **page** (integer, optional, default: 1) — Page number.
-- **page_size** (integer, optional, default: 10) — Results per page (1-100).
-- **output_format** (optional, default: "text")
+- **depth** (integer, optional, default: 10) — Folder levels to search.
+- **page** (integer, optional, default: 1) — Page number, counted from 1. A result that has more names the call that fetches the next page.
+- **page_size** (integer, optional, default: 10) — Results per page. A result that has more names the next call.
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats. The default differs per tool.
 
 ## EXAMPLES
 

@@ -7,9 +7,12 @@ from collections.abc import Callable
 from typing import Any, cast
 
 import pytest
+from fastmcp import Client
 
 from basic_memory.mcp import tools
 from basic_memory.mcp.server import mcp
+from basic_memory.mcp.tools import bm_write
+from basic_memory.schemas.v2.project_changes import ProjectChangesResponse
 
 
 EXPECTED_TOOL_SIGNATURES: dict[str, list[str]] = {
@@ -319,3 +322,127 @@ async def test_project_and_path_descriptions_state_the_relative_path_rule():
         assert "A leading folder is always a folder" in project_text, name
         for text in (description, project_text):
             assert "must agree" not in text, name
+
+
+# --- Model-facing schema prose ---
+
+# The JSON results bm_read returns, which its description names instead of a schema.
+BM_READ_JSON_KEYS = {"title", "permalink", "file_path", "content", "frontmatter", "checksum"}
+BM_READ_SLICE_KEYS = BM_READ_JSON_KEYS | {
+    "section",
+    "start_line",
+    "end_line",
+    "total_lines",
+    "has_more",
+    "next_start_line",
+    "next_end_line",
+}
+BM_READ_METADATA_KEYS = {"title", "permalink", "file_path", "checksum", "updated_at"}
+
+
+def _input_descriptions(tool: Any) -> dict[str, str]:
+    """Each input property's description, following a ``$ref`` into the schema's ``$defs``."""
+    schema = tool.to_mcp_tool().input_schema
+    definitions = schema.get("$defs") or {}
+    descriptions: dict[str, str] = {}
+    for name, prop in (schema.get("properties") or {}).items():
+        reference = prop.get("$ref")
+        if not prop.get("description") and reference:
+            prop = definitions.get(reference.rsplit("/", 1)[-1]) or {}
+        descriptions[name] = prop.get("description") or ""
+    return descriptions
+
+
+@pytest.mark.asyncio
+async def test_every_tool_input_property_has_a_description():
+    """A model reads the schema, not the source: every argument says what it takes."""
+    for tool in await mcp.list_tools(run_middleware=False):
+        undescribed = [name for name, text in _input_descriptions(tool).items() if not text.strip()]
+        assert not undescribed, f"Tool '{tool.name}' has undescribed inputs: {undescribed}"
+
+
+@pytest.mark.asyncio
+async def test_tools_with_output_format_describe_both_formats():
+    """Both formats return the same facts, and the description says so once for all tools."""
+    described = []
+    for tool in await mcp.list_tools(run_middleware=False):
+        descriptions = _input_descriptions(tool)
+        if "output_format" not in descriptions:
+            continue
+        described.append(tool.name)
+        text = descriptions["output_format"]
+        assert "`text`" in text, tool.name
+        assert "`json`" in text, tool.name
+        assert "structured content" in text, tool.name
+    # bm_graph is the only tool that returns no result to choose a format for.
+    assert len(described) == 17
+
+
+@pytest.mark.asyncio
+async def test_bm_changes_advertises_its_page_shape():
+    """bm_changes returns a page, so its schema names the page fields, not `object`."""
+    tool = next(t for t in await mcp.list_tools(run_middleware=False) if t.name == "bm_changes")
+    schema = tool.to_mcp_tool().output_schema
+
+    assert schema is not None
+    assert schema["x-fastmcp-wrap-result"] is True
+    # A refusal is still `{"result": "<message>"}`, so the string arm stays.
+    assert {"type": "string"} in schema["properties"]["result"]["anyOf"]
+    page = schema["$defs"]["ProjectChangesResponse"]
+    assert {"head", "next_after", "has_more", "changes"} <= set(page["properties"])
+
+
+@pytest.mark.asyncio
+async def test_bm_changes_json_result_matches_the_advertised_schema(client, test_project):
+    """The advertised page schema describes the payload the in-memory client receives."""
+    await bm_write(identifier="changes/a.md", content="# A", project=test_project.name)
+
+    async with Client(mcp) as mcp_client:
+        result = await mcp_client.call_tool(
+            "bm_changes", {"output_format": "json", "project": test_project.name}
+        )
+
+    structured = result.structured_content or {}
+    page = ProjectChangesResponse.model_validate(structured["result"])
+    assert page.head == page.next_after == 1
+    assert page.has_more is False
+    [change] = page.changes
+    assert change.position == 1
+    assert change.operation == "created"
+    assert change.file_path == "changes/a.md"
+    assert change.previous_file_path is None
+    assert change.db_checksum
+
+
+@pytest.mark.asyncio
+async def test_bm_read_json_results_match_its_description(client, test_project):
+    """bm_read advertises no output schema, so its description carries the JSON shape."""
+    tool = next(t for t in await mcp.list_tools(run_middleware=False) if t.name == "bm_read")
+    # An explicit schema would obligate structured content for images and documents too,
+    # duplicating their bytes; the shape is documented in prose instead.
+    assert tool.to_mcp_tool().output_schema is None
+
+    await bm_write(identifier="reads/a.md", content="# A\n\ntext\n", project=test_project.name)
+    call = {"identifier": "reads/a.md", "output_format": "json", "project": test_project.name}
+
+    async with Client(mcp) as mcp_client:
+        whole = await mcp_client.call_tool("bm_read", call)
+        sliced = await mcp_client.call_tool("bm_read", {**call, "start_line": 1, "end_line": 2})
+        metadata = await mcp_client.call_tool("bm_read", {**call, "include_content": False})
+
+    assert set(whole.structured_content or {}) == BM_READ_JSON_KEYS
+    assert set(sliced.structured_content or {}) == BM_READ_SLICE_KEYS
+    assert set(metadata.structured_content or {}) == BM_READ_METADATA_KEYS
+
+
+@pytest.mark.asyncio
+async def test_bm_man_and_bm_delete_titles_say_what_they_reach():
+    """A title names the whole reach of the tool, in the metadata a directory reads."""
+    tools_by_name = {tool.name: tool for tool in await mcp.list_tools(run_middleware=False)}
+
+    for name, title in (("bm_man", "Read manual"), ("bm_delete", "Delete note or folder")):
+        tool = tools_by_name[name]
+        assert tool.title == title, name
+        annotations = tool.to_mcp_tool().annotations
+        assert annotations is not None, name
+        assert annotations.title == title, name

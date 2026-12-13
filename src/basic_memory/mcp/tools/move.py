@@ -42,7 +42,9 @@ from basic_memory.utils import generate_permalink, validate_project_path
         "bm_read) to move a note only if it is still the revision you read. "
         "`destination_project` moves into another project: the note is written there as a "
         "new note (new id and permalink, its own history, links not rewritten) and deleted "
-        "here; a directory moves note by note."
+        "here; a directory moves note by note. `output_format='json'` returns action, title, "
+        "permalink, file_path, checksum and previous_file_path; a directory move returns "
+        "path, destination, total_files, moved_files and failed instead."
     ),
     tags={"notes", WRITES_TAG},
     annotations={

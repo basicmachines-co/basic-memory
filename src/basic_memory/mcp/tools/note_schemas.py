@@ -451,7 +451,9 @@ SCHEMA_ANNOTATIONS = {
         "Check Basic Memory notes against their Picoschema schema: one `note_type`, one "
         "note by `identifier`, or, with neither, every note type that has a schema. A "
         "schema is a note with type: schema whose `entity` field names the note type it "
-        "describes."
+        "describes. Returns how many notes were checked and how many are valid, with "
+        "each note's warnings and errors; a project with no schema, no notes of the "
+        "type, or no schema for it is a NOT_FOUND refusal with guidance instead."
     ),
     tags={"schema"},
     annotations={"title": "Validate notes", **SCHEMA_ANNOTATIONS},
@@ -496,7 +498,11 @@ async def bm_schema_validate(
     title="Infer schema",
     description=(
         "Suggest a Picoschema schema for a Basic Memory note type from the fields its "
-        "notes share. A field is suggested when at least `threshold` of the notes have it."
+        "notes share. A field is suggested when at least `threshold` of the notes have it. "
+        "Returns the suggested fields, how many notes were analyzed, and each field's "
+        "frequency with sample values, beside the fields left out below the threshold; "
+        "with no notes of the type, or no field above the threshold, it is a NOT_FOUND "
+        "refusal naming the type, the threshold and what to try instead."
     ),
     tags={"schema"},
     annotations={"title": "Infer schema", **SCHEMA_ANNOTATIONS},
@@ -526,7 +532,9 @@ async def bm_schema_infer(
     title="Schema drift",
     description=(
         "Compare a Basic Memory note type's notes against its schema and report drift: "
-        "fields the notes added, fields they dropped, and cardinality changes."
+        "fields the notes added, fields they dropped, and cardinality changes. Returns "
+        "those three lists, empty when the notes match the schema; a type with no schema "
+        "or no notes is a NOT_FOUND refusal with guidance instead."
     ),
     tags={"schema"},
     annotations={"title": "Schema drift", **SCHEMA_ANNOTATIONS},

@@ -75,7 +75,9 @@ class NotePlacement:
         "content or arguments set them, or `replace_frontmatter=true` drops them. To change "
         "part of a note use bm_edit. Content may "
         "hold frontmatter, observations "
-        "('- [category] fact #tag') and relations ('- relation_type [[Other Note]]')."
+        "('- [category] fact #tag') and relations ('- relation_type [[Other Note]]'). "
+        "`output_format='json'` returns action, title, permalink, file_path and checksum, "
+        "and for a new note the similar_notes it found."
     ),
     tags={"notes", WRITES_TAG},
     annotations={
