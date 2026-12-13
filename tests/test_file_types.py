@@ -41,6 +41,7 @@ def host_without_mime_database(monkeypatch: pytest.MonkeyPatch) -> None:
         ("board.canvas", "application/json"),
         ("photo.webp", "image/webp"),
         ("data.csv", "text/csv"),
+        ("data.tsv", "text/tab-separated-values"),
     ],
 )
 def test_supported_types_do_not_depend_on_the_host(name: str, expected: str) -> None:
