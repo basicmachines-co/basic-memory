@@ -4,7 +4,7 @@ Frontmatter is checked first. Inference and drift count frontmatter keys as fiel
 Declared frontmatter types are checked against the raw YAML values (#2202).
 """
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
@@ -252,6 +252,65 @@ def test_empty_values_stay_present_because_cardinality_is_not_checked():
 
     assert [fr.status for fr in result.field_results] == ["present", "present"]
     assert result.warnings == []
+
+
+# --- Timestamp enums (#2290 review) ---
+
+
+SLOT_ENUM = SchemaField(
+    name="slot",
+    type="enum",
+    required=True,
+    is_enum=True,
+    enum_values=["2026-12-12T10:30:00+00:00"],
+)
+# What an unquoted `slot: 2026-12-12T10:30:00Z` parses to.
+SLOT = datetime(2026, 12, 12, 10, 30, tzinfo=UTC)
+
+
+def test_an_unquoted_timestamp_satisfies_an_enum_field():
+    """An ordinary schema field compares the timestamp's ISO spelling, not str()."""
+    result = validate_note("slot", _schema(SLOT_ENUM), [], [], {"slot": SLOT})
+
+    [field_result] = result.field_results
+    assert field_result.status == "present"
+    assert field_result.values == ["2026-12-12T10:30:00+00:00"]
+    assert result.warnings == []
+
+
+def test_an_unquoted_timestamp_satisfies_a_declared_frontmatter_enum():
+    result = validate_note("slot", _fm_schema(SLOT_ENUM), [], [], {"slot": SLOT})
+
+    [field_result] = result.field_results
+    assert field_result.status == "present"
+    assert field_result.values == ["2026-12-12T10:30:00+00:00"]
+    assert result.warnings == []
+
+
+def test_a_different_unquoted_timestamp_is_still_an_enum_mismatch():
+    """Normalizing the comparison must not turn every timestamp into a member."""
+    other = datetime(2026, 12, 12, 11, 0, tzinfo=UTC)
+
+    field_result = validate_note("slot", _schema(SLOT_ENUM), [], [], {"slot": other})
+    fm_result = validate_note("slot", _fm_schema(SLOT_ENUM), [], [], {"slot": other})
+
+    assert field_result.field_results[0].status == "enum_mismatch"
+    assert "2026-12-12T11:00:00+00:00" in field_result.warnings[0]
+    assert fm_result.field_results[0].status == "enum_mismatch"
+    assert "2026-12-12T11:00:00+00:00" in fm_result.warnings[0]
+
+
+def test_declared_type_checks_still_read_the_raw_timestamp_value():
+    """Declared types keep the raw YAML type, so a datetime is not an integer."""
+    schema = _fm_schema(SchemaField(name="slot", type="integer", required=False))
+
+    result = validate_note("slot", schema, [], [], {"slot": SLOT})
+
+    [field_result] = result.field_results
+    assert field_result.status == "type_mismatch"
+    assert result.warnings == [
+        "Frontmatter key 'slot' has invalid type: datetime (expected integer)"
+    ]
 
 
 def test_frontmatter_values_skip_nulls():

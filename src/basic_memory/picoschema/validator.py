@@ -19,6 +19,11 @@ settings.frontmatter rules also compare the raw YAML value against the declared
 scalar or array-item type (#2202). Empty strings, empty lists and cardinality are
 not checked.
 
+Enum membership compares the normalized (ISO 8601) text of a frontmatter value, so
+an unquoted `slot: 2026-12-12T10:30:00Z` matches the quoted enum
+"2026-12-12T10:30:00+00:00". Both checks read the single frontmatter dict the caller
+passes -- the authoritative accepted revision, pending file writes included.
+
 Validation is soft by default (warn mode). Unmatched observations and relations
 are informational, not errors -- schemas are a subset, not a straitjacket.
 """
@@ -27,6 +32,10 @@ from dataclasses import dataclass, field as dataclass_field
 from datetime import date, datetime
 from typing import Any, assert_never
 
+from basic_memory.markdown.entity_parser import (
+    normalize_frontmatter_metadata,
+    normalize_frontmatter_value,
+)
 from basic_memory.picoschema.inference import ObservationData, RelationData, frontmatter_values
 from basic_memory.picoschema.parser import SchemaDefinition, SchemaField, ValidationMode
 from basic_memory.utils import parse_tags
@@ -91,7 +100,16 @@ def validate_note(
     # Build lookup structures from the note's actual content
     obs_by_category = _group_observations(observations)
     rel_by_type = _group_relations(relations)
-    values_by_key = frontmatter_values(frontmatter) if frontmatter is not None else {}
+    # Trigger: an ordinary schema field is satisfied by a frontmatter key.
+    # Why: the note's YAML may hold a date or datetime where the schema's enum quotes
+    #   the same instant, so membership must compare the indexer's ISO 8601 text.
+    # Outcome: an unquoted `slot: 2026-12-12T10:30:00Z` matches the quoted enum; the
+    #   raw dict is untouched, so declared-type checks keep the YAML type.
+    values_by_key = (
+        frontmatter_values(normalize_frontmatter_metadata(frontmatter))
+        if frontmatter is not None
+        else {}
+    )
 
     # Track which observation categories and relation types are matched by schema fields
     matched_categories: set[str] = set()
@@ -339,8 +357,12 @@ def _validate_frontmatter_field(
         )
 
     # --- Enum validation ---
+    # Trigger: the schema declares `slot?(enum): ["2026-12-12T10:30:00+00:00"]`.
+    # Why: YAML parses an unquoted ISO timestamp into a datetime, and str() spells it
+    #   with a space instead of the enum's ISO 8601 `T` (#2290 review).
+    # Outcome: membership compares the normalized ISO text, like the schema's own.
     if schema_field.is_enum:
-        str_value = str(value)
+        str_value = str(normalize_frontmatter_value(value))
         if str_value not in schema_field.enum_values:
             allowed = ", ".join(schema_field.enum_values)
             return FieldResult(

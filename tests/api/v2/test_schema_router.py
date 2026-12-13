@@ -2082,3 +2082,141 @@ async def test_frontmatter_satisfies_schema_fields_in_validate_infer_and_diff(
     drift = await client.get(f"{v2_project_url}/schema/diff/meeting")
     assert drift.status_code == 200
     assert drift.json()["dropped_fields"] == []
+
+
+# --- Timestamp enums through strict validation (#2290 review) ---
+
+
+SLOT_TIME = "2026-12-12T10:30:00+00:00"
+SLOT_YAML = "2026-12-12T10:30:00Z"
+
+
+async def create_timestamp_enum_schema(
+    entity_service,
+    search_service,
+    *,
+    entity: str,
+    enum_path: str,
+):
+    """Create a strict schema note whose `slot` enum allows one ISO timestamp."""
+    rule = {"slot?(enum)": [SLOT_TIME]}
+    settings: dict[str, Any] = {"validation": "strict"}
+    if enum_path == "settings.frontmatter":
+        settings["frontmatter"] = rule
+    schema_entity, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title=f"{entity} Schema",
+            directory="schemas",
+            note_type="schema",
+            entity_metadata={
+                "entity": entity,
+                "version": 1,
+                "schema": rule if enum_path == "schema" else {"note?": "string"},
+                "settings": settings,
+            },
+            content="Schema with a timestamp enum.\n",
+        )
+    )
+    await search_service.index_entity(schema_entity)
+
+
+async def accept_pending_slot_note(
+    test_project: Project,
+    session_maker,
+    entity: Entity,
+    *,
+    slot: str,
+):
+    """Accept a revision whose unquoted `slot:` still waits to be written to the file."""
+    repository = NoteContentRepository(project_id=test_project.id)
+    async with db.scoped_session(session_maker) as session:
+        await repository.upsert(
+            session,
+            {
+                "entity_id": entity.id,
+                "markdown_content": dedent(f"""\
+                    ---
+                    title: {entity.title}
+                    permalink: {entity.permalink}
+                    type: {entity.note_type}
+                    slot: {slot}
+                    ---
+
+                    ## Observations
+                    - [note] slot timestamp, not yet materialized
+                """),
+                "db_version": 60,
+                "db_checksum": f"slot-{slot}",
+                "file_write_status": "pending",
+                "last_source": "test",
+            },
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enum_path", ["schema", "settings.frontmatter"])
+async def test_an_unquoted_timestamp_satisfies_a_timestamp_enum(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+    session_maker,
+    enum_path: str,
+):
+    """`slot: 2026-12-12T10:30:00Z` matches the quoted ISO enum on either path."""
+    await create_timestamp_enum_schema(
+        entity_service, search_service, entity="pilot_timestamp_ok", enum_path=enum_path
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Slot timestamp",
+        note_type="pilot_timestamp_ok",
+        entity_metadata={},
+    )
+    await accept_pending_slot_note(test_project, session_maker, note_entity, slot=SLOT_YAML)
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["errors"] == []
+    slot = next(fr for fr in result["field_results"] if fr["field_name"] == "slot")
+    assert slot["status"] == "present"
+    assert slot["values"] == [SLOT_TIME]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enum_path", ["schema", "settings.frontmatter"])
+async def test_a_different_unquoted_timestamp_is_still_an_enum_mismatch(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+    session_maker,
+    enum_path: str,
+):
+    """The negative control: a timestamp outside the enum is still rejected."""
+    await create_timestamp_enum_schema(
+        entity_service, search_service, entity="pilot_timestamp_bad", enum_path=enum_path
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Slot timestamp bad",
+        note_type="pilot_timestamp_bad",
+        entity_metadata={},
+    )
+    await accept_pending_slot_note(
+        test_project, session_maker, note_entity, slot="2026-12-12T11:00:00Z"
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is False
+    assert len(result["errors"]) == 1
+    assert "slot" in result["errors"][0]
+    slot = next(fr for fr in result["field_results"] if fr["field_name"] == "slot")
+    assert slot["status"] == "enum_mismatch"
+    assert slot["values"] == ["2026-12-12T11:00:00+00:00"]
