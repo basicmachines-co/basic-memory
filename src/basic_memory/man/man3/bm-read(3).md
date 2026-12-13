@@ -114,7 +114,7 @@ bm_read(identifier="plans/launch-plan.md", include_content=False,
 #    "file_path": "plans/launch-plan.md", "checksum": "13e0d14c…",
 #    "updated_at": "2026-10-23T14:47:04.550062-05:00"}
 
-bm_read(identifier="demo/plans/launch-plan.md", start_line=1, end_line=4, project="demo")
+bm_read(identifier="plans/launch-plan.md", start_line=1, end_line=4, project="demo")
 # → Lines 1-4 of 21 (document, including frontmatter); next: start_line=5, end_line=8
 #   1: ---
 #   2: title: launch-plan
