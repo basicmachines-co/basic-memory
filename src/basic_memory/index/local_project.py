@@ -102,7 +102,11 @@ from basic_memory.runtime.jobs import (
     RuntimeProjectIndexJobRequest,
 )
 from basic_memory.runtime.projects import ProjectRuntimeReference
-from basic_memory.runtime.storage import RuntimeFilePath
+from basic_memory.runtime.storage import (
+    RUNTIME_MARKDOWN_CONTENT_TYPE,
+    RuntimeFilePath,
+    runtime_file_path_is_markdown_note,
+)
 from basic_memory.schemas.project_index import ProjectIndexRunResponse
 from basic_memory.schemas.v2.project_index import (
     ProjectIndexResponse,
@@ -653,9 +657,25 @@ class LocalIndexFileBatchReader(IndexFileBatchReader[IndexInputFile]):
         file_path: str,
     ) -> IndexFileBatchReadOutcome[IndexInputFile]:
         try:
-            file_bytes = await self.file_service.read_file_bytes(file_path)
+            # Trigger: the planned file is not a markdown note (a PDF, image, or other asset).
+            # Why: metadata-only indexing needs only the checksum, while reading the whole
+            # binary kept every planned file alive at once through the batch gather (#382).
+            # Outcome: the checksum streams in 64 KiB chunks and `content` stays None, the
+            # shape the batch indexer already accepts for regular files.
+            content_type = self.file_service.content_type(file_path)
+            if content_type == RUNTIME_MARKDOWN_CONTENT_TYPE and runtime_file_path_is_markdown_note(
+                file_path
+            ):
+                file_bytes = await self.file_service.read_file_bytes(file_path)
+                content = file_bytes
+                checksum = await compute_checksum(file_bytes)
+            else:
+                content = None
+                checksum = await self.file_service.compute_checksum(file_path)
             file_metadata = await self.file_service.get_file_metadata(file_path)
-        except FileOperationError as exc:
+        except (FileOperationError, FileError) as exc:
+            # A vanished file surfaces as a chained FileNotFoundError from either read;
+            # anything else is a real failure the batch runner must see.
             if isinstance(exc.__cause__, FileNotFoundError):
                 return IndexFileBatchReadOutcome.terminal(
                     IndexFileJobResult(
@@ -676,11 +696,11 @@ class LocalIndexFileBatchReader(IndexFileBatchReader[IndexInputFile]):
             IndexInputFile(
                 path=file_path,
                 size=file_metadata.size,
-                checksum=await compute_checksum(file_bytes),
-                content_type=self.file_service.content_type(file_path),
+                checksum=checksum,
+                content_type=content_type,
                 last_modified=file_metadata.modified_at,
                 created_at=file_metadata.created_at,
-                content=file_bytes,
+                content=content,
             )
         )
 
