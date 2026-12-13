@@ -20,7 +20,7 @@ verified: 0.24.1 mcp
 ```
 bm_read(identifier, project, section=None, start_line=None, end_line=None,
         max_tokens=None, include_frontmatter=True, include_content=True,
-        output_format="text")
+        output_format="text", source_path=None)
 ```
 
 Cloud additionally supports the following hosted signature. These options are not
@@ -68,6 +68,7 @@ The shell counterpart is cat(1).
 - **include_frontmatter** (boolean, optional, default: True) — Include the YAML frontmatter in a whole-note read.
 - **include_content** (boolean, optional, default: True) — False returns only title, paths, checksum and updated_at.
 - **output_format** (optional, default: "text")
+- **source_path** (string | null, optional, default: None) — Project-relative path of the note containing this wiki link. Prefer matches near that note.
 
 ## CLOUD PARAMETERS
 

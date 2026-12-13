@@ -136,7 +136,12 @@ async def same_name_setup(app, config_manager, engine_factory, tmp_path_factory,
     monkeypatch.setattr(project_context, "get_active_project", local_app_lacks_the_cloud_project)
     monkeypatch.setattr(async_client, "_cloud_client", recording_cloud_client)
 
-    return {"cloud_id": cloud_row.external_id, "cloud_workspaces": cloud_workspaces}
+    return {
+        "cloud_id": cloud_row.external_id,
+        "cloud_workspaces": cloud_workspaces,
+        "local_dir": local_dir,
+        "cloud_dir": cloud_dir,
+    }
 
 
 @pytest.mark.asyncio
@@ -227,6 +232,43 @@ async def test_bm_read_with_the_bare_name_reads_the_local_note(same_name_setup):
 
     assert isinstance(content, str)
     assert LOCAL_BODY in content
+    assert same_name_setup["cloud_workspaces"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_external_id", [False, True])
+async def test_bm_write_with_a_qualified_project_writes_the_cloud_note(
+    same_name_setup, use_external_id
+):
+    """A write through ``ws/main`` lands in the cloud project, never the local namesake."""
+    from basic_memory.mcp.tools import bm_write
+
+    project = same_name_setup["cloud_id"] if use_external_id else "ws/main"
+    await bm_write(
+        identifier="todo2.md",
+        content="# extra\n\nWritten to the cloud copy.\n",
+        project=project,
+    )
+
+    assert (same_name_setup["cloud_dir"] / "todo2.md").exists()
+    assert not (same_name_setup["local_dir"] / "todo2.md").exists()
+    assert LOCAL_BODY in (same_name_setup["local_dir"] / "todo.md").read_text()
+    assert same_name_setup["cloud_workspaces"] == ["ws-tenant"]
+
+
+@pytest.mark.asyncio
+async def test_bm_write_with_the_bare_name_writes_the_local_note(same_name_setup):
+    """An unqualified name still writes the local project and leaves the cloud one alone."""
+    from basic_memory.mcp.tools import bm_write
+
+    await bm_write(
+        identifier="todo3.md",
+        content="# extra\n\nWritten to the local copy.\n",
+        project="main",
+    )
+
+    assert (same_name_setup["local_dir"] / "todo3.md").exists()
+    assert not (same_name_setup["cloud_dir"] / "todo3.md").exists()
     assert same_name_setup["cloud_workspaces"] == []
 
 

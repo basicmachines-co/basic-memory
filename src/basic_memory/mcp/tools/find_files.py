@@ -184,6 +184,9 @@ def _format_hits(hits: dict[str, Any], path: str, *, next_call: str | None) -> s
     """One line per matching note: its path and title, then any projected fields."""
     results = hits["results"]
     if not results:
+        page = hits["current_page"]
+        if page > 1:
+            return f"No results on page {page}. Try page 1."
         return f"No notes under '{path}' match the filters."
     lines = [f"{hits.get('total', len(results))} notes under '{path}' match:", ""]
     for row in results:
