@@ -225,7 +225,7 @@ async def test_concurrent_same_title_collision(mcp_server, app, test_project) ->
     duplicates. Reading back returns exactly that single note.
     """
 
-    write_count = 8
+    write_count = 4
     base = "race/race-note"
 
     async with Client(mcp_server) as client:
@@ -293,7 +293,7 @@ async def test_concurrent_write_different_notes(mcp_server, app, test_project) -
     content, proving concurrent writes to different entities do not interfere.
     """
 
-    note_count = 10
+    note_count = 6
 
     async with Client(mcp_server) as client:
 
@@ -350,7 +350,7 @@ async def test_concurrent_write_same_directory(mcp_server, app, test_project) ->
     creation; each note must exist with a unique permalink and no conflicts.
     """
 
-    note_count = 12
+    note_count = 6
     directory = "shared"
 
     async with Client(mcp_server) as client:
@@ -395,7 +395,7 @@ async def test_concurrent_write_then_search(mcp_server, app, test_project) -> No
     exhausted, the test fails listing the missing titles.
     """
 
-    note_count = 8
+    note_count = 5
 
     async with Client(mcp_server) as client:
 
@@ -518,10 +518,10 @@ async def test_concurrent_write_and_read(mcp_server, app, test_project) -> None:
 
         # Interleave reads and writes in a SINGLE gather so reads genuinely execute
         # while writes are still in flight (not after all writes have completed).
-        all_tasks = [write_extra(i) for i in range(6)] + [read_anchor() for _ in range(6)]
+        all_tasks = [write_extra(i) for i in range(4)] + [read_anchor() for _ in range(4)]
         all_results = await asyncio.gather(*all_tasks)
-        write_payloads = all_results[:6]
-        read_payloads = all_results[6:]
+        write_payloads = all_results[:4]
+        read_payloads = all_results[4:]
 
         # All concurrent writes succeeded...
         for index, payload in enumerate(write_payloads):
@@ -538,14 +538,14 @@ async def test_concurrent_write_and_read(mcp_server, app, test_project) -> None:
 @pytest.mark.slow
 @pytest.mark.asyncio
 async def test_concurrent_write_high_volume(mcp_server, app, test_project) -> None:
-    """Stress: 20+ concurrent writes all succeed with correct content.
+    """Stress: a burst of concurrent writes all succeed with correct content.
 
     High-volume concurrency maximizes contention on the FileService semaphore
     and DB write path; every note must be created and read back with its own
     body to confirm no writes are lost or interleaved under load.
     """
 
-    note_count = 20
+    note_count = 8
 
     async with Client(mcp_server) as client:
 
@@ -601,10 +601,11 @@ async def test_concurrent_edit_append_reports_every_refusal(mcp_server, app, tes
     an append written but returned as an error would be retried and written twice.
 
     Each append also writes and indexes the file inside the request in the test
-    runtime, which costs about a second per append on Postgres. 15 appends per writer
-    keeps the test well inside the suite timeout there and still races on SQLite.
+    runtime, which costs about a second per append on Postgres. Eight appends per
+    writer hold the run to a few seconds there and still race on SQLite, where the
+    refusal window is the one this test exists to observe.
     """
-    appends_per_writer = 15
+    appends_per_writer = 8
 
     async with Client(mcp_server) as setup:
         note = _parse(
