@@ -899,7 +899,7 @@ async def create_typed_frontmatter_schema(
     search_service,
     *,
     entity: str,
-    frontmatter: dict[str, str],
+    frontmatter: dict[str, Any],
     validation: str = "strict",
 ):
     """Create a schema note whose settings.frontmatter declares key types."""
@@ -2347,6 +2347,153 @@ async def test_an_unknown_shorthand_tag_fails_a_strict_content_tag_enum(
     tags = next(fr for fr in result["field_results"] if fr["field_name"] == "tags")
     assert tags["status"] == "enum_mismatch"
     assert tags["values"] == ["infra", "oncall"]
+
+
+@pytest.mark.asyncio
+async def test_a_hash_prefixed_tag_list_satisfies_a_strict_content_tag_enum(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """`tags: ["#infra", hiring]` spells the tags the indexer stores."""
+    await create_tag_enum_schema(entity_service, search_service, entity="pilot_tag_enum_hash")
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Hash tags enum",
+        note_type="pilot_tag_enum_hash",
+        entity_metadata={"tags": ["#infra", "hiring"]},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["errors"] == []
+    tags = next(fr for fr in result["field_results"] if fr["field_name"] == "tags")
+    assert tags["status"] == "present"
+    assert tags["values"] == ["infra", "hiring"]
+
+
+@pytest.mark.asyncio
+async def test_a_comma_inside_a_tag_list_item_satisfies_a_strict_content_tag_enum(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """`tags: ["infra, hiring"]` is the shorthand written as one list item."""
+    await create_tag_enum_schema(entity_service, search_service, entity="pilot_tag_enum_comma")
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Comma tags enum",
+        note_type="pilot_tag_enum_comma",
+        entity_metadata={"tags": ["infra, hiring"]},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["errors"] == []
+    tags = next(fr for fr in result["field_results"] if fr["field_name"] == "tags")
+    assert tags["status"] == "present"
+    assert tags["values"] == ["infra", "hiring"]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_tag_in_a_tag_list_fails_a_strict_content_tag_enum(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """The negative control: reading the tags adds no new members."""
+    await create_tag_enum_schema(entity_service, search_service, entity="pilot_tag_enum_bad_list")
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Bad list tags enum",
+        note_type="pilot_tag_enum_bad_list",
+        entity_metadata={"tags": ["#infra", "oncall"]},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is False
+    assert len(result["errors"]) == 1
+    assert "oncall" in result["errors"][0]
+    tags = next(fr for fr in result["field_results"] if fr["field_name"] == "tags")
+    assert tags["status"] == "enum_mismatch"
+    assert tags["values"] == ["infra", "oncall"]
+
+
+@pytest.mark.asyncio
+async def test_a_hash_prefixed_tag_list_satisfies_a_declared_frontmatter_tag_enum(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """A settings.frontmatter `tags?(enum)` reads the same tags as the content path."""
+    await create_typed_frontmatter_schema(
+        entity_service,
+        search_service,
+        entity="pilot_tag_fm_enum",
+        frontmatter={"tags?(enum)": ["infra", "hiring"]},
+        validation="strict",
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Declared frontmatter tags enum",
+        note_type="pilot_tag_fm_enum",
+        entity_metadata={"tags": ["#infra", "hiring"]},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["errors"] == []
+    tags = next(fr for fr in result["field_results"] if fr["field_name"] == "tags")
+    assert tags["status"] == "present"
+    assert tags["values"] == ["infra", "hiring"]
+
+
+@pytest.mark.asyncio
+async def test_an_empty_tag_list_fails_a_required_strict_frontmatter_tag_enum(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """`tags: []` spells no tags, so a required enum reports the key missing."""
+    await create_typed_frontmatter_schema(
+        entity_service,
+        search_service,
+        entity="pilot_tag_fm_enum_empty",
+        frontmatter={"tags(enum)": ["infra", "hiring"]},
+        validation="strict",
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Empty declared frontmatter tags enum",
+        note_type="pilot_tag_fm_enum_empty",
+        entity_metadata={"tags": []},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is False
+    assert result["errors"] == ["Missing required frontmatter key: tags"]
+    tags = next(fr for fr in result["field_results"] if fr["field_name"] == "tags")
+    assert tags["status"] == "missing"
 
 
 # --- Timestamp enums through strict validation (#2290 review) ---

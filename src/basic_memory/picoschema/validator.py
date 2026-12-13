@@ -17,14 +17,18 @@ name are not consulted.
 
 settings.frontmatter rules also compare the raw YAML value against the declared
 scalar or array-item type (#2202). Empty strings, empty lists and cardinality are
-not checked.
+not checked, except that a `tags` value spelling no tags (`[]`, `[null]`, `[""]`,
+`""`) counts as the key missing.
 
 Enum membership compares the normalized (ISO 8601) text of a frontmatter value, so
 an unquoted `slot: 2026-12-12T10:30:00Z` matches the quoted enum
 "2026-12-12T10:30:00+00:00". A declared enum member written as an unquoted YAML
 timestamp is normalized the same way by the parser, so both sides compare ISO 8601
-text. A bare `tags: infra, hiring` is note-format shorthand, so it is split into its
-tags before membership is compared and satisfies `tags(enum): [infra, hiring]`.
+text. A `tags` value is note-format shorthand in every spelling -- the bare
+`tags: infra, hiring` string, a list whose items repeat it, and a tag written
+`#infra` -- so it is read through parse_tags before membership is compared, and
+`tags(enum): [infra, hiring]` compares tag names rather than the author's spelling.
+A spelling that names no tags is a missing key, not an empty member list.
 Both checks read the single frontmatter dict the caller
 passes -- the authoritative accepted revision, pending file writes included.
 
@@ -107,8 +111,8 @@ def validate_note(
     # Trigger: an ordinary schema field is satisfied by a frontmatter key.
     # Why: the note's YAML may hold a date or datetime where the schema's enum quotes
     #   the same instant, so membership must compare the indexer's ISO 8601 text. A
-    #   bare `tags: infra, hiring` is note-format shorthand the indexer splits into
-    #   tags, so membership compares its tags the same way.
+    #   `tags` value is note-format shorthand in every spelling the indexer splits
+    #   into tags, so membership compares its tags the same way.
     # Outcome: an unquoted `slot: 2026-12-12T10:30:00Z` matches the quoted enum and
     #   `tags: infra, hiring` matches `tags(enum): [infra, hiring]`; the raw dict is
     #   untouched, so declared-type checks keep the YAML type.
@@ -337,7 +341,29 @@ def _yaml_type_name(value: Any) -> str:
             return type(value).__name__
 
 
+def _tag_values(value: Any) -> list[str]:
+    """The tags a frontmatter `tags` value spells, as the indexer reads them.
+
+    parse_tags flattens a comma-separated string, a list whose items repeat that
+    shorthand, and strips a leading `#`, so every spelling of the same tags compares
+    equal to the declared tag names.
+    """
+    return list(parse_tags(value))
+
+
 # --- Frontmatter Field Validation ---
+
+
+def _missing_frontmatter_key(schema_field: SchemaField) -> FieldResult:
+    """The result for a frontmatter key the note does not carry.
+
+    Callers report a required missing key as a warning, or an error in strict mode.
+    """
+    return FieldResult(
+        field=schema_field,
+        status="missing",
+        message=f"Missing frontmatter key: {schema_field.name}",
+    )
 
 
 def _validate_frontmatter_field(
@@ -353,32 +379,43 @@ def _validate_frontmatter_field(
     value = frontmatter.get(schema_field.name)
 
     if value is None:
-        return FieldResult(
-            field=schema_field,
-            status="missing",
-            message=f"Missing frontmatter key: {schema_field.name}",
-        )
+        return _missing_frontmatter_key(schema_field)
 
     # --- Enum validation ---
     # Trigger: the schema declares `slot?(enum): ["2026-12-12T10:30:00+00:00"]`.
     # Why: YAML parses an unquoted ISO timestamp into a datetime, and str() spells it
-    #   with a space instead of the enum's ISO 8601 `T` (#2290 review).
-    # Outcome: membership compares the normalized ISO text, like the schema's own.
+    #   with a space instead of the enum's ISO 8601 `T` (#2290 review). A `tags` enum
+    #   declares tag names, so a list or shorthand spelling is read through parse_tags
+    #   like the indexer reads it.
+    # Outcome: membership compares the normalized ISO text, or the tag names, against
+    #   the declared members; other keys still report one value per key.
     if schema_field.is_enum:
-        str_value = str(normalize_frontmatter_value(value))
-        if str_value not in schema_field.enum_values:
+        values = (
+            _tag_values(value)
+            if schema_field.name in TAG_SHORTHAND_FIELDS and isinstance(value, (str, list))
+            else [str(normalize_frontmatter_value(value))]
+        )
+        # Trigger: `tags: []`, `[null]`, `[""]` or `"  "` spell no tags at all.
+        # Why: parse_tags drops them, so an empty list would compare equal to no
+        #   members and pass; a key that spells no tags is missing, not a member.
+        # Outcome: a required tags enum warns, or errors in strict mode, like an
+        #   absent key; every other enum keeps its mismatch diagnostic.
+        if not values:
+            return _missing_frontmatter_key(schema_field)
+        invalid = [v for v in values if v not in schema_field.enum_values]
+        if invalid:
             allowed = ", ".join(schema_field.enum_values)
             return FieldResult(
                 field=schema_field,
                 status="enum_mismatch",
-                values=[str_value],
-                message=f"Frontmatter key '{schema_field.name}' has invalid value: "
-                f"{str_value} (allowed: {allowed})",
+                values=values,
+                message=f"Frontmatter key '{schema_field.name}' has invalid value(s): "
+                f"{', '.join(invalid)} (allowed: {allowed})",
             )
         return FieldResult(
             field=schema_field,
             status="present",
-            values=[str_value],
+            values=values,
         )
 
     # --- Array values ---
@@ -466,16 +503,21 @@ def _record_validation_issue(
 def _values_by_key(frontmatter: dict[str, Any]) -> dict[str, list[str]]:
     """Each frontmatter key's comparable values, with the tags shorthand split.
 
-    Membership compares normalized text, one value per YAML item. A bare
-    `tags: infra, hiring` string is note-format shorthand the indexer already
-    splits into tags, so it is split here too; other keys keep one value per item.
+    Membership compares normalized text, one value per YAML item. A `tags` value is
+    note-format shorthand in every spelling the indexer reads, so it is split here
+    too; other keys keep one value per item.
     """
     normalized = normalize_frontmatter_metadata(frontmatter)
     values = frontmatter_values(normalized)
+    # Trigger: a content field validates against a `tags` frontmatter key.
+    # Why: `tags: "#infra, hiring"`, `tags: ["#infra", "hiring"]` and
+    #   `tags: ["infra, hiring"]` all name the same tags the indexer stores, so enum
+    #   membership must compare tag names, not the spelling.
+    # Outcome: tags give one value per tag; other keys keep one value per YAML item.
     for name in TAG_SHORTHAND_FIELDS:
-        shorthand = normalized.get(name)
-        if isinstance(shorthand, str):
-            values[name] = list(parse_tags(shorthand))
+        tags = normalized.get(name)
+        if isinstance(tags, (str, list)):
+            values[name] = _tag_values(tags)
     return values
 
 

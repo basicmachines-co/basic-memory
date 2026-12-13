@@ -40,7 +40,8 @@ array types against the values the note actually wrote, so `description: 123`
 does not satisfy `description: string`. A bare `tags: a, b` string is
 intentional shorthand and is read as the list it stands for. A mismatch is a
 warning, or an error in `strict` mode. Empty values and cardinality are not
-checked.
+checked, except that a `tags` value that names no tags (`tags: []`, `tags: [""]`)
+counts as a missing key.
 
 A type with no schema, or no notes, is a `NOT_FOUND` error that says how to
 create one.

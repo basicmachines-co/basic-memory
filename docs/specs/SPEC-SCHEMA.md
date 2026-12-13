@@ -259,7 +259,8 @@ settings:
   satisfy `topics?(array): string`
 - A bare `tags:` string (`tags: python, ai`) is intentional note-format shorthand and is
   expanded to a list before the item type check; other keys keep the strict array contract
-- Empty strings, empty lists and cardinality are not checked
+- Empty strings, empty lists and cardinality are not checked, except that a `tags` value
+  naming no tags (`tags: []`, `tags: [""]`) counts as a missing key
 - Unmatched frontmatter keys not in the schema are silently ignored
 - Missing required frontmatter keys produce a warning (or error in strict mode)
 
