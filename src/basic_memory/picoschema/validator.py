@@ -17,7 +17,8 @@ name are not consulted.
 
 settings.frontmatter rules also compare the raw YAML value against the declared
 scalar or array-item type (#2202). Empty strings, empty lists and cardinality are
-not checked.
+not checked, except that a `tags` value spelling no tags (`[]`, `[null]`, `[""]`,
+`""`) counts as the key missing.
 
 Enum membership compares the normalized (ISO 8601) text of a frontmatter value, so
 an unquoted `slot: 2026-12-12T10:30:00Z` matches the quoted enum
@@ -27,6 +28,7 @@ text. A `tags` value is note-format shorthand in every spelling -- the bare
 `tags: infra, hiring` string, a list whose items repeat it, and a tag written
 `#infra` -- so it is read through parse_tags before membership is compared, and
 `tags(enum): [infra, hiring]` compares tag names rather than the author's spelling.
+A spelling that names no tags is a missing key, not an empty member list.
 Both checks read the single frontmatter dict the caller
 passes -- the authoritative accepted revision, pending file writes included.
 
@@ -352,6 +354,18 @@ def _tag_values(value: Any) -> list[str]:
 # --- Frontmatter Field Validation ---
 
 
+def _missing_frontmatter_key(schema_field: SchemaField) -> FieldResult:
+    """The result for a frontmatter key the note does not carry.
+
+    Callers report a required missing key as a warning, or an error in strict mode.
+    """
+    return FieldResult(
+        field=schema_field,
+        status="missing",
+        message=f"Missing frontmatter key: {schema_field.name}",
+    )
+
+
 def _validate_frontmatter_field(
     schema_field: SchemaField,
     frontmatter: dict[str, Any],
@@ -365,11 +379,7 @@ def _validate_frontmatter_field(
     value = frontmatter.get(schema_field.name)
 
     if value is None:
-        return FieldResult(
-            field=schema_field,
-            status="missing",
-            message=f"Missing frontmatter key: {schema_field.name}",
-        )
+        return _missing_frontmatter_key(schema_field)
 
     # --- Enum validation ---
     # Trigger: the schema declares `slot?(enum): ["2026-12-12T10:30:00+00:00"]`.
@@ -385,6 +395,13 @@ def _validate_frontmatter_field(
             if schema_field.name in TAG_SHORTHAND_FIELDS and isinstance(value, (str, list))
             else [str(normalize_frontmatter_value(value))]
         )
+        # Trigger: `tags: []`, `[null]`, `[""]` or `"  "` spell no tags at all.
+        # Why: parse_tags drops them, so an empty list would compare equal to no
+        #   members and pass; a key that spells no tags is missing, not a member.
+        # Outcome: a required tags enum warns, or errors in strict mode, like an
+        #   absent key; every other enum keeps its mismatch diagnostic.
+        if not values:
+            return _missing_frontmatter_key(schema_field)
         invalid = [v for v in values if v not in schema_field.enum_values]
         if invalid:
             allowed = ", ".join(schema_field.enum_values)

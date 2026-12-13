@@ -346,6 +346,65 @@ def test_an_unknown_tag_in_a_list_fails_a_declared_frontmatter_enum():
     ]
 
 
+@pytest.mark.parametrize("value", [[], [None], [""], ["  "], "", "  "])
+def test_an_empty_tags_value_fails_a_required_frontmatter_enum(value):
+    """A tags value that spells no tags is a missing key, not an empty member list.
+
+    parse_tags drops every empty item, so `tags: []` used to compare equal to the
+    declared members and report the key present with values=[] on this path.
+    """
+    schema = _fm_schema(TAGS_ENUM, validation_mode="strict")
+
+    result = validate_note("pilot", schema, [], [], {"tags": value})
+
+    [field_result] = result.field_results
+    assert field_result.status == "missing"
+    assert field_result.values == []
+    assert result.passed is False
+    assert result.errors == ["Missing required frontmatter key: tags"]
+
+
+def test_an_empty_optional_tags_value_is_silent():
+    tags = SchemaField(
+        name="tags", type="enum", required=False, is_enum=True, enum_values=["infra", "hiring"]
+    )
+
+    result = validate_note("pilot", _fm_schema(tags), [], [], {"tags": []})
+
+    [field_result] = result.field_results
+    assert field_result.status == "missing"
+    assert result.warnings == []
+    assert result.errors == []
+    assert result.passed is True
+
+
+@pytest.mark.parametrize("value", [[], [None], ""])
+def test_a_non_tag_enum_keeps_its_enum_mismatch(value):
+    """The empty-value guard reads tags only; other enums keep their old diagnostic."""
+    result = validate_note("standup", _fm_schema(STATUS), [], [], {"status": value})
+
+    assert result.field_results[0].status == "enum_mismatch"
+
+
+def test_an_empty_tag_list_still_satisfies_a_declared_array():
+    """`tags(array): string` checks item types, not how many items there are."""
+    tags = SchemaField(name="tags", type="string", required=True, is_array=True)
+
+    result = validate_note("pilot", _fm_schema(tags), [], [], {"tags": []})
+
+    [field_result] = result.field_results
+    assert field_result.status == "present"
+    assert result.warnings == []
+
+
+def test_an_unknown_tag_beside_an_empty_item_is_an_enum_mismatch():
+    result = validate_note("pilot", _fm_schema(TAGS_ENUM), [], [], {"tags": ["", "oncall"]})
+
+    [field_result] = result.field_results
+    assert field_result.status == "enum_mismatch"
+    assert field_result.values == ["oncall"]
+
+
 def test_empty_values_stay_present_because_cardinality_is_not_checked():
     """Non-empty checks are documented as out of scope, so "" and [] still pass."""
     schema = _fm_schema(

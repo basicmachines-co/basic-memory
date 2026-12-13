@@ -2464,6 +2464,38 @@ async def test_a_hash_prefixed_tag_list_satisfies_a_declared_frontmatter_tag_enu
     assert tags["values"] == ["infra", "hiring"]
 
 
+@pytest.mark.asyncio
+async def test_an_empty_tag_list_fails_a_required_strict_frontmatter_tag_enum(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """`tags: []` spells no tags, so a required enum reports the key missing."""
+    await create_typed_frontmatter_schema(
+        entity_service,
+        search_service,
+        entity="pilot_tag_fm_enum_empty",
+        frontmatter={"tags(enum)": ["infra", "hiring"]},
+        validation="strict",
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Empty declared frontmatter tags enum",
+        note_type="pilot_tag_fm_enum_empty",
+        entity_metadata={"tags": []},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is False
+    assert result["errors"] == ["Missing required frontmatter key: tags"]
+    tags = next(fr for fr in result["field_results"] if fr["field_name"] == "tags")
+    assert tags["status"] == "missing"
+
+
 # --- Timestamp enums through strict validation (#2290 review) ---
 
 
