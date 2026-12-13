@@ -10,6 +10,7 @@ external UUID; the name-based (v1) and integer-id resolution tiers were removed
 with the v1 routers (#1109).
 """
 
+from dataclasses import dataclass
 import pathlib
 from typing import Annotated
 
@@ -35,22 +36,37 @@ ProjectRepositoryDep = Annotated[ProjectRepository, Depends(get_project_reposito
 # --- V2 API: External UUID Project ID from Path ---
 
 
-async def validate_project_external_id(
+@dataclass(frozen=True, slots=True)
+class ValidatedProject:
+    """The immutable scalars of the route project, read once per request.
+
+    Only values that cannot change under an open session are copied: the row is
+    looked up once and the request's other dependencies derive from this value
+    instead of opening a second session to read the same project again.
+    """
+
+    id: int
+    external_id: str
+    name: str
+    home: pathlib.Path
+
+
+async def get_validated_project(
     session_maker: SessionMakerDep,
     project_id: str,
     project_repository: ProjectRepositoryDep,
-) -> int:
-    """Validate that a project external_id (UUID) exists in the database.
+) -> ValidatedProject:
+    """Resolve the project addressed by the external_id (UUID) in the URL path.
 
-    This is used for v2 API endpoints that take project external_ids as strings in the path.
-    The project_id parameter will be automatically extracted from the URL path by FastAPI.
+    This is the single project read for a v2 request that needs both the
+    internal ID and the project config.
 
     Args:
         project_id: The external UUID from the URL path (named project_id for URL consistency)
         project_repository: Repository for project operations
 
     Returns:
-        The internal numeric project ID (for use by repositories)
+        The validated project's immutable scalars
 
     Raises:
         HTTPException: If project with that external_id is not found
@@ -62,38 +78,39 @@ async def validate_project_external_id(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Project with external_id '{project_id}' not found.",
             )
-    return project_obj.id
+        # Trigger: the scoped session commits on exit, which expires the ORM row.
+        # Why: a detached row would force a refresh (a second read) on first use.
+        # Outcome: copy the scalars while the session is still open.
+        return ValidatedProject(
+            id=project_obj.id,
+            external_id=project_obj.external_id,
+            name=project_obj.name,
+            home=pathlib.Path(project_obj.path),
+        )
+
+
+ValidatedProjectDep = Annotated[ValidatedProject, Depends(get_validated_project)]
+
+
+async def validate_project_external_id(project: ValidatedProjectDep) -> int:
+    """Return the internal numeric project ID (for use by repositories).
+
+    Args:
+        project: The route project resolved once from the external_id
+    """
+    return project.id
 
 
 ProjectExternalIdPathDep = Annotated[int, Depends(validate_project_external_id)]
 
 
-async def get_project_config_v2_external(
-    session_maker: SessionMakerDep,
-    project_id: ProjectExternalIdPathDep,
-    project_repository: ProjectRepositoryDep,
-) -> ProjectConfig:  # pragma: no cover
+async def get_project_config_v2_external(project: ValidatedProjectDep) -> ProjectConfig:
     """Get the project config for v2 API (uses external_id UUID from path).
 
     Args:
-        project_id: The internal project ID resolved from external_id
-        project_repository: Repository for project operations
-
-    Returns:
-        The resolved project config
-
-    Raises:
-        HTTPException: If project is not found
+        project: The route project resolved once from the external_id
     """
-    async with db.scoped_session(session_maker) as session:
-        project_obj = await project_repository.get_by_id(session, project_id)
-        if project_obj:
-            return ProjectConfig(name=project_obj.name, home=pathlib.Path(project_obj.path))
-
-    # Not found (this should not happen since ProjectExternalIdPathDep already validates)
-    raise HTTPException(  # pragma: no cover
-        status_code=status.HTTP_404_NOT_FOUND, detail=f"Project with ID {project_id} not found."
-    )
+    return ProjectConfig(name=project.name, home=project.home)
 
 
 ProjectConfigV2ExternalDep = Annotated[ProjectConfig, Depends(get_project_config_v2_external)]
