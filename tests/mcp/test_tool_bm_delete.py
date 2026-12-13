@@ -60,13 +60,14 @@ async def test_expected_checksum_guards_the_delete(client, test_project):
 
 
 @pytest.mark.asyncio
-async def test_project_qualified_identifier(client, test_project):
+async def test_identifier_is_a_path_inside_the_project(client, test_project):
+    """With project supplied the identifier is project-relative, and the
+    confirmation names that same path."""
     await _note(test_project.name)
-    prefix = test_project.permalink
 
-    text = await bm_delete(identifier=f"{prefix}/notes/plan.md", project=test_project.name)
+    text = await bm_delete(identifier="notes/plan.md", project=test_project.name)
 
-    assert text == f"Deleted {prefix}/notes/plan.md"
+    assert text == "Deleted notes/plan.md"
 
 
 @pytest.mark.asyncio

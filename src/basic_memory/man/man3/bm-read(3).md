@@ -36,8 +36,11 @@ bm_read(identifier, section=None, start_line=None, end_line=None,
 ## DESCRIPTION
 
 Returns one note's Markdown, frontmatter included. The identifier can be a file
-path (`notes/plan.md`), a permalink, a `memory://` URL, an exact title, an
-external id, or a project-qualified path (`research/notes/plan.md`).
+path (`notes/plan.md`), a permalink, a `memory://` URL, an exact title, or an
+external id. When you supply `project`, give the path within that project; do
+not prepend the project name or ID. A leading folder is always a folder, even
+when it matches a project: with `project="main"`, `docs/note.md` is the folder
+`docs`, while `main/docs/note.md` is a nested folder named `main`.
 
 Read part of a long note with `section` (a heading), `start_line`/`end_line`,
 or `max_tokens`. Line numbers count the whole file, frontmatter included, so
@@ -59,8 +62,8 @@ The shell counterpart is cat(1).
 
 ## PARAMETERS
 
-- **identifier** (string, required) — The note or file: a file path ('notes/plan.md'), permalink, memory:// URL, exact title, external id, or '<project>/path'.
-- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
+- **identifier** (string, required) — The note or file: a file path ('notes/plan.md'), permalink, memory:// URL, exact title, or external id.
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule.
 - **section** (string | null, optional, default: None) — A heading to read: "Decisions", "Auth/Decisions" for a heading under "Auth", or "Decisions[1]" for the second "Decisions" heading.
 - **start_line** (integer | null, optional, default: None)
 - **end_line** (integer | null, optional, default: None)
@@ -123,8 +126,9 @@ bm_read(identifier="plans/missing.md", project="demo")
 
 ## GOTCHAS
 
-- `project` is required even with one configured project, a server project
-  constraint, or a qualified identifier. A qualified path must agree with it.
+- `project` is required even with one configured project or a server project
+  constraint. A supplied project settles the call: the identifier is a path
+  inside it, and a leading folder is a folder, even one named like a project.
 - A section read returns numbered lines, like `start_line`/`end_line`; a whole
   note comes back without line numbers.
 - The token budget is approximate. The first nonblank line is returned whole

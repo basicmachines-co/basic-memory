@@ -73,8 +73,8 @@ def split_qualified_project_identifier(identifier: str) -> tuple[str | None, str
     Call it only after an exact whole-identifier lookup has already missed, so
     the guess is a fallback rather than the first reading — see
     ``resolve_workspace_project_from_index`` and the v2 project router, which
-    both resolve exact-first for that reason. To compare two spellings of the
-    same project, use ``_workspace_qualifies`` instead, which needs no guess.
+    both resolve exact-first for that reason. A project that was named on the
+    call is never split this way: the whole path is inside it.
     """
     cleaned = identifier.strip()
     if "/" not in cleaned:

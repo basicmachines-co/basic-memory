@@ -124,6 +124,25 @@ JSON result with `--json`.
 | `ls`/`find`/`tree` `--page-size` up to 200 | 1-100; `tree` defaults to 100 |
 | `bm find --fields` hit rows rendered as a table | `bm_find`'s text result |
 
+## PATH ROUTING
+
+A supplied `project` — by name, `workspace/project`, or external UUID — settles
+the call, and the whole path is inside that project. Nothing strips a prefix,
+infers a project from the path, or refuses one as conflicting. A leading folder
+is always a folder, even when it spells the selected project or another
+project's name. Callers that relied on the prefix being stripped must drop it,
+**especially on writes**, where a redundant prefix creates a nested folder and
+doubles the permalink.
+
+| Call | Before | Now |
+| --- | --- | --- |
+| `bm_read(project="main", identifier="main/docs/note.md")` | read `docs/note.md` | reads the nested folder `main/docs/note.md` |
+| `bm_write(project="main", identifier="main/notes/x.md")` | wrote `notes/x.md` | creates `main/notes/x.md` inside project main (permalink `main/main/notes/x`); drop the prefix |
+| `bm_move(project="main", destination="other/plan.md")` | refused when a project `other` existed | moves into the folder `other`; use `destination_project` to cross projects |
+
+Without `project`, a leading segment that names a project you can address still
+selects it — that is the omitted-project route the search tools keep.
+
 ## SEE ALSO
 
 - see_also [[bm-man(3)]]

@@ -90,25 +90,23 @@ async def test_empty_folder(client, test_project):
 
 
 @pytest.mark.asyncio
-async def test_project_qualified_listing_returns_qualified_paths(client, test_project):
+async def test_listing_returns_paths_relative_to_the_project(client, test_project):
     await _seed(test_project.name)
 
-    payload = await list_json(path=f"{test_project.permalink}/notes", project=test_project.name)
+    payload = await list_json(path="notes", project=test_project.name)
 
     file_paths = {node["file_path"] for node in payload["nodes"] if node["type"] == "file"}
-    assert f"{test_project.permalink}/notes/Alpha.md" in file_paths
+    assert "notes/Alpha.md" in file_paths
 
 
 @pytest.mark.asyncio
 async def test_bm_read_returns_the_path_it_was_given(client, test_project):
     await _seed(test_project.name)
 
-    payload = await bm_read(
-        f"{test_project.permalink}/notes/Alpha.md", output_format="json", project=test_project.name
-    )
+    payload = await bm_read("notes/Alpha.md", output_format="json", project=test_project.name)
 
     assert isinstance(payload, dict)
-    assert payload["file_path"] == f"{test_project.permalink}/notes/Alpha.md"
+    assert payload["file_path"] == "notes/Alpha.md"
 
 
 # --- Refusals ---

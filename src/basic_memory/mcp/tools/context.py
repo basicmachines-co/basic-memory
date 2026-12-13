@@ -249,9 +249,9 @@ async def bm_context(
         # Trigger: every starting point, exact path or pattern.
         # Why: the context API matches permalinks in their index form, which carries
         #      the project prefix when permalinks_include_project is on (and the
-        #      workspace form in Cloud). Routing has already stripped a project
-        #      prefix the caller wrote, and a relative pattern such as 'specs/*'
-        #      matches no index-form permalink.
+        #      workspace form in Cloud). A supplied project makes the target a path
+        #      inside it, used as written (a leading folder is a folder), and a
+        #      relative pattern such as 'specs/*' matches no index-form permalink.
         # Outcome: the path is put back into index form, as memory:// reads are.
         index_path = canonical_memory_path_for_active_route(
             target.project,

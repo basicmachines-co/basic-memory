@@ -28,7 +28,8 @@ Searches a folder and everything under it. With `name`, matches file names
 against a glob (`*meeting*`). With `filters`, matches notes by frontmatter,
 e.g. `{"status": "active"}` or `{"priority": {"$in": ["high"]}}`; `fields`
 returns just those frontmatter values per note. `path` limits the search to a
-folder within the required `project`. A qualified path must agree with it.
+folder within the required `project`, given as a path inside it: do not prepend
+the project name or ID, and a leading folder is always a folder.
 
 For ranked text or meaning search, use bm_search.
 
@@ -36,8 +37,8 @@ The shell counterpart is find(1).
 
 ## PARAMETERS
 
-- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
-- **path** (string, optional, default: "/") — A directory in the project, e.g. 'specs' or 'specs/active'. '/' is the project root; '<project>/path' must agree with the project parameter.
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule.
+- **path** (string, optional, default: "/") — A directory in the project, e.g. 'specs' or 'specs/active'. '/' is the project root. A leading folder is always a folder, even when it matches a project name.
 - **name** (string | null, optional, default: None) — File-name glob, e.g. '*.md'. Not with `filters`.
 - **filters** (object | null, optional, default: None) — Frontmatter filters as {field: condition}. Nested fields use dot notation ("schema.confidence"). A condition is a value for equality ({"status": "draft"}), null for absent-or-null ({"owner": null}), a list for contains-all ({"tags": ["a", "b"]}), or an operator object with $gt, $gte, $lt, $lte, $in, $between, $contains or $exists, e.g. {"priority": {"$in": ["high"]}}. Several operators on one field AND together.
 - **fields** (array | null, optional, default: None) — Frontmatter fields to return per note (dot paths allowed), e.g. ["title", "priority"]. Needs `filters`.

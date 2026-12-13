@@ -86,17 +86,19 @@ async def test_path_limits_the_search_to_a_folder(client, test_project):
 
 
 @pytest.mark.asyncio
-async def test_project_qualified_path_returns_qualified_paths(client, test_project):
+async def test_search_path_is_relative_to_the_project(client, test_project):
+    """A search restricted to a folder inside the project answers in
+    project-relative paths."""
     await _seed(test_project.name)
 
     payload = await search_json(
         query="deploy",
         mode="text",
-        path=f"{test_project.permalink}/tasks",
+        path="tasks",
         project=test_project.name,
     )
 
-    assert payload["results"][0]["file_path"] == f"{test_project.permalink}/tasks/Deploy Plan.md"
+    assert payload["results"][0]["file_path"] == "tasks/Deploy Plan.md"
 
 
 @pytest.mark.asyncio

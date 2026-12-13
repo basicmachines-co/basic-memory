@@ -104,9 +104,9 @@ async def bm_write(
             # `file_path` is the spelling of Claude Code's built-in Write tool (C12).
             validation_alias=AliasChoices("identifier", "file_path"),
             description=(
-                "File path for the note, e.g. 'notes/plan.md'; '.md' is added when missing. "
-                "'<project>/path' writes into another project. Use instead of "
-                "title + directory."
+                "File path for the note inside `project`, e.g. 'notes/plan.md'; '.md' is "
+                "added when missing. A leading folder is always a folder, even one named "
+                "like the project. Use instead of title + directory."
             ),
         ),
     ] = None,

@@ -113,33 +113,30 @@ async def test_an_identifier_cannot_reach_outside_the_project(client, test_proje
 
 
 @pytest.mark.asyncio
-async def test_project_qualified_start_returns_qualified_paths(client, test_project):
-    """Every path in the graph can be passed back to bm_read."""
+async def test_context_paths_are_relative_to_the_project(client, test_project):
+    """Every path in the graph can be passed back to bm_read unchanged."""
     await _seed(test_project.name)
-    prefix = test_project.permalink
 
-    graph = await context_json(identifier=f"{prefix}/graph/node-a", project=test_project.name)
+    graph = await context_json(identifier="graph/node-a", project=test_project.name)
 
     (result,) = graph["results"]
     paths = [result["primary_result"]["file_path"]]
     paths += [row["file_path"] for row in result["observations"]]
     paths += [row["file_path"] for row in result["related_results"]]
-    assert paths and all(path.startswith(f"{prefix}/graph/") for path in paths)
+    assert paths and all(path.startswith("graph/") for path in paths)
 
 
 @pytest.mark.asyncio
-async def test_project_qualified_text_names_qualified_paths(client, test_project):
-    """Text output carries the qualified paths too; a permalink may lack the prefix."""
+async def test_context_text_names_the_same_relative_paths(client, test_project):
     await _seed(test_project.name)
-    prefix = test_project.permalink
 
     text = await bm_context(
-        identifier=f"{prefix}/graph/node-a", output_format="text", project=test_project.name
+        identifier="graph/node-a", output_format="text", project=test_project.name
     )
 
     assert isinstance(text, str)
-    assert f"path: {prefix}/graph/Node A.md" in text
-    assert f"[[Node B]] ({prefix}/graph/Node B.md)" in text
+    assert "path: graph/Node A.md" in text
+    assert "[[Node B]] (graph/Node B.md)" in text
 
 
 @pytest.mark.asyncio

@@ -353,15 +353,14 @@ async def test_invalid_argument_combinations(client, test_project, arguments, me
 
 
 @pytest.mark.asyncio
-async def test_metadata_text_carries_the_qualified_path(client, test_project):
+async def test_metadata_text_carries_the_path_it_was_given(client, test_project):
+    """A supplied project makes the path project-relative, so the metadata
+    echoes it unqualified — the spelling the caller can pass back."""
     await _write(test_project.name, "Plan", "# Plan")
-    prefix = test_project.permalink
 
-    text = await read_text(
-        f"{prefix}/notes/Plan.md", include_content=False, project=test_project.name
-    )
+    text = await read_text("notes/Plan.md", include_content=False, project=test_project.name)
 
-    assert f"file_path: {prefix}/notes/Plan.md" in text
+    assert "file_path: notes/Plan.md" in text
 
 
 @pytest.mark.asyncio
@@ -594,9 +593,9 @@ async def test_folder_named_like_the_project_reads_the_folder_note(
 ):
     """A folder named like the project must not resolve to the root note of the same name (#2024).
 
-    The leading project name is read as a qualifier once, so the folder note is
-    `<project>/<project>/Plan.md`. Resolution used to drop the folder segment a
-    second time and return the root `Plan.md`, which a bm_edit would then change.
+    The caller names the project, so `<project>/Plan.md` is the folder note at
+    `<project>/plan.md` inside it, never the root `Plan.md` — which a bm_edit
+    would otherwise change.
     """
     project = test_project.name
     scope = (
@@ -608,16 +607,10 @@ async def test_folder_named_like_the_project_reads_the_folder_note(
         await _write(project, "Plan", "# Plan\n\nIn the folder", directory=project)
         await _write(project, "Plan", "# Plan\n\nAt the root", directory="/")
 
-        identifiers = [f"{project}/{project}/Plan.md"]
-        if workspace_slug:
-            # Without a workspace prefix the root note's own permalink is `<project>/plan`,
-            # so the extensionless folder form is that permalink; only the .md path is exact.
-            identifiers.append(f"{project}/{project}/plan")
-        for identifier in identifiers:
-            folder = await read_json(identifier, project=project)
-            assert folder["content"].rstrip().endswith("In the folder"), identifier
+        folder = await read_json(f"{project}/Plan.md", project=project)
+        assert folder["content"].rstrip().endswith("In the folder")
 
-        root = await read_json(f"{project}/Plan.md", project=project)
+        root = await read_json("Plan.md", project=project)
         assert root["content"].rstrip().endswith("At the root")
 
 
@@ -652,7 +645,7 @@ async def test_verbatim_custom_permalink_beats_a_folder_named_like_the_project(
     """Under the folder rule, a stored permalink equal to the identifier still wins (#2024 review)."""
     project = test_project.name
     await bm_write(
-        identifier=f"{project}/{project}/foo.md", content="# foo\n\nIn the folder", project=project
+        identifier=f"{project}/foo.md", content="# foo\n\nIn the folder", project=project
     )
     await bm_write(
         identifier="owner.md",
@@ -660,6 +653,6 @@ async def test_verbatim_custom_permalink_beats_a_folder_named_like_the_project(
         project=project,
     )
 
-    payload = await read_json(f"{project}/{project}/foo.md", project=project)
+    payload = await read_json(f"{project}/foo.md", project=project)
 
     assert payload["content"].rstrip().endswith("The permalink owner")

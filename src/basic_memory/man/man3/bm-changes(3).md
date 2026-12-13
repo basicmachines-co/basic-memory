@@ -45,7 +45,7 @@ position you handled, and continue from `next_after` while `has_more` is true.
 
 ## PARAMETERS
 
-- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule.
 - **after** (integer, optional, default: 0) — Return changes after this position. 0 reads from the start.
 - **limit** (integer, optional, default: 200) — Most changes to return.
 - **output_format** (optional, default: "text")

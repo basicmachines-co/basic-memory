@@ -35,7 +35,7 @@ that says what to try.
 ## PARAMETERS
 
 - **note_type** (string, required) — The frontmatter `type:` to check.
-- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule.
 - **threshold** (number, optional, default: 0.25) — The share of notes a field must appear in to be suggested.
 - **output_format** (optional, default: "text")
 

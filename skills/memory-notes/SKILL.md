@@ -220,9 +220,13 @@ memory://research/papers/crdt          # "research" project
 ```
 
 Always pass `project` explicitly, even with a project-qualified URL or one
-configured project. A recognized project prefix must agree with that parameter;
-it does not replace it. Use a project external ID or `workspace/project` when
-names collide across workspaces.
+configured project. When you supply `project`, give the path within that
+project. Do not prepend the project name or ID: a leading folder is always a
+folder, even when it matches a project (`project="main"` with
+`docs/note.md` reads the folder `docs`; `main/docs/note.md` reads a nested
+folder named `main`). Name, `workspace/project` and a UUID all follow this one
+rule. Use a project external ID or `workspace/project` when names collide
+across workspaces.
 
 ### Using Memory URLs
 

@@ -29,7 +29,7 @@ NoteIdentifier = Annotated[
         validation_alias=AliasChoices("identifier", "file_path"),
         description=(
             "The note or file: a file path ('notes/plan.md'), permalink, memory:// URL, "
-            "exact title, external id, or '<project>/path'."
+            "exact title, or external id."
         ),
     ),
 ]
@@ -41,7 +41,8 @@ DirectoryPath = Annotated[
         validation_alias=AliasChoices("path", "dir_name", "folder"),
         description=(
             "A directory in the project, e.g. 'specs' or 'specs/active'. '/' is the "
-            "project root; '<project>/path' must agree with the project parameter."
+            "project root. A leading folder is always a folder, even when it matches "
+            "a project name."
         ),
     ),
 ]
@@ -57,8 +58,12 @@ ProjectParam = Annotated[
         validation_alias=AliasChoices("project", "project_id"),
         description=(
             "Required project name, 'workspace/project', or project external id. "
-            "Discover projects with bm_project_list(). Paths are relative "
-            "to this project; a qualified path must agree with it."
+            "Discover projects with bm_project_list(). When you supply project, give "
+            "the path within that project. Do not prepend the project name or ID. A "
+            "leading folder is always a folder, even when it matches a project: with "
+            "project='main', path='docs/note.md' is the folder docs, while "
+            "path='main/docs/note.md' is a nested folder named main. A name, "
+            "'workspace/project' and a UUID all follow this one rule."
         ),
     ),
 ]
@@ -72,7 +77,9 @@ OptionalProjectParam = Annotated[
         description=(
             "Project name, 'workspace/project', or external id. Required for one-project "
             "operations; search may instead use `projects` or `all_projects=true`. "
-            "Project discovery needs no scope."
+            "Project discovery needs no scope. When you supply project, give the path "
+            "within it; do not prepend the project name or ID. Without project, a "
+            "leading segment that names a project you can address selects it."
         ),
     ),
 ]
