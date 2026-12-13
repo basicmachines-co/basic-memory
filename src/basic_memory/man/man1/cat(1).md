@@ -36,12 +36,13 @@ the whole file, frontmatter included; `--frontmatter` and
 cannot be combined. A section response includes start_line and end_line for
 follow-up `--lines` reads.
 
-Without `--project` the configured default project is used, and a leading
-segment that names a project you can address routes there. With `--project` the
-whole PATH is inside that project, so a leading folder is always a folder even
-when it spells the project's own name or another project's (`--project main`
-with `main/docs` is the subfolder `main/docs`): drop a redundant prefix.
-Projects in another cloud workspace are addressed as
+Without `--project` the configured default project is used, so a leading
+segment is a folder in that project even when it spells another project you can
+address (`bm cat second-project/notes/second-note` reads that folder in the
+default project, or refuses). With `--project` the whole PATH is inside that
+project the same way (`--project main` with `main/docs` is the subfolder
+`main/docs`): drop a prefix that repeats a project name. Projects in another
+cloud workspace are addressed as
 `--project <workspace-slug>/<project>` or `--project <uuid>`; `bm project list`
 lists every workspace's projects.
 

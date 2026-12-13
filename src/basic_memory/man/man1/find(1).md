@@ -53,19 +53,16 @@ Only the surrounding separators and a leading `./` are notation — the plain
 listing reads them the same way, so one `PATH` names one subtree with or
 without `--meta`. Everything else belongs to the path, including whitespace: a
 directory named `" specs "` is addressed by that exact spelling.
-`PATH` may start with the name of a project you can address
-(`bm find myproject/docs --meta ...`), which scopes the call to that project's
-root only when `--project` is omitted. Under `--project` that same spelling is
-an ordinary subfolder of that name, so drop the prefix.
+`PATH` names a subtree inside the project the call uses, never a project switch:
+without `--project` that is the configured default project, so a leading segment
+is a folder there even when it spells a project you can address, and a
+project-qualified path copied from tool output names a nested folder — drop the
+prefix.
 
-Without `--project` the configured default project is used, and a leading
-segment that names a project you can address routes there. With `--project` the
-whole PATH is inside that project, so a leading folder is always a folder even
-when it spells the project's own name or another project's (`--project main`
-with `main/docs` is the subfolder `main/docs`): drop a redundant prefix.
-Projects in another cloud workspace are addressed as
-`--project <workspace-slug>/<project>` or `--project <uuid>`; `bm project list`
-lists every workspace's projects.
+With `--project` the whole PATH is inside that project, so a leading folder is a
+folder even when it spells the project's own name. Projects in another cloud
+workspace are addressed as `--project <workspace-slug>/<project>` or
+`--project <uuid>`; `bm project list` lists every workspace's projects.
 
 `--fields` is the SELECT to the predicates' WHERE: each hit comes back as the
 note's identity — title, permalink, file path, external id, last-updated — plus
