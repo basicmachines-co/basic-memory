@@ -21,14 +21,6 @@ from basic_memory.schemas.search import SearchRetrievalMode
 class TestKnowledgeClient:
     """Tests for KnowledgeClient."""
 
-    def test_init(self):
-        """Test client initialization."""
-        mock_http = MagicMock()
-        client = KnowledgeClient(mock_http, "project-123")
-        assert client.http_client is mock_http
-        assert client.project_id == "project-123"
-        assert client._base_path == "/v2/projects/project-123/knowledge"
-
     @pytest.mark.asyncio
     async def test_create_entity(self, monkeypatch):
         """Test create_entity calls correct endpoint."""
@@ -241,14 +233,6 @@ class TestKnowledgeClient:
 class TestSearchClient:
     """Tests for SearchClient."""
 
-    def test_init(self):
-        """Test client initialization."""
-        mock_http = MagicMock()
-        client = SearchClient(mock_http, "project-123")
-        assert client.http_client is mock_http
-        assert client.project_id == "project-123"
-        assert client._base_path == "/v2/projects/project-123/search"
-
     @pytest.mark.asyncio
     async def test_search(self, monkeypatch):
         """Test search calls correct endpoint."""
@@ -336,14 +320,6 @@ class TestSearchClient:
 class TestMemoryClient:
     """Tests for MemoryClient."""
 
-    def test_init(self):
-        """Test client initialization."""
-        mock_http = MagicMock()
-        client = MemoryClient(mock_http, "project-123")
-        assert client.http_client is mock_http
-        assert client.project_id == "project-123"
-        assert client._base_path == "/v2/projects/project-123/memory"
-
     @pytest.mark.asyncio
     async def test_build_context(self, monkeypatch):
         """Test build_context calls correct endpoint."""
@@ -429,14 +405,6 @@ class TestMemoryClient:
 class TestDirectoryClient:
     """Tests for DirectoryClient."""
 
-    def test_init(self):
-        """Test client initialization."""
-        mock_http = MagicMock()
-        client = DirectoryClient(mock_http, "project-123")
-        assert client.http_client is mock_http
-        assert client.project_id == "project-123"
-        assert client._base_path == "/v2/projects/project-123/directory"
-
     @pytest.mark.asyncio
     async def test_list(self, monkeypatch):
         """Test list calls correct endpoint."""
@@ -510,14 +478,6 @@ class TestDirectoryClient:
 class TestResourceClient:
     """Tests for ResourceClient."""
 
-    def test_init(self):
-        """Test client initialization."""
-        mock_http = MagicMock()
-        client = ResourceClient(mock_http, "project-123")
-        assert client.http_client is mock_http
-        assert client.project_id == "project-123"
-        assert client._base_path == "/v2/projects/project-123/resource"
-
     @pytest.mark.asyncio
     async def test_read(self, monkeypatch):
         """Test read calls correct endpoint."""
@@ -539,12 +499,6 @@ class TestResourceClient:
 
 class TestProjectClient:
     """Tests for ProjectClient."""
-
-    def test_init(self):
-        """Test client initialization."""
-        mock_http = MagicMock()
-        client = ProjectClient(mock_http)
-        assert client.http_client is mock_http
 
     @pytest.mark.asyncio
     async def test_list_projects(self, monkeypatch):

@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
@@ -30,14 +31,21 @@ def _sqlite_alembic_config(database_path: Path) -> Config:
     return config
 
 
-def test_upgrade_backfills_ready_state_from_existing_pgvector_rows(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("tables", "has_embedding_table"),
+    [
+        # Embeddings on record: the backfill can mark chunks ready.
+        (["note_file_vacate", "search_vector_chunks", "search_vector_embeddings"], True),
+        # No embedding table: every existing chunk is merely pending.
+        (["note_file_vacate", "search_vector_chunks"], False),
+    ],
+)
+def test_upgrade_backfills_manifest_state(
+    monkeypatch, tables: list[str], has_embedding_table: bool
+) -> None:
     connection = _connection("postgresql")
     inspector = MagicMock()
-    inspector.get_table_names.return_value = [
-        "note_file_vacate",
-        "search_vector_chunks",
-        "search_vector_embeddings",
-    ]
+    inspector.get_table_names.return_value = tables
     inspector.get_check_constraints.return_value = []
     execute = MagicMock()
     create_check_constraint = MagicMock()
@@ -55,7 +63,14 @@ def test_upgrade_backfills_ready_state_from_existing_pgvector_rows(monkeypatch) 
         "SET vector_index = 'pgvector'" in sql and "WHERE vector_index IS NULL" in sql
         for sql in statements
     )
-    assert any("WHEN EXISTS" in sql and "THEN 'ready'" in sql for sql in statements)
+    if has_embedding_table:
+        assert any("WHEN EXISTS" in sql and "THEN 'ready'" in sql for sql in statements)
+    else:
+        assert any(
+            "SET embedding_status = 'pending'" in sql and "WHERE embedding_status IS NULL" in sql
+            for sql in statements
+        )
+        assert not any("THEN 'ready'" in sql for sql in statements)
     assert any("WHERE embedding_status IS NULL" in sql for sql in statements)
     assert any("ALTER COLUMN vector_index SET NOT NULL" in sql for sql in statements)
     assert any("ALTER COLUMN embedding_status SET NOT NULL" in sql for sql in statements)
@@ -63,26 +78,6 @@ def test_upgrade_backfills_ready_state_from_existing_pgvector_rows(monkeypatch) 
         "ck_search_vector_chunks_embedding_status",
         "search_vector_chunks",
         "embedding_status IN ('pending', 'ready')",
-    )
-
-
-def test_upgrade_marks_pending_without_embedding_table(monkeypatch) -> None:
-    connection = _connection("postgresql")
-    inspector = MagicMock()
-    inspector.get_table_names.return_value = ["note_file_vacate", "search_vector_chunks"]
-    inspector.get_check_constraints.return_value = []
-    execute = MagicMock()
-    monkeypatch.setattr(migration.op, "get_bind", lambda: connection)
-    monkeypatch.setattr(migration, "inspect", lambda _connection: inspector)
-    monkeypatch.setattr(migration.op, "execute", execute)
-    monkeypatch.setattr(migration.op, "create_check_constraint", MagicMock())
-
-    migration.upgrade()
-
-    statements = [call.args[0] for call in execute.call_args_list]
-    assert any(
-        "SET embedding_status = 'pending'" in sql and "WHERE embedding_status IS NULL" in sql
-        for sql in statements
     )
 
 

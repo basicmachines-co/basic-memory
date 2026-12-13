@@ -577,13 +577,56 @@ async def test_sqlite_hybrid_search_raises_disabled_error(search_repository):
 
 
 @pytest.mark.asyncio
-async def test_project_vector_cleanup_skips_missing_manifest(monkeypatch):
-    """A full reindex should remain safe before semantic tables ever existed."""
+@pytest.mark.parametrize(
+    (
+        "manifest_statuses",
+        "dialect_name",
+        "execute_result",
+        "expected_prefixes",
+        "unexpected_fragments",
+    ),
+    [
+        # No manifest row: a full reindex stays safe before the semantic tables exist.
+        (None, None, None, (), ()),
+        # A disabled manifest still drops its chunks and the rows that point at them.
+        (
+            frozenset({"embedding_status", "vector_index"}),
+            None,
+            SimpleNamespace(all=lambda: [(41, "pgvector"), (42, "pgvector")]),
+            ("UPDATE search_vector_chunks", "DELETE FROM search_vector_chunks"),
+            (),
+        ),
+        # A legacy manifest has no status columns, so it must not query them either.
+        (
+            frozenset(),
+            "sqlite",
+            SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: [41])),
+            ("DELETE FROM search_vector_chunks",),
+            ("embedding_status",),
+        ),
+    ],
+)
+async def test_project_vector_cleanup_follows_manifest_shape(
+    monkeypatch,
+    manifest_statuses: frozenset[str] | None,
+    dialect_name: str | None,
+    execute_result: SimpleNamespace | None,
+    expected_prefixes: tuple[str, ...],
+    unexpected_fragments: tuple[str, ...],
+):
+    """The cleanup branches on the manifest's shape without touching absent columns."""
     repo = _ConcreteRepo()
     session = AsyncMock()
     connection = AsyncMock()
-    connection.run_sync.return_value = False
+    if manifest_statuses is None:
+        connection.run_sync.return_value = False
+    else:
+        connection.run_sync.side_effect = [True, manifest_statuses]
+    if dialect_name is not None:
+        connection.dialect.name = dialect_name
     session.connection.return_value = connection
+    if execute_result is not None:
+        session.execute.return_value = execute_result
 
     @asynccontextmanager
     async def fake_scoped_session(_session_maker):
@@ -593,57 +636,14 @@ async def test_project_vector_cleanup_skips_missing_manifest(monkeypatch):
 
     await repo.delete_project_vector_rows()
 
-    session.execute.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_project_vector_cleanup_clears_disabled_manifest(monkeypatch):
-    """Disabled semantic search must not preserve stale ready manifest rows."""
-    repo = _ConcreteRepo()
-    session = AsyncMock()
-    connection = AsyncMock()
-    connection.run_sync.side_effect = [True, {"embedding_status", "vector_index"}]
-    session.connection.return_value = connection
-    entity_result = SimpleNamespace(all=lambda: [(41, "pgvector"), (42, "pgvector")])
-    session.execute.return_value = entity_result
-
-    @asynccontextmanager
-    async def fake_scoped_session(_session_maker):
-        yield session
-
-    monkeypatch.setattr(search_repository_base_module.db, "scoped_session", fake_scoped_session)
-
-    await repo.delete_project_vector_rows()
-
+    if not expected_prefixes:
+        session.execute.assert_not_awaited()
+        return
     statements = [str(call.args[0]) for call in session.execute.await_args_list]
-    assert any(statement.startswith("UPDATE search_vector_chunks") for statement in statements)
-    assert any(statement.startswith("DELETE FROM search_vector_chunks") for statement in statements)
-
-
-@pytest.mark.asyncio
-async def test_project_vector_cleanup_handles_legacy_manifest_without_status(monkeypatch):
-    """Legacy vector manifests should be removed without querying absent status columns."""
-    repo = _ConcreteRepo()
-    session = AsyncMock()
-    connection = AsyncMock()
-    connection.run_sync.side_effect = [True, set()]
-    connection.dialect.name = "sqlite"
-    session.connection.return_value = connection
-    session.execute.return_value = SimpleNamespace(
-        scalars=lambda: SimpleNamespace(all=lambda: [41])
-    )
-
-    @asynccontextmanager
-    async def fake_scoped_session(_session_maker):
-        yield session
-
-    monkeypatch.setattr(search_repository_base_module.db, "scoped_session", fake_scoped_session)
-
-    await repo.delete_project_vector_rows()
-
-    statements = [str(call.args[0]) for call in session.execute.await_args_list]
-    assert not any("embedding_status" in statement for statement in statements)
-    assert any(statement.startswith("DELETE FROM search_vector_chunks") for statement in statements)
+    for prefix in expected_prefixes:
+        assert any(statement.startswith(prefix) for statement in statements)
+    for fragment in unexpected_fragments:
+        assert not any(fragment in statement for statement in statements)
 
 
 @pytest.mark.asyncio

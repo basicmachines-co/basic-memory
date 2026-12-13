@@ -184,6 +184,17 @@ jobs:
           # Windows is the slowest row, so branch pushes skip it and main runs it.
           - os: ${{ github.ref_name == 'main' && 'none' || 'windows-latest' }}
             python-version: "3.12"
+          # Trigger: on a branch push (ref_name != main) these two rows resolve to
+          #          ubuntu-latest + 3.12/3.13 and drop out of the matrix.
+          # Why: the suite is version-independent, and 18 SQLite jobs per PR push
+          #      spent more time queueing than testing. One blank `os` value would
+          #      exclude the whole matrix, hence the 'none' sentinel.
+          # Outcome: a PR push runs SQLite unit on Python 3.14 only; a main push
+          #          still proves 3.12/3.13/3.14 and Windows.
+          - os: ${{ github.ref_name == 'main' && 'none' || 'ubuntu-latest' }}
+            python-version: "3.12"
+          - os: ${{ github.ref_name == 'main' && 'none' || 'ubuntu-latest' }}
+            python-version: "3.13"
     runs-on: ${{ matrix.os }}
 
     # Pin every uv call, including `uv run` inside just recipes. See top of file.
@@ -260,6 +271,17 @@ jobs:
           # Windows is the slowest row, so branch pushes skip it and main runs it.
           - os: ${{ github.ref_name == 'main' && 'none' || 'windows-latest' }}
             python-version: "3.12"
+          # Trigger: on a branch push (ref_name != main) these two rows resolve to
+          #          ubuntu-latest + 3.12/3.13 and drop out of the matrix.
+          # Why: the suite is version-independent, and 18 SQLite jobs per PR push
+          #      spent more time queueing than testing. One blank `os` value would
+          #      exclude the whole matrix, hence the 'none' sentinel.
+          # Outcome: a PR push runs SQLite integration on Python 3.14 only; a main
+          #          push still proves 3.12/3.13/3.14 and Windows.
+          - os: ${{ github.ref_name == 'main' && 'none' || 'ubuntu-latest' }}
+            python-version: "3.12"
+          - os: ${{ github.ref_name == 'main' && 'none' || 'ubuntu-latest' }}
+            python-version: "3.13"
     runs-on: ${{ matrix.os }}
 
     # Pin every uv call, including `uv run` inside just recipes. See top of file.
@@ -547,6 +569,11 @@ jobs:
     # Pin every uv call, including `uv run` inside just recipes. See top of file.
     env:
       UV_PYTHON: "3.12"
+      # Trigger: CI runs the semantic suite on a multi-core runner.
+      # Why: serial execution took ~7m and dominated the entire Tests workflow.
+      # Outcome: two xdist workers split the parametrized semantic suites in CI
+      #          while local `just test-semantic` stays serial by default.
+      BASIC_MEMORY_PYTEST_SEMANTIC_XDIST_FLAGS: "-n 2"
 
     steps:
       - uses: actions/checkout@v6
@@ -572,6 +599,14 @@ jobs:
       - name: Install dependencies
         run: |
           uv pip install -e ".[dev,pdf]"
+
+      # Trigger: two xdist workers start concurrently against a cold cache dir.
+      # Why: concurrent FastEmbed downloads into the same cache dir can race and
+      #      trigger cache-corruption purges (flaky NO_SUCHFILE).
+      # Outcome: warm default_fastembed_cache_dir() once serially before pytest.
+      - name: Warm the FastEmbed model cache
+        run: |
+          uv run python -c "import asyncio; from basic_memory.config import default_fastembed_cache_dir; from basic_memory.repository.fastembed_provider import FastEmbedEmbeddingProvider; asyncio.run(FastEmbedEmbeddingProvider(cache_dir=default_fastembed_cache_dir()).embed_query('warm'))"
 
       - name: Run tests
         run: |

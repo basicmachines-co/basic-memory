@@ -8,7 +8,7 @@ Each test verifies:
 
 import json
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from typer.testing import CliRunner
@@ -23,6 +23,7 @@ from basic_memory.schemas.project_index import (
 
 # Importing registers subcommands on the shared app instance.
 import basic_memory.cli.commands.project as project_cmd  # noqa: F401
+import basic_memory.cli.commands.status as status_cmd
 from tests.cli.conftest import make_readiness
 from typing import Any
 
@@ -85,27 +86,37 @@ _MOCK_PROJECT_ITEM.name = "test-project"
 _MOCK_PROJECT_ITEM.external_id = "11111111-1111-1111-1111-111111111111"
 
 
-@patch("basic_memory.cli.commands.status.ConfigManager")
-@patch("basic_memory.cli.commands.status.get_active_project", new_callable=AsyncMock)
-@patch("basic_memory.cli.commands.status.get_client")
-def test_status_json_outputs_project_index_status(
-    mock_get_client, mock_get_active, mock_config_cls
-):
-    """bm status --json outputs a valid JSON project-index observation."""
-    mock_config_cls.return_value = _mock_config_manager()
-    mock_get_active.return_value = _MOCK_PROJECT_ITEM
+@pytest.fixture
+def status_cli(monkeypatch: pytest.MonkeyPatch):
+    """Wire `bm status` to a fake config and a stubbed project client.
 
-    mock_project_client = AsyncMock()
-    mock_project_client.get_status.return_value = PROJECT_INDEX_STATUS_WITH_FILES
+    Every status test replaces the same collaborators, so install them once and
+    hand back a callable that sets the payload the index status call reports.
+    """
+    monkeypatch.setattr(status_cmd, "ConfigManager", lambda: _mock_config_manager())
+    monkeypatch.setattr(
+        status_cmd, "get_active_project", AsyncMock(return_value=_MOCK_PROJECT_ITEM)
+    )
 
     @asynccontextmanager
     async def fake_get_client(project_name=None):
         yield MagicMock()
 
-    mock_get_client.side_effect = fake_get_client
+    monkeypatch.setattr(status_cmd, "get_client", fake_get_client)
 
-    with patch.object(ProjectClient, "get_status", mock_project_client.get_status):
-        result = runner.invoke(cli_app, ["status", "--json"])
+    def _install(status: ProjectIndexStatusResponse) -> AsyncMock:
+        get_status = AsyncMock(return_value=status)
+        monkeypatch.setattr(ProjectClient, "get_status", get_status)
+        return get_status
+
+    return _install
+
+
+def test_status_json_outputs_project_index_status(status_cli) -> None:
+    """bm status --json outputs a valid JSON project-index observation."""
+    status_cli(PROJECT_INDEX_STATUS_WITH_FILES)
+
+    result = runner.invoke(cli_app, ["status", "--json"])
 
     assert result.exit_code == 0, f"CLI failed: {result.output}"
     data = _parse_json_output(result.output)
@@ -114,25 +125,11 @@ def test_status_json_outputs_project_index_status(
     assert "new" not in data
 
 
-@patch("basic_memory.cli.commands.status.ConfigManager")
-@patch("basic_memory.cli.commands.status.get_active_project", new_callable=AsyncMock)
-@patch("basic_memory.cli.commands.status.get_client")
-def test_status_json_no_changes(mock_get_client, mock_get_active, mock_config_cls):
+def test_status_json_no_changes(status_cli) -> None:
     """bm status --json with no observed files outputs total_files: 0."""
-    mock_config_cls.return_value = _mock_config_manager()
-    mock_get_active.return_value = _MOCK_PROJECT_ITEM
+    status_cli(PROJECT_INDEX_STATUS_EMPTY)
 
-    mock_project_client = AsyncMock()
-    mock_project_client.get_status.return_value = PROJECT_INDEX_STATUS_EMPTY
-
-    @asynccontextmanager
-    async def fake_get_client(project_name=None):
-        yield MagicMock()
-
-    mock_get_client.side_effect = fake_get_client
-
-    with patch.object(ProjectClient, "get_status", mock_project_client.get_status):
-        result = runner.invoke(cli_app, ["status", "--json"])
+    result = runner.invoke(cli_app, ["status", "--json"])
 
     assert result.exit_code == 0, f"CLI failed: {result.output}"
     data = _parse_json_output(result.output)
@@ -148,48 +145,22 @@ def test_status_json_no_changes(mock_get_client, mock_get_active, mock_config_cl
 # ---------------------------------------------------------------------------
 
 
-@patch("basic_memory.cli.commands.status.ConfigManager")
-@patch("basic_memory.cli.commands.status.get_active_project", new_callable=AsyncMock)
-@patch("basic_memory.cli.commands.status.get_client")
-def test_status_wait_succeeds_after_polling(mock_get_client, mock_get_active, mock_config_cls):
+def test_status_wait_succeeds_after_polling(status_cli) -> None:
     """bm status --wait returns the current observation without polling."""
-    mock_config_cls.return_value = _mock_config_manager()
-    mock_get_active.return_value = _MOCK_PROJECT_ITEM
+    get_status = status_cli(PROJECT_INDEX_STATUS_WITH_FILES)
 
-    get_status = AsyncMock(return_value=PROJECT_INDEX_STATUS_WITH_FILES)
-
-    @asynccontextmanager
-    async def fake_get_client(project_name=None):
-        yield MagicMock()
-
-    mock_get_client.side_effect = fake_get_client
-
-    with patch.object(ProjectClient, "get_status", get_status):
-        result = runner.invoke(cli_app, ["status", "--wait"])
+    result = runner.invoke(cli_app, ["status", "--wait"])
 
     assert result.exit_code == 0, f"CLI failed: {result.output}"
     assert get_status.await_count == 1
 
 
-@patch("basic_memory.cli.commands.status.ConfigManager")
-@patch("basic_memory.cli.commands.status.get_active_project", new_callable=AsyncMock)
-@patch("basic_memory.cli.commands.status.get_client")
-def test_status_wait_times_out(mock_get_client, mock_get_active, mock_config_cls):
+def test_status_wait_times_out(status_cli) -> None:
     """bm status --wait no longer times out on a pending-change counter."""
-    mock_config_cls.return_value = _mock_config_manager()
-    mock_get_active.return_value = _MOCK_PROJECT_ITEM
-
-    get_status = AsyncMock(return_value=PROJECT_INDEX_STATUS_WITH_FILES)
-
-    @asynccontextmanager
-    async def fake_get_client(project_name=None):
-        yield MagicMock()
-
-    mock_get_client.side_effect = fake_get_client
+    status_cli(PROJECT_INDEX_STATUS_WITH_FILES)
 
     # timeout=0 makes the deadline immediate: poll once, then time out.
-    with patch.object(ProjectClient, "get_status", get_status):
-        result = runner.invoke(cli_app, ["status", "--wait", "--timeout", "0"])
+    result = runner.invoke(cli_app, ["status", "--wait", "--timeout", "0"])
 
     assert result.exit_code == 0
     assert "observed files" in result.output
@@ -206,52 +177,25 @@ def test_status_wait_negative_timeout_is_rejected():
     assert "must be >= 0" in result.output
 
 
-@patch("basic_memory.cli.commands.status.ConfigManager")
-@patch("basic_memory.cli.commands.status.get_active_project", new_callable=AsyncMock)
-@patch("basic_memory.cli.commands.status.get_client")
-def test_status_wait_json_reports_total_zero(mock_get_client, mock_get_active, mock_config_cls):
+@pytest.mark.parametrize(
+    ("status", "expected_total"),
+    [
+        # --json reports the observation as-is; --timeout only bounds --wait polling.
+        (PROJECT_INDEX_STATUS_EMPTY, 0),
+        (PROJECT_INDEX_STATUS_WITH_FILES, 2),
+    ],
+)
+def test_status_wait_json_reports_the_current_observation(
+    status_cli, status: ProjectIndexStatusResponse, expected_total: int
+) -> None:
     """bm status --wait --json emits the current project-index observation."""
-    mock_config_cls.return_value = _mock_config_manager()
-    mock_get_active.return_value = _MOCK_PROJECT_ITEM
+    status_cli(status)
 
-    get_status = AsyncMock(return_value=PROJECT_INDEX_STATUS_EMPTY)
-
-    @asynccontextmanager
-    async def fake_get_client(project_name=None):
-        yield MagicMock()
-
-    mock_get_client.side_effect = fake_get_client
-
-    with patch.object(ProjectClient, "get_status", get_status):
-        result = runner.invoke(cli_app, ["status", "--wait", "--json"])
+    result = runner.invoke(cli_app, ["status", "--wait", "--timeout", "0", "--json"])
 
     assert result.exit_code == 0, f"CLI failed: {result.output}"
     data = _parse_json_output(result.output)
-    assert data["total_files"] == 0
-
-
-@patch("basic_memory.cli.commands.status.ConfigManager")
-@patch("basic_memory.cli.commands.status.get_active_project", new_callable=AsyncMock)
-@patch("basic_memory.cli.commands.status.get_client")
-def test_status_wait_json_timeout_emits_error(mock_get_client, mock_get_active, mock_config_cls):
-    """bm status --wait --json ignores timeout and emits observation JSON."""
-    mock_config_cls.return_value = _mock_config_manager()
-    mock_get_active.return_value = _MOCK_PROJECT_ITEM
-
-    get_status = AsyncMock(return_value=PROJECT_INDEX_STATUS_WITH_FILES)
-
-    @asynccontextmanager
-    async def fake_get_client(project_name=None):
-        yield MagicMock()
-
-    mock_get_client.side_effect = fake_get_client
-
-    with patch.object(ProjectClient, "get_status", get_status):
-        result = runner.invoke(cli_app, ["status", "--wait", "--timeout", "0", "--json"])
-
-    assert result.exit_code == 0
-    data = _parse_json_output(result.output)
-    assert data["total_files"] == 2
+    assert data["total_files"] == expected_total
 
 
 # ---------------------------------------------------------------------------
