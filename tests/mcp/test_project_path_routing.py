@@ -630,7 +630,9 @@ def cloud_session(monkeypatch, config_manager):
             listings.append(project_list)
             return project_list
 
-        async def fake_get_available_workspaces(context=None) -> list[WorkspaceInfo]:
+        async def fake_get_available_workspaces(
+            context=None, *, identity=None
+        ) -> list[WorkspaceInfo]:
             return [workspace]
 
         monkeypatch.setattr(async_client, "is_factory_mode", lambda: True)
@@ -969,10 +971,10 @@ async def test_local_cloud_session_lists_a_workspace_project_root(
         is_default=True,
     )
 
-    async def fake_workspaces(context=None) -> list[WorkspaceInfo]:
+    async def fake_workspaces(context=None, *, identity=None) -> list[WorkspaceInfo]:
         return [workspace]
 
-    async def fake_entries(ws, context=None):
+    async def fake_entries(ws, context=None, *, identity=None):
         return (
             WorkspaceProjectEntry(
                 workspace=ws,
@@ -985,8 +987,12 @@ async def test_local_cloud_session_lists_a_workspace_project_root(
             ),
         )
 
+    async def fake_cache_identity(config):
+        return {"host": "https://cloud.test", "credential": "stubbed"}
+
     monkeypatch.setattr(project_context, "get_available_workspaces", fake_workspaces)
     monkeypatch.setattr(project_context, "_fetch_workspace_project_entries", fake_entries)
+    monkeypatch.setattr(project_context, "cache_identity", fake_cache_identity)
     monkeypatch.setattr(project_context, "has_cloud_credentials", lambda config: True)
 
     root = await resolve_project_path_route("acme/docs", project=None, project_id=None)
@@ -1099,7 +1105,7 @@ async def test_cloud_workspace_project_root_falls_through_without_workspaces(
     have meant one, so a discovery failure must not become the caller's error."""
     cloud_session("research", "engineering")
 
-    async def no_workspaces(context=None) -> list[WorkspaceInfo]:
+    async def no_workspaces(context=None, *, identity=None) -> list[WorkspaceInfo]:
         return []
 
     monkeypatch.setattr(project_context, "get_available_workspaces", no_workspaces)
@@ -1387,7 +1393,9 @@ def cross_workspace_session(monkeypatch, config_manager):
                 raise RuntimeError(f"tenant {tenant} is unavailable")
             return listings[tenant]
 
-        async def fake_get_available_workspaces(context=None) -> list[WorkspaceInfo]:
+        async def fake_get_available_workspaces(
+            context=None, *, identity=None
+        ) -> list[WorkspaceInfo]:
             return [session_workspace, default_workspace]
 
         monkeypatch.setattr(async_client, "is_factory_mode", lambda: True)
@@ -1677,7 +1685,7 @@ async def test_cloud_refusal_survives_failed_workspace_discovery(
         default_projects=("notes",),
     )
 
-    async def failing_workspaces(context=None):
+    async def failing_workspaces(context=None, *, identity=None):
         raise ToolError("control plane unavailable")
 
     monkeypatch.setattr(project_context, "get_available_workspaces", failing_workspaces)
@@ -2015,10 +2023,10 @@ async def test_empty_session_workspace_still_reaches_a_named_workspace(monkeypat
     async def fake_list_projects(self):
         return ProjectList(projects=[], default_project=None)  # session workspace is EMPTY
 
-    async def fake_workspaces(context=None):
+    async def fake_workspaces(context=None, *, identity=None):
         return [empty_ws, acme]
 
-    async def fake_entries(ws, context=None):
+    async def fake_entries(ws, context=None, *, identity=None):
         if ws.tenant_id != "acme-tenant":
             return ()
         return (

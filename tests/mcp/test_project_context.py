@@ -216,7 +216,7 @@ async def test_workspace_auto_selects_single_and_caches(monkeypatch):
         is_default=True,
     )
 
-    async def fake_get_available_workspaces(context=None):
+    async def fake_get_available_workspaces(context=None, *, identity=None):
         return [only_workspace]
 
     monkeypatch.setattr(
@@ -251,7 +251,7 @@ async def test_workspace_requires_user_choice_when_multiple(monkeypatch):
         ),
     ]
 
-    async def fake_get_available_workspaces(context=None):
+    async def fake_get_available_workspaces(context=None, *, identity=None):
         return workspaces
 
     monkeypatch.setattr(
@@ -286,7 +286,7 @@ async def test_workspace_explicit_selection_by_tenant_id_or_name(monkeypatch):
         team_workspace,
     ]
 
-    async def fake_get_available_workspaces(context=None):
+    async def fake_get_available_workspaces(context=None, *, identity=None):
         return workspaces
 
     monkeypatch.setattr(
@@ -316,7 +316,7 @@ async def test_workspace_invalid_selection_lists_choices(monkeypatch):
         )
     ]
 
-    async def fake_get_available_workspaces(context=None):
+    async def fake_get_available_workspaces(context=None, *, identity=None):
         return workspaces
 
     monkeypatch.setattr(
@@ -357,7 +357,7 @@ async def test_workspace_ambiguous_type_selection_lists_matching_choices(monkeyp
         ),
     ]
 
-    async def fake_get_available_workspaces(context=None):
+    async def fake_get_available_workspaces(context=None, *, identity=None):
         return workspaces
 
     monkeypatch.setattr(
@@ -408,7 +408,7 @@ async def test_workspace_type_selection_ignores_cached_workspace_for_ambiguity(m
     await context.set_state("active_workspace", cached_workspace.model_dump())
     fetches = 0
 
-    async def fake_get_available_workspaces(context=None):
+    async def fake_get_available_workspaces(context=None, *, identity=None):
         nonlocal fetches
         fetches += 1
         return workspaces
@@ -482,10 +482,10 @@ async def test_workspace_project_index_caches_and_invalidates(monkeypatch):
     )
     calls: list[str] = []
 
-    async def fake_get_available_workspaces(context=None):
+    async def fake_get_available_workspaces(context=None, *, identity=None):
         return [personal, acme]
 
-    async def fake_fetch_workspace_project_entries(workspace, context=None):
+    async def fake_fetch_workspace_project_entries(workspace, context=None, *, identity=None):
         calls.append(workspace.slug)
         project = _project(
             f"{workspace.slug}-notes",
@@ -545,10 +545,10 @@ async def test_workspace_project_index_keeps_successes_when_workspace_fetch_fail
     )
     project = _project("Meeting Notes", id=7, external_id="personal-meeting-notes")
 
-    async def fake_get_available_workspaces(context=None):
+    async def fake_get_available_workspaces(context=None, *, identity=None):
         return [personal, acme]
 
-    async def fake_fetch_workspace_project_entries(workspace, context=None):
+    async def fake_fetch_workspace_project_entries(workspace, context=None, *, identity=None):
         if workspace.slug == "acme":
             raise RuntimeError("acme unavailable")
         return (WorkspaceProjectEntry(workspace=workspace, project=project),)
@@ -594,10 +594,10 @@ async def test_workspace_project_index_raises_when_all_workspace_fetches_fail(
         is_default=True,
     )
 
-    async def fake_get_available_workspaces(context=None):
+    async def fake_get_available_workspaces(context=None, *, identity=None):
         return [personal]
 
-    async def fake_fetch_workspace_project_entries(workspace, context=None):
+    async def fake_fetch_workspace_project_entries(workspace, context=None, *, identity=None):
         raise RuntimeError("tenant unavailable")
 
     monkeypatch.setattr(project_context, "get_available_workspaces", fake_get_available_workspaces)
@@ -606,6 +606,13 @@ async def test_workspace_project_index_raises_when_all_workspace_fetches_fail(
         "_fetch_workspace_project_entries",
         fake_fetch_workspace_project_entries,
     )
+
+    # Discovery is stubbed end to end, so nothing needs a credential; the run's
+    # cache identity is the one piece the stubs do not supply.
+    async def fake_cache_identity(config):
+        return {"host": "https://cloud.test", "credential": "stubbed"}
+
+    monkeypatch.setattr(project_context, "cache_identity", fake_cache_identity)
 
     with pytest.raises(ValueError, match="Unable to discover projects"):
         await _ensure_workspace_project_index()
@@ -644,10 +651,10 @@ async def test_workspace_discovery_failure_keeps_the_servers_reason(monkeypatch)
         is_default=True,
     )
 
-    async def fake_get_available_workspaces(context=None):
+    async def fake_get_available_workspaces(context=None, *, identity=None):
         return [team]
 
-    async def fetch_through_gateway(workspace, context=None):
+    async def fetch_through_gateway(workspace, context=None, *, identity=None):
         async with httpx.AsyncClient(
             transport=httpx.MockTransport(gateway), base_url="http://cloud"
         ) as client:
@@ -656,6 +663,12 @@ async def test_workspace_discovery_failure_keeps_the_servers_reason(monkeypatch)
 
     monkeypatch.setattr(project_context, "get_available_workspaces", fake_get_available_workspaces)
     monkeypatch.setattr(project_context, "_fetch_workspace_project_entries", fetch_through_gateway)
+
+    # Discovery is stubbed; the run's cache identity is the one input left over.
+    async def fake_cache_identity(config):
+        return {"host": "https://cloud.test", "credential": "stubbed"}
+
+    monkeypatch.setattr(project_context, "cache_identity", fake_cache_identity)
 
     with pytest.raises(ValueError) as error:
         await _ensure_workspace_project_index()
@@ -693,10 +706,10 @@ async def test_a_partly_failed_index_keeps_each_reason_through_the_session_cache
     )
     project = _project("Meeting Notes", id=7, external_id="personal-meeting-notes")
 
-    async def fake_get_available_workspaces(context=None):
+    async def fake_get_available_workspaces(context=None, *, identity=None):
         return [personal, team]
 
-    async def fake_fetch_workspace_project_entries(workspace, context=None):
+    async def fake_fetch_workspace_project_entries(workspace, context=None, *, identity=None):
         if workspace.slug == "team":
             raise ToolError("This workspace reached its spending limit.")
         return (WorkspaceProjectEntry(workspace=workspace, project=project),)
@@ -3927,6 +3940,58 @@ async def test_a_second_contextless_run_reuses_the_on_disk_discovery(config_mana
 
 
 @pytest.mark.asyncio
+async def test_a_rotated_key_rediscovers_a_scoped_route(config_manager, monkeypatch):
+    """A new credential is a new account: the warm discovery is not served."""
+    import basic_memory.mcp.project_context as project_context
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+    await project_context.resolve_workspace_project_identifier("ws/main")
+    warm_paths = list(cloud.calls.paths)
+    warm_listings = list(cloud.calls.project_listings)
+
+    config = config_manager.load_config()
+    config.cloud_api_key = "bmc_rotated"
+    config_manager.save_config(config)
+
+    entry = await project_context.resolve_workspace_project_identifier("ws/main")
+
+    assert entry.qualified_name == "ws/main"
+    assert cloud.calls.paths[: len(warm_paths)] == warm_paths
+    assert cloud.calls.paths != warm_paths
+    assert cloud.calls.count("/workspaces/") == 2
+    assert cloud.calls.project_listings[len(warm_listings) :] == ["ws-tenant"]
+
+
+@pytest.mark.asyncio
+async def test_a_contextless_run_derives_the_identity_once(config_manager, monkeypatch):
+    """One discovery run pays the slow credential derivation once, not per section.
+
+    The identity is derived up front and threaded into all four cache calls; a
+    warm run derives once more, because it is a separate process in real life.
+    """
+    import hashlib
+
+    import basic_memory.mcp.discovery_cache as discovery_cache
+    import basic_memory.mcp.project_context as project_context
+
+    _FakeCloud(config_manager, monkeypatch)
+    derived: list[str] = []
+    real_pbkdf2 = hashlib.pbkdf2_hmac
+
+    def counting(hash_name, password, salt, iterations, dklen=None):
+        derived.append(password.decode("utf-8"))
+        return real_pbkdf2(hash_name, password, salt, iterations, dklen=dklen)
+
+    monkeypatch.setattr(discovery_cache.hashlib, "pbkdf2_hmac", counting)
+
+    await project_context.resolve_workspace_project_identifier("ws/main")
+    assert derived == ["bmc_test123"]
+
+    await project_context.resolve_workspace_project_identifier("ws/main")
+    assert derived == ["bmc_test123", "bmc_test123"]
+
+
+@pytest.mark.asyncio
 async def test_an_unqualified_name_still_lists_every_workspace(config_manager, monkeypatch):
     """Only a qualified spelling names its workspace; a bare name cannot."""
     import basic_memory.mcp.project_context as project_context
@@ -4045,6 +4110,38 @@ async def test_a_whole_permalink_fallback_widens_before_it_picks_a_workspace(
         "personal-tenant",
     ]
     assert cloud.calls.count("/v2/projects/resolve") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_rotated_key_rediscovers_a_whole_permalink_fallback(config_manager, monkeypatch):
+    """Rotation on the widening path: the cache cannot answer either pass."""
+    import basic_memory.mcp.project_context as project_context
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+    cloud.projects["ws-tenant"] = [
+        _project("ws/main", id=8, external_id="88888888-8888-8888-8888-888888888888")
+    ]
+    cloud.projects["personal-tenant"] = [
+        _project("ws/main", id=9, external_id="99999999-9999-9999-9999-999999999999")
+    ]
+
+    entry = await project_context.resolve_workspace_project_identifier("ws/main")
+    assert entry.workspace.slug == "personal"
+    cold_listings = list(cloud.calls.project_listings)
+    cold_workspace_calls = cloud.calls.count("/workspaces/")
+
+    config = config_manager.load_config()
+    config.cloud_api_key = "bmc_rotated"
+    config_manager.save_config(config)
+
+    rotated = await project_context.resolve_workspace_project_identifier("ws/main")
+
+    assert rotated.workspace.slug == "personal"
+    assert rotated.project.external_id == "99999999-9999-9999-9999-999999999999"
+    # Nothing from the previous credential's cache answered: the rotated run
+    # repeats the cold sequence, the scoped read and then the widening retry.
+    assert cloud.calls.project_listings[len(cold_listings) :] == cold_listings
+    assert cloud.calls.count("/workspaces/") == cold_workspace_calls * 2
 
 
 @pytest.mark.asyncio

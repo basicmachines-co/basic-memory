@@ -61,14 +61,10 @@ def discovery_cache_path() -> Path:
 # process has to recompute the same fingerprint.
 _FINGERPRINT_SALT = b"basic-memory cloud discovery cache fingerprint v1"
 
-# Deliberately slow, because the input is a credential. Paid once per process:
-# see the memo in ``_credential_fingerprint``.
+# Deliberately slow, because the input is a credential. A discovery run derives
+# it once and passes the result down; nothing here remembers the token.
 _FINGERPRINT_ITERATIONS = 200_000
 _FINGERPRINT_KEY_BYTES = 16
-
-# One derivation per credential per process. Holds the raw token in memory only
-# and is never serialized; ``reset_identity_memo`` clears it.
-_fingerprint_memo: tuple[str, str] | None = None
 
 
 def _credential_fingerprint(token: str) -> str:
@@ -80,40 +76,27 @@ def _credential_fingerprint(token: str) -> str:
     remedy. Isolation comes from the input, not the salt: the whole resolved
     token is derived, never the host, a user id, or a token's `sub` claim, which
     two keys with different permissions can share.
+
+    A pure function, deliberately: the expensive input is a secret, so there is
+    no process-wide memo holding it. Callers that need the identity more than
+    once in a run derive it once with ``cache_identity`` and pass it down.
     """
-    global _fingerprint_memo
-
-    # Trigger: one discovery run asks for its identity four times (a read and a
-    #   write per payload section).
-    # Why: the derivation is deliberately slow and the token cannot change
-    #   inside one process, so repeating it only adds latency to `bm tool`.
-    # Outcome: one derivation per credential; a rotated key derives again.
-    memo = _fingerprint_memo
-    if memo is not None and memo[0] == token:
-        return memo[1]
-
-    fingerprint = hashlib.pbkdf2_hmac(
+    return hashlib.pbkdf2_hmac(
         "sha256",
         token.encode("utf-8"),
         _FINGERPRINT_SALT,
         _FINGERPRINT_ITERATIONS,
         dklen=_FINGERPRINT_KEY_BYTES,
     ).hex()
-    _fingerprint_memo = (token, fingerprint)
-    return fingerprint
-
-
-def reset_identity_memo() -> None:
-    """Forget the memoized fingerprint. For tests; a new process starts empty."""
-    global _fingerprint_memo
-    _fingerprint_memo = None
 
 
 async def cache_identity(config: BasicMemoryConfig) -> dict[str, str]:
     """The account a cache payload belongs to: cloud host plus token fingerprint.
 
     The token itself is never written. A fingerprint is enough to separate
-    accounts and to notice a rotated key, and it cannot be replayed.
+    accounts and to notice a rotated key, and it cannot be replayed. It is also
+    the only trace of the credential that outlives this call: the derived
+    identity is safe to hold for a run, the token is not.
     """
     from basic_memory.mcp.async_client import _resolve_cloud_token
 
@@ -130,12 +113,15 @@ def _read_payload(identity: dict[str, str]) -> dict[str, Any]:
         raw = discovery_cache_path().read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}
-    except OSError as exc:
-        # Trigger: the cache file exists but cannot be read (permissions, a
-        #   directory in its place, a I/O error on a network home).
+    except (OSError, UnicodeDecodeError) as exc:
+        # Trigger: the cache file exists but cannot be read as text — permissions,
+        #   a directory in its place, an I/O error on a network home, or bytes
+        #   that are not UTF-8 (a truncated or hand-mangled file).
         # Why: discovery is an optimization; a broken cache must not turn a
-        #   working `bm tool` call into a failure.
-        # Outcome: report a miss and let the caller fetch from the network.
+        #   working `bm tool` call into a failure. UnicodeDecodeError subclasses
+        #   ValueError, so it has to be caught here, around the decode, and not
+        #   with the JSON handler below.
+        # Outcome: report a miss; the next write atomically replaces the file.
         logger.debug(f"Cloud discovery cache is unreadable: {exc}")
         return {}
 
@@ -228,9 +214,17 @@ def _with_section(identity: dict[str, str], name: str, section: dict[str, Any]) 
     return payload
 
 
-async def read_cached_workspaces(config: BasicMemoryConfig) -> Optional[list[WorkspaceInfo]]:
-    """Cached workspaces for this account, or None on any miss."""
-    items = _load_items(_read_payload(await cache_identity(config)).get(_WORKSPACES_SECTION))
+async def read_cached_workspaces(
+    config: BasicMemoryConfig, *, identity: dict[str, str] | None = None
+) -> Optional[list[WorkspaceInfo]]:
+    """Cached workspaces for this account, or None on any miss.
+
+    ``identity`` is the result of ``cache_identity`` when the caller already
+    derived it for this discovery run; deriving again would pay the slow
+    credential derivation a second time for the same token.
+    """
+    payload_identity = identity if identity is not None else await cache_identity(config)
+    items = _load_items(_read_payload(payload_identity).get(_WORKSPACES_SECTION))
     if items is None:
         return None
     try:
@@ -240,14 +234,17 @@ async def read_cached_workspaces(config: BasicMemoryConfig) -> Optional[list[Wor
 
 
 async def write_cached_workspaces(
-    config: BasicMemoryConfig, workspaces: Sequence[WorkspaceInfo]
+    config: BasicMemoryConfig,
+    workspaces: Sequence[WorkspaceInfo],
+    *,
+    identity: dict[str, str] | None = None,
 ) -> None:
     """Remember this account's workspaces for the next contextless run."""
-    identity = await cache_identity(config)
+    payload_identity = identity if identity is not None else await cache_identity(config)
     _write_payload(
-        identity,
+        payload_identity,
         _with_section(
-            identity,
+            payload_identity,
             _WORKSPACES_SECTION,
             _section([workspace.model_dump(mode="json") for workspace in workspaces]),
         ),
@@ -255,10 +252,11 @@ async def write_cached_workspaces(
 
 
 async def read_cached_projects(
-    config: BasicMemoryConfig, tenant_id: str
+    config: BasicMemoryConfig, tenant_id: str, *, identity: dict[str, str] | None = None
 ) -> Optional[tuple[ProjectItem, ...]]:
     """Cached projects for one workspace, or None on any miss."""
-    projects = _read_payload(await cache_identity(config)).get(_PROJECTS_SECTION)
+    payload_identity = identity if identity is not None else await cache_identity(config)
+    projects = _read_payload(payload_identity).get(_PROJECTS_SECTION)
     if not isinstance(projects, dict):
         return None
     items = _load_items(projects.get(tenant_id))
@@ -271,16 +269,20 @@ async def read_cached_projects(
 
 
 async def write_cached_projects(
-    config: BasicMemoryConfig, tenant_id: str, projects: Sequence[ProjectItem]
+    config: BasicMemoryConfig,
+    tenant_id: str,
+    projects: Sequence[ProjectItem],
+    *,
+    identity: dict[str, str] | None = None,
 ) -> None:
     """Remember one workspace's projects, keeping the other workspaces' entries."""
-    identity = await cache_identity(config)
-    payload = _read_payload(identity)
+    payload_identity = identity if identity is not None else await cache_identity(config)
+    payload = _read_payload(payload_identity)
     by_tenant = payload.get(_PROJECTS_SECTION)
     if not isinstance(by_tenant, dict):
         by_tenant = {}
     by_tenant[tenant_id] = _section([project.model_dump(mode="json") for project in projects])
-    _write_payload(identity, _with_section(identity, _PROJECTS_SECTION, by_tenant))
+    _write_payload(payload_identity, _with_section(payload_identity, _PROJECTS_SECTION, by_tenant))
 
 
 async def clear_discovery_cache() -> None:

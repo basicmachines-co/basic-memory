@@ -25,20 +25,11 @@ from basic_memory.mcp.discovery_cache import (
     discovery_cache_path,
     read_cached_projects,
     read_cached_workspaces,
-    reset_identity_memo,
     write_cached_projects,
     write_cached_workspaces,
 )
 from basic_memory.schemas.cloud import WorkspaceInfo
 from basic_memory.schemas.project_info import ProjectItem
-
-
-@pytest.fixture(autouse=True)
-def _forget_the_identity_memo():
-    """The derivation memo outlives one test's config; forget it between tests."""
-    reset_identity_memo()
-    yield
-    reset_identity_memo()
 
 
 def _config(
@@ -269,6 +260,31 @@ async def test_corrupt_json_is_a_miss(config_home):
 
 
 @pytest.mark.asyncio
+async def test_invalid_utf8_bytes_are_a_miss_and_rediscovery_replaces_them(config_home):
+    """Bytes that are not UTF-8 are a miss, not a UnicodeDecodeError.
+
+    The decode happens before the JSON parse, so a mangled file escaped the
+    corrupt-payload handler and turned a working `bm tool` call into a failure.
+    A miss is also what makes the next write atomically overwrite the bad file.
+    """
+    config = _config()
+    path = discovery_cache_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xff\xfe{not utf-8")
+
+    assert await read_cached_workspaces(config) is None
+    assert await read_cached_projects(config, "ws-tenant") is None
+
+    await write_cached_workspaces(config, [_workspace("ws-tenant", "ws")])
+
+    rewritten = json.loads(path.read_bytes().decode("utf-8"))
+    assert [item["tenant_id"] for item in rewritten["workspaces"]["items"]] == ["ws-tenant"]
+    cached = await read_cached_workspaces(config)
+    assert cached is not None
+    assert [workspace.slug for workspace in cached] == ["ws"]
+
+
+@pytest.mark.asyncio
 async def test_a_payload_that_is_not_an_object_is_a_miss(config_home):
     config = _config()
     _write_raw([])
@@ -384,8 +400,13 @@ async def test_clear_without_a_cache_file_is_a_no_op(config_home):
 
 
 @pytest.mark.asyncio
-async def test_one_derivation_per_credential_across_a_discovery_run(config_home, monkeypatch):
-    """A run reads and writes both sections: four identities, one slow derivation."""
+async def test_a_discovery_run_derives_the_identity_once(config_home, monkeypatch):
+    """A run reads and writes both sections: four cache calls, one derivation.
+
+    The derivation is deliberately slow, so one discovery run derives it once
+    and passes the derived identity into every cache call. Nothing remembers the
+    token: the module holds no memo, and the cache file holds no credential.
+    """
     config = _config()
     derived: list[str] = []
     real_pbkdf2 = hashlib.pbkdf2_hmac
@@ -396,18 +417,43 @@ async def test_one_derivation_per_credential_across_a_discovery_run(config_home,
 
     monkeypatch.setattr(discovery_cache.hashlib, "pbkdf2_hmac", counting)
 
-    await write_cached_workspaces(config, [_workspace("ws-tenant", "ws")])
-    await read_cached_workspaces(config)
+    identity = await cache_identity(config)
+    await write_cached_workspaces(config, [_workspace("ws-tenant", "ws")], identity=identity)
+    await read_cached_workspaces(config, identity=identity)
     await write_cached_projects(
-        config, "ws-tenant", [_project("main", "11111111-1111-1111-1111-111111111111")]
+        config,
+        "ws-tenant",
+        [_project("main", "11111111-1111-1111-1111-111111111111")],
+        identity=identity,
     )
-    await read_cached_projects(config, "ws-tenant")
+    await read_cached_projects(config, "ws-tenant", identity=identity)
 
     assert derived == ["bmc_test123"]
+    # The derived identity is the only trace left behind: no module global and
+    # no byte of the cache file carries the raw credential.
+    assert "bmc_test123" not in repr(discovery_cache.__dict__)
+    assert b"bmc_test123" not in discovery_cache_path().read_bytes()
 
-    # A rotated key is a different credential, so it derives again.
-    await write_cached_workspaces(_config(api_key="bmc_rotated"), [_workspace("ws", "ws")])
-    assert derived == ["bmc_test123", "bmc_rotated"]
+
+@pytest.mark.asyncio
+async def test_a_rotated_key_never_sees_the_previous_cache(config_home):
+    """Rotation cuts both ways: neither key is served the other's discovery."""
+    key_a = _config(api_key="bmc_test123")
+    key_b = _config(api_key="bmc_rotated")
+
+    await write_cached_workspaces(key_a, [_workspace("a-tenant", "a")])
+    assert await read_cached_workspaces(key_b) is None
+
+    await write_cached_workspaces(key_b, [_workspace("b-tenant", "b")])
+    assert await read_cached_workspaces(key_a) is None
+    cached_b = await read_cached_workspaces(key_b)
+    assert cached_b is not None
+    assert [workspace.tenant_id for workspace in cached_b] == ["b-tenant"]
+
+    raw = discovery_cache_path().read_bytes()
+    for token in (b"bmc_test123", b"bmc_rotated"):
+        assert token not in raw
+    assert "bmc_rotated" not in repr(discovery_cache.__dict__)
 
 
 @pytest.mark.asyncio

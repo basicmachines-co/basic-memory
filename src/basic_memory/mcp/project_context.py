@@ -69,6 +69,7 @@ from basic_memory.mcp.project_context_identifiers import (
     split_workspace_slug_prefix as _split_workspace_slug_prefix,
 )
 from basic_memory.mcp.discovery_cache import (
+    cache_identity,
     clear_discovery_cache,
     read_cached_projects,
     read_cached_workspaces,
@@ -377,8 +378,15 @@ async def _resolve_workspace_route(
     return WorkspaceMemoryUrlResolution(entry=entry, canonical_path=canonical_path), remainder
 
 
-async def get_available_workspaces(context: Optional[Context] = None) -> list[WorkspaceInfo]:
-    """Load available cloud workspaces for the current authenticated user."""
+async def get_available_workspaces(
+    context: Optional[Context] = None, *, identity: dict[str, str] | None = None
+) -> list[WorkspaceInfo]:
+    """Load available cloud workspaces for the current authenticated user.
+
+    ``identity`` is the discovery run's already-derived cache identity; a caller
+    that has one passes it so the on-disk cache is keyed without re-deriving the
+    credential fingerprint. Omitted, each cache call derives its own.
+    """
     if context:
         cached_raw = await context.get_state("available_workspaces")
         if isinstance(cached_raw, list):
@@ -412,7 +420,7 @@ async def get_available_workspaces(context: Optional[Context] = None) -> list[Wo
     #   through to the control plane and is written back for the next run.
     use_disk_cache = context is None and not is_factory_mode()
     if use_disk_cache:
-        cached_workspaces = await read_cached_workspaces(config)
+        cached_workspaces = await read_cached_workspaces(config, identity=identity)
         if cached_workspaces is not None:
             return cached_workspaces
 
@@ -426,7 +434,7 @@ async def get_available_workspaces(context: Optional[Context] = None) -> list[Wo
             [ws.model_dump() for ws in workspace_list.workspaces],
         )
     elif use_disk_cache:
-        await write_cached_workspaces(config, workspace_list.workspaces)
+        await write_cached_workspaces(config, workspace_list.workspaces, identity=identity)
 
     return workspace_list.workspaces
 
@@ -474,8 +482,14 @@ async def invalidate_project_caches(context: Optional[Context] = None) -> None:
 async def _fetch_workspace_project_entries(
     workspace: WorkspaceInfo,
     context: Optional[Context] = None,
+    *,
+    identity: dict[str, str] | None = None,
 ) -> tuple[WorkspaceProjectEntry, ...]:
-    """Fetch projects for one workspace and tag each project with workspace metadata."""
+    """Fetch projects for one workspace and tag each project with workspace metadata.
+
+    ``identity`` is the discovery run's already-derived cache identity, so a
+    fan-out over several workspaces shares one slow credential derivation.
+    """
     from basic_memory.mcp.async_client import (
         build_discovery_timeout,
         get_client,
@@ -492,7 +506,7 @@ async def _fetch_workspace_project_entries(
     # Outcome: a fresh cached listing answers with no HTTP call.
     use_disk_cache = context is None and not is_factory_mode()
     if use_disk_cache:
-        cached_projects = await read_cached_projects(config, workspace.tenant_id)
+        cached_projects = await read_cached_projects(config, workspace.tenant_id, identity=identity)
         if cached_projects is not None:
             return tuple(
                 WorkspaceProjectEntry(workspace=workspace, project=project)
@@ -524,7 +538,7 @@ async def _fetch_workspace_project_entries(
         # The default-project correction above is part of what a warm run has to
         # see, so cache the corrected entries rather than the raw listing.
         await write_cached_projects(
-            config, workspace.tenant_id, [entry.project for entry in entries]
+            config, workspace.tenant_id, [entry.project for entry in entries], identity=identity
         )
 
     if context:  # pragma: no cover
@@ -570,7 +584,23 @@ async def _ensure_workspace_project_index(
         if cached_index is not None:
             return cached_index
 
-    workspaces = tuple(await get_available_workspaces(context=context))
+    # Trigger: a contextless CLI run, where one index build reads and writes the
+    #   discovery cache up to four times (both sections, read and write).
+    # Why: the credential fingerprint is a deliberately slow PBKDF2 derivation,
+    #   and holding it in a module-level memo would keep the raw token alive
+    #   for the process; deriving it here costs one derivation per run.
+    # Outcome: the derived identity is threaded into every cache call below. A
+    #   hosted run (context) or a factory-mode client keeps session state and
+    #   resolves its own credentials, so it never derives eagerly.
+    from basic_memory.mcp.async_client import is_factory_mode
+
+    identity = (
+        await cache_identity(ConfigManager().config)
+        if context is None and not is_factory_mode()
+        else None
+    )
+
+    workspaces = tuple(await get_available_workspaces(context=context, identity=identity))
     if not workspaces:
         raise ValueError(
             "No accessible workspaces found for this account. "
@@ -590,7 +620,7 @@ async def _ensure_workspace_project_index(
     fetch_targets = (scoped_workspace,) if scoped_workspace is not None else workspaces
     fetched_results = await asyncio.gather(
         *[
-            _fetch_workspace_project_entries(workspace, context=context)
+            _fetch_workspace_project_entries(workspace, context=context, identity=identity)
             for workspace in fetch_targets
         ],
         return_exceptions=True,
