@@ -197,6 +197,32 @@ async def scoped_session(
         await factory.remove()
 
 
+async def pin_sqlite_read_snapshot(session: AsyncSession) -> None:
+    """Pin one SQLite read snapshot for the SELECT statements that follow.
+
+    Trigger: a SQLite session is about to run several SELECTs whose results must
+    agree with one another.
+    Why: pysqlite's legacy transaction mode emits no BEGIN for a SELECT, so each
+    statement would take its own WAL snapshot; a writer committing the next
+    generation between them would leak generation N+1 rows into generation N's
+    read.
+    Outcome: an explicit deferred BEGIN holds the snapshot taken at the first
+    SELECT until the enclosing scope commits or rolls back. It takes no write
+    lock, so concurrent writers and other readers are unaffected.
+    """
+    connection = await session.connection()
+    raw_connection = await connection.get_raw_connection()
+    # aiosqlite.Connection, whose flag tracks the driver-level transaction: true once
+    # any statement opened one.
+    driver_connection: Any = raw_connection.driver_connection
+    # A caller that already wrote holds a real driver transaction, which already
+    # pins the snapshot; issuing BEGIN again would raise "cannot start a
+    # transaction within a transaction".
+    if driver_connection.in_transaction:
+        return
+    await connection.exec_driver_sql("BEGIN")
+
+
 _SQLITE_SYNCHRONOUS = {"OFF", "NORMAL", "FULL", "EXTRA"}
 
 
