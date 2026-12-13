@@ -43,6 +43,7 @@ from basic_memory.project_constraint import (
     project_constraint_message,
     project_uuid,
     selector_names_bound_project,
+    spelling_claimants,
     strict_project_selection,
 )
 from basic_memory.project_resolver import ProjectResolver
@@ -1924,6 +1925,12 @@ async def enforce_project_constraint(
     if spelled and selector_names_bound_project(
         spelled, names={pinned}, permalinks=permalinks, external_ids=()
     ):
+        # Trigger: the spelling is the pin's own name or permalink.
+        # Why: another addressable project can share it — 'My Docs' and 'my-docs'
+        #   normalize to one permalink — and accepting would substitute the pin
+        #   for the project the caller named (#2215).
+        # Outcome: only the spelling's sole claimant proceeds.
+        await _refuse_spelling_another_project_claims(spelled, pinned, context=context)
         return
 
     # Trigger: the selector is spelled 'workspace/project'.
@@ -1947,6 +1954,32 @@ async def enforce_project_constraint(
             raise ProjectConstraintError(
                 project_constraint_message(pinned, spelled or str(candidate))
             )
+
+
+async def _refuse_spelling_another_project_claims(
+    selector: str,
+    pinned: str,
+    *,
+    context: Optional[Context],
+) -> None:
+    """Accept a pin spelling only while no other addressable project claims it.
+
+    The spelling is already the pin's own name or permalink; what is left to
+    check is whether this session can address a *different* project by the same
+    spelling. Two claimants are an ambiguity the caller has to settle; one
+    claimant that is not the pin is another project named exactly this way.
+    """
+    claimants = spelling_claimants(
+        selector,
+        projects=[
+            (project.name, project.permalink)
+            for project in await addressable_projects(context=context)
+        ],
+    )
+    if len(claimants) > 1:
+        raise ProjectConstraintError(ambiguous_constraint_message(pinned, selector, claimants))
+    if claimants and claimants[0] != pinned:
+        raise ProjectConstraintError(project_constraint_message(pinned, selector))
 
 
 async def _refuse_unless_qualified_pin(

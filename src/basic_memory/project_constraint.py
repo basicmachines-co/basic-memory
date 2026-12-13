@@ -92,6 +92,22 @@ def selector_names_bound_project(
     return bool(candidate_spellings & set(permalinks))
 
 
+def spelling_claimants(
+    selector: str,
+    *,
+    projects: Collection[tuple[str, str]],
+) -> list[str]:
+    """The names of the addressable projects whose name or permalink spells `selector`.
+
+    Two projects can share a spelling — 'My Docs' and 'my-docs' normalize to one
+    permalink — so a selector that spells the pin may still name another
+    project. Whole names and permalinks are compared, so the answer needs no
+    lookup and no resolution: the caller supplies what it can already address.
+    """
+    candidate = selector.strip()
+    return sorted({name for name, permalink in projects if candidate in (name, permalink)})
+
+
 def project_constraint_message(pinned: str, selector: str) -> str:
     """The refusal for a selector that is not provably the pinned project.
 
@@ -125,5 +141,6 @@ __all__ = [
     "project_constraint_message",
     "project_uuid",
     "selector_names_bound_project",
+    "spelling_claimants",
     "strict_project_selection",
 ]

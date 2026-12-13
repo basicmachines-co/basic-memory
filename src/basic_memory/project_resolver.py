@@ -10,12 +10,15 @@ from loguru import logger
 from basic_memory.project_constraint import (
     PROJECT_CONSTRAINT_ENV,
     ProjectConstraintError,
+    ambiguous_constraint_message,
     project_aliases,
     project_constraint_message,
     project_uuid,
     selector_names_bound_project,
+    spelling_claimants,
     strict_project_selection,
 )
+from basic_memory.utils import generate_permalink
 
 
 class ResolutionMode(Enum):
@@ -98,25 +101,34 @@ class ProjectResolver:
     def refuse_other_project(self, project: Optional[str] = None) -> None:
         """Refuse a selector that provably names a project other than the pin.
 
-        Only spelling is compared, so this needs no lookup. A UUID is deferred
+        Only spelling is compared, so this resolves nothing. A UUID is deferred
         to the MCP routing layer, which can prove it against the pinned
         project's external id; a qualified 'workspace/project' spelling needs
         the session's project list, so it is deferred there too. Deferral
         leaves the pin applying as it does today — never a guess.
+
+        A selector spelled exactly like the pin is still refused when another
+        configured project claims that spelling: 'My Docs' and 'my-docs'
+        normalize to one permalink, and answering for the pin would substitute
+        it for the project the caller named (#2215).
         """
         if not self.strict or not project or not self.constrained_project:
             return
         pinned = self.constrained_project
-        if selector_names_bound_project(
+        if not selector_names_bound_project(
             project,
             names={pinned},
             permalinks=project_aliases(pinned),
             external_ids=(),
         ):
-            return
-        if project_uuid(project) is not None or "/" in project.strip():
-            return
-        raise ProjectConstraintError(project_constraint_message(pinned, project))
+            if project_uuid(project) is not None or "/" in project.strip():
+                return
+            raise ProjectConstraintError(project_constraint_message(pinned, project))
+        claimants = spelling_claimants(project, projects=local_config_spellings())
+        if len(claimants) > 1:
+            raise ProjectConstraintError(ambiguous_constraint_message(pinned, project, claimants))
+        if claimants and claimants[0] != pinned:
+            raise ProjectConstraintError(project_constraint_message(pinned, project))
 
     def require_project(
         self,
@@ -134,8 +146,24 @@ class ProjectResolver:
         return result
 
 
+def local_config_spellings() -> list[tuple[str, str]]:
+    """The (name, permalink) pairs this process's config can address locally.
+
+    Strict mode is set only by an MCP server started with `--strict-project`, and
+    the routing layer has already checked the session's own project listing
+    before the resolver runs. This is the config set, the second line of
+    defense, and it is readable without a lookup.
+    """
+    # Deferred import: config pulls in the settings stack the resolver does not
+    # otherwise need, and this read happens only in strict mode.
+    from basic_memory.config import ConfigManager
+
+    return [(name, generate_permalink(name)) for name in ConfigManager().config.projects]
+
+
 __all__ = [
     "ProjectResolver",
     "ResolvedProject",
     "ResolutionMode",
+    "local_config_spellings",
 ]

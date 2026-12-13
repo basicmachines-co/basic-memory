@@ -226,11 +226,29 @@ def test_strict_project_requires_a_project(captured_run: dict[str, Any], monkeyp
 def test_strict_project_sets_both_environment_variables(
     captured_run: dict[str, Any], config_manager, monkeypatch
 ) -> None:
-    """The tools read their configuration from the env, so the flag has to land there."""
-    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT_STRICT", raising=False)
-    project_name = next(iter(config_manager.load_config().projects))
+    """The tools read their configuration from the env, so the flag has to land there.
 
-    result = runner.invoke(cli_app, ["mcp", "--project", project_name, "--strict-project"])
+    The pin is registered with monkeypatch before the command runs, so teardown
+    removes the variable the command writes: a leaked pin would silently route
+    every later test in the process to this project.
+    """
+    project_name = next(iter(config_manager.load_config().projects))
+    monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECT", project_name)
+    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT_STRICT", raising=False)
+
+    result = runner.invoke(
+        cli_app,
+        [
+            "mcp",
+            "--project",
+            project_name,
+            "--strict-project",
+            # Not stdio: that path starts a background auto-update thread that
+            # reaches the network and writes config state.
+            "--transport",
+            "streamable-http",
+        ],
+    )
 
     assert result.exit_code == 0, result.output
     assert mcp_mod.os.environ["BASIC_MEMORY_MCP_PROJECT"] == project_name
@@ -240,10 +258,15 @@ def test_strict_project_sets_both_environment_variables(
 def test_project_without_strict_leaves_selection_silent(
     captured_run: dict[str, Any], config_manager, monkeypatch
 ) -> None:
-    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT_STRICT", raising=False)
+    """The flag is the only thing that sets strict selection, and it is opt-in."""
     project_name = next(iter(config_manager.load_config().projects))
+    monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECT", project_name)
+    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT_STRICT", raising=False)
 
-    result = runner.invoke(cli_app, ["mcp", "--project", project_name])
+    result = runner.invoke(
+        cli_app,
+        ["mcp", "--project", project_name, "--transport", "streamable-http"],
+    )
 
     assert result.exit_code == 0, result.output
     assert mcp_mod.os.environ["BASIC_MEMORY_MCP_PROJECT"] == project_name

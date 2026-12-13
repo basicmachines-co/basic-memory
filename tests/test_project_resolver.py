@@ -4,6 +4,7 @@ import uuid
 
 import pytest
 
+from basic_memory.config import ProjectEntry
 from basic_memory.project_constraint import ProjectConstraintError
 from basic_memory.project_resolver import (
     ProjectResolver,
@@ -147,6 +148,36 @@ class TestStrictProjectSelection:
         resolver = ProjectResolver(strict=True)
 
         assert resolver.resolve(project="other").mode == ResolutionMode.EXPLICIT
+
+    def test_a_spelling_another_project_claims_refuses(self, config_manager, tmp_path_factory):
+        """'my-docs' is the pin's permalink and another project's exact name."""
+        config = config_manager.load_config()
+        config.projects["My Docs"] = ProjectEntry(path=str(tmp_path_factory.mktemp("res-a")))
+        config.projects["my-docs"] = ProjectEntry(path=str(tmp_path_factory.mktemp("res-b")))
+        config_manager.save_config(config)
+
+        with pytest.raises(ProjectConstraintError, match="names more than one addressable project"):
+            ProjectResolver(constrained_project="My Docs", strict=True).resolve(project="my-docs")
+
+    def test_a_spelling_only_another_project_claims_refuses(self, config_manager, tmp_path_factory):
+        config = config_manager.load_config()
+        config.projects["my-docs"] = ProjectEntry(path=str(tmp_path_factory.mktemp("res-c")))
+        config_manager.save_config(config)
+
+        with pytest.raises(ProjectConstraintError, match="cannot address 'my-docs'"):
+            ProjectResolver(constrained_project="My Docs", strict=True).resolve(project="my-docs")
+
+    def test_the_pin_name_with_one_claimant_resolves(self, config_manager, tmp_path_factory):
+        config = config_manager.load_config()
+        config.projects["Solo Docs"] = ProjectEntry(path=str(tmp_path_factory.mktemp("res-d")))
+        config_manager.save_config(config)
+
+        result = ProjectResolver(constrained_project="Solo Docs", strict=True).resolve(
+            project="Solo Docs"
+        )
+
+        assert result.project == "Solo Docs"
+        assert result.mode == ResolutionMode.ENV_CONSTRAINT
 
 
 class TestResolvedProject:

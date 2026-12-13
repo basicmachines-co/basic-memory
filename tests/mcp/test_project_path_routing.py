@@ -2259,3 +2259,41 @@ async def test_the_pin_without_the_flag_routes_another_project_silently(
     route = await resolve_project_path_route("x.md", project="second-project", project_id=None)
 
     assert route == ProjectPathRoute(project="main", path="x.md", stripped=False)
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_refuses_a_bare_name_another_project_claims(
+    config_manager, tmp_path_factory, monkeypatch
+):
+    """The pin's permalink is another project's exact name, so the selector names it.
+
+    'My Docs' and 'my-docs' side by side make 'my-docs' the pin's permalink and a
+    second project's name; applying the pin would read the wrong project's data
+    under a spelling that provably names the other one (#2215).
+    """
+    config = config_manager.load_config()
+    config.projects["My Docs"] = ProjectEntry(path=str(tmp_path_factory.mktemp("pin-docs-a")))
+    config.projects["my-docs"] = ProjectEntry(path=str(tmp_path_factory.mktemp("pin-docs-b")))
+    config_manager.save_config(config)
+    _pin(monkeypatch, "My Docs")
+
+    with pytest.raises(ProjectConstraintError, match="names more than one addressable project"):
+        await resolve_project_path_route("notes/x.md", project="my-docs", project_id=None)
+
+    # The pin's own exact name has one claimant, so it still routes.
+    route = await resolve_project_path_route("notes/x.md", project="My Docs", project_id=None)
+    assert route == ProjectPathRoute(project="My Docs", path="notes/x.md", stripped=False)
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_refuses_a_spelling_only_another_project_claims(monkeypatch):
+    """A listing that holds only the other project leaves the pin unclaimed."""
+
+    async def fake_addressable_projects(*, context=None):
+        return [AddressableProject(name="my-docs", permalink="my-docs")]
+
+    monkeypatch.setattr(project_context, "addressable_projects", fake_addressable_projects)
+    _pin(monkeypatch, "My Docs")
+
+    with pytest.raises(ProjectConstraintError, match="cannot address 'my-docs'"):
+        await resolve_project_path_route("notes/x.md", project="my-docs", project_id=None)
