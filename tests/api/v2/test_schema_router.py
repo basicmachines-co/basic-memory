@@ -10,7 +10,7 @@ spellings remain part of the same logical population.
 from collections.abc import Generator
 from pathlib import Path
 from textwrap import dedent
-from typing import override
+from typing import Any, override
 
 import pytest
 from httpx import AsyncClient
@@ -20,6 +20,8 @@ from basic_memory.models import Entity, Project
 from basic_memory.schemas.base import Entity as EntitySchema
 from basic_memory.deps.services import get_schema_validation_observer
 from basic_memory.services.file_service import FileService
+from basic_memory import db
+from basic_memory.repository.note_content_repository import NoteContentRepository
 from basic_memory.services.schema_validation_hooks import (
     SchemaValidationObserver,
     ValidatedNoteOutcome,
@@ -889,6 +891,454 @@ async def test_validate_frontmatter_enum_mismatch_warns(
     assert status_fr["status"] == "enum_mismatch"
 
 
+# --- Declared frontmatter types (#2202) ---
+
+
+async def create_typed_frontmatter_schema(
+    entity_service,
+    search_service,
+    *,
+    entity: str,
+    frontmatter: dict[str, str],
+    validation: str = "strict",
+):
+    """Create a schema note whose settings.frontmatter declares key types."""
+    schema_entity, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title=f"{entity} Schema",
+            directory="schemas",
+            note_type="schema",
+            entity_metadata={
+                "entity": entity,
+                "version": 1,
+                "schema": {"note?": "string"},
+                "settings": {"validation": validation, "frontmatter": frontmatter},
+            },
+            content="Schema with declared frontmatter types.\n",
+        )
+    )
+    await search_service.index_entity(schema_entity)
+    return schema_entity
+
+
+async def create_typed_note(
+    entity_service,
+    search_service,
+    *,
+    title: str,
+    note_type: str,
+    entity_metadata: dict[str, Any],
+):
+    """Create a note carrying the frontmatter keys a typed schema validates."""
+    note_entity, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title=title,
+            directory="notes",
+            note_type=note_type,
+            entity_metadata=entity_metadata,
+            content=dedent("""\
+                ## Observations
+                - [note] a note with declared frontmatter types
+            """),
+        )
+    )
+    await search_service.index_entity(note_entity)
+    return note_entity
+
+
+async def validate_note_by_identifier(client: AsyncClient, v2_project_url: str, permalink: str):
+    response = await client.post(
+        f"{v2_project_url}/schema/validate",
+        params={"identifier": permalink},
+    )
+    assert response.status_code == 200
+    data = response.json()
+    assert data["total_notes"] == 1
+    return data["results"][0]
+
+
+@pytest.mark.asyncio
+async def test_validate_frontmatter_scalar_type_mismatch_is_an_error_in_strict_mode(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """The #2202 report: `description: 123` no longer passes `description: string`."""
+    await create_typed_frontmatter_schema(
+        entity_service,
+        search_service,
+        entity="pilot_scalar",
+        frontmatter={"description": "string"},
+        validation="strict",
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Wrong shape",
+        note_type="pilot_scalar",
+        entity_metadata={"description": 123},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is False
+    assert len(result["errors"]) == 1
+    assert "description" in result["errors"][0]
+    assert "integer" in result["errors"][0]
+    description = next(fr for fr in result["field_results"] if fr["field_name"] == "description")
+    assert description["status"] == "type_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_validate_frontmatter_scalar_type_mismatch_warns_in_warn_mode(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """The same mismatch is a warning, not a failure, in the default warn mode."""
+    await create_typed_frontmatter_schema(
+        entity_service,
+        search_service,
+        entity="pilot_scalar_warn",
+        frontmatter={"description": "string"},
+        validation="warn",
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Wrong shape warn",
+        note_type="pilot_scalar_warn",
+        entity_metadata={"description": 123},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["errors"] == []
+    assert len(result["warnings"]) == 1
+    assert "description" in result["warnings"][0]
+
+
+@pytest.mark.asyncio
+async def test_validate_frontmatter_array_shape_and_item_types(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """A scalar for a declared array, and a non-string item, are both reported."""
+    await create_typed_frontmatter_schema(
+        entity_service,
+        search_service,
+        entity="pilot_arrays",
+        frontmatter={"topics?(array)": "string", "tags(array)": "string"},
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Wrong arrays",
+        note_type="pilot_arrays",
+        entity_metadata={"topics": "single", "tags": ["infra", 5]},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is False
+    assert len(result["errors"]) == 2
+    assert any("topics" in error and "array of string" in error for error in result["errors"])
+    assert any("tags" in error and "5" in error for error in result["errors"])
+
+
+@pytest.mark.asyncio
+async def test_validate_frontmatter_declared_types_accept_valid_values(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """Controls: the right shapes produce no diagnostics at all."""
+    await create_typed_frontmatter_schema(
+        entity_service,
+        search_service,
+        entity="pilot_valid",
+        frontmatter={
+            "description": "string",
+            "topics?(array)": "string",
+            "tags(array)": "string",
+        },
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Right shape",
+        note_type="pilot_valid",
+        entity_metadata={"description": "ok", "topics": ["a"], "tags": ["a", "b"]},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["warnings"] == []
+    assert result["errors"] == []
+
+
+@pytest.mark.asyncio
+async def test_validate_accepts_tag_shorthand_under_a_declared_array(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """A bare `tags:` string is intentional note-format shorthand, not a type error."""
+    await create_typed_frontmatter_schema(
+        entity_service,
+        search_service,
+        entity="pilot_tags",
+        frontmatter={"tags(array)": "string"},
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Shorthand tags",
+        note_type="pilot_tags",
+        entity_metadata={"tags": "infra,hiring"},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["warnings"] == []
+    tags = next(fr for fr in result["field_results"] if fr["field_name"] == "tags")
+    assert tags["status"] == "present"
+    assert tags["values"] == ["infra", "hiring"]
+
+
+@pytest.mark.asyncio
+async def test_validate_uses_accepted_revision_over_pending_file(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+    session_maker,
+):
+    """The accepted revision is authoritative, even while the file lags behind it."""
+    await create_typed_frontmatter_schema(
+        entity_service,
+        search_service,
+        entity="pilot_pending",
+        frontmatter={"description": "string"},
+    )
+    # Created with valid frontmatter, so the materialized file still says `description: ok`.
+    pending_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Pending description",
+        note_type="pilot_pending",
+        entity_metadata={"description": "ok"},
+    )
+    repository = NoteContentRepository(project_id=test_project.id)
+    async with db.scoped_session(session_maker) as session:
+        await repository.upsert(
+            session,
+            {
+                "entity_id": pending_entity.id,
+                "markdown_content": dedent("""\
+                    ---
+                    title: Pending description
+                    permalink: notes/pending-description
+                    type: pilot_pending
+                    description: 123
+                    ---
+
+                    ## Observations
+                    - [note] numeric description, not yet materialized
+                """),
+                "db_version": 42,
+                "db_checksum": "accepted-db-checksum",
+                "file_write_status": "pending",
+                "last_source": "test",
+            },
+        )
+
+    # Mirrored control: created wrong, then accepted content fixes it.
+    accepted_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Accepted description",
+        note_type="pilot_pending",
+        entity_metadata={"description": 123},
+    )
+    async with db.scoped_session(session_maker) as session:
+        await repository.upsert(
+            session,
+            {
+                "entity_id": accepted_entity.id,
+                "markdown_content": dedent("""\
+                    ---
+                    title: Accepted description
+                    permalink: notes/accepted-description
+                    type: pilot_pending
+                    description: ok
+                    ---
+
+                    ## Observations
+                    - [note] valid description, still pending materialization
+                """),
+                "db_version": 43,
+                "db_checksum": "accepted-db-checksum-2",
+                "file_write_status": "pending",
+                "last_source": "test",
+            },
+        )
+
+    pending_result = await validate_note_by_identifier(
+        client, v2_project_url, pending_entity.permalink
+    )
+    accepted_result = await validate_note_by_identifier(
+        client, v2_project_url, accepted_entity.permalink
+    )
+
+    assert pending_result["passed"] is False
+    assert any("description" in error for error in pending_result["errors"])
+    assert accepted_result["passed"] is True
+    assert accepted_result["errors"] == []
+
+
+@pytest.mark.asyncio
+async def test_validate_reads_the_file_when_a_note_has_no_accepted_content(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+    session_maker,
+):
+    """Without an accepted row, the file's YAML types are the ones validated."""
+    await create_typed_frontmatter_schema(
+        entity_service,
+        search_service,
+        entity="pilot_file",
+        frontmatter={"description": "string"},
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="File only",
+        note_type="pilot_file",
+        entity_metadata={"description": 123},
+    )
+    repository = NoteContentRepository(project_id=test_project.id)
+    async with db.scoped_session(session_maker) as session:
+        assert await repository.delete_by_entity_id(session, note_entity.id)
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is False
+    assert len(result["errors"]) == 1
+    assert "integer" in result["errors"][0]
+
+
+@pytest.mark.asyncio
+async def test_validate_falls_back_to_indexed_metadata_on_unparseable_frontmatter(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+    session_maker,
+):
+    """A note whose accepted content will not parse still returns a report, not a 500."""
+    await create_typed_frontmatter_schema(
+        entity_service,
+        search_service,
+        entity="pilot_broken",
+        frontmatter={"description": "string"},
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Broken frontmatter",
+        note_type="pilot_broken",
+        entity_metadata={"description": "ok"},
+    )
+    repository = NoteContentRepository(project_id=test_project.id)
+    async with db.scoped_session(session_maker) as session:
+        await repository.upsert(
+            session,
+            {
+                "entity_id": note_entity.id,
+                "markdown_content": dedent("""\
+                    ---
+                    title: Broken frontmatter
+                    description: [unclosed
+                    ---
+
+                    ## Observations
+                    - [note] malformed frontmatter
+                """),
+                "db_version": 44,
+                "db_checksum": "broken-db-checksum",
+                "file_write_status": "pending",
+                "last_source": "test",
+            },
+        )
+
+    # Falls back to the indexed metadata, where the value is already a string.
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["warnings"] == []
+
+
+@pytest.mark.asyncio
+async def test_validation_reads_raw_types_without_changing_search_metadata(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """Index/search metadata keeps its normalized shape; only validation sees YAML types."""
+    await create_typed_frontmatter_schema(
+        entity_service,
+        search_service,
+        entity="pilot_metadata",
+        frontmatter={"description": "string", "tags(array)": "string"},
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Metadata untouched",
+        note_type="pilot_metadata",
+        entity_metadata={"description": 123, "tags": ["infra"]},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is False
+    assert note_entity.entity_metadata["description"] == "123"
+    assert note_entity.entity_metadata["tags"] == ["infra"]
+
+    inferred = await client.post(
+        f"{v2_project_url}/schema/infer", params={"note_type": "pilot_metadata"}
+    )
+    assert inferred.status_code == 200
+    sources = {freq["name"]: freq["source"] for freq in inferred.json()["field_frequencies"]}
+    assert sources["description"] == "frontmatter"
+
+    drift = await client.get(f"{v2_project_url}/schema/diff/pilot_metadata")
+    assert drift.status_code == 200
+    assert drift.json()["dropped_fields"] == []
+
+
 # --- Diff Endpoint Tests ---
 
 
@@ -1674,6 +2124,366 @@ async def test_frontmatter_satisfies_schema_fields_in_validate_infer_and_diff(
     drift = await client.get(f"{v2_project_url}/schema/diff/meeting")
     assert drift.status_code == 200
     assert drift.json()["dropped_fields"] == []
+
+
+# --- Timestamp enums (#2291 and #2290 review) ---
+# One ISO spelling for the assertion and one unquoted YAML spelling for the note: an
+# author-written `2026-12-12T10:30:00Z` parses to a datetime, and validation must compare
+# it with an enum member spelled the way the indexer spells the note's value.
+
+
+SLOT_TIME = "2026-12-12T10:30:00+00:00"
+SLOT_YAML = "2026-12-12T10:30:00Z"
+
+
+# --- Timestamp enums on the declaration side (#2291 review) ---
+# A schema file may declare an enum member unquoted, so YAML parses it into a datetime.
+# The parser must spell that member the way the indexer spells the note's value.
+
+
+async def create_raw_timestamp_enum_schema(
+    entity_service,
+    search_service,
+    file_service: FileService,
+    *,
+    entity: str,
+    enum_path: str,
+) -> Entity:
+    """Create a schema note whose `slot` enum is written unquoted on disk.
+
+    The entity service's YAML dumper quotes and spaces a declared timestamp, so the
+    file is overwritten with the literal text an author writes. Validation reads the
+    schema from the file, which is what makes this the declaration-side path.
+    """
+    schema_entity, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title=f"{entity} Schema",
+            directory="schemas",
+            note_type="schema",
+            entity_metadata={
+                "entity": entity,
+                "version": 1,
+                "schema": {"note?": "string"},
+            },
+            content="Schema with an unquoted timestamp enum.\n",
+        )
+    )
+    await search_service.index_entity(schema_entity)
+
+    declaration = {
+        "schema": (
+            "schema:\n  slot?(enum): [2026-12-12T10:30:00Z]\nsettings:\n  validation: strict\n"
+        ),
+        "settings.frontmatter": (
+            "schema:\n  note?: string\n"
+            "settings:\n  validation: strict\n"
+            "  frontmatter:\n    slot?(enum): [2026-12-12T10:30:00Z]\n"
+        ),
+    }[enum_path]
+    header = dedent(f"""\
+        ---
+        title: {entity} Schema
+        permalink: {schema_entity.permalink}
+        type: schema
+        entity: {entity}
+        version: 1
+    """)
+    file_path = Path(file_service.base_path) / schema_entity.file_path
+    file_path.write_text(f"{header}{declaration}---\n")
+    return schema_entity
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enum_path", ["schema", "settings.frontmatter"])
+async def test_an_unquoted_timestamp_declaration_matches_a_timestamp_enum(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+    session_maker,
+    file_service: FileService,
+    enum_path: str,
+):
+    """`slot?(enum): [2026-12-12T10:30:00Z]` matches the note's unquoted timestamp."""
+    entity = "pilot_timestamp_declared"
+    await create_raw_timestamp_enum_schema(
+        entity_service, search_service, file_service, entity=entity, enum_path=enum_path
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Slot timestamp declared",
+        note_type=entity,
+        entity_metadata={},
+    )
+    await accept_pending_slot_note(test_project, session_maker, note_entity, slot=SLOT_YAML)
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["errors"] == []
+    slot = next(fr for fr in result["field_results"] if fr["field_name"] == "slot")
+    assert slot["status"] == "present"
+    assert slot["values"] == [SLOT_TIME]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enum_path", ["schema", "settings.frontmatter"])
+async def test_a_different_unquoted_timestamp_fails_a_timestamp_enum_declaration(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+    session_maker,
+    file_service: FileService,
+    enum_path: str,
+):
+    """The negative control: normalizing the declaration adds no new members."""
+    entity = "pilot_timestamp_declared_bad"
+    await create_raw_timestamp_enum_schema(
+        entity_service, search_service, file_service, entity=entity, enum_path=enum_path
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Slot timestamp declared bad",
+        note_type=entity,
+        entity_metadata={},
+    )
+    await accept_pending_slot_note(
+        test_project, session_maker, note_entity, slot="2026-12-12T11:00:00Z"
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is False
+    assert len(result["errors"]) == 1
+    slot = next(fr for fr in result["field_results"] if fr["field_name"] == "slot")
+    assert slot["status"] == "enum_mismatch"
+    assert slot["values"] == ["2026-12-12T11:00:00+00:00"]
+
+
+# --- Tag shorthand in content enums (#2290 review) ---
+# A note's `tags: infra, hiring` is note-format shorthand the indexer splits into tags,
+# so a content `tags(enum)` compares the split tags instead of the whole string.
+
+
+async def create_tag_enum_schema(
+    entity_service,
+    search_service,
+    *,
+    entity: str,
+):
+    """Create a strict schema note whose content `tags` enum allows two tags."""
+    schema_entity, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title=f"{entity} Schema",
+            directory="schemas",
+            note_type="schema",
+            entity_metadata={
+                "entity": entity,
+                "version": 1,
+                "schema": {"tags?(enum)": ["infra", "hiring"]},
+                "settings": {"validation": "strict"},
+            },
+            content="Schema with a tag enum.\n",
+        )
+    )
+    await search_service.index_entity(schema_entity)
+
+
+@pytest.mark.asyncio
+async def test_shorthand_tags_satisfy_a_strict_content_tag_enum(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """The #2290 finding: `tags: infra, hiring` passes `tags(enum): [infra, hiring]`."""
+    await create_tag_enum_schema(entity_service, search_service, entity="pilot_tag_enum")
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Shorthand tags enum",
+        note_type="pilot_tag_enum",
+        entity_metadata={"tags": "infra, hiring"},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["errors"] == []
+    tags = next(fr for fr in result["field_results"] if fr["field_name"] == "tags")
+    assert tags["status"] == "present"
+    assert tags["values"] == ["infra", "hiring"]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_shorthand_tag_fails_a_strict_content_tag_enum(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """The negative control: splitting the shorthand adds no new members."""
+    await create_tag_enum_schema(entity_service, search_service, entity="pilot_tag_enum_bad")
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Shorthand tags enum bad",
+        note_type="pilot_tag_enum_bad",
+        entity_metadata={"tags": "infra, oncall"},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is False
+    assert len(result["errors"]) == 1
+    assert "oncall" in result["errors"][0]
+    tags = next(fr for fr in result["field_results"] if fr["field_name"] == "tags")
+    assert tags["status"] == "enum_mismatch"
+    assert tags["values"] == ["infra", "oncall"]
+
+
+# --- Timestamp enums through strict validation (#2290 review) ---
+
+
+async def create_timestamp_enum_schema(
+    entity_service,
+    search_service,
+    *,
+    entity: str,
+    enum_path: str,
+):
+    """Create a strict schema note whose `slot` enum allows one ISO timestamp."""
+    rule = {"slot?(enum)": [SLOT_TIME]}
+    settings: dict[str, Any] = {"validation": "strict"}
+    if enum_path == "settings.frontmatter":
+        settings["frontmatter"] = rule
+    schema_entity, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title=f"{entity} Schema",
+            directory="schemas",
+            note_type="schema",
+            entity_metadata={
+                "entity": entity,
+                "version": 1,
+                "schema": rule if enum_path == "schema" else {"note?": "string"},
+                "settings": settings,
+            },
+            content="Schema with a timestamp enum.\n",
+        )
+    )
+    await search_service.index_entity(schema_entity)
+
+
+async def accept_pending_slot_note(
+    test_project: Project,
+    session_maker,
+    entity: Entity,
+    *,
+    slot: str,
+):
+    """Accept a revision whose unquoted `slot:` still waits to be written to the file."""
+    repository = NoteContentRepository(project_id=test_project.id)
+    async with db.scoped_session(session_maker) as session:
+        await repository.upsert(
+            session,
+            {
+                "entity_id": entity.id,
+                "markdown_content": dedent(f"""\
+                    ---
+                    title: {entity.title}
+                    permalink: {entity.permalink}
+                    type: {entity.note_type}
+                    slot: {slot}
+                    ---
+
+                    ## Observations
+                    - [note] slot timestamp, not yet materialized
+                """),
+                "db_version": 60,
+                "db_checksum": f"slot-{slot}",
+                "file_write_status": "pending",
+                "last_source": "test",
+            },
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enum_path", ["schema", "settings.frontmatter"])
+async def test_an_unquoted_timestamp_satisfies_a_timestamp_enum(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+    session_maker,
+    enum_path: str,
+):
+    """`slot: 2026-12-12T10:30:00Z` matches the quoted ISO enum on either path."""
+    await create_timestamp_enum_schema(
+        entity_service, search_service, entity="pilot_timestamp_ok", enum_path=enum_path
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Slot timestamp",
+        note_type="pilot_timestamp_ok",
+        entity_metadata={},
+    )
+    await accept_pending_slot_note(test_project, session_maker, note_entity, slot=SLOT_YAML)
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["errors"] == []
+    slot = next(fr for fr in result["field_results"] if fr["field_name"] == "slot")
+    assert slot["status"] == "present"
+    assert slot["values"] == [SLOT_TIME]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enum_path", ["schema", "settings.frontmatter"])
+async def test_a_different_unquoted_timestamp_is_still_an_enum_mismatch(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+    session_maker,
+    enum_path: str,
+):
+    """The negative control: a timestamp outside the enum is still rejected."""
+    await create_timestamp_enum_schema(
+        entity_service, search_service, entity="pilot_timestamp_bad", enum_path=enum_path
+    )
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Slot timestamp bad",
+        note_type="pilot_timestamp_bad",
+        entity_metadata={},
+    )
+    await accept_pending_slot_note(
+        test_project, session_maker, note_entity, slot="2026-12-12T11:00:00Z"
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is False
+    assert len(result["errors"]) == 1
+    assert "slot" in result["errors"][0]
+    slot = next(fr for fr in result["field_results"] if fr["field_name"] == "slot")
+    assert slot["status"] == "enum_mismatch"
+    assert slot["values"] == ["2026-12-12T11:00:00+00:00"]
+
+
+# --- Schema fields constrain instances, not definitions (#2287 review) ---
 
 
 @pytest.mark.asyncio

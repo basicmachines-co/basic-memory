@@ -10,19 +10,39 @@ definition. The mapping rules ground schema fields in the existing Basic Memory 
   field?: EntityType        -> relation 'field [[Target]]'
   field?(array): EntityType -> multiple 'field' relations
   field?(enum): [values]    -> frontmatter or observation value where value is in set
+  settings.frontmatter      -> that key's presence, declared type and enum membership
 
 Frontmatter is checked first: when a note has the key, its observations of the same
 name are not consulted.
+
+settings.frontmatter rules also compare the raw YAML value against the declared
+scalar or array-item type (#2202). Empty strings, empty lists and cardinality are
+not checked.
+
+Enum membership compares the normalized (ISO 8601) text of a frontmatter value, so
+an unquoted `slot: 2026-12-12T10:30:00Z` matches the quoted enum
+"2026-12-12T10:30:00+00:00". A declared enum member written as an unquoted YAML
+timestamp is normalized the same way by the parser, so both sides compare ISO 8601
+text. A bare `tags: infra, hiring` is note-format shorthand, so it is split into its
+tags before membership is compared and satisfies `tags(enum): [infra, hiring]`.
+Both checks read the single frontmatter dict the caller
+passes -- the authoritative accepted revision, pending file writes included.
 
 Validation is soft by default (warn mode). Unmatched observations and relations
 are informational, not errors -- schemas are a subset, not a straitjacket.
 """
 
 from dataclasses import dataclass, field as dataclass_field
+from datetime import date, datetime
 from typing import Any, assert_never
 
+from basic_memory.markdown.entity_parser import (
+    normalize_frontmatter_metadata,
+    normalize_frontmatter_value,
+)
 from basic_memory.picoschema.inference import ObservationData, RelationData, frontmatter_values
 from basic_memory.picoschema.parser import SchemaDefinition, SchemaField, ValidationMode
+from basic_memory.utils import parse_tags
 
 
 # --- Result Data Model ---
@@ -33,7 +53,7 @@ class FieldResult:
     """Validation result for a single schema field."""
 
     field: SchemaField
-    status: str  # "present" | "missing" | "enum_mismatch"
+    status: str  # "present" | "missing" | "enum_mismatch" | "type_mismatch"
     values: list[str] = dataclass_field(default_factory=list)  # Matched values
     message: str | None = None
 
@@ -84,7 +104,15 @@ def validate_note(
     # Build lookup structures from the note's actual content
     obs_by_category = _group_observations(observations)
     rel_by_type = _group_relations(relations)
-    values_by_key = frontmatter_values(frontmatter) if frontmatter is not None else {}
+    # Trigger: an ordinary schema field is satisfied by a frontmatter key.
+    # Why: the note's YAML may hold a date or datetime where the schema's enum quotes
+    #   the same instant, so membership must compare the indexer's ISO 8601 text. A
+    #   bare `tags: infra, hiring` is note-format shorthand the indexer splits into
+    #   tags, so membership compares its tags the same way.
+    # Outcome: an unquoted `slot: 2026-12-12T10:30:00Z` matches the quoted enum and
+    #   `tags: infra, hiring` matches `tags(enum): [infra, hiring]`; the raw dict is
+    #   untouched, so declared-type checks keep the YAML type.
+    values_by_key = _values_by_key(frontmatter) if frontmatter is not None else {}
 
     # Track which observation categories and relation types are matched by schema fields
     matched_categories: set[str] = set()
@@ -130,6 +158,10 @@ def validate_note(
                 msg = field_result.message or (
                     f"Frontmatter key '{fm_field.name}' has invalid enum value"
                 )
+                _record_validation_issue(result, msg, schema.validation_mode)
+
+            elif field_result.status == "type_mismatch":
+                msg = field_result.message or f"Frontmatter key '{fm_field.name}' has invalid type"
                 _record_validation_issue(result, msg, schema.validation_mode)
 
     # --- Collect unmatched observations ---
@@ -249,6 +281,62 @@ def _validate_enum_field(
     )
 
 
+# --- Declared Frontmatter Types ---
+
+
+# Trigger: a schema declares `tags(array): string`.
+# Why: a bare `tags: a,b` string is intentional note-format shorthand; parse_tags
+#   splits it into tags for index/search metadata, so it is not a scalar-for-array
+#   mistake. Other keys keep the strict array contract.
+# Outcome: the shorthand is expanded to items before the item type check.
+TAG_SHORTHAND_FIELDS = frozenset({"tags"})
+
+
+def _matches_declared_type(value: Any, declared_type: str) -> bool:
+    """Whether a raw YAML value satisfies a declared Picoschema scalar type.
+
+    Only the declared scalar types are enforced. `any`, enum and entity-reference
+    types keep their presence-only contract here.
+    """
+    match declared_type:
+        case "string":
+            # YAML resolves an unquoted ISO date to date/datetime, and the indexer
+            # normalizes those back to the same ISO string, so they are a string.
+            return isinstance(value, (str, date, datetime))
+        case "integer":
+            # bool is an int subclass in Python but not an integer in YAML.
+            return isinstance(value, int) and not isinstance(value, bool)
+        case "number":
+            return isinstance(value, (int, float)) and not isinstance(value, bool)
+        case "boolean":
+            return isinstance(value, bool)
+        case _:
+            return True
+
+
+def _yaml_type_name(value: Any) -> str:
+    """Name a raw YAML value's type the way the schema declares types."""
+    match value:
+        case bool():
+            return "boolean"
+        case int():
+            return "integer"
+        case float():
+            return "number"
+        case str():
+            return "string"
+        case list():
+            return "array"
+        case dict():
+            return "object"
+        case datetime():
+            return "datetime"
+        case date():
+            return "date"
+        case _:  # pragma: no cover - YAML only produces the types above
+            return type(value).__name__
+
+
 # --- Frontmatter Field Validation ---
 
 
@@ -258,8 +346,9 @@ def _validate_frontmatter_field(
 ) -> FieldResult:
     """Validate a single frontmatter key against a schema field declaration.
 
-    Checks presence and, for enum fields, value membership. Array fields
-    collect all list items as string values.
+    Checks presence, declared scalar/array types (including array item types) and,
+    for enum fields, value membership. Array fields collect all list items as
+    string values.
     """
     value = frontmatter.get(schema_field.name)
 
@@ -271,8 +360,12 @@ def _validate_frontmatter_field(
         )
 
     # --- Enum validation ---
+    # Trigger: the schema declares `slot?(enum): ["2026-12-12T10:30:00+00:00"]`.
+    # Why: YAML parses an unquoted ISO timestamp into a datetime, and str() spells it
+    #   with a space instead of the enum's ISO 8601 `T` (#2290 review).
+    # Outcome: membership compares the normalized ISO text, like the schema's own.
     if schema_field.is_enum:
-        str_value = str(value)
+        str_value = str(normalize_frontmatter_value(value))
         if str_value not in schema_field.enum_values:
             allowed = ", ".join(schema_field.enum_values)
             return FieldResult(
@@ -288,20 +381,67 @@ def _validate_frontmatter_field(
             values=[str_value],
         )
 
-    # --- Array / list values ---
-    if isinstance(value, list):
+    # --- Array values ---
+    # Trigger: the schema declares `key(array)`.
+    # Why: a declared list must hold items of the declared type, but the tags
+    #   shorthand normalizes a comma-separated string into those items first.
+    # Outcome: shape and item types are checked before anything is reported present.
+    if schema_field.is_array:
+        items = _array_items(schema_field, value)
+        if items is None:
+            return FieldResult(
+                field=schema_field,
+                status="type_mismatch",
+                values=[str(value)],
+                message=f"Frontmatter key '{schema_field.name}' has invalid type: "
+                f"{_yaml_type_name(value)} (expected array of {schema_field.type})",
+            )
+
+        invalid = [v for v in items if not _matches_declared_type(v, schema_field.type)]
+        if invalid:
+            found = ", ".join(str(v) for v in invalid)
+            return FieldResult(
+                field=schema_field,
+                status="type_mismatch",
+                values=[str(v) for v in items],
+                message=f"Frontmatter key '{schema_field.name}' has invalid array item "
+                f"type(s): {found} (expected {schema_field.type})",
+            )
+
         return FieldResult(
             field=schema_field,
             status="present",
-            values=[str(v) for v in value],
+            values=[str(v) for v in items],
         )
 
     # --- Scalar values ---
+    if not _matches_declared_type(value, schema_field.type):
+        return FieldResult(
+            field=schema_field,
+            status="type_mismatch",
+            values=[str(value)],
+            message=f"Frontmatter key '{schema_field.name}' has invalid type: "
+            f"{_yaml_type_name(value)} (expected {schema_field.type})",
+        )
+
     return FieldResult(
         field=schema_field,
         status="present",
         values=[str(value)],
     )
+
+
+def _array_items(schema_field: SchemaField, value: Any) -> list[Any] | None:
+    """The items an array frontmatter key carries, or None when it is not a list.
+
+    `tags` accepts a bare string as intentional shorthand, matching how parse_tags
+    and the indexer already read tag frontmatter.
+    """
+    if isinstance(value, list):
+        return value
+    if schema_field.name in TAG_SHORTHAND_FIELDS and isinstance(value, str):
+        return list(parse_tags(value))
+    return None
 
 
 # --- Helper Functions ---
@@ -321,6 +461,22 @@ def _record_validation_issue(
             result.passed = False
         case unreachable:
             assert_never(unreachable)
+
+
+def _values_by_key(frontmatter: dict[str, Any]) -> dict[str, list[str]]:
+    """Each frontmatter key's comparable values, with the tags shorthand split.
+
+    Membership compares normalized text, one value per YAML item. A bare
+    `tags: infra, hiring` string is note-format shorthand the indexer already
+    splits into tags, so it is split here too; other keys keep one value per item.
+    """
+    normalized = normalize_frontmatter_metadata(frontmatter)
+    values = frontmatter_values(normalized)
+    for name in TAG_SHORTHAND_FIELDS:
+        shorthand = normalized.get(name)
+        if isinstance(shorthand, str):
+            values[name] = list(parse_tags(shorthand))
+    return values
 
 
 def _group_observations(observations: list[ObservationData]) -> dict[str, list[str]]:
