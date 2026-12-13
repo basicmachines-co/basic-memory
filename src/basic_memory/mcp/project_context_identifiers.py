@@ -213,13 +213,14 @@ def canonical_memory_path_for_active_route(
     index path ``main/main/graph/nested``, not ``main/graph/nested``.
     """
     project_prefix = active_project.permalink
+    already_qualified = path == project_prefix or path.startswith(f"{project_prefix}/")
     if project_relative:
         qualified_path = f"{project_prefix}/{path}" if path else project_prefix
         workspace_remainder = path
     else:
-        qualified_path = path
+        qualified_path = path if already_qualified else f"{project_prefix}/{path}"
         workspace_remainder = path
-        if include_project and (path == project_prefix or path.startswith(f"{project_prefix}/")):
+        if include_project and already_qualified:
             workspace_remainder = (
                 "" if path == project_prefix else path.removeprefix(f"{project_prefix}/")
             )

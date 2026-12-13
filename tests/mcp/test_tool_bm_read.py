@@ -696,3 +696,19 @@ async def test_a_literal_path_never_falls_back_to_a_shorter_file(client, test_pr
         .rstrip()
         .endswith("The nested note")
     )
+
+
+@pytest.mark.asyncio
+async def test_a_path_shaped_title_still_resolves_by_title(client, test_project):
+    """`notes.md` names the note whose title it is, even though it looks like a path (#2293)."""
+    project = test_project.name
+    await bm_write(
+        identifier="bar.md",
+        content="---\ntitle: notes.md\n---\n# notes.md\n\nThe titled note",
+        project=project,
+    )
+
+    payload = await read_json("notes.md", project=project)
+
+    assert payload["content"].rstrip().endswith("The titled note")
+    assert payload["file_path"] == "bar.md"

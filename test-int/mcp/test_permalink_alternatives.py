@@ -442,3 +442,36 @@ async def test_api_bare_pattern_alternatives_preserve_ranked_match(
     assert [row["score"] for row in rows] == [row["score"] for row in expected_rows]
     assert all(row["score"] != 0 for row in rows)
     assert all(row["project_id"] == test_project.id for row in rows)
+
+
+@pytest.mark.asyncio
+async def test_prefix_disabled_memory_url_finds_the_short_permalink(
+    mcp_server, client, test_project, app_config, config_manager
+):
+    """A project-prefixed memory:// URL resolves the short spelling when prefixes are off (#2293).
+
+    The stored permalink is the bare remainder, so the URL's project prefix must not be
+    put back as the only spelling to search.
+    """
+    app_config.permalinks_include_project = False
+    config_manager.save_config(app_config)
+    async with Client(mcp_server) as mcp:
+        await mcp.call_tool(
+            "bm_write",
+            {
+                "project": test_project.name,
+                "identifier": "notes/shared.md",
+                "content": "# Shared\n\nThe shared note.",
+            },
+        )
+        response = await mcp.call_tool(
+            "bm_search",
+            {
+                "project": test_project.name,
+                "query": f"memory://{test_project.permalink}/notes/shared",
+                "output_format": "json",
+            },
+        )
+
+    assert [row["permalink"] for row in response.data["results"]] == ["notes/shared"]
+    assert response.data["total"] == 1

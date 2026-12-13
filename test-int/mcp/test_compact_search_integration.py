@@ -57,9 +57,12 @@ async def test_compact_search_can_discover_then_read_notes(
         assert len(json.dumps(compact)) < len(json.dumps(full)) / 3
 
         selected = compact["results"][0]
+        # A cross-project hit carries its project in the path; a supplied project makes
+        # the whole path inside it, so the redundant prefix is dropped (#2293).
+        identifier = selected["permalink"].removeprefix(f"{test_project.permalink}/")
         read = await client.call_tool(
             "bm_read",
-            {"identifier": selected["permalink"], "project": test_project.name}
+            {"identifier": identifier, "project": test_project.name}
             if all_projects and observations
             else {"identifier": selected["external_id"], "project": test_project.name},
         )

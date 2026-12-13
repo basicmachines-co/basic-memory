@@ -196,6 +196,13 @@ class LinkResolver:
             )
             if claimed:
                 return EntityMatch(entity=claimed, exact=True)
+            # A title can end in '.md' (frontmatter `title: notes.md`), and a path-shaped
+            # identifier still resolves it by title, in the same order the default path uses.
+            titled = await self.entity_repository.get_by_title(
+                session, link_text, load_relations=load_relations
+            )
+            if len(titled) == 1:
+                return EntityMatch(entity=titled[0], exact=True)
             found = await self.entity_repository.get_by_file_path(
                 session, link_text, load_relations=load_relations
             )
