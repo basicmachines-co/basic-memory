@@ -24,6 +24,7 @@ async def test_initialize_reports_basic_memory_identity(config_manager):
     """
     async with Client(mcp, mode="legacy") as client:
         info = client.server_info
+        handshake = client.initialize_result
 
     assert info is not None
     assert info.name == BASIC_MEMORY_SERVER_NAME
@@ -35,3 +36,10 @@ async def test_initialize_reports_basic_memory_identity(config_manager):
     assert info.version != fastmcp.__version__
     # No first-party hosted icon exists, so the handshake advertises none.
     assert not info.icons
+
+    # The raw `initialize` payload carries the same identity, so no field is merely
+    # synthesized by the client's convenience view.
+    assert handshake is not None
+    assert handshake.server_info.title == BASIC_MEMORY_SERVER_TITLE
+    assert handshake.server_info.description == BASIC_MEMORY_SERVER_DESCRIPTION
+    assert handshake.server_info.website_url == BASIC_MEMORY_SERVER_WEBSITE_URL
