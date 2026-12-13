@@ -59,11 +59,19 @@ import pytest
 import pytest_asyncio
 
 from fake_embeddings import use_fake_embeddings
-from postgres_test_server import configured_postgres_sync_url, pooled_test_engine
+from app_state_overrides import install_test_app_state
+from fastapi_dependant_cache import (
+    clear as clear_dependant_cache,
+    install as install_dependant_cache,
+    restore as restore_dependant_cache,
+)
+from postgres_test_server import (
+    configured_postgres_sync_url,
+    pooled_test_engine,
+    reset_postgres_schema,
+)
+from sqlite_test_schema import SchemaScript, build_schema_script, restore_sqlite_schema
 from pathlib import Path
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -89,13 +97,10 @@ from basic_memory.config import (
 )
 from basic_memory.db import engine_session_factory, DatabaseType
 from basic_memory.models import Project
-from basic_memory.models.base import Base
 from basic_memory.repository.postgres_search_repository import PostgresSearchRepository
 from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.repository.search_repository import create_search_repository
 from fastapi import FastAPI
-
-from basic_memory.deps import get_engine_factory, get_app_config
 
 
 # Import MCP tools so they're available for testing
@@ -114,6 +119,21 @@ from basic_memory.mcp.server import mcp as mcp_instance, set_tool_visibility
 def _fake_embeddings(request, monkeypatch):
     """Use the deterministic test embedder; see tests/fake_embeddings.py."""
     use_fake_embeddings(request, monkeypatch)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _cached_fastapi_dependants():
+    """Memoize FastAPI's per-request Depends parse; see tests/fastapi_dependant_cache.py."""
+    install_dependant_cache()
+    yield
+    restore_dependant_cache()
+
+
+@pytest.fixture(autouse=True)
+def _clear_fastapi_dependant_cache():
+    """Drop graphs parsed for an earlier test's override lambdas."""
+    yield
+    clear_dependant_cache()
 
 
 @pytest.fixture(scope="session")
@@ -199,21 +219,9 @@ def isolate_data_dir_env(monkeypatch) -> None:
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
 
 
-POSTGRES_EPHEMERAL_TABLES = [
-    "search_vector_embeddings",
-    "search_vector_chunks",
-    "search_vector_index",
-]
-
-
 def _configured_postgres_sync_url() -> str | None:
     """Prefer an externally managed Postgres server when CI provides one."""
     return configured_postgres_sync_url()
-
-
-def _postgres_reset_tables() -> list[str]:
-    """Resolve the current ORM table set at reset time."""
-    return [table.name for table in Base.metadata.sorted_tables] + ["search_index"]
 
 
 def _resolve_postgres_sync_url(postgres_container) -> str:
@@ -225,58 +233,22 @@ def _resolve_postgres_sync_url(postgres_container) -> str:
     return postgres_container.get_connection_url()
 
 
-def _postgres_alembic_config(async_url: str) -> Config:
-    """Build Alembic config for stamping the shared Postgres integration schema."""
-    alembic_dir = Path(db.__file__).parent / "alembic"
-    cfg = Config()
-    cfg.set_main_option("script_location", str(alembic_dir))
-    cfg.set_main_option(
-        "file_template",
-        "%%(year)d_%%(month).2d_%%(day).2d_%%(hour).2d%%(minute).2d-%%(rev)s_%%(slug)s",
-    )
-    cfg.set_main_option("timezone", "UTC")
-    cfg.set_main_option("revision_environment", "false")
-    cfg.set_main_option("sqlalchemy.url", async_url)
-    return cfg
-
-
 async def _reset_postgres_integration_schema(engine: AsyncEngine, async_url: str) -> None:
     """Restore the shared Postgres integration schema to a clean baseline."""
-    from basic_memory.models.search import (
-        CREATE_POSTGRES_SEARCH_INDEX_FTS,
-        CREATE_POSTGRES_SEARCH_INDEX_FTS_CHUNKS_INDEX,
-        CREATE_POSTGRES_SEARCH_INDEX_FTS_CHUNKS_TABLE,
-        CREATE_POSTGRES_SEARCH_INDEX_METADATA,
-        CREATE_POSTGRES_SEARCH_INDEX_PERMALINK,
-        CREATE_POSTGRES_SEARCH_INDEX_TABLE,
+    await reset_postgres_schema(engine, async_url)
+
+
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def sqlite_schema_script(tmp_path_factory) -> SchemaScript:
+    """Render the integration SQLite schema once per session.
+
+    Search storage is included, so every test opens its database the way production
+    does; see tests/sqlite_test_schema.py.
+    """
+    return await build_schema_script(
+        tmp_path_factory.mktemp("sqlite-schema") / "template.db",
+        initialize_search_storage=True,
     )
-
-    async with engine.begin() as conn:
-        # Trigger: integration tests may leave behind temporary search/vector tables while
-        # exercising full-stack recovery paths.
-        # Why: recreating only the missing schema is much cheaper than dropping every table.
-        # Outcome: each integration test gets the same baseline without paying repeated full DDL cost.
-        await conn.run_sync(Base.metadata.create_all)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_TABLE)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_FTS)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_FTS_CHUNKS_TABLE)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_FTS_CHUNKS_INDEX)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_METADATA)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_PERMALINK)
-
-        for table_name in POSTGRES_EPHEMERAL_TABLES:
-            await conn.execute(text(f"DROP TABLE IF EXISTS {table_name} CASCADE"))
-
-        await conn.execute(
-            text(f"TRUNCATE TABLE {', '.join(_postgres_reset_tables())} RESTART IDENTITY CASCADE")
-        )
-
-        alembic_version_exists = (
-            await conn.execute(text("SELECT to_regclass('public.alembic_version')"))
-        ).scalar() is not None
-
-    if not alembic_version_exists:
-        command.stamp(_postgres_alembic_config(async_url), "head")
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
@@ -309,6 +281,7 @@ async def engine_factory(
     db_backend: Literal["sqlite", "postgres"],
     postgres_container,
     postgres_engine,
+    sqlite_schema_script,
     tmp_path,
 ) -> AsyncGenerator[
     tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
@@ -318,7 +291,6 @@ async def engine_factory(
 
     if db_backend == "postgres":
         assert postgres_engine is not None
-
         # Trigger: full-stack MCP/CLI tests exercise sync/indexing code that can
         # recover from DB errors by rolling back and opening later scoped sessions.
         # Why: one savepoint-backed connection is too brittle for that flow.
@@ -364,26 +336,7 @@ async def engine_factory(
         db_type = DatabaseType.FILESYSTEM
 
         async with engine_session_factory(db_path, db_type) as (engine, session_maker):
-            # Create all tables via ORM
-            async with engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
-
-            # create_all made search_index a plain table from the ORM model; drop it so
-            # the search repository creates the FTS5 virtual table instead.
-            async with db.scoped_session(session_maker) as session:
-                await session.execute(text("DROP TABLE IF EXISTS search_index"))
-                await session.commit()
-
-            # Trigger: production initializes search storage (the FTS5 table and the
-            # vector storage) once, when the database is opened, before any request.
-            # Why: left to the first embedding, the vector-table DDL runs while other
-            #   connections search; each schema change makes those connections reload
-            #   the schema and reconnect search_index, and a reconnect that overlaps
-            #   the DDL fails with "vtable constructor failed: search_index" (#1955).
-            # Outcome: tests open the database the way production does.
-            await create_search_repository(
-                session_maker, project_id=1, app_config=app_config
-            ).init_search_index()
+            await restore_sqlite_schema(engine, sqlite_schema_script)
 
             yield engine, session_maker
 
@@ -504,15 +457,8 @@ def app(
     from basic_memory.api.app import app as fastapi_app
 
     app = fastapi_app
-    previous_overrides = dict(app.dependency_overrides)
-    app.dependency_overrides[get_engine_factory] = lambda: engine_factory
-    app.dependency_overrides[get_app_config] = lambda: app_config
-    try:
+    with install_test_app_state(app, app_config=app_config, engine_factory=engine_factory):
         yield app
-    finally:
-        # Restore overrides so one test's injected dependencies don't leak into
-        # subsequent tests that use the same global FastAPI app instance.
-        app.dependency_overrides = previous_overrides
 
 
 @pytest_asyncio.fixture
@@ -526,8 +472,6 @@ async def search_service(engine_factory, test_project, app_config):
     from basic_memory.services.search_service import SearchService
     from basic_memory.markdown.markdown_processor import MarkdownProcessor
     from basic_memory.markdown import EntityParser
-
-    from basic_memory.repository.search_repository import create_search_repository
 
     _, session_maker = engine_factory
 

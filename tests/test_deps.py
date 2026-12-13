@@ -15,7 +15,10 @@ from basic_memory.deps import (
     get_read_cache,
     validate_project_external_id,
 )
-from basic_memory.deps.services import get_relation_resolution_scheduler
+from basic_memory.deps.services import (
+    get_entity_vector_sync_scheduler,
+    get_relation_resolution_scheduler,
+)
 from basic_memory.index.local_schedulers import LocalRelationResolutionScheduler
 from basic_memory.models.project import Project
 from basic_memory.repository.project_repository import ProjectRepository
@@ -130,6 +133,7 @@ async def test_relation_resolution_scheduler_provider_reuses_search_service_for_
 ):
     """The write path's resolution pass re-embeds through the same search service."""
     scheduler = await get_relation_resolution_scheduler(
+        request=_request_for(FastAPI()),
         project_external_id=str(test_project.external_id),
         session_maker=session_maker,
         entity_repository=entity_repository,
@@ -141,6 +145,53 @@ async def test_relation_resolution_scheduler_provider_reuses_search_service_for_
 
     assert isinstance(scheduler, LocalRelationResolutionScheduler)
     assert scheduler.vector_sync is search_service
+
+
+@pytest.mark.asyncio
+async def test_scheduler_providers_return_the_app_state_override(
+    test_project: Project,
+    session_maker,
+    entity_repository,
+    relation_repository,
+    search_service,
+    app_config,
+):
+    """The two scheduler providers honor a spy installed on app.state.
+
+    Why: a test that installs a spy here keeps ``app.dependency_overrides`` empty,
+    which is what stops FastAPI from rebuilding the Depends graph per request.
+    """
+    app = FastAPI()
+    vector_sync_override = object()
+    relation_resolution_override = object()
+    app.state.entity_vector_sync_scheduler_override = vector_sync_override
+    app.state.relation_resolution_scheduler_override = relation_resolution_override
+    request = _request_for(app)
+    project_external_id = str(test_project.external_id)
+
+    assert (
+        await get_entity_vector_sync_scheduler(
+            request=request,
+            project_external_id=project_external_id,
+            search_service=search_service,
+            app_config=app_config,
+            read_cache=None,
+        )
+        is vector_sync_override
+    )
+    assert (
+        await get_relation_resolution_scheduler(
+            request=request,
+            project_external_id=project_external_id,
+            session_maker=session_maker,
+            entity_repository=entity_repository,
+            relation_repository=relation_repository,
+            search_service=search_service,
+            app_config=app_config,
+            read_cache=None,
+        )
+        is relation_resolution_override
+    )
 
 
 @pytest.mark.asyncio
