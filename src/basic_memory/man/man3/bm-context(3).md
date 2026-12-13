@@ -56,7 +56,7 @@ than concluding "no backlinks": do not sleep, and do not reindex.
 - **compact** (boolean, optional, default: False) — Omit note bodies and observations; keep the graph shape.
 - **page** (integer, optional, default: 1) — Page number, counted from 1. A result that has more names the call that fetches the next page.
 - **page_size** (integer, optional, default: 10) — Primary results per page.
-- **output_format** (string, optional, default: "json") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats. The default differs per tool.
+- **output_format** (string, optional, default: "json") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
 

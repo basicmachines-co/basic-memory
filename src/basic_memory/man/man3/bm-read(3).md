@@ -70,7 +70,7 @@ The shell counterpart is cat(1).
 - **max_tokens** (integer | null, optional, default: None) — Approximate token budget. Longer content is cut at a section or paragraph boundary, and the result says which line to continue from.
 - **include_frontmatter** (boolean, optional, default: True) — Include the YAML frontmatter in a whole-note read.
 - **include_content** (boolean, optional, default: True) — False returns only title, paths, checksum and updated_at.
-- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats. The default differs per tool.
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 - **source_path** (string | null, optional, default: None) — Project-relative path of the note containing this wiki link. Prefer matches near that note.
 
 ## CLOUD PARAMETERS

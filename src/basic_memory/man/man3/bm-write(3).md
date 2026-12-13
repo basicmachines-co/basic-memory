@@ -71,7 +71,7 @@ observations and relations with bm_context.
 - **overwrite** (boolean | null, optional, default: None) — Replace the body of a note that already exists, keeping frontmatter keys the new content does not set. Default: the write_note_overwrite_default setting (false unless changed).
 - **expected_checksum** (string | null, optional, default: None) — Replace the note only while it is still this revision (the checksum from bm_read). Implies overwrite=true.
 - **replace_frontmatter** (boolean, optional, default: False) — On overwrite, write exactly the frontmatter that `content`, `tags`, `note_type` and `metadata` supply, dropping keys the note already has. Title, type and permalink are always written. Default false: merge.
-- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats. The default differs per tool.
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
 

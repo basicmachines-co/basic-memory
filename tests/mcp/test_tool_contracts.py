@@ -374,6 +374,9 @@ async def test_tools_with_output_format_describe_both_formats():
         assert "`text`" in text, tool.name
         assert "`json`" in text, tool.name
         assert "structured content" in text, tool.name
+        # bm_read's images and documents are a content block in either format, so the
+        # shared promise is stated with that exception rather than around it.
+        assert "not as structured content" in text, tool.name
     # bm_graph is the only tool that returns no result to choose a format for.
     assert len(described) == 17
 
@@ -421,6 +424,11 @@ async def test_bm_read_json_results_match_its_description(client, test_project):
     # An explicit schema would obligate structured content for images and documents too,
     # duplicating their bytes; the shape is documented in prose instead.
     assert tool.to_mcp_tool().output_schema is None
+    # A note is not the only payload: a non-note file and a text-file slice return other
+    # keys, and an image or document ignores the format. The prose names those too.
+    description = tool.description or ""
+    assert "content_type" in description
+    assert "ignores output_format" in description
 
     await bm_write(identifier="reads/a.md", content="# A\n\ntext\n", project=test_project.name)
     call = {"identifier": "reads/a.md", "output_format": "json", "project": test_project.name}

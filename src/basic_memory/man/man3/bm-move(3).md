@@ -61,7 +61,7 @@ project itself.
 - **path** (string | null, optional, default: None) — The directory to move, a path inside `project`, e.g. 'drafts/2025'.
 - **expected_checksum** (string | null, optional, default: None) — Move the note only while it is still this revision (from bm_read).
 - **destination_project** (string | null, optional, default: None) — Move into this project instead: a project name, 'workspace/project', or project external id. `destination` is then a path in that project.
-- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats. The default differs per tool.
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
 

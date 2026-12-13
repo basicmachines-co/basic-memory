@@ -221,7 +221,8 @@ class Pagination:
 OUTPUT_FORMAT_DESCRIPTION = (
     "`text` renders the result to read; `json` returns the same result as structured "
     "content, in the shape this tool's description gives. A refusal is an error in both "
-    "formats. The default differs per tool."
+    "formats, and an image or document comes back as the file itself, not as structured "
+    "content. The default differs per tool."
 )
 
 # The format is an argument of its own, not a rendering hint: the same call returns the

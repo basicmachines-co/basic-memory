@@ -39,7 +39,7 @@ The shell spelling is `bm tool recent`.
 - **items** (array | null, optional, default: None) — What to return: notes, observations, relations, or a mix. Default: notes.
 - **page** (integer, optional, default: 1) — Page number, counted from 1. A result that has more names the call that fetches the next page.
 - **page_size** (integer, optional, default: 10) — Results per page. A result that has more names the next call.
-- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats. The default differs per tool.
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
 

@@ -73,7 +73,7 @@ Discover projects with `bm_project_list`.
 - **all_projects** (boolean, optional, default: False) — Search every project you can access.
 - **page** (integer, optional, default: 1) — Page number, counted from 1. A result that has more names the call that fetches the next page.
 - **page_size** (integer, optional, default: 10) — Results per page. A result that has more names the next call.
-- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats. The default differs per tool.
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 - **project** (string | null, optional, default: None) — Project name, 'workspace/project', or external id. Required for one-project operations; search may instead use `projects` or `all_projects=true`. Project discovery needs no scope. When you supply project, give the path within it; do not prepend the project name or ID. Without project, a leading segment that names a project you can address selects it.
 
 ## EXAMPLES

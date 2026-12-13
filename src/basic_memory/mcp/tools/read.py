@@ -67,10 +67,15 @@ EndLine = Annotated[
         "bm_write and bm_edit take as expected_checksum. Images come back as images and "
         "other binary files as documents. A missing note is an error: find notes with "
         "bm_search. `output_format='json'` returns title, permalink, file_path, content, "
-        "frontmatter and checksum; a slice adds section, start_line, end_line, "
+        "frontmatter and checksum for a note; a slice adds section, start_line, end_line, "
         "total_lines, has_more, next_start_line and next_end_line (a token-budget cut "
         "adds continue_line); include_content=false returns only title, permalink, "
-        "file_path, checksum and updated_at."
+        "file_path, checksum and updated_at. A file that is not a note returns title, "
+        "file_path, content_type, content and checksum instead; a text file's line slice "
+        "returns title, file_path, content_type, content, start_line, end_line, "
+        "total_lines, has_more, next_start_line and next_end_line, with no checksum. An "
+        "image or document ignores output_format: it comes back as the file itself, with "
+        "file_path and checksum in the content block's _meta."
     ),
     tags={"notes"},
     annotations={

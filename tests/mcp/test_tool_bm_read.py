@@ -16,6 +16,7 @@ from PIL import Image as PILImage
 
 from basic_memory import db
 from basic_memory.index.local_project import LocalProjectIndexRunner
+from basic_memory.mcp.server import mcp
 from basic_memory.mcp.tools import bm_read, bm_write
 from basic_memory.workspace_context import workspace_permalink_context
 
@@ -280,6 +281,42 @@ async def test_a_text_file_reads_a_line_range(client, test_project, non_note_fil
     assert text.startswith("Lines 2-3 of 5; next: start_line=4, end_line=5")
     assert "frontmatter" not in text
     assert "3: Call me Ishmael." in text
+
+
+@pytest.mark.asyncio
+async def test_the_file_payloads_are_the_ones_the_description_names(
+    client, test_project, non_note_files
+):
+    """bm_read documents three JSON shapes; pin the two file ones against the prose."""
+    description = (
+        next(
+            tool.description
+            for tool in await mcp.list_tools(run_middleware=False)
+            if tool.name == "bm_read"
+        )
+        or ""
+    )
+
+    whole = await read_json(non_note_files["json"], project=test_project.name)
+    sliced = await read_json(
+        non_note_files["txt"], project=test_project.name, start_line=1, end_line=2
+    )
+
+    assert set(whole) == {"title", "file_path", "content_type", "content", "checksum"}
+    assert set(sliced) == {
+        "title",
+        "file_path",
+        "content_type",
+        "content",
+        "start_line",
+        "end_line",
+        "total_lines",
+        "has_more",
+        "next_start_line",
+        "next_end_line",
+    }
+    for key in set(whole) | set(sliced):
+        assert key in description, key
 
 
 @pytest.mark.asyncio

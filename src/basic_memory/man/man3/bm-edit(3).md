@@ -54,7 +54,7 @@ missing note is an error; create notes with bm_write.
 - **replace_subsections** (boolean, optional, default: True) — For replace_section: true replaces the section's subsections too; false stops at the first subsection heading.
 - **metadata** (object | null, optional, default: None) — Frontmatter fields to set; other fields are kept.
 - **expected_checksum** (string | null, optional, default: None) — Edit only while the note is still this revision (from bm_read).
-- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats. The default differs per tool.
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
 

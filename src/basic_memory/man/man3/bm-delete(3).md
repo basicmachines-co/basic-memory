@@ -39,7 +39,7 @@ be undone.
 - **path** (string | null, optional, default: None) — The directory to delete, with everything in it.
 - **recursive** (boolean, optional, default: False) — Required true to delete a directory and everything under it.
 - **expected_checksum** (string | null, optional, default: None) — Delete the note only while it is still this revision (from bm_read).
-- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats. The default differs per tool.
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
 
