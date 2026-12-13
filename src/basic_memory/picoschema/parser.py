@@ -20,6 +20,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from basic_memory.markdown.entity_parser import normalize_frontmatter_value
+
 
 # --- Data Model ---
 
@@ -217,6 +219,17 @@ def _parse_enum_string(value: str) -> tuple[list[str], str | None]:
     return [value.strip()], None
 
 
+def _enum_member_text(value: Any) -> str:
+    """Spell one declared enum member the way the indexer spells a note's value.
+
+    YAML parses an unquoted ISO timestamp into a date/datetime, and str() spells it
+    with a space instead of ISO 8601's `T`. Normalizing first compares the same text
+    on both sides (#2291 review). Quoted members are strings, which normalization
+    leaves untouched, so an authored spelling is never reinterpreted.
+    """
+    return str(normalize_frontmatter_value(value))
+
+
 # --- Main Parser ---
 
 
@@ -244,13 +257,14 @@ def parse_picoschema(yaml_dict: dict[str, Any]) -> list[SchemaField]:
         # Why: enums declare allowed values directly as a YAML list, or as a quoted
         #   string when a description follows (e.g., "[a, b], desc" must be quoted
         #   in YAML to avoid parse errors)
-        # Outcome: SchemaField with is_enum=True and enum_values populated
+        # Outcome: SchemaField with is_enum=True and enum_values populated; unquoted
+        #   timestamp members are normalized to the indexer's ISO 8601 text
         if is_enum:
             description = key_description
             if isinstance(value, list):
-                enum_values = [str(v) for v in value]
+                enum_values = [_enum_member_text(v) for v in value]
             else:
-                enum_values, value_description = _parse_enum_string(str(value))
+                enum_values, value_description = _parse_enum_string(_enum_member_text(value))
                 description = description or value_description
             fields.append(
                 SchemaField(

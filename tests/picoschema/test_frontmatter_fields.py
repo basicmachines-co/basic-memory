@@ -16,7 +16,12 @@ from basic_memory.picoschema.inference import (
     frontmatter_values,
     infer_schema,
 )
-from basic_memory.picoschema.parser import SchemaDefinition, SchemaField, ValidationMode
+from basic_memory.picoschema.parser import (
+    SchemaDefinition,
+    SchemaField,
+    ValidationMode,
+    parse_picoschema,
+)
 from basic_memory.picoschema.validator import validate_note
 
 Obs = ObservationData
@@ -296,6 +301,39 @@ def test_a_different_unquoted_timestamp_is_still_an_enum_mismatch():
 
     assert field_result.field_results[0].status == "enum_mismatch"
     assert "2026-12-12T11:00:00+00:00" in field_result.warnings[0]
+    assert fm_result.field_results[0].status == "enum_mismatch"
+    assert "2026-12-12T11:00:00+00:00" in fm_result.warnings[0]
+
+
+# --- Timestamp enums on the declaration side (#2291 review) ---
+# The declaration goes through the parser, so a schema file's unquoted
+# `slot?(enum): [2026-12-12T10:30:00Z]` and a note's unquoted timestamp meet as the
+# same ISO 8601 text.
+
+
+def test_declared_timestamp_enum_member_satisfies_both_paths():
+    [declared] = parse_picoschema({"slot?(enum)": [SLOT]})
+
+    result = validate_note("slot", _schema(declared), [], [], {"slot": SLOT})
+    fm_result = validate_note("slot", _fm_schema(declared), [], [], {"slot": SLOT})
+
+    for validated in (result, fm_result):
+        [field_result] = validated.field_results
+        assert field_result.status == "present"
+        assert field_result.values == ["2026-12-12T10:30:00+00:00"]
+        assert validated.warnings == []
+
+
+def test_a_different_unquoted_timestamp_still_fails_a_declared_timestamp_enum():
+    """Normalizing the declaration must not turn every timestamp into a member."""
+    [declared] = parse_picoschema({"slot?(enum)": [SLOT]})
+    other = datetime(2026, 12, 12, 11, 0, tzinfo=UTC)
+
+    result = validate_note("slot", _schema(declared), [], [], {"slot": other})
+    fm_result = validate_note("slot", _fm_schema(declared), [], [], {"slot": other})
+
+    assert result.field_results[0].status == "enum_mismatch"
+    assert "2026-12-12T11:00:00+00:00" in result.warnings[0]
     assert fm_result.field_results[0].status == "enum_mismatch"
     assert "2026-12-12T11:00:00+00:00" in fm_result.warnings[0]
 

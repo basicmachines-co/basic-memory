@@ -21,7 +21,9 @@ not checked.
 
 Enum membership compares the normalized (ISO 8601) text of a frontmatter value, so
 an unquoted `slot: 2026-12-12T10:30:00Z` matches the quoted enum
-"2026-12-12T10:30:00+00:00". Both checks read the single frontmatter dict the caller
+"2026-12-12T10:30:00+00:00". A declared enum member written as an unquoted YAML
+timestamp is normalized the same way by the parser, so both sides compare ISO 8601
+text. Both checks read the single frontmatter dict the caller
 passes -- the authoritative accepted revision, pending file writes included.
 
 Validation is soft by default (warn mode). Unmatched observations and relations
