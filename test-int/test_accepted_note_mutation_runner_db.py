@@ -15,7 +15,7 @@ from typing import Literal
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, event, select, text
 from sqlalchemy import update as sql_update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -52,7 +52,7 @@ from basic_memory.models import (
     Relation,
     RelationSearchRefresh,
 )
-from basic_memory.repository import ProjectRepository
+from basic_memory.repository import NoteContentRepository, ProjectRepository
 from basic_memory.repository.accepted_note_repositories import AcceptedNoteRepositories
 from basic_memory.repository.entity_repository import EntityRepository
 from basic_memory.repository.search_repository import create_search_repository
@@ -141,6 +141,7 @@ async def update(
     source: RuntimeNoteChangeSource = "api",
     actor: AcceptedNoteMutationActor | None = None,
     base_checksum: str | None = None,
+    base_file_path: str | None = None,
     publish_graph_facts: bool = True,
 ) -> AcceptedNoteMutationResult:
     async with accepted_note_transaction(session_maker) as session:
@@ -153,6 +154,7 @@ async def update(
                 actor=actor or AcceptedNoteMutationActor(user_profile_id=ACTOR_ID),
                 source=source,
                 base_checksum=base_checksum,
+                base_file_path=base_file_path,
                 publish_graph_facts=publish_graph_facts,
             ),
             dependencies=dependencies,
@@ -734,6 +736,271 @@ async def test_update_refreshes_the_source_path_after_taking_the_note_lock(
         1,
         result.relation_publication.generation,
     ]
+
+
+class LockedStatementTrace:
+    """Statements a mutation issues after taking the note lock, up to its commit."""
+
+    def __init__(self) -> None:
+        self.statements: list[str] = []
+        self._engine: AsyncEngine | None = None
+        self._listener: Callable[..., None] | None = None
+
+    @property
+    def count(self) -> int:
+        return len(self.statements)
+
+    def _record(
+        self,
+        conn: object,
+        cursor: object,
+        statement: str,
+        parameters: object,
+        context: object,
+        executemany: bool,
+    ) -> None:
+        head = statement.lstrip().split(None, 1)[0].upper() if statement.strip() else ""
+        if head in {"COMMIT", "ROLLBACK"}:
+            return
+        self.statements.append(statement)
+
+    def start(self, engine: AsyncEngine) -> None:
+        self._engine = engine
+        event.listen(engine.sync_engine, "before_cursor_execute", self._record)
+
+    def stop(self) -> None:
+        if self._engine is not None:
+            event.remove(self._engine.sync_engine, "before_cursor_execute", self._record)
+            self._engine = None
+
+
+def record_statements_after_note_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    engine: AsyncEngine,
+) -> LockedStatementTrace:
+    """Record the statements between the note lock and the accept transaction's commit."""
+    real_lock: NoteLock = (
+        accepted_note_mutation_runner.lock_accepted_note_content_for_entity_mutation
+    )
+    trace = LockedStatementTrace()
+
+    async def lock_then_record(session: AsyncSession, *, project_id: int, entity_id: int) -> None:
+        await real_lock(session, project_id=project_id, entity_id=entity_id)
+        trace.start(engine)
+
+    monkeypatch.setattr(
+        accepted_note_mutation_runner,
+        "lock_accepted_note_content_for_entity_mutation",
+        lock_then_record,
+    )
+    return trace
+
+
+@dataclass
+class LockedReads:
+    """Repository reads of the note row and its entity identity after the note lock."""
+
+    note_content_selects: list[int]
+    entity_identity_loads: list[int]
+
+
+def count_repository_reads_after_note_lock(monkeypatch: pytest.MonkeyPatch) -> LockedReads:
+    """Count the repository re-reads the mutation performs after taking the note lock."""
+    real_lock: NoteLock = (
+        accepted_note_mutation_runner.lock_accepted_note_content_for_entity_mutation
+    )
+    real_select = NoteContentRepository.select_by_id
+    real_load_identity = NoteContentRepository._load_entity_identity
+    reads = LockedReads(note_content_selects=[], entity_identity_loads=[])
+    locked = False
+
+    async def record_select(
+        self: NoteContentRepository, session: AsyncSession, entity_id: int
+    ) -> NoteContent | None:
+        if locked:
+            reads.note_content_selects.append(entity_id)
+        return await real_select(self, session, entity_id)
+
+    async def record_load_identity(
+        self: NoteContentRepository, session: AsyncSession, entity_id: int
+    ) -> Entity:
+        if locked:
+            reads.entity_identity_loads.append(entity_id)
+        return await real_load_identity(self, session, entity_id)
+
+    async def lock_then_count(session: AsyncSession, *, project_id: int, entity_id: int) -> None:
+        nonlocal locked
+        await real_lock(session, project_id=project_id, entity_id=entity_id)
+        locked = True
+
+    monkeypatch.setattr(NoteContentRepository, "select_by_id", record_select)
+    monkeypatch.setattr(NoteContentRepository, "_load_entity_identity", record_load_identity)
+    monkeypatch.setattr(
+        accepted_note_mutation_runner,
+        "lock_accepted_note_content_for_entity_mutation",
+        lock_then_count,
+    )
+    return reads
+
+
+def record_entity_file_path_lookups(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the exact-path conflict lookups the mutation asks the entity repository for."""
+    lookups: list[str] = []
+    real_get_by_file_path = EntityRepository.get_by_file_path
+
+    async def record_lookup(
+        self: EntityRepository,
+        session: AsyncSession,
+        file_path: Path | str,
+        *,
+        load_relations: bool = True,
+        lock_for_update: bool = False,
+    ) -> Entity | None:
+        lookups.append(str(file_path))
+        return await real_get_by_file_path(
+            self,
+            session,
+            file_path,
+            load_relations=load_relations,
+            lock_for_update=lock_for_update,
+        )
+
+    monkeypatch.setattr(EntityRepository, "get_by_file_path", record_lookup)
+    return lookups
+
+
+async def test_update_reuses_the_locked_row_instead_of_reloading_it(
+    session_maker: SessionMaker,
+    dependencies: AcceptedNoteMutationDependencies,
+    test_project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The current row and the refreshed entity come from under the lock, not a re-read."""
+    note = await accepted_note(session_maker, dependencies, test_project)
+    reads = count_repository_reads_after_note_lock(monkeypatch)
+
+    result = await update(session_maker, dependencies, test_project, note.external_id)
+
+    assert result.change.status_code == 200
+    assert result.change.materialization is not None
+    assert result.change.materialization.db_version == 2
+    # Exactly the preflight load the lock-protected read makes; accept_write reuses it.
+    assert reads.note_content_selects == [note.entity_id]
+    # Identity comes from the entity refreshed under the lock, never a repository reload.
+    assert reads.entity_identity_loads == []
+
+
+async def test_unchanged_path_update_skips_the_file_path_conflict_lookup(
+    session_maker: SessionMaker,
+    dependencies: AcceptedNoteMutationDependencies,
+    test_project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refreshed entity already owns the exact path, so no entity can conflict there."""
+    note = await accepted_note(session_maker, dependencies, test_project)
+    lookups = record_entity_file_path_lookups(monkeypatch)
+
+    result = await update(session_maker, dependencies, test_project, note.external_id)
+
+    assert result.change.status_code == 200
+    assert lookups == []
+
+
+async def test_relocating_update_still_rejects_a_conflicting_file_path(
+    session_maker: SessionMaker,
+    dependencies: AcceptedNoteMutationDependencies,
+    test_project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the exact unchanged path skips the lookup; a real conflict still 409s."""
+    note = await accepted_note(session_maker, dependencies, test_project)
+    other_external_id = await add_entity(
+        session_maker,
+        test_project,
+        file_path="archive/Accepted.md",
+        title="Other",
+    )
+    lookups = record_entity_file_path_lookups(monkeypatch)
+
+    with pytest.raises(AcceptedNoteMutationRejected) as rejected:
+        await update(
+            session_maker, dependencies, test_project, note.external_id, directory="archive"
+        )
+
+    assert rejected.value.rejection.kind is AcceptedNoteMutationRejectKind.conflict
+    assert "Note already exists" in str(rejected.value.rejection.detail)
+    assert "archive/Accepted.md" in lookups
+    entity = await load_entity(session_maker, note.external_id)
+    assert entity is not None and entity.file_path == "notes/Accepted.md"
+    assert await load_entity(session_maker, other_external_id) is not None
+
+
+async def test_update_pinned_to_a_path_the_note_left_rejects_the_stale_revision(
+    session_maker: SessionMaker,
+    dependencies: AcceptedNoteMutationDependencies,
+    test_project: Project,
+) -> None:
+    """A move can keep the bytes: only the refreshed path proves the caller saw this note."""
+    note = await accepted_note(session_maker, dependencies, test_project)
+    await move(session_maker, dependencies, test_project, note.external_id, "archive/Accepted.md")
+
+    with pytest.raises(AcceptedNoteMutationRejected) as rejected:
+        await update(
+            session_maker,
+            dependencies,
+            test_project,
+            note.external_id,
+            base_file_path=note.file_path,
+        )
+
+    rejection = rejected.value.rejection
+    assert rejection.kind is AcceptedNoteMutationRejectKind.conflict
+    assert isinstance(rejection.detail, AcceptedNoteBaseChecksumConflict)
+    entity = await load_entity(session_maker, note.external_id)
+    assert entity is not None and entity.file_path == "archive/Accepted.md"
+    assert (await required_note_content(session_maker, note.entity_id)).db_version == 2
+
+
+async def test_unchanged_path_update_issues_seven_statements_under_the_note_lock(
+    session_maker: SessionMaker,
+    dependencies: AcceptedNoteMutationDependencies,
+    test_project: Project,
+    engine_factory: tuple[AsyncEngine, SessionMaker],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pin the post-lock statement budget of the hottest accepted-note write."""
+    note = await accepted_note(session_maker, dependencies, test_project)
+    trace = record_statements_after_note_lock(monkeypatch, engine_factory[0])
+
+    result = await update(session_maker, dependencies, test_project, note.external_id)
+    trace.stop()
+
+    assert result.change.status_code == 200
+    assert result.change.materialization is not None
+    assert result.change.materialization.db_version == 2
+    assert trace.count == 7
+
+
+async def test_update_rejects_an_unknown_project_before_the_note_lock(
+    session_maker: SessionMaker,
+    dependencies: AcceptedNoteMutationDependencies,
+) -> None:
+    """The project load stays ahead of the lock, so a deleted project is a 404, not a 500."""
+    async with accepted_note_transaction(session_maker) as session:
+        with pytest.raises(AcceptedNoteMutationRejected) as rejected:
+            await run_accepted_note_update(
+                session,
+                request=AcceptedNoteUpdateMutation(
+                    project_external_id=str(uuid4()),
+                    entity_external_id=str(uuid4()),
+                    data=EntitySchema(title="Accepted", directory="notes", content="# Accepted\n"),
+                    actor=AcceptedNoteMutationActor(user_profile_id=ACTOR_ID),
+                    source="api",
+                ),
+                dependencies=dependencies,
+            )
+
+    assert rejected.value.rejection.kind is AcceptedNoteMutationRejectKind.not_found
 
 
 async def test_update_accepts_a_matching_base_checksum(

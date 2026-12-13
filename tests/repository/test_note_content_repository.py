@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from basic_memory import db
-from basic_memory.models import NoteContent, Project
+from basic_memory.models import Entity, NoteContent, Project
 from basic_memory.repository.entity_repository import EntityRepository
 from basic_memory.repository.note_content_repository import (
     AcceptedNoteContentVersions,
@@ -198,6 +198,151 @@ async def test_accept_write_rejects_stale_db_version(
         assert survivor is not None
         assert survivor.markdown_content == "# winner v2"
         assert survivor.db_checksum == "db-checksum-winner"
+
+
+@pytest.mark.asyncio
+async def test_accept_write_reuses_the_row_and_identity_its_caller_holds(
+    session_maker,
+    test_project: Project,
+    sample_entity,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The locked caller's row and entity replace the two reads accept_write would do."""
+
+    async def no_reload(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("accept_write reloaded a row its caller already held")
+
+    repository = NoteContentRepository(project_id=test_project.id)
+    async with db.scoped_session(session_maker) as session:
+        await repository.create(session, build_note_content_payload(sample_entity.id))
+        current = await repository.get_by_entity_id(session, sample_entity.id)
+        assert current is not None
+        entity = await session.get(Entity, sample_entity.id)
+        assert entity is not None
+
+        monkeypatch.setattr(NoteContentRepository, "select_by_id", no_reload)
+        monkeypatch.setattr(NoteContentRepository, "_load_entity_identity", no_reload)
+        updated_at = datetime.now(timezone.utc)
+        updated = await repository.accept_write(
+            session,
+            AcceptedNoteContentWrite(
+                entity_id=sample_entity.id,
+                markdown_content="# Reused row",
+                db_version=2,
+                db_checksum="db-checksum-2",
+                last_source="api",
+                updated_at=updated_at,
+            ),
+            existing_note_content=current,
+            identity_entity=entity,
+        )
+
+    assert updated is current
+    assert updated.markdown_content == "# Reused row"
+    assert updated.db_version == 2
+    assert updated.db_checksum == "db-checksum-2"
+
+
+@pytest.mark.asyncio
+async def test_accept_write_still_refuses_a_stale_row_its_caller_holds(
+    session_maker,
+    test_project: Project,
+    sample_entity,
+):
+    """Reusing the caller's row skips a read, never the db_version compare-and-set."""
+    repository = NoteContentRepository(project_id=test_project.id)
+    async with db.scoped_session(session_maker) as session:
+        await repository.create(session, build_note_content_payload(sample_entity.id))  # v1
+        stale_row = await repository.get_by_entity_id(session, sample_entity.id)
+        assert stale_row is not None
+        entity = await session.get(Entity, sample_entity.id)
+        assert entity is not None
+
+        await repository.accept_write(
+            session,
+            AcceptedNoteContentWrite(
+                entity_id=sample_entity.id,
+                markdown_content="# winner v2",
+                db_version=2,
+                db_checksum="db-checksum-winner",
+                last_source="api",
+                updated_at=datetime.now(timezone.utc),
+            ),
+        )
+
+        with pytest.raises(NoteContentVersionConflict):
+            await repository.accept_write(
+                session,
+                AcceptedNoteContentWrite(
+                    entity_id=sample_entity.id,
+                    markdown_content="# stale loser v2",
+                    db_version=2,
+                    db_checksum="db-checksum-loser",
+                    last_source="mcp",
+                    updated_at=datetime.now(timezone.utc),
+                ),
+                existing_note_content=stale_row,
+                identity_entity=entity,
+            )
+
+        survivor = await repository.get_by_entity_id(session, sample_entity.id)
+        assert survivor is not None
+        assert survivor.markdown_content == "# winner v2"
+
+
+@pytest.mark.asyncio
+async def test_accept_write_ignores_a_row_for_another_entity(
+    session_maker,
+    test_project: Project,
+    sample_entity,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A row that is not this write's row falls back to the SELECT instead of being used."""
+    repository = NoteContentRepository(project_id=test_project.id)
+    calls: list[int] = []
+    real_select = NoteContentRepository.select_by_id
+
+    async def record_select(self: NoteContentRepository, session: Any, entity_id: int) -> Any:
+        calls.append(entity_id)
+        return await real_select(self, session, entity_id)
+
+    async with db.scoped_session(session_maker) as session:
+        await repository.create(session, build_note_content_payload(sample_entity.id))
+        current = await repository.get_by_entity_id(session, sample_entity.id)
+        assert current is not None
+        entity = await session.get(Entity, sample_entity.id)
+        assert entity is not None
+        foreign_row = NoteContent(
+            entity_id=sample_entity.id + 1000,
+            project_id=test_project.id,
+            external_id="foreign",
+            file_path="foreign/path.md",
+            markdown_content="# Foreign",
+            db_version=1,
+            db_checksum="db-checksum-foreign",
+            file_write_status="pending",
+            last_source="api",
+            updated_at=datetime.now(timezone.utc),
+        )
+
+        monkeypatch.setattr(NoteContentRepository, "select_by_id", record_select)
+        updated = await repository.accept_write(
+            session,
+            AcceptedNoteContentWrite(
+                entity_id=sample_entity.id,
+                markdown_content="# Fallback row",
+                db_version=2,
+                db_checksum="db-checksum-2",
+                last_source="api",
+                updated_at=datetime.now(timezone.utc),
+            ),
+            existing_note_content=foreign_row,
+            identity_entity=entity,
+        )
+
+    assert calls == [sample_entity.id]
+    assert updated is current
+    assert updated.markdown_content == "# Fallback row"
 
 
 @pytest.mark.asyncio

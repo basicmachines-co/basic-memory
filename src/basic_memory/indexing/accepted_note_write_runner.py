@@ -37,7 +37,6 @@ from basic_memory.repository.entity_repository import AcceptedPendingEntityWrite
 from basic_memory.repository.search_refresh_race import lost_search_refresh_race
 from basic_memory.runtime.note_content import (
     RuntimeAcceptedNoteChange,
-    RuntimeAcceptedNoteContentWriteSource,
     RuntimeDeletedNoteFileChecksumSource,
     RuntimeDeletedNoteFileDeleteEntitySource,
     RuntimePendingNoteFileDelete,
@@ -162,6 +161,9 @@ class AcceptedNoteContentRepository(Protocol):
         self,
         session: AsyncSession,
         write: AcceptedNoteContentWrite,
+        *,
+        existing_note_content: NoteContent | None = ...,
+        identity_entity: Entity | None = ...,
     ) -> NoteContent: ...
 
 
@@ -518,9 +520,16 @@ async def accept_note_content_write(
     db_checksum: RuntimeNoteContentChecksum,
     last_source: RuntimeNoteChangeSource | None,
     updated_at: datetime,
+    current_note_content: NoteContent | None = None,
+    identity_entity: Entity | None = None,
     repositories: AcceptedNoteWriteRepositories,
 ) -> NoteContent:
-    """Accept markdown into note_content before object storage catches up."""
+    """Accept markdown into note_content before object storage catches up.
+
+    Under the accepted-note lock the caller already holds the current row and the
+    refreshed entity, so it hands them in rather than having the repository read
+    the same two rows again. A create passes no predecessor and keeps the loads.
+    """
     repository = repositories.note_content_repository(entity.project_id)
     return await repository.accept_write(
         session,
@@ -532,6 +541,8 @@ async def accept_note_content_write(
             last_source=last_source,
             updated_at=updated_at,
         ),
+        existing_note_content=current_note_content,
+        identity_entity=identity_entity,
     )
 
 
@@ -689,7 +700,7 @@ async def _persist_accepted_note_content(
     db_checksum: RuntimeNoteContentChecksum,
     last_source: RuntimeNoteChangeSource | None,
     updated_at: datetime,
-    current_note_content: RuntimeAcceptedNoteContentWriteSource | None = None,
+    current_note_content: NoteContent | None = None,
     existing_file_path: RuntimeFilePath | None = None,
     accepted_file_path: RuntimeFilePath | None = None,
     source_file_checksum: RuntimeFileChecksum | None = None,
@@ -716,6 +727,13 @@ async def _persist_accepted_note_content(
         db_checksum=db_checksum,
         last_source=last_source,
         updated_at=updated_at,
+        current_note_content=current_note_content,
+        # Trigger: the caller holds the predecessor row it read under the note lock.
+        # Why: that row's entity is already refreshed in this transaction, so copying
+        #   identity from it is the same read the repository would repeat.
+        # Outcome: update/move/edit skip the extra Entity load; a create has no locked
+        #   predecessor, so it keeps the repository's own load and its validation.
+        identity_entity=entity if current_note_content is not None else None,
         repositories=repositories,
     )
     return AcceptedPersistedNoteWrite(
@@ -811,7 +829,7 @@ async def persist_accepted_note_snapshot(
     db_checksum: RuntimeNoteContentChecksum,
     last_source: RuntimeNoteChangeSource | None,
     updated_at: datetime,
-    current_note_content: RuntimeAcceptedNoteContentWriteSource | None = None,
+    current_note_content: NoteContent | None = None,
     existing_file_path: RuntimeFilePath | None = None,
     accepted_file_path: RuntimeFilePath | None = None,
     source_file_checksum: RuntimeFileChecksum | None = None,
@@ -857,7 +875,7 @@ async def persist_accepted_note_move(
     prepared: AcceptedPreparedNoteMove,
     last_source: RuntimeNoteChangeSource | None,
     updated_at: datetime,
-    current_note_content: RuntimeAcceptedNoteContentWriteSource,
+    current_note_content: NoteContent,
     existing_file_path: RuntimeFilePath,
     source_file_checksum: RuntimeFileChecksum | None = None,
     self_relation_resolver: AcceptedNoteSelfRelationResolver,

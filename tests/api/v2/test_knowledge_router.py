@@ -1107,7 +1107,7 @@ def _lose_the_compare_and_set(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     accept_write = NoteContentRepository.accept_write
 
-    async def advance_then_accept(self, session, write):
+    async def advance_then_accept(self, session, write, **kwargs):
         await session.execute(
             update(NoteContent)
             .where(NoteContent.entity_id == write.entity_id)
@@ -1115,7 +1115,7 @@ def _lose_the_compare_and_set(monkeypatch: pytest.MonkeyPatch) -> None:
             .execution_options(synchronize_session=False)
         )
         monkeypatch.setattr(NoteContentRepository, "accept_write", accept_write)
-        return await accept_write(self, session, write)
+        return await accept_write(self, session, write, **kwargs)
 
     monkeypatch.setattr(NoteContentRepository, "accept_write", advance_then_accept)
 
