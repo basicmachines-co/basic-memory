@@ -49,11 +49,9 @@ async def _get_note_content(session_maker, project_id: int, entity_id: int):
 
 @pytest.mark.asyncio
 async def test_resolve_identifier_by_permalink(
-    client: AsyncClient, test_graph, v2_project_url, test_project: Project, entity_repository
+    client: AsyncClient, v2_project_url, test_project: Project, entity_repository
 ):
     """Test resolving an identifier by permalink returns correct entity ID."""
-    # test_graph fixture creates some test entities
-    # We'll use one of them to test resolution
 
     # Create an entity first
     entity_data = {
@@ -237,7 +235,7 @@ async def test_resolve_link_with_source_path_no_fuzzy_match(client: AsyncClient,
 
 
 @pytest.mark.asyncio
-async def test_get_entity_by_id(client: AsyncClient, test_graph, v2_project_url, entity_repository):
+async def test_get_entity_by_id(client: AsyncClient, v2_project_url, entity_repository):
     """Test getting an entity by its external_id (UUID)."""
     # Create an entity first
     entity_data = {
