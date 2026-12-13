@@ -101,36 +101,32 @@ Every SQLite connection opens with WAL and `PRAGMA busy_timeout=10000`
 (`_configure_sqlite_connection` in `src/basic_memory/db.py`). The local
 materialization transactions in
 `src/basic_memory/indexing/note_materialization_runner.py` rely on that handler and
-carry no retry of their own. Measured while a second connection held `BEGIN IMMEDIATE`
+carry no retry of their own. Recorded while a second connection held `BEGIN IMMEDIATE`
 plus an `UPDATE note_content`, on file-backed databases:
 
-| Path | Budget | Measured wait | End state |
+| Path | Budget | Recorded wait | End state |
 | --- | --- | --- | --- |
-| Claim, writer releases after 250 ms | 10 s | 336.7 / 337.9 / 339.1 ms | claim commits |
-| Publish, writer releases after 250 ms | 10 s | 341.7 / 343.2 / 346.1 ms | `written` |
+| Claim, writer releases once the contended UPDATE is issued | 10 s | 336.7 / 337.9 / 339.1 ms | claim commits |
+| Publish, writer releases once the contended UPDATE is issued | 10 s | 341.7 / 343.2 / 346.1 ms | `written` |
 | `run_note_materialization`, writer holds throughout | 200 ms | 413.4 / 416.0 / 416.1 ms | `writing` |
 | `run_note_materialization`, writer holds throughout | 10 s | 20043.2 / 20047.6 ms | `writing` |
-| `run_note_materialization`, writer releases inside the status write | 200 ms | 316.5 / 318.7 / 316.0 ms | `failed` |
-| `run_note_materialization`, writer releases inside the status write | 10 s | 15065.9 / 15067.0 ms | `failed` |
+| `run_note_materialization`, release on entry to the failure-status publisher | 200 ms | 316.5 / 318.7 / 316.0 ms | `failed` |
+| `run_note_materialization`, release on entry to the failure-status publisher | 10 s | 15065.9 / 15067.0 ms | `failed` |
 
-The rows come from `test-int/test_sqlite_materialization_lock_recovery.py`: three local
-runs of the committed tests at the 200 ms override and at the production budget for the
-transient cases, and two runs of a throwaway probe with production `busy_timeout` for the
-two 10 s `run_note_materialization` rows, which the committed tests do not repeat (they
-assert bounds, not timings, and CI should not spend twenty seconds proving it). The 200 ms
-override is the only deviation from production PRAGMAs anywhere in that file.
-
-End to end, a lock that outlives the budget costs **two** budgets, not one. The failing
-write is the publish, and `run_note_materialization`'s failure handler answers it by
-publishing a `failed` status from a new session; that second UPDATE waits its own budget
-while the lock is still held, and it too raises. With the default budget a persistently
-locked note therefore holds a materialization worker for roughly 20 s, and the
-`OperationalError` that escapes is the status write's rather than the publish's. If the
-holder releases inside the second budget the status write commits and the row ends
-`failed` (15065.9 / 15067.0 ms when the release comes 15 s in); if it does not, both
-writes roll back and the row stays `writing` with the file already on disk. Neither case
-retries, and
-neither is a retry loop: the second wait is the failure path's single status write.
+The waits are recorded probe numbers, not assertions. They were taken while developing
+`test-int/test_sqlite_materialization_lock_recovery.py`: three runs of the test bodies at
+the 200 ms override, and two runs of a throwaway probe at the production `busy_timeout`
+for the two 10 s `run_note_materialization` rows, which CI should not spend twenty
+seconds repeating. The committed tests assert no elapsed bound at all. The claim and
+publish tests prove contention with a statement barrier instead of a sleep: a
+`before_cursor_execute` listener sets a `threading.Event` when the `UPDATE note_content`
+statement reaches SQLite while the holder still owns the lock, the test asserts the task
+is not done, and only then releases the holder. The exhausted-lock test counts the two
+real `SQLITE_BUSY` attempts rather than timing the two budgets, and the late-release
+test synchronizes with the failure handler instead of racing the holder's wake. Of the
+PRAGMAs those tests change, only `busy_timeout` matters to lock timing; the second engine
+is also built without the config object, so its `mmap_size`/`page_size` differ from the
+default connection's, which does not affect waiting.
 
 An ordinary transient writer inside the budget is absorbed because pysqlite's legacy
 transaction mode emits no `BEGIN` for a `SELECT`: the planning reads in
@@ -142,6 +138,20 @@ read consistency (relation publication,
 snapshot fails immediately with `SQLITE_BUSY` without invoking the handler, because no
 amount of waiting makes that upgrade legal. That is why pinning stays confined to
 read-only snapshots; no materialization transaction pins one.
+
+### Move/Vacate Under Lock Pressure
+
+Move cleanup is only partly covered by the tests above, and the gap is deliberate.
+`RepositoryNoteMaterializationPublisher.clear_vacate_path` runs inside the publish
+session, so a lock that reaches it rolls the whole publish back with that transaction and
+the row stays recoverable exactly as described above. The
+`InlineNoteFileDeleteEnqueuer`/`RepositoryMoveVacateClearer` pair runs after commit, in its
+own session; there a lock is not fatal — `enqueue_cleanup_file` records it as
+`cleanup_enqueue_failed=True` on the result (`note_materialization_runner.py`) — and the
+vacated old path is left on disk, showing up as a duplicate note on the next project index
+until cleanup runs. No test in `test-int/test_sqlite_materialization_lock_recovery.py`
+drives a move or a vacate while a writer holds the lock, so that path is documented here
+rather than pinned there.
 
 ### Convergence After Exhaustion
 

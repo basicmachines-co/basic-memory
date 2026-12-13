@@ -1,11 +1,11 @@
 """Native SQLite lock recovery for local note materialization.
 
 Every SQLite connection Basic Memory opens gets WAL plus ``PRAGMA busy_timeout=10000``
-(``db.py`` ``_configure_sqlite_connection``). These tests measure what that buys the
+(``db.py`` ``_configure_sqlite_connection``). These tests pin what that buys the
 real claim/publish/status transactions of the local materialization path
 (``indexing/note_materialization_runner.py``) against isolated, file-backed databases.
 
-Measured behavior that motivates the assertions below:
+Behavior that motivates the assertions below:
 
 - A transient writer (another connection holding ``BEGIN IMMEDIATE``) is absorbed by
   the busy handler: the claim and the publishing transaction wait for their UPDATE
@@ -13,18 +13,32 @@ Measured behavior that motivates the assertions below:
   the planning reads in ``publish_written_file_state`` do not pin a WAL snapshot; the
   write is a fresh deferred transaction and the busy handler applies. (A pinned read
   snapshot would instead fail immediately with SQLITE_BUSY, without invoking the
-  handler.)
+  handler.) Contention is proved by a statement barrier: the test sees the UPDATE
+  reach SQLite while the holder still owns the lock, and only then releases it. No
+  test asserts an elapsed-time bound; the only timings left are generous hang guards.
 - A holder that outlives the budget costs two budgets end to end, not one:
   ``run_note_materialization``'s failure handler answers the publish SQLITE_BUSY by
   publishing a ``failed`` status, and that second UPDATE waits its own budget while
   the lock is still held. With the production 10 s budget a persistently locked note
-  therefore blocks a materialization worker for roughly 20 s.
+  therefore blocks a materialization worker for roughly 20 s. The test counts the two
+  real SQLITE_BUSY attempts -- one from each publisher -- instead of timing them.
 - The end state depends on where the lock is let go: if the status write also times
-  out the row stays ``writing``; if the holder releases inside the second budget the
-  status write lands and the row becomes ``failed``. Either way no retry machinery
-  runs, the file is already on disk, and the next ``recover_stuck_materializations``
-  sweep re-drives the row through the same db_version-guarded preflight/publisher and
-  marks it ``synced``.
+  out the row stays ``writing``; if the holder releases first the status write lands
+  and the row becomes ``failed``. The late-release test makes that deterministic by
+  releasing and joining the holder on entry to the real failure-status publisher,
+  after the publish has already spent its budget, instead of racing a sleep wake.
+  Either way no retry machinery runs, the file is already on disk, and the next
+  ``recover_stuck_materializations`` sweep re-drives the row through the same
+  db_version-guarded preflight/publisher and marks it ``synced``.
+
+Known limitation, not covered here: a move/vacate under lock pressure.
+``RepositoryNoteMaterializationPublisher.clear_vacate_path`` runs inside the publish
+session, so a lock there rolls the whole publish back with it (the row stays
+recoverable as above). The ``InlineNoteFileDeleteEnqueuer``/``RepositoryMoveVacateClearer``
+pair runs after commit in its own session, where the lock surfaces as
+``cleanup_enqueue_failed=True`` on the result and the old path waits for the next
+project index instead of being deleted. No test drives a move while a writer holds
+this lock; ``docs/TRANSACTION_ISOLATION.md`` records the limitation.
 
 The exhaustion tests are the only deviation from production PRAGMAs: they override
 ``busy_timeout`` to 200 ms so the budget expires inside a test, and state so where
@@ -33,7 +47,8 @@ they do it. Nothing here changes production behavior.
 
 import asyncio
 import sqlite3
-import time
+import threading
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -52,6 +67,9 @@ from basic_memory.indexing.note_file_delete_runner import RepositoryMoveVacateCl
 from basic_memory.indexing.note_materialization_runner import (
     ContentStoreNoteMaterializationFileWriter,
     NoteMaterializationFileWriter,
+    NoteMaterializationPublisher,
+    NoteMaterializationStatusPublication,
+    NoteMaterializationStatusPublisher,
     RepositoryNoteMaterializationPreflight,
     RepositoryNoteMaterializationPublisher,
     RepositoryNoteMaterializationStatusPublisher,
@@ -61,6 +79,7 @@ from basic_memory.models import Entity, NoteContent, Project
 from basic_memory.repository.note_content_repository import NoteContentRepository
 from basic_memory.runtime.note_content import (
     RuntimeNoteMaterializationJobRequest,
+    RuntimeNoteMaterializationResult,
     RuntimeNoteMaterializationStatus,
 )
 from basic_memory.runtime.note_materialization import (
@@ -213,6 +232,87 @@ def _busy_code(error: BaseException) -> int:
     return error_code & 0xFF
 
 
+def _contention_barrier(engine: AsyncEngine) -> tuple[threading.Event, Callable[[], None]]:
+    """Return a flag set when the contended UPDATE reaches SQLite, plus its cleanup.
+
+    ``before_cursor_execute`` fires on the aiosqlite worker thread, so the flag is a
+    ``threading.Event`` waited on through ``asyncio.to_thread``; an ``asyncio.Event``
+    cannot be set from that thread. The statement is the evidence, not elapsed time: an
+    UPDATE of ``note_content`` can only be issued while the holder's write lock is held,
+    because SQLite blocks it inside the busy handler until the lock is released.
+    """
+    started = threading.Event()
+
+    def _record_update(_conn, _cursor, statement: str, _parameters, _context, _executemany) -> None:
+        normalized = " ".join(statement.upper().split())
+        if normalized.startswith("UPDATE") and "NOTE_CONTENT" in normalized:
+            started.set()
+
+    event.listen(engine.sync_engine, "before_cursor_execute", _record_update)
+    return started, lambda: event.remove(
+        engine.sync_engine, "before_cursor_execute", _record_update
+    )
+
+
+class _RecordingPublisher:
+    """The real publisher, recording the SQLITE_BUSY it re-raises instead of hiding it."""
+
+    def __init__(
+        self,
+        inner: NoteMaterializationPublisher,
+        raised: list[OperationalError],
+    ) -> None:
+        self.inner = inner
+        self.raised = raised
+
+    async def publish_written_file_state(
+        self,
+        request: RuntimeNoteMaterializationJobRequest,
+        prepared_write: RuntimePreparedNoteWrite,
+        written_file: RuntimeWrittenFileState,
+    ) -> RuntimeNoteMaterializationResult:
+        try:
+            return await self.inner.publish_written_file_state(
+                request, prepared_write, written_file
+            )
+        except OperationalError as exc:
+            self.raised.append(exc)
+            raise
+
+
+class _RecordingStatusPublisher:
+    """The real status publisher, with an optional hook that runs on entry.
+
+    The hook is how the late-release test frees the lock at the exact moment the failure
+    handler starts its status write, so that write's outcome follows what the test set
+    rather than when the holder's sleep wake happens to be scheduled.
+    """
+
+    def __init__(
+        self,
+        inner: NoteMaterializationStatusPublisher,
+        raised: list[OperationalError],
+        *,
+        before_write: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        self.inner = inner
+        self.raised = raised
+        self.before_write = before_write
+
+    async def publish_note_materialization_status(
+        self,
+        request: RuntimeNoteMaterializationJobRequest,
+        publication: NoteMaterializationStatusPublication,
+    ) -> None:
+        if self.before_write is not None:
+            await self.before_write()
+        try:
+            await self.inner.publish_note_materialization_status(request, publication)
+        except OperationalError as exc:
+            self.raised.append(exc)
+            raise
+
+
 class _LockBarrierWriter:
     """The production content-store writer, with a barrier before the publish.
 
@@ -251,7 +351,6 @@ async def test_claim_waits_out_a_transient_writer_under_the_production_busy_time
     engine, session_maker = engine_factory
     _require_sqlite(engine)
 
-    hold_seconds = 0.25
     file_path = "notes/claim-writer.md"
     markdown = "# Claim writer\n"
     db_checksum = "claim-db-checksum"
@@ -275,29 +374,36 @@ async def test_claim_waits_out_a_transient_writer_under_the_production_busy_time
         _hold_note_content_lock(engine, entity_id, held=lock_held, release=release_lock)
     )
     claim_task: asyncio.Task[object] | None = None
+    started: threading.Event | None = None
+    remove_barrier: Callable[[], None] | None = None
     try:
-        await asyncio.wait_for(lock_held.wait(), timeout=5)
-        started = time.monotonic()
+        await asyncio.wait_for(lock_held.wait(), timeout=10)
+        # Installed once the holder's own UPDATE has run, so the only matching
+        # statement left is the claim's.
+        started, remove_barrier = _contention_barrier(engine)
         claim_task = asyncio.create_task(
             RepositoryNoteMaterializationPreflight(
                 session_maker=session_maker
             ).prepare_note_materialization(request)
         )
-        await asyncio.sleep(hold_seconds)
+        assert started is not None
+        assert await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=10)
+        # The claim's UPDATE reached SQLite and is parked in the busy handler: real
+        # contention, proven by the statement rather than by elapsed time.
+        assert not claim_task.done()
         release_lock.set()
         claimed = await asyncio.wait_for(claim_task, timeout=10)
-        waited = time.monotonic() - started
     finally:
+        if remove_barrier is not None:
+            remove_barrier()
         release_lock.set()
         if claim_task is not None and not claim_task.done():
             claim_task.cancel()
-        await asyncio.wait_for(holder_task, timeout=5)
+        await asyncio.wait_for(holder_task, timeout=10)
 
     assert claimed.terminal_result is None
     assert claimed.require_prepared_write().file_path == file_path
     assert claimed.require_prepared_write().markdown_content == markdown
-    assert waited >= hold_seconds
-    assert waited < 5
     note_content = await _note_content_row(session_maker, entity_id)
     assert note_content.file_write_status == "writing"
     assert note_content.last_materialization_error is None
@@ -312,7 +418,6 @@ async def test_publish_waits_out_a_transient_writer_under_the_production_busy_ti
     engine, session_maker = engine_factory
     _require_sqlite(engine)
 
-    hold_seconds = 0.25
     file_path = "notes/transient-writer.md"
     markdown = "# Transient writer\n"
     db_checksum = "transient-db-checksum"
@@ -343,29 +448,34 @@ async def test_publish_waits_out_a_transient_writer_under_the_production_busy_ti
         _hold_note_content_lock(engine, entity_id, held=lock_held, release=release_lock)
     )
     publish_task: asyncio.Task[object] | None = None
+    started: threading.Event | None = None
+    remove_barrier: Callable[[], None] | None = None
     try:
-        await asyncio.wait_for(lock_held.wait(), timeout=5)
-        started = time.monotonic()
+        await asyncio.wait_for(lock_held.wait(), timeout=10)
+        # Installed after the claim committed and the holder's own UPDATE ran, so the
+        # only matching statement left is the publish's.
+        started, remove_barrier = _contention_barrier(engine)
         publish_task = asyncio.create_task(
             RepositoryNoteMaterializationPublisher(
                 session_maker=session_maker
             ).publish_written_file_state(request, prepared, written_file)
         )
-        await asyncio.sleep(hold_seconds)
+        assert started is not None
+        assert await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=10)
+        assert not publish_task.done()
         release_lock.set()
         result = await asyncio.wait_for(publish_task, timeout=10)
-        waited = time.monotonic() - started
     finally:
+        if remove_barrier is not None:
+            remove_barrier()
         release_lock.set()
         if publish_task is not None and not publish_task.done():
             publish_task.cancel()
-        await asyncio.wait_for(holder_task, timeout=5)
+        await asyncio.wait_for(holder_task, timeout=10)
 
     assert result.status is RuntimeNoteMaterializationStatus.written
     # The busy handler, not a retry, carried this publish across the writer: the
-    # wait spans the whole hold instead of returning early with SQLITE_BUSY.
-    assert waited >= hold_seconds
-    assert waited < 5
+    # UPDATE was held in SQLite until the lock went away and then committed.
 
     note_content = await _note_content_row(session_maker, entity_id)
     assert note_content.file_write_status == "synced"
@@ -386,12 +496,13 @@ async def test_run_note_materialization_pays_a_second_budget_for_the_failed_stat
     Production uses a 10 s budget. This test drives the same components
     ``LocalNoteContentMaterializationProvider._materialize_write_now`` wires, through a
     second engine on the same file whose only difference is a 200 ms busy timeout, so
-    both budgets expire inside the test instead of stalling it for twenty seconds.
+    both budgets expire inside the test instead of stalling it for twenty seconds. The
+    holder never releases, so each publisher's UPDATE is a real budget expiry: the test
+    counts those two attempts instead of measuring elapsed time.
     """
     engine, session_maker = engine_factory
     _require_sqlite(engine)
 
-    budget_seconds = SHORT_BUDGET_MS / 1000
     file_path = "notes/lock-exhaustion.md"
     markdown = "# Lock exhaustion\n\nA lock outlived the budget.\n"
     db_checksum = "exhaustion-db-checksum"
@@ -416,6 +527,8 @@ async def test_run_note_materialization_pays_a_second_budget_for_the_failed_stat
     lock_held = asyncio.Event()
     release_lock = asyncio.Event()
     holder_task: asyncio.Task[None] | None = None
+    # Both real SQLITE_BUSY attempts in order: the publish's, then the status write's.
+    attempts: list[OperationalError] = []
     try:
         await _assert_busy_timeout(short_engine, SHORT_BUDGET_MS)
 
@@ -428,9 +541,13 @@ async def test_run_note_materialization_pays_a_second_budget_for_the_failed_stat
                     written=written,
                     lock_held=lock_held,
                 ),
-                publisher=RepositoryNoteMaterializationPublisher(session_maker=short_session_maker),
-                status_publisher=RepositoryNoteMaterializationStatusPublisher(
-                    session_maker=short_session_maker
+                publisher=_RecordingPublisher(
+                    RepositoryNoteMaterializationPublisher(session_maker=short_session_maker),
+                    attempts,
+                ),
+                status_publisher=_RecordingStatusPublisher(
+                    RepositoryNoteMaterializationStatusPublisher(session_maker=short_session_maker),
+                    attempts,
                 ),
                 cleanup_enqueuer=InlineNoteFileDeleteEnqueuer(
                     storage,
@@ -438,28 +555,27 @@ async def test_run_note_materialization_pays_a_second_budget_for_the_failed_stat
                 ),
             )
         )
-        # The claim committed and the file is on disk; hold the write lock through
-        # the publish and through the status write that answers its failure.
+        # The claim committed and the file is on disk; the holder spans the publish and
+        # the status write that answers its failure, and only lets go in `finally`.
         await asyncio.wait_for(written.wait(), timeout=10)
         holder_task = asyncio.create_task(
             _hold_note_content_lock(engine, entity_id, held=lock_held, release=release_lock)
         )
-        await asyncio.wait_for(lock_held.wait(), timeout=5)
-        started = time.monotonic()
-        with pytest.raises(OperationalError) as raised:
+        await asyncio.wait_for(lock_held.wait(), timeout=10)
+        with pytest.raises(OperationalError) as escaped:
             await asyncio.wait_for(run_task, timeout=10)
-        waited = time.monotonic() - started
     finally:
         release_lock.set()
         if holder_task is not None:
-            await asyncio.wait_for(holder_task, timeout=5)
+            await asyncio.wait_for(holder_task, timeout=10)
         await short_engine.dispose()
 
-    # Two budgets, not one: the publish wait plus the status write that answers it.
-    # Nothing retries; the second wait is the failure path's own single write.
-    assert waited >= 2 * budget_seconds * 0.85
-    assert waited < 5
-    assert _busy_code(raised.value) == sqlite3.SQLITE_BUSY
+    # Two budgets, not one: each publisher's UPDATE is its own session and its own
+    # expiry. Nothing retries; the second wait is the failure path's single write.
+    assert len(attempts) == 2
+    assert [_busy_code(attempt) for attempt in attempts] == [sqlite3.SQLITE_BUSY] * 2
+    # The error that escapes to the caller is the status write's, not the publish's.
+    assert attempts[1] is escaped.value
 
     # Both writes rolled back, so the claim survives unmaterialized while the file
     # itself is already written. Recovery re-drives it from there.
@@ -488,15 +604,17 @@ async def test_run_note_materialization_records_failed_when_the_writer_lets_go_l
     test_project: Project,
     config_home: Path,
 ) -> None:
-    """A release inside the second budget lets the status write land: `failed`.
+    """A release on entry to the status write lets it land: `failed`.
 
     The publish has already spent its budget, so the row is only repairable through
-    the same stuck-row sweep; `failed` is a recoverable state, not a dead end.
+    the same stuck-row sweep; `failed` is a recoverable state, not a dead end. The
+    release is synchronized with the failure handler rather than timed: the status
+    publisher frees and joins the holder before its own UPDATE, so a delayed scheduler
+    cannot turn the intended `failed` into a second timeout.
     """
     engine, session_maker = engine_factory
     _require_sqlite(engine)
 
-    budget_seconds = SHORT_BUDGET_MS / 1000
     file_path = "notes/late-release.md"
     markdown = "# Late release\n\nThe status write landed.\n"
     db_checksum = "late-release-db-checksum"
@@ -521,6 +639,14 @@ async def test_run_note_materialization_records_failed_when_the_writer_lets_go_l
     lock_held = asyncio.Event()
     release_lock = asyncio.Event()
     holder_task: asyncio.Task[None] | None = None
+    status_attempts: list[OperationalError] = []
+
+    async def release_and_join_holder() -> None:
+        """Free the lock on entry to the failure-status write, then wait for it."""
+        release_lock.set()
+        if holder_task is not None:
+            await asyncio.wait_for(holder_task, timeout=10)
+
     try:
         await _assert_busy_timeout(short_engine, SHORT_BUDGET_MS)
 
@@ -534,8 +660,10 @@ async def test_run_note_materialization_records_failed_when_the_writer_lets_go_l
                     lock_held=lock_held,
                 ),
                 publisher=RepositoryNoteMaterializationPublisher(session_maker=short_session_maker),
-                status_publisher=RepositoryNoteMaterializationStatusPublisher(
-                    session_maker=short_session_maker
+                status_publisher=_RecordingStatusPublisher(
+                    RepositoryNoteMaterializationStatusPublisher(session_maker=short_session_maker),
+                    status_attempts,
+                    before_write=release_and_join_holder,
                 ),
                 cleanup_enqueuer=InlineNoteFileDeleteEnqueuer(
                     storage,
@@ -547,24 +675,18 @@ async def test_run_note_materialization_records_failed_when_the_writer_lets_go_l
         holder_task = asyncio.create_task(
             _hold_note_content_lock(engine, entity_id, held=lock_held, release=release_lock)
         )
-        await asyncio.wait_for(lock_held.wait(), timeout=5)
-        started = time.monotonic()
-        # Let the publish spend its budget, then free the lock inside the budget of
-        # the status write that follows, so that second write commits.
-        await asyncio.sleep(budget_seconds * 1.5)
-        release_lock.set()
-        with pytest.raises(OperationalError) as raised:
+        await asyncio.wait_for(lock_held.wait(), timeout=10)
+        with pytest.raises(OperationalError) as escaped:
             await asyncio.wait_for(run_task, timeout=10)
-        waited = time.monotonic() - started
     finally:
         release_lock.set()
         if holder_task is not None:
-            await asyncio.wait_for(holder_task, timeout=5)
+            await asyncio.wait_for(holder_task, timeout=10)
         await short_engine.dispose()
 
-    assert _busy_code(raised.value) == sqlite3.SQLITE_BUSY
-    assert waited >= budget_seconds * 1.4
-    assert waited < 5
+    assert _busy_code(escaped.value) == sqlite3.SQLITE_BUSY
+    # Only the publish hit the lock; the status write found it already released.
+    assert status_attempts == []
 
     failed = await _note_content_row(session_maker, entity_id)
     assert failed.file_write_status == "failed"
