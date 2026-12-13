@@ -1697,7 +1697,7 @@ async def resolve_project_path_route(
     # Why: a project selects once and the whole path is inside it — one rule for
     #   a name, 'workspace/project' and a UUID alike, so a leading folder is
     #   always a folder even when it spells this project or another project
-    #   (#2219, decided in #3259 reply #3540). Inferring, stripping or refusing
+    #   (#2219). Inferring, stripping or refusing
     #   a prefix here is the ambiguity the caller already resolved.
     # Outcome: no mount claim, no workspace discovery, no agreement, no
     #   conflict, no strip, and no UUID lookup — the path is untouched.

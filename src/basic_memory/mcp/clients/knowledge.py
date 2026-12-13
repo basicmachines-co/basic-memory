@@ -483,6 +483,7 @@ class KnowledgeClient:
         identifier: str,
         *,
         strict: bool = False,
+        literal_path: bool = False,
     ) -> dict[str, Any]:
         """Request the complete entity-resolution payload."""
         from basic_memory.mcp.api_calls import call_query
@@ -495,7 +496,11 @@ class KnowledgeClient:
             response = await call_query(
                 self.http_client,
                 f"{self._base_path}/resolve",
-                json={"identifier": identifier, "strict": strict},
+                json={
+                    "identifier": identifier,
+                    "strict": strict,
+                    "literal_path": literal_path,
+                },
                 client_name="knowledge",
                 operation="resolve_entity",
                 path_template="/v2/projects/{project_id}/knowledge/resolve",
@@ -508,12 +513,14 @@ class KnowledgeClient:
         identifier: str,
         *,
         strict: bool = False,
+        literal_path: bool = False,
     ) -> EntityResolveResponse:
         """Resolve an identifier while preserving owning-project metadata.
 
         Args:
             identifier: The identifier to resolve (permalink, title, or path)
             strict: If True, require exact matching (no fuzzy fallback)
+            literal_path: If True, a file path names that path inside the project only
 
         Returns:
             The complete validated resolution response
@@ -521,7 +528,7 @@ class KnowledgeClient:
         Raises:
             ToolError: If the identifier cannot be resolved
         """
-        data = await self._resolve_entity_data(identifier, strict=strict)
+        data = await self._resolve_entity_data(identifier, strict=strict, literal_path=literal_path)
         return EntityResolveResponse.model_validate(data)
 
     async def resolve_link(

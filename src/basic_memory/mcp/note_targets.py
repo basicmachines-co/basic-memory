@@ -175,6 +175,12 @@ async def resolve_note(
     A change pinned to `expected_checksum` whose note is gone fails the pin, as it
     would if the note were deleted after this lookup; `unchanged` says what did
     not happen.
+
+    Resolution is literal for a path inside a supplied project: `main/docs/note.md`
+    names that file, and a missing one is NOT_FOUND rather than the shorter
+    `docs/note.md`. A `memory://` URL stays a stored-permalink identity, and a route
+    that already consumed the project prefix (the input named the project itself) has
+    no path left to read literally.
     """
     # Trigger: the input was a bare project name ('research' or 'research/').
     # Why: routing consumed the whole identifier; there is no note left to resolve.
@@ -189,7 +195,13 @@ async def resolve_note(
 
     knowledge_client = KnowledgeClient(target.client, target.project.external_id)
     try:
-        return await knowledge_client.resolve_entity_response(target.route.path, strict=True)
+        return await knowledge_client.resolve_entity_response(
+            target.route.path,
+            strict=True,
+            literal_path=(
+                not target.route.stripped and not identifier.strip().startswith("memory://")
+            ),
+        )
     except ToolError as error:
         answer = _api_answer(error)
         match answer.status_code if answer is not None else None:

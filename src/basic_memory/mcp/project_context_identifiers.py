@@ -202,21 +202,32 @@ def canonical_memory_path_for_active_route(
     *,
     include_project: bool,
     cached_workspace: WorkspaceInfo | None = None,
+    project_relative: bool = False,
 ) -> str:
-    """Return the canonical permalink path for the active project/workspace."""
+    """Return the canonical permalink path for the active project/workspace.
+
+    A ``project_relative`` ``path`` is already inside the project, because a
+    supplied project makes the whole target a path within it. It therefore never
+    carries the project prefix, and a leading folder that happens to spell one is
+    a folder of that name: ``main/graph/nested.md`` in project ``main`` is the
+    index path ``main/main/graph/nested``, not ``main/graph/nested``.
+    """
     project_prefix = active_project.permalink
+    if project_relative:
+        qualified_path = f"{project_prefix}/{path}" if path else project_prefix
+        workspace_remainder = path
+    else:
+        qualified_path = path
+        workspace_remainder = path
+        if include_project and (path == project_prefix or path.startswith(f"{project_prefix}/")):
+            workspace_remainder = (
+                "" if path == project_prefix else path.removeprefix(f"{project_prefix}/")
+            )
+
     if "*" in path and current_workspace_permalink_context() is None:
         if not include_project:
             return path
-        if path == project_prefix or path.startswith(f"{project_prefix}/"):
-            return path
-        return f"{project_prefix}/{path}"
-
-    workspace_remainder = path
-    if include_project and (path == project_prefix or path.startswith(f"{project_prefix}/")):
-        workspace_remainder = (
-            "" if path == project_prefix else path.removeprefix(f"{project_prefix}/")
-        )
+        return qualified_path
 
     workspace_context = current_workspace_permalink_context()
     if workspace_context is not None:
@@ -235,9 +246,7 @@ def canonical_memory_path_for_active_route(
         )
     if not include_project:
         return path
-    if path == project_prefix or path.startswith(f"{project_prefix}/"):
-        return path
-    return f"{project_prefix}/{path}"
+    return qualified_path
 
 
 def split_project_prefix(path: str) -> tuple[Optional[str], str]:

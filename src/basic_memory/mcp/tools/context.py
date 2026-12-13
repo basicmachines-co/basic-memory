@@ -201,7 +201,8 @@ async def bm_context(
             validation_alias=AliasChoices("identifier", "url"),
             description=(
                 "Where to start: a note path, permalink, memory:// URL, or a pattern such "
-                "as 'specs/*'."
+                "as 'specs/*'. A path or pattern is inside the project you name, so do "
+                "not repeat the project name in it."
             ),
         ),
     ],
@@ -250,13 +251,16 @@ async def bm_context(
         # Why: the context API matches permalinks in their index form, which carries
         #      the project prefix when permalinks_include_project is on (and the
         #      workspace form in Cloud). A supplied project makes the target a path
-        #      inside it, used as written (a leading folder is a folder), and a
-        #      relative pattern such as 'specs/*' matches no index-form permalink.
+        #      inside it, used as written (a leading folder is a folder), so a plain
+        #      identifier or pattern is project-relative and must gain the prefix
+        #      even when it starts with the project's own name. A memory:// URL stays
+        #      a stored-permalink identity and keeps its own qualification.
         # Outcome: the path is put back into index form, as memory:// reads are.
         index_path = canonical_memory_path_for_active_route(
             target.project,
             memory_url_path(target.route.path),
             include_project=ConfigManager().config.permalinks_include_project,
+            project_relative=not identifier.strip().startswith("memory://"),
             cached_workspace=await get_cached_active_workspace(context),
         )
         graph = await MemoryClient(target.client, target.project.external_id).build_context(

@@ -36,6 +36,14 @@ class EntityResolveRequest(BaseModel):
         False,
         description="If True, only exact matches are allowed (no fuzzy search fallback)",
     )
+    literal_path: bool = Field(
+        False,
+        description=(
+            "If True, an identifier that names a file is that path inside the target "
+            "project and nothing else: a missing 'main/docs/note.md' is not found, "
+            "rather than resolving the shorter 'docs/note.md' or its permalink"
+        ),
+    )
 
 
 class EntityResolveResponse(BaseModel):

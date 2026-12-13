@@ -230,3 +230,15 @@ async def test_guarded_delete_of_a_note_already_gone(client, test_project):
         await bm_delete(
             identifier="notes/gone.md", expected_checksum="abc", project=test_project.name
         )
+
+
+@pytest.mark.asyncio
+async def test_a_literal_path_cannot_delete_a_shorter_file(client, test_project):
+    """The doubled spelling refuses instead of deleting `docs/Note.md` (#2293 review)."""
+    project = test_project.name
+    await bm_write(identifier="docs/Note.md", content="# Short\n", project=project)
+
+    with pytest.raises(ToolError, match="^NOT_FOUND:"):
+        await bm_delete(identifier=f"{project}/docs/Note.md", project=project)
+
+    assert await bm_read(identifier="docs/Note.md", project=project)

@@ -591,3 +591,32 @@ async def test_timestamps_all_carry_an_offset(client, test_graph, test_project):
     assert len(timestamps) > 1
     for timestamp in timestamps:
         assert datetime.fromisoformat(timestamp).tzinfo is not None, timestamp
+
+
+@pytest.mark.asyncio
+async def test_a_folder_named_like_the_project_is_still_a_folder(client, test_project):
+    """A pattern inside the project gains the project prefix once, as a path would (#2293 review).
+
+    Permalinks here carry the project prefix, so 'main/graph/*' in project 'main' must
+    search 'main/main/graph/*' -- the nested 'main/graph' folder -- and not the
+    root-level 'graph' folder.
+    """
+    project = test_project.name
+    await bm_write(title="Root", directory="graph", content="# Root\n", project=project)
+    await bm_write(
+        title="Nested",
+        directory=f"{project}/graph",
+        content="# Nested\n",
+        project=project,
+    )
+
+    graph = await context_json(identifier=f"{project}/graph/*", project=project)
+
+    assert [result["primary_result"]["file_path"] for result in graph["results"]] == [
+        f"{project}/graph/Nested.md"
+    ]
+
+    text = await bm_context(identifier=f"{project}/graph/*", output_format="text", project=project)
+    assert isinstance(text, str)
+    assert f"path: {project}/graph/Nested.md" in text
+    assert "Root" not in text

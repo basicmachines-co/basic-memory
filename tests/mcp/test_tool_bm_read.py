@@ -615,10 +615,7 @@ async def test_folder_named_like_the_project_reads_the_folder_note(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("permalink", ["foo.md", "foo"])
-async def test_filename_shaped_custom_permalink_still_beats_a_file_path(
-    client, test_project, permalink
-):
+async def test_filename_shaped_custom_permalink_still_beats_a_file_path(client, test_project):
     """A verbatim stored permalink wins over a same-named file path (#2024 review).
 
     `owner.md` declares permalink `foo.md` while another note lives at `foo.md`.
@@ -629,11 +626,31 @@ async def test_filename_shaped_custom_permalink_still_beats_a_file_path(
     await bm_write(identifier="foo.md", content="# foo\n\nThe file", project=project)
     await bm_write(
         identifier="owner.md",
-        content=f"---\npermalink: {permalink}\n---\n# Owner\n\nThe permalink owner",
+        content="---\npermalink: foo.md\n---\n# Owner\n\nThe permalink owner",
         project=project,
     )
 
     payload = await read_json("foo.md", project=project)
+
+    assert payload["content"].rstrip().endswith("The permalink owner")
+
+
+@pytest.mark.asyncio
+async def test_a_memory_url_keeps_resolving_a_slug_shaped_permalink(client, test_project):
+    """A memory:// URL is a stored-permalink identity, so a slug permalink still wins there.
+
+    The path spelling 'foo.md' now names the file (#2293), but 'memory://foo' asks for
+    the note whose stored permalink is 'foo' -- owner.md -- not for the file.
+    """
+    project = test_project.name
+    await bm_write(identifier="foo.md", content="# foo\n\nThe file", project=project)
+    await bm_write(
+        identifier="owner.md",
+        content="---\npermalink: foo\n---\n# Owner\n\nThe permalink owner",
+        project=project,
+    )
+
+    payload = await read_json("memory://foo", project=project)
 
     assert payload["content"].rstrip().endswith("The permalink owner")
 
@@ -656,3 +673,26 @@ async def test_verbatim_custom_permalink_beats_a_folder_named_like_the_project(
     payload = await read_json(f"{project}/foo.md", project=project)
 
     assert payload["content"].rstrip().endswith("The permalink owner")
+
+
+@pytest.mark.asyncio
+async def test_a_literal_path_never_falls_back_to_a_shorter_file(client, test_project):
+    """`main/docs/note.md` names that file; a missing one is NOT_FOUND (#2293 review)."""
+    project = test_project.name
+    await bm_write(identifier="docs/Note.md", content="# Short\n\nThe short note", project=project)
+
+    with pytest.raises(ToolError, match="^NOT_FOUND:"):
+        await bm_read(f"{project}/docs/Note.md", project=project)
+
+    await bm_write(
+        identifier=f"{project}/docs/Note.md",
+        content="# Nested\n\nThe nested note",
+        project=project,
+    )
+
+    assert (await read_text("docs/Note.md", project=project)).rstrip().endswith("The short note")
+    assert (
+        (await read_text(f"{project}/docs/Note.md", project=project))
+        .rstrip()
+        .endswith("The nested note")
+    )

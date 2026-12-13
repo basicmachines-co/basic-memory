@@ -17,6 +17,7 @@ from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.services.exceptions import AmbiguousIdentifierError
 from basic_memory.services.note_placement import note_path_readings
 from basic_memory.repository.search_repository import create_search_repository
+from basic_memory.runtime.storage import runtime_file_path_is_markdown_note
 from basic_memory.schemas.search import SearchQuery, SearchItemType
 from basic_memory.services.search_service import SearchService
 from basic_memory.utils import (
@@ -101,6 +102,7 @@ class LinkResolver:
         source_path: Optional[str] = None,
         load_relations: bool = True,
         session: AsyncSession | None = None,
+        literal_path: bool = False,
     ) -> Optional[Entity]:
         """Resolve an entity without leaving the resolver's project scope.
 
@@ -113,6 +115,7 @@ class LinkResolver:
             source_path=source_path,
             load_relations=load_relations,
             session=session,
+            literal_path=literal_path,
         )
         return match.entity if match else None
 
@@ -124,6 +127,7 @@ class LinkResolver:
         source_path: Optional[str] = None,
         load_relations: bool = True,
         session: AsyncSession | None = None,
+        literal_path: bool = False,
     ) -> Optional[EntityMatch]:
         """Like :meth:`resolve_entity`, also reporting whether the match was exact."""
         clean_text, _ = self._normalize_link_text(identifier)
@@ -153,6 +157,7 @@ class LinkResolver:
                 strict=strict,
                 source_path=source_path,
                 load_relations=load_relations,
+                literal_path=literal_path,
             )
 
     async def _resolve_in_current_project(
@@ -164,12 +169,43 @@ class LinkResolver:
         strict: bool,
         source_path: Optional[str],
         load_relations: bool,
+        literal_path: bool = False,
     ) -> Optional[EntityMatch]:
         """Resolve in this resolver's project: exact spellings first, fuzzy search last.
 
         Shared by resolve_link and resolve_entity so entity reads and link
         resolution accept the same routed identifiers.
+
+        A ``literal_path`` identifier is read as the path inside this project and
+        nothing else (see the branch below), which is what a supplied project means.
         """
+        # Trigger: a caller that supplied an explicit project passes a file path
+        #   ('main/docs/note.md') and marks it literal.
+        # Why: the path names that file. Reading it as a permalink, or peeling off a
+        #   leading project prefix, would let a missing nested note select the shorter
+        #   'docs/note.md' -- and a read, edit, move or delete would act on the wrong
+        #   note.
+        # Outcome: only that file (its verbatim permalink claim, and its spelling
+        #   aliases, which name the same file) can match; a miss is None, which the
+        #   tools report as NOT_FOUND.
+        if literal_path and runtime_file_path_is_markdown_note(link_text):
+            # A note that declares this exact string as its permalink keeps it: that is a
+            # stored identity (#2024), not a shorter spelling of the path.
+            claimed = await self.entity_repository.get_by_permalink(
+                session, link_text, load_relations=load_relations
+            )
+            if claimed:
+                return EntityMatch(entity=claimed, exact=True)
+            found = await self.entity_repository.get_by_file_path(
+                session, link_text, load_relations=load_relations
+            )
+            if found:
+                return EntityMatch(entity=found, exact=True)
+            alias = await self.entity_repository.get_unique_by_file_path_alias(
+                session, link_text, load_relations=load_relations
+            )
+            return EntityMatch(entity=alias, exact=True) if alias else None
+
         project_permalink = await self._get_current_project_permalink(session)
 
         # Trigger: the identifier may start with this project's own routing prefix, as a
