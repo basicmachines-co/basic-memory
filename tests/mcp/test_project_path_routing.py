@@ -32,11 +32,13 @@ from basic_memory.mcp.project_context import (
     UnqualifiedPathRefusedError,
     detect_project_from_identifier_prefix,
     invalidate_project_caches,
+    resolve_project_parameter,
     resolve_project_path_route,
     resolve_workspace_project_identifier,
     resolve_workspace_qualified_identifier,
     resolve_workspace_qualified_memory_url,
 )
+from basic_memory.project_constraint import ProjectConstraintError
 from basic_memory.mcp.project_context_identifiers import (
     split_project_permalink_prefix,
 )
@@ -2057,3 +2059,146 @@ async def test_empty_session_workspace_still_reaches_a_named_workspace(monkeypat
         stripped=True,
         project_id="77777777-7777-7777-7777-777777777777",
     )
+
+
+# --- strict selection on a pinned server (#2215) ---
+# BASIC_MEMORY_MCP_PROJECT alone applies the pin over any selector, so a call
+# that names another project reads the pin. --strict-project refuses instead,
+# and the refusal must come before the id rule and before any lookup.
+
+
+def _pin(monkeypatch, name: str) -> None:
+    monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECT", name)
+    monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECT_STRICT", "true")
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_refuses_another_projects_name(multi_project_config, monkeypatch):
+    _pin(monkeypatch, "main")
+
+    with pytest.raises(ProjectConstraintError, match="cannot address 'second-project'"):
+        await resolve_project_path_route("x.md", project="second-project", project_id=None)
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_refuses_a_name_with_no_lookup(multi_project_config, monkeypatch):
+    """A name the session cannot address still refuses, because nothing is looked up."""
+    _pin(monkeypatch, "main")
+
+    with pytest.raises(ProjectConstraintError, match="cannot address 'not-a-project'"):
+        await resolve_project_path_route("x.md", project="not-a-project", project_id=None)
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_refuses_another_projects_id(multi_project_config, monkeypatch):
+    _pin(monkeypatch, "main")
+    context = ContextState()
+    await context.set_state(
+        "active_project",
+        ProjectItem(
+            id=1,
+            external_id="11111111-1111-1111-1111-111111111111",
+            name="main",
+            path="/tmp/max",
+        ).model_dump(),
+    )
+    other_id = "22222222-2222-2222-2222-222222222222"
+
+    with pytest.raises(ProjectConstraintError, match=f"cannot address '{other_id}'"):
+        await resolve_project_path_route(
+            "x.md", project=None, project_id=other_id, context=ctx(context)
+        )
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_proves_an_id_by_resolving_the_pin_only(multi_project_config, monkeypatch):
+    """A UUID is proven against the pin's own external id, never by resolving it."""
+    _pin(monkeypatch, "main")
+    pinned_id = "33333333-3333-3333-3333-333333333333"
+    resolved: list[Optional[str]] = []
+
+    @asynccontextmanager
+    async def fake_get_client(*args, **kwargs):
+        yield object()
+
+    async def fake_get_active_project(client, project=None, context=None, headers=None):
+        resolved.append(project)
+        return ProjectItem(id=1, external_id=pinned_id, name="main", path="/tmp/main")
+
+    monkeypatch.setattr(async_client, "get_client", fake_get_client)
+    monkeypatch.setattr(project_context, "get_active_project", fake_get_active_project)
+
+    route = await resolve_project_path_route("x.md", project=None, project_id=pinned_id)
+
+    assert route == ProjectPathRoute(
+        project=None, path="x.md", stripped=False, project_id=pinned_id
+    )
+    assert resolved == ["main"]
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_accepts_a_qualified_spelling_of_the_pin(cloud_session, monkeypatch):
+    """'team/docs' is the pin 'docs' behind its workspace; it is accepted, not refused.
+
+    The pin still wins the route — accepting the spelling means the call is not
+    refused, not that some other project gets read.
+    """
+    cloud_session("docs", "team/docs")
+    _pin(monkeypatch, "docs")
+
+    route = await resolve_project_path_route("notes/x.md", project="team/docs", project_id=None)
+
+    assert route == ProjectPathRoute(project="docs", path="notes/x.md", stripped=False)
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_refuses_a_qualified_spelling_of_another_project(
+    cloud_session, monkeypatch
+):
+    cloud_session("docs", "team/other")
+    _pin(monkeypatch, "docs")
+
+    with pytest.raises(ProjectConstraintError, match="cannot address 'team/other'"):
+        await resolve_project_path_route("notes/x.md", project="team/other", project_id=None)
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_refuses_a_qualified_spelling_two_projects_share(
+    cloud_session, monkeypatch
+):
+    """One spelling, two addressable projects: neither may be assumed."""
+    cloud_session("Docs/My Notes", "docs/my-notes")
+    _pin(monkeypatch, "docs")
+
+    with pytest.raises(ProjectConstraintError, match="names more than one addressable project"):
+        await resolve_project_path_route("notes/x.md", project="docs/my-notes", project_id=None)
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_keeps_a_project_like_path_literal(multi_project_config, monkeypatch):
+    """Rule 2 is unchanged: under the pin, 'main/docs/x.md' is a nested folder."""
+    _pin(monkeypatch, "main")
+
+    route = await resolve_project_path_route("main/docs/x.md", project=None, project_id=None)
+
+    assert route == ProjectPathRoute(project="main", path="main/docs/x.md", stripped=False)
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_leaves_an_omitted_selector_alone(multi_project_config, monkeypatch):
+    _pin(monkeypatch, "main")
+
+    assert await resolve_project_parameter(None) == "main"
+
+
+@pytest.mark.asyncio
+async def test_the_pin_without_the_flag_routes_another_project_silently(
+    multi_project_config, monkeypatch
+):
+    """Default behavior is untouched: the pin wins and the caller is not told."""
+    monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECT", "main")
+    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT_STRICT", raising=False)
+
+    route = await resolve_project_path_route("x.md", project="second-project", project_id=None)
+
+    assert route == ProjectPathRoute(project="main", path="x.md", stripped=False)

@@ -46,6 +46,14 @@ bm_project_list()
 #   - main (local) [9b4d5944…]
 ```
 
+## GOTCHAS
+
+- A server started with `bm mcp --project` lists only that project, and JSON
+  output names it as `constrained_project`.
+- `--strict-project` changes what the other tools do, not this one: a call that
+  names a project other than the pin is refused instead of being applied
+  silently.
+
 ## SEE ALSO
 
 - see_also [[bm-project-create(3)]]

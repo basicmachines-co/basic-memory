@@ -7,6 +7,16 @@ from typing import Optional
 
 from loguru import logger
 
+from basic_memory.project_constraint import (
+    PROJECT_CONSTRAINT_ENV,
+    ProjectConstraintError,
+    project_aliases,
+    project_constraint_message,
+    project_uuid,
+    selector_names_bound_project,
+    strict_project_selection,
+)
+
 
 class ResolutionMode(Enum):
     """How the project was resolved."""
@@ -36,6 +46,8 @@ class ProjectResolver:
 
     default_project: Optional[str] = None
     constrained_project: Optional[str] = None
+    # Opt-in: refuse a supplied selector that is provably not the pinned project.
+    strict: bool = False
 
     @classmethod
     def from_env(
@@ -45,12 +57,14 @@ class ProjectResolver:
         """Create resolver with constrained_project from environment."""
         return cls(
             default_project=default_project,
-            constrained_project=os.environ.get("BASIC_MEMORY_MCP_PROJECT"),
+            constrained_project=os.environ.get(PROJECT_CONSTRAINT_ENV),
+            strict=strict_project_selection(),
         )
 
     def resolve(self, project: Optional[str] = None) -> ResolvedProject:
         """Resolve project using a unified linear priority chain."""
         if self.constrained_project:
+            self.refuse_other_project(project)
             logger.debug(f"Using constrained project from env: {self.constrained_project}")
             return ResolvedProject(
                 project=self.constrained_project,
@@ -80,6 +94,29 @@ class ProjectResolver:
             mode=ResolutionMode.NONE,
             reason="No project specified and no default project configured",
         )
+
+    def refuse_other_project(self, project: Optional[str] = None) -> None:
+        """Refuse a selector that provably names a project other than the pin.
+
+        Only spelling is compared, so this needs no lookup. A UUID is deferred
+        to the MCP routing layer, which can prove it against the pinned
+        project's external id; a qualified 'workspace/project' spelling needs
+        the session's project list, so it is deferred there too. Deferral
+        leaves the pin applying as it does today — never a guess.
+        """
+        if not self.strict or not project or not self.constrained_project:
+            return
+        pinned = self.constrained_project
+        if selector_names_bound_project(
+            project,
+            names={pinned},
+            permalinks=project_aliases(pinned),
+            external_ids=(),
+        ):
+            return
+        if project_uuid(project) is not None or "/" in project.strip():
+            return
+        raise ProjectConstraintError(project_constraint_message(pinned, project))
 
     def require_project(
         self,

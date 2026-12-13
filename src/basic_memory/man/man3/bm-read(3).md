@@ -63,7 +63,7 @@ The shell counterpart is cat(1).
 ## PARAMETERS
 
 - **identifier** (string, required) — The note or file: a file path ('notes/plan.md'), permalink, memory:// URL, exact title, or external id.
-- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule.
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule. A server started with --project and --strict-project refuses any other value.
 - **section** (string | null, optional, default: None) — A heading to read: "Decisions", "Auth/Decisions" for a heading under "Auth", or "Decisions[1]" for the second "Decisions" heading.
 - **start_line** (integer | null, optional, default: None) — First line of the range, counting the whole file, frontmatter included. Default: the first line.
 - **end_line** (integer | null, optional, default: None) — Last line of the range, inclusive, in the same count as start_line. Default: the last line of the file.
@@ -130,6 +130,9 @@ bm_read(identifier="plans/missing.md", project="demo")
 - `project` is required even with one configured project or a server project
   constraint. A supplied project settles the call: the identifier is a path
   inside it, and a leading folder is a folder, even one named like a project.
+- A server started with `bm mcp --project` uses that project even when a call
+  names another one. Started with `--strict-project`, it refuses the mismatch
+  instead, before reading anything: omit `project`, or pass the pinned project.
 - A section read returns numbered lines, like `start_line`/`end_line`; a whole
   note comes back without line numbers.
 - The token budget is approximate. The first nonblank line is returned whole

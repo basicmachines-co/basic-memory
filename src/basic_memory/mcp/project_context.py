@@ -13,7 +13,6 @@ compatibility with existing MCP tools.
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
@@ -36,6 +35,16 @@ from loguru import logger
 
 import logfire
 from basic_memory.config import BasicMemoryConfig, ConfigManager, ProjectMode, has_cloud_credentials
+from basic_memory.project_constraint import (
+    ProjectConstraintError,
+    ambiguous_constraint_message,
+    constrained_project,
+    project_aliases,
+    project_constraint_message,
+    project_uuid,
+    selector_names_bound_project,
+    strict_project_selection,
+)
 from basic_memory.project_resolver import ProjectResolver
 from basic_memory.schemas.cloud import (
     WorkspaceInfo,
@@ -169,6 +178,9 @@ async def resolve_project_parameter(
         Resolved project name or None if no resolution possible
     """
     with debug_span("routing.resolve_project", requested_project=project):
+        # Strict selection refuses a selector that is provably not the pin
+        # before the resolver applies the pin over it (#2215).
+        await enforce_project_constraint(project, context=context)
         config = ConfigManager().config
 
         # Trigger: project already resolved earlier in the same MCP request
@@ -1872,6 +1884,127 @@ async def _other_workspace_hint(
     return None
 
 
+# --- Strict project selection (#2215) ---
+# BASIC_MEMORY_MCP_PROJECT pins every call to one project, and by default a
+# selector naming another project is applied silently: the call reads or writes
+# the pin under a name the caller never asked for. --strict-project makes that
+# a refusal. A supplied selector must prove it names the pin; when it cannot,
+# the call stops before anything is looked up for the project it named.
+
+
+async def enforce_project_constraint(
+    selector: Optional[str],
+    *,
+    project_id: Optional[str] = None,
+    context: Optional[Context] = None,
+) -> None:
+    """Refuse a selector that is not provably the project this server pins.
+
+    Off unless ``BASIC_MEMORY_MCP_PROJECT_STRICT`` sits beside a pin, so a
+    default pinned server keeps applying the pin silently and an unpinned one
+    is unaffected by the flag.
+
+    A selector is accepted when it spells the pin — its name, either permalink
+    spelling, or its external id — and an omitted selector always means the
+    pin. A qualified 'workspace/project' spelling is accepted only when this
+    session's own project list gives that exact spelling to the pin alone.
+    Everything else refuses here, before any read or write, and the only project
+    ever resolved is the pin itself (one lookup, only when a UUID or project_id
+    needs its external id), so a refusal never touches the project named.
+    """
+    pinned = constrained_project()
+    if pinned is None or not strict_project_selection():
+        return
+
+    spelled = selector.strip() if selector is not None else ""
+    if not spelled and project_id is None:
+        return
+
+    permalinks = project_aliases(pinned)
+    if spelled and selector_names_bound_project(
+        spelled, names={pinned}, permalinks=permalinks, external_ids=()
+    ):
+        return
+
+    # Trigger: the selector is spelled 'workspace/project'.
+    # Why: only the session's own project list knows which project that spelling
+    #   reaches, and it may reach two.
+    # Outcome: accepted when it names the pin alone, refused otherwise.
+    if "/" in spelled:
+        await _refuse_unless_qualified_pin(spelled, pinned, context=context)
+        return
+
+    # Trigger: a UUID selector, or a project_id, with no name to compare.
+    # Why: the pin's external id is the only fact that can prove one, and
+    #   resolving the selector to compare would be the lookup this mode forbids.
+    # Outcome: one resolve of the pinned project, never of the selector.
+    uuid_selector = project_uuid(spelled) if spelled else None
+    if spelled and uuid_selector is None:
+        raise ProjectConstraintError(project_constraint_message(pinned, spelled))
+    external_id = await _pinned_project_external_id(pinned, context=context)
+    for candidate in (uuid_selector, project_id):
+        if candidate is not None and candidate != external_id:
+            raise ProjectConstraintError(
+                project_constraint_message(pinned, spelled or str(candidate))
+            )
+
+
+async def _refuse_unless_qualified_pin(
+    selector: str,
+    pinned: str,
+    *,
+    context: Optional[Context],
+) -> None:
+    """Accept a 'workspace/project' spelling only when it names the pin alone."""
+    matches = [
+        project
+        for project in await addressable_projects(context=context)
+        if selector in (project.name, project.permalink)
+    ]
+    if len(matches) > 1:
+        raise ProjectConstraintError(
+            ambiguous_constraint_message(pinned, selector, [match.name for match in matches])
+        )
+    if matches and _qualified_name_is_pinned(matches[0], pinned):
+        return
+    raise ProjectConstraintError(project_constraint_message(pinned, selector))
+
+
+def _qualified_name_is_pinned(project: AddressableProject, pinned: str) -> bool:
+    """True when a qualified 'workspace/project' name is the pin in one workspace.
+
+    A session that can qualify its project names builds them as
+    '<workspace>/<project>', so the pin's own permalink as the final segment is
+    the pin. The exact spelling was already accepted by the alias comparison, so
+    only the qualified form reaches here, and a spelling that ends differently
+    names some other project.
+    """
+    pinned_permalink = generate_permalink(pinned)
+    return any(
+        generate_permalink(spelling).endswith(f"/{pinned_permalink}")
+        for spelling in (project.name, project.permalink)
+    )
+
+
+async def _pinned_project_external_id(pinned: str, *, context: Optional[Context]) -> str:
+    """The pinned project's external id, from the session cache or one resolve of the pin.
+
+    A UUID selector has no other way to prove itself, and resolving the pin is
+    the only lookup strict mode ever makes.
+    """
+    cached = await _get_cached_active_project(context)
+    if cached is not None and selector_names_bound_project(
+        cached.name, names={pinned}, permalinks=project_aliases(pinned), external_ids=()
+    ):
+        return cached.external_id
+    # Deferred import to avoid circular dependency with the client modules.
+    from basic_memory.mcp.async_client import get_client
+
+    async with get_client() as client:
+        project = await get_active_project(client, pinned, context=context)
+    return project.external_id
+
+
 async def resolve_project_path_route(
     path: str,
     *,
@@ -1909,6 +2042,16 @@ async def resolve_project_path_route(
     deliberately precedes rule 4; see the mount-precedence note above this
     section for the collision that ordering resolves and the spelling it costs.
     """
+    # --- Strict project selection (#2215) ---
+    # Trigger: this server pins a project with BASIC_MEMORY_MCP_PROJECT and
+    #   strict selection is on.
+    # Why: rule 2 below applies the pin over any selector it is given, so a call
+    #   naming another project reads or writes the pin under a name the caller
+    #   never asked for. The refusal must precede rule 1 too, so a project_id
+    #   never routes on a guess.
+    # Outcome: a ProjectConstraintError before any read, write or lookup.
+    await enforce_project_constraint(project, project_id=project_id, context=context)
+
     if project_id is not None:
         return ProjectPathRoute(project=project, path=path, stripped=False, project_id=project_id)
 
@@ -1922,7 +2065,7 @@ async def resolve_project_path_route(
     #   a prefix here is the ambiguity the caller already resolved.
     # Outcome: no mount claim, no workspace discovery, no agreement, no
     #   conflict, no strip, and no UUID lookup — the path is untouched.
-    constraint = os.environ.get("BASIC_MEMORY_MCP_PROJECT")
+    constraint = constrained_project()
     explicit = constraint or project
     if explicit is not None:
         config = ConfigManager().config

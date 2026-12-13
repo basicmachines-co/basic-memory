@@ -1,7 +1,10 @@
 """Tests for ProjectResolver - unified project resolution logic."""
 
+import uuid
+
 import pytest
 
+from basic_memory.project_constraint import ProjectConstraintError
 from basic_memory.project_resolver import (
     ProjectResolver,
     ResolvedProject,
@@ -89,6 +92,61 @@ class TestProjectResolver:
         resolver = ProjectResolver.from_env()
 
         assert resolver.constrained_project == "env-project"
+
+    def test_from_env_reads_strict_selection(self, monkeypatch):
+        """--strict-project reaches the resolver the same way the pin does."""
+        monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECT", "env-project")
+        monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECT_STRICT", "true")
+        assert ProjectResolver.from_env().strict is True
+
+        monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT_STRICT")
+        assert ProjectResolver.from_env().strict is False
+
+
+class TestStrictProjectSelection:
+    """Strict mode refuses a selector that provably names another project (#2215)."""
+
+    def resolver(self, *, strict: bool = True) -> ProjectResolver:
+        return ProjectResolver(constrained_project="main", strict=strict)
+
+    def test_a_different_name_refuses(self):
+        with pytest.raises(ProjectConstraintError, match="pinned to project 'main'"):
+            self.resolver().resolve(project="other")
+
+    def test_the_pin_and_its_permalink_spellings_resolve(self):
+        for spelling in ("main", "MAIN", " main "):
+            result = self.resolver().resolve(project=spelling)
+            assert result.project == "main"
+            assert result.mode == ResolutionMode.ENV_CONSTRAINT
+
+    def test_an_omitted_selector_uses_the_pin(self):
+        assert self.resolver().resolve(project=None).project == "main"
+
+    def test_flag_off_keeps_todays_silent_pin(self):
+        """Without strict mode a mismatched name is applied to the pin, as before."""
+        result = self.resolver(strict=False).resolve(project="other")
+
+        assert result.project == "main"
+        assert result.mode == ResolutionMode.ENV_CONSTRAINT
+
+    def test_a_uuid_is_deferred_to_the_mount_layer(self):
+        """Only the MCP layer can prove a UUID, so the resolver never guesses."""
+        other_id = str(uuid.uuid4())
+
+        result = self.resolver().resolve(project=other_id)
+
+        assert result.project == "main"
+
+    def test_a_qualified_spelling_is_deferred_to_the_mount_layer(self):
+        """'workspace/project' needs the session's project list, not config."""
+        result = self.resolver().resolve(project="team/docs")
+
+        assert result.project == "main"
+
+    def test_no_constraint_means_nothing_to_refuse(self):
+        resolver = ProjectResolver(strict=True)
+
+        assert resolver.resolve(project="other").mode == ResolutionMode.EXPLICIT
 
 
 class TestResolvedProject:

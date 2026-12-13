@@ -206,3 +206,45 @@ def test_background_update_logs_install_and_failure_and_skips_up_to_date():
     ]
     assert _logged_messages(failed) == ["MCP background auto-update failed: uv exited 2"]
     assert _logged_messages(current) == []
+
+
+# --- strict project selection (#2215) ---
+
+
+def test_strict_project_requires_a_project(captured_run: dict[str, Any], monkeypatch) -> None:
+    """The flag alone would start an unpinned server the caller believes is strict."""
+    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT", raising=False)
+    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT_STRICT", raising=False)
+
+    result = runner.invoke(cli_app, ["mcp", "--strict-project"])
+
+    assert result.exit_code == 1
+    assert "--strict-project requires --project NAME" in result.output
+    assert captured_run == {}
+
+
+def test_strict_project_sets_both_environment_variables(
+    captured_run: dict[str, Any], config_manager, monkeypatch
+) -> None:
+    """The tools read their configuration from the env, so the flag has to land there."""
+    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT_STRICT", raising=False)
+    project_name = next(iter(config_manager.load_config().projects))
+
+    result = runner.invoke(cli_app, ["mcp", "--project", project_name, "--strict-project"])
+
+    assert result.exit_code == 0, result.output
+    assert mcp_mod.os.environ["BASIC_MEMORY_MCP_PROJECT"] == project_name
+    assert mcp_mod.os.environ["BASIC_MEMORY_MCP_PROJECT_STRICT"] == "true"
+
+
+def test_project_without_strict_leaves_selection_silent(
+    captured_run: dict[str, Any], config_manager, monkeypatch
+) -> None:
+    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT_STRICT", raising=False)
+    project_name = next(iter(config_manager.load_config().projects))
+
+    result = runner.invoke(cli_app, ["mcp", "--project", project_name])
+
+    assert result.exit_code == 0, result.output
+    assert mcp_mod.os.environ["BASIC_MEMORY_MCP_PROJECT"] == project_name
+    assert "BASIC_MEMORY_MCP_PROJECT_STRICT" not in mcp_mod.os.environ
