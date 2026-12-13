@@ -9,6 +9,10 @@ flush/status operator surface.
 Contracts:
   - Active harness verbs (session-start, pre-compact) are fail-open: any error logs
     to stderr and exits 0 — a hook must never disrupt an agent session.
+  - Lifecycle verbs never migrate or seed the database: they borrow it, and fail
+    open when the schema is not this runtime's. The server (or any ``bm`` command
+    that opens the database) owns migrations — a plugin launcher resolves its own
+    runtime, so it can be newer than the installed server (#2276).
   - The retired stop verb remains a JSON no-op for upgraded installs whose
     existing Codex configuration has not been reinstalled yet.
   - Codex checkpoint prompting defaults on. An explicit JSON boolean ``false``
@@ -964,7 +968,12 @@ def session_start(
     project_dir: Optional[Path] = PROJECT_DIR_OPTION,
 ) -> None:
     """Print the session context brief; capture a session_started envelope when enabled."""
-    _run_fail_open("session-start", lambda: _session_start(harness, project_dir))
+    # Deferred import (#886): the CLI imports this module for every command, and
+    # this must not load SQLAlchemy/Alembic at CLI import time.
+    from basic_memory.db import borrowed_database
+
+    with borrowed_database():
+        _run_fail_open("session-start", lambda: _session_start(harness, project_dir))
 
 
 @hook_app.command("pre-compact")
@@ -973,7 +982,11 @@ def pre_compact(
     project_dir: Optional[Path] = PROJECT_DIR_OPTION,
 ) -> None:
     """Capture compaction trace and coordinate a durable checkpoint."""
-    _run_fail_open("pre-compact", lambda: _pre_compact(harness, project_dir))
+    # Deferred import (#886): see session_start.
+    from basic_memory.db import borrowed_database
+
+    with borrowed_database():
+        _run_fail_open("pre-compact", lambda: _pre_compact(harness, project_dir))
 
 
 @hook_app.command("stop")

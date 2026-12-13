@@ -114,6 +114,16 @@ The checkpoint is a schema-conforming `type: session` note, so the *next* sessio
 SessionStart query (`type=session`) finds it. Capture is extractive today; an
 LLM-summarized version is the planned enrichment (PreCompact has a ~600s budget).
 
+### Hooks borrow the database, they never own it
+
+Both hook scripts run in a runtime that uv resolves from the plugin's dependency
+floor, so that runtime can be newer than the Basic Memory server you have installed.
+Hooks therefore never migrate or seed the shared database: they borrow it, and fail
+open when the schema isn't theirs. A hook can then never move `alembic_version` past
+an older server's migration chain (which would break that server with
+`Can't locate revision identified by ...`). The server — or any `bm` command that
+opens the database — is the only writer of the schema and of the project rows.
+
 ## Capture while you work
 
 The opt-in output style turns three behaviors into reflexes during normal work — no
