@@ -103,8 +103,12 @@ def set_npm_lock_version(data: dict[str, Any], version: str) -> None:
         root_package["version"] = version
 
 
-# Claude Code uv hook scripts whose released dependency floor moves with each
-# package release. Codex hook refs are managed by `just set-codex-hook-version`.
+# Claude Code uv hook scripts whose dependency pin tracks the core release, not
+# the package release: the pin is the runtime those launchers fetch, so it must
+# equal the server version they may sit beside. Bumping it on a packages-only
+# release would raise the hook runtime above an older installed server (#2302).
+# An exact `==` pin, not a floor, for the same reason. Codex hook refs are
+# managed by `just set-codex-hook-version`.
 HOOK_SCRIPTS = (
     "plugins/claude-code/hooks/session_start.py",
     "plugins/claude-code/hooks/pre_compact.py",
@@ -112,7 +116,8 @@ HOOK_SCRIPTS = (
 
 
 # Version scopes. The two groups map to the two distribution tracks:
-#   core     — the Python package and its MCP registry manifest
+#   core     — the Python package, its MCP registry manifest, and the Claude Code
+#              hook runtime pins (they select the server, not the plugin)
 #   packages — the host-native agent artifacts (Claude Code plugin + marketplaces,
 #              Codex plugin, Hermes, OpenClaw, Pi). These are the "plugin/agent artifacts."
 # `all` writes both. Lockstep releases use `all`; targeted fixes can use one group.
@@ -131,6 +136,16 @@ def _update_core(version: str, *, dry_run: bool) -> None:
         lambda data: set_server_version(data, version),
         dry_run=dry_run,
     )
+    # The script pin is a pip requirement spec, so it keeps the Python
+    # version form (0.21.3b1), not the npm semver mapping. Anchored to the
+    # PEP 723 dependencies line so a prose mention can never match instead.
+    for script in HOOK_SCRIPTS:
+        update_text(
+            script,
+            r'^#     "basic-memory==[^"]+",$',
+            f'#     "basic-memory=={version}",',
+            dry_run=dry_run,
+        )
 
 
 def _update_packages(version: str, *, dry_run: bool) -> None:
@@ -154,16 +169,6 @@ def _update_packages(version: str, *, dry_run: bool) -> None:
         lambda data: set_package_version(data, npm_package_version(version)),
         dry_run=dry_run,
     )
-    # The script floor is a pip requirement spec, so it keeps the Python
-    # version form (0.21.3b1), not the npm semver mapping. Anchored to the
-    # PEP 723 dependencies line so a prose mention can never match instead.
-    for script in HOOK_SCRIPTS:
-        update_text(
-            script,
-            r'^#     "basic-memory>=[^"]+",$',
-            f'#     "basic-memory>={version}",',
-            dry_run=dry_run,
-        )
     update_text(
         "integrations/hermes/plugin.yaml",
         r"^version:\s*.*$",
@@ -214,8 +219,9 @@ def main() -> None:
         "--scope",
         choices=SCOPES,
         default="all",
-        help="Which artifacts to update: all (default), core (Python + server.json), "
-        "or packages (Claude Code plugin, Codex plugin, marketplaces, Hermes, OpenClaw, Pi)",
+        help="Which artifacts to update: all (default), core (Python + server.json + the "
+        "Claude Code hook runtime pins), or packages (Claude Code plugin, Codex plugin, "
+        "marketplaces, Hermes, OpenClaw, Pi)",
     )
     parser.add_argument("--dry-run", action="store_true", help="Preview changes without writing")
     args = parser.parse_args()

@@ -9,6 +9,10 @@ flush/status operator surface.
 Contracts:
   - Active harness verbs (session-start, pre-compact) are fail-open: any error logs
     to stderr and exits 0 — a hook must never disrupt an agent session.
+  - Lifecycle verbs never migrate or seed the database: they borrow it, and fail
+    open when the schema is not this runtime's. The server (or any ``bm`` command
+    that opens the database) owns migrations — a plugin launcher resolves its own
+    runtime, so it can be newer than the installed server (#2276).
   - The retired stop verb remains a JSON no-op for upgraded installs whose
     existing Codex configuration has not been reinstalled yet.
   - Codex checkpoint prompting defaults on. An explicit JSON boolean ``false``
@@ -964,7 +968,12 @@ def session_start(
     project_dir: Optional[Path] = PROJECT_DIR_OPTION,
 ) -> None:
     """Print the session context brief; capture a session_started envelope when enabled."""
-    _run_fail_open("session-start", lambda: _session_start(harness, project_dir))
+    # Deferred import (#886): the CLI imports this module for every command, and
+    # this must not load SQLAlchemy/Alembic at CLI import time.
+    from basic_memory.db import borrowed_database
+
+    with borrowed_database():
+        _run_fail_open("session-start", lambda: _session_start(harness, project_dir))
 
 
 @hook_app.command("pre-compact")
@@ -973,7 +982,11 @@ def pre_compact(
     project_dir: Optional[Path] = PROJECT_DIR_OPTION,
 ) -> None:
     """Capture compaction trace and coordinate a durable checkpoint."""
-    _run_fail_open("pre-compact", lambda: _pre_compact(harness, project_dir))
+    # Deferred import (#886): see session_start.
+    from basic_memory.db import borrowed_database
+
+    with borrowed_database():
+        _run_fail_open("pre-compact", lambda: _pre_compact(harness, project_dir))
 
 
 @hook_app.command("stop")
@@ -1015,7 +1028,9 @@ def flush(
 # matching this pattern and never touches user-authored hooks. Keying on the
 # ``hook <verb> --harness <harness>`` suffix (rather than the launcher prefix)
 # matches every launcher form we may write — ``basic-memory``, ``bm``, and the
-# ``uvx "basic-memory>=X"`` fallback — while staying distinctive to our CLI.
+# ``uvx "basic-memory==X"`` / ``uv tool run "basic-memory==X"`` fallbacks — while
+# staying distinctive to our CLI. Legacy ``>=X`` entries from older releases
+# match the same suffix, so reinstall/remove still cleans them up.
 # Keep the retired ``stop`` verb in the pattern so reinstall/remove cleans up
 # entries written by older releases.
 OWNED_HOOK_COMMAND_RE = re.compile(
@@ -1051,21 +1066,26 @@ def _hook_launcher() -> str:
     hook's version aligned with the user's install) but only when it ships the
     ``hook`` group, so a stale pre-hook binary on PATH is skipped rather than
     baked into the config; else a uvx (or ``uv tool run``, for installs that ship
-    uv without the uvx shim) fallback pinned to the running release floor so a
-    cold cache still fetches a CLI that ships ``hook``. With nothing resolvable we
-    still write the ``basic-memory`` form as a best effort — ``install`` warns
-    about the missing uv the fallback would otherwise need.
+    uv without the uvx shim) fallback pinned to the exact running release, so a
+    hook cannot outrun the install that wrote it and fetch a runtime that would
+    be newer than the user's server. Rerun ``bm hook install`` after upgrading.
+    With nothing resolvable we still write the ``basic-memory`` form as a best
+    effort — ``install`` warns about the missing uv the fallback would otherwise
+    need.
     """
     for binary in ("basic-memory", "bm"):
         if shutil.which(binary) and _supports_hook(binary):
             return binary
-    # Strip any .dev / +local / build suffix so the constraint is a clean release
-    # floor (the shims pin the same way, bumped by update_versions).
-    floor = basic_memory.__version__.split(".dev")[0].split("+")[0]
+    # Strip any .dev / +local / build suffix so the pin names a release that
+    # exists on PyPI — dev builds are never published. Exact, not a floor:
+    # a floor lets uv resolve a runtime newer than the install that wrote this
+    # entry. The Claude shims keep the same exact form, bumped by
+    # update_versions on core releases.
+    release = basic_memory.__version__.split(".dev")[0].split("+")[0]
     if shutil.which("uvx"):
-        return f'uvx "basic-memory>={floor}"'
+        return f'uvx "basic-memory=={release}"'
     if shutil.which("uv"):
-        return f'uv tool run "basic-memory>={floor}"'
+        return f'uv tool run "basic-memory=={release}"'
     return "basic-memory"
 
 

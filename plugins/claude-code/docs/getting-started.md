@@ -138,6 +138,12 @@ See [settings.example.json](../settings.example.json) for the full shape.
 - **Commands not showing?** They're namespaced: type `/basic-memory:` to see them.
 - **Team brief is empty?** Those projects may have no `type: decision` notes yet — the
   brief surfaces typed decisions, which accumulate as the team captures them.
+- **The brief can't read your project, or the checkpoint is skipped?** The hooks never
+  migrate or seed the database — they borrow it. If the Basic Memory server you installed
+  is older than the plugin's hook runtime, it can't read a schema it doesn't know, so the
+  brief reports it couldn't read the project and PreCompact skips its write until the
+  server migrates. Upgrade the installed server (`uv tool install basic-memory@latest
+  --force`), or run any `bm` command that opens the database to migrate it.
 
 For the design and internals, see [architecture.md](./architecture.md) and
 [DESIGN.md](../DESIGN.md).

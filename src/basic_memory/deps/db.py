@@ -50,7 +50,14 @@ async def get_engine_factory(
 
     # No server lifespan ran initialize_app() for this process, so seed
     # config.json's projects into the database here (#1334).
-    await reconcile_projects_with_config_once(app_config)
+    # Trigger: this process borrows the database (a harness lifecycle hook).
+    # Why: seeding writes project rows, deletes/renames them, and rewrites
+    # config.json, all from a runtime that may not own the schema; the server or
+    # the next `bm` command seeds it instead (#2276).
+    # Outcome: a borrowed database keeps its project rows untouched, and a project
+    # the database has never seen stays unresolved for this hook run.
+    if not db.borrowing_database():
+        await reconcile_projects_with_config_once(app_config)
     return engine, session_maker
 
 

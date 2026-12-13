@@ -1,7 +1,9 @@
 import asyncio
 import os
 import sys
-from contextlib import asynccontextmanager, suppress
+from collections.abc import Iterator
+from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
 from enum import Enum, auto
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
@@ -422,6 +424,43 @@ def _create_engine_and_session(
     return engine, session_maker
 
 
+# --- Borrowed database scope ---
+#
+# Harness lifecycle hooks (`bm hook session-start|pre-compact`) run from a plugin
+# launcher whose runtime uv resolves on its own, so it can be newer than the Basic
+# Memory server the user installed. Both runtimes share one database and one
+# alembic_version row, so the verbs declare that they only borrow it and never
+# migrate or seed it.
+
+_borrowed_database: ContextVar[bool] = ContextVar("borrowed_database", default=False)
+
+
+@contextmanager
+def borrowed_database() -> Iterator[None]:
+    """Scope in which this process borrows the database instead of owning it.
+
+    Trigger: a harness lifecycle hook runs under a runtime it resolved itself
+    (``plugins/claude-code/hooks/*.py``) while the installed server may be older.
+    Why: the alembic_version row is shared by every runtime that opens the
+    database. A hook-driven ``upgrade head`` moves it past an older server's
+    migration chain, and that server then dies with ``Can't locate revision
+    identified by '<rev>'`` (#2276).
+    Outcome: inside this scope the schema revision and project rows are left
+    exactly as the owning runtime left them. Queries the schema cannot answer
+    fail, and the hook's fail-open boundary turns them into an empty brief.
+    """
+    token = _borrowed_database.set(True)
+    try:
+        yield
+    finally:
+        _borrowed_database.reset(token)
+
+
+def borrowing_database() -> bool:
+    """Whether the current context only borrows the database (see borrowed_database)."""
+    return _borrowed_database.get()
+
+
 async def get_or_create_db(
     db_path: Path,
     db_type: DatabaseType = DatabaseType.FILESYSTEM,
@@ -433,7 +472,8 @@ async def get_or_create_db(
     Args:
         db_path: Path to database file
         db_type: Type of database
-        ensure_migrations: Whether to run migrations
+        ensure_migrations: Whether to run migrations. Skipped when the caller
+            borrows the database (see borrowed_database).
         config: Optional explicit config. If not provided, reads from ConfigManager.
             Prefer passing explicitly from composition roots.
     """
@@ -446,8 +486,11 @@ async def get_or_create_db(
     if _engine is None:
         _engine, _session_maker = _create_engine_and_session(db_path, db_type, config)
 
-        # Run migrations automatically unless explicitly disabled
-        if ensure_migrations:
+        # Trigger: the caller borrows the database (a harness lifecycle hook).
+        # Why: only the runtime that owns the schema may move its revision;
+        # migrating from a newer hook runtime breaks an older installed server (#2276).
+        # Outcome: a borrowed database keeps whatever schema revision it has.
+        if ensure_migrations and not borrowing_database():
             await run_migrations(config, db_type)
 
     # These checks should never fail since we just created the engine and session maker

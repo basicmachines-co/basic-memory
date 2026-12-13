@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.12"
 # dependencies = [
-#     "basic-memory>=1.1.0",
+#     "basic-memory==1.1.0",
 #     "fastmcp==4.2.7",
 # ]
 # [tool.uv]
@@ -17,8 +17,8 @@
 """SessionStart hook — the entire hook. All logic (settings resolution, the
 context brief, lifecycle-envelope capture) lives in the released basic-memory
 package behind `basic-memory hook session-start`; this script is only the
-launcher, and uv resolves the dependency floor declared above.
-scripts/update_versions.py bumps that floor at release time.
+launcher, and uv resolves the exact release pinned above.
+scripts/update_versions.py bumps that pin with the core version.
 
 BM_BIN overrides the uv-managed environment for development: either a path
 to a bm binary, or a POSIX-quoted launcher string like `uvx "basic-memory"`.
