@@ -28,8 +28,7 @@ NON_ASSERTION_CATEGORY_LIST = (
 )
 
 NON_ASSERTION_GUIDANCE = (
-    "An observation's category says what kind of claim it is. Present "
-    f"{NON_ASSERTION_CATEGORY_LIST} observations as ideas or open questions, "
+    f"Present {NON_ASSERTION_CATEGORY_LIST} observations as ideas or open questions, "
     "not as facts or decisions."
 )
 
