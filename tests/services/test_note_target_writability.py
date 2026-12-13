@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 
 import pytest
 
@@ -40,13 +41,21 @@ def test_missing_project_folder_is_allowed(tmp_path: Path) -> None:
     assert note_target_unwritable_reason(tmp_path / "absent", "notes/note.md") is None
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows cannot replace a read-only file; "
+    "test_read_only_file_is_refused_on_windows pins that refusal",
+)
 def test_existing_note_is_allowed_while_its_directory_is_writable(tmp_path: Path) -> None:
     """POSIX replaces a read-only file through a temp file plus rename."""
     (tmp_path / "notes").mkdir()
     note = tmp_path / "notes" / "note.md"
     note.write_text("# note\n")
     note.chmod(0o444)
-    assert note_target_unwritable_reason(tmp_path, "notes/note.md") is None
+    try:
+        assert note_target_unwritable_reason(tmp_path, "notes/note.md") is None
+    finally:
+        note.chmod(0o644)
 
 
 @requires_unprivileged_user
@@ -86,8 +95,11 @@ def test_read_only_file_is_refused_on_windows(
     note = tmp_path / "notes" / "note.md"
     note.write_text("# note\n")
     note.chmod(0o444)
-
-    reason = note_target_unwritable_reason(tmp_path, "notes/note.md")
+    try:
+        reason = note_target_unwritable_reason(tmp_path, "notes/note.md")
+    finally:
+        # tmp_path cleanup deletes this file, and Windows cannot delete a read-only one.
+        note.chmod(0o644)
 
     assert reason is not None
     assert str(note) in reason
