@@ -2872,7 +2872,13 @@ class RecordingLocalIndexProjectDependencyProvider:
     dependencies: LocalIndexProjectDependencies
     seen_projects: list[Project] = field(default_factory=list)
 
-    async def dependencies_for_project(self, project: Project) -> LocalIndexProjectDependencies:
+    async def dependencies_for_project(
+        self,
+        project: Project,
+        *,
+        session_maker: async_sessionmaker[AsyncSession] | None = None,
+    ) -> LocalIndexProjectDependencies:
+        del session_maker
         self.seen_projects.append(project)
         return self.dependencies
 
