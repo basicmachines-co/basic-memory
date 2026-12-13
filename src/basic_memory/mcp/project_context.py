@@ -1955,7 +1955,15 @@ async def _refuse_unless_qualified_pin(
     *,
     context: Optional[Context],
 ) -> None:
-    """Accept a 'workspace/project' spelling only when it names the pin alone."""
+    """Accept a qualified spelling only when the row it names is provably the pin.
+
+    A project *name* may itself contain '/', so a spelling that merely ends in
+    the pin's permalink can name a different project: with a pin named 'docs',
+    the addressable project called 'team/docs' is not it. Identity, not the tail
+    of the spelling, decides — the row the spelling names must carry the pin's
+    own external id. A row without one (a locally routed session) proves
+    nothing, so it is refused too.
+    """
     matches = [
         project
         for project in await addressable_projects(context=context)
@@ -1965,25 +1973,10 @@ async def _refuse_unless_qualified_pin(
         raise ProjectConstraintError(
             ambiguous_constraint_message(pinned, selector, [match.name for match in matches])
         )
-    if matches and _qualified_name_is_pinned(matches[0], pinned):
-        return
+    if matches and matches[0].external_id is not None:
+        if matches[0].external_id == await _pinned_project_external_id(pinned, context=context):
+            return
     raise ProjectConstraintError(project_constraint_message(pinned, selector))
-
-
-def _qualified_name_is_pinned(project: AddressableProject, pinned: str) -> bool:
-    """True when a qualified 'workspace/project' name is the pin in one workspace.
-
-    A session that can qualify its project names builds them as
-    '<workspace>/<project>', so the pin's own permalink as the final segment is
-    the pin. The exact spelling was already accepted by the alias comparison, so
-    only the qualified form reaches here, and a spelling that ends differently
-    names some other project.
-    """
-    pinned_permalink = generate_permalink(pinned)
-    return any(
-        generate_permalink(spelling).endswith(f"/{pinned_permalink}")
-        for spelling in (project.name, project.permalink)
-    )
 
 
 async def _pinned_project_external_id(pinned: str, *, context: Optional[Context]) -> str:

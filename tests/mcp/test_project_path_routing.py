@@ -24,6 +24,7 @@ import basic_memory.mcp.project_context as project_context
 from basic_memory.config import ConfigManager
 from basic_memory.config_models import ProjectEntry
 from basic_memory.mcp.project_context import (
+    AddressableProject,
     addressable_projects,
     DetectedProjectRoute,
     ProjectPathRoute,
@@ -2137,13 +2138,50 @@ async def test_strict_pin_proves_an_id_by_resolving_the_pin_only(multi_project_c
 
 
 @pytest.mark.asyncio
-async def test_strict_pin_accepts_a_qualified_spelling_of_the_pin(cloud_session, monkeypatch):
-    """'team/docs' is the pin 'docs' behind its workspace; it is accepted, not refused.
+def _pin_resolver(external_id: str):
+    """A get_active_project stand-in that answers for the pin only."""
 
-    The pin still wins the route — accepting the spelling means the call is not
-    refused, not that some other project gets read.
+    async def resolve(client, project=None, context=None, headers=None):
+        return ProjectItem(id=1, external_id=external_id, name=project or "main", path="/tmp/pin")
+
+    return resolve
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_refuses_a_qualified_name_that_is_another_project(
+    cloud_session, monkeypatch
+):
+    """A project named 'team/docs' is not the pin named 'docs', however the tail looks.
+
+    Project names may contain '/', so only the row's identity proves a qualified
+    spelling; a tail match would substitute the pin for a real, different project.
     """
     cloud_session("docs", "team/docs")
+    _pin(monkeypatch, "docs")
+    monkeypatch.setattr(project_context, "get_active_project", _pin_resolver("docs-external-id"))
+
+    with pytest.raises(ProjectConstraintError, match="cannot address 'team/docs'"):
+        await resolve_project_path_route("notes/x.md", project="team/docs", project_id=None)
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_accepts_a_qualified_spelling_that_is_the_pin(monkeypatch):
+    """The session lists 'team/docs' as this very project, by carrying its external id."""
+
+    async def fake_addressable_projects(*, context=None):
+        return [
+            AddressableProject(
+                name="team/docs", permalink="team/docs", external_id="docs-external-id"
+            )
+        ]
+
+    @asynccontextmanager
+    async def fake_get_client(*args, **kwargs):
+        yield object()
+
+    monkeypatch.setattr(async_client, "get_client", fake_get_client)
+    monkeypatch.setattr(project_context, "addressable_projects", fake_addressable_projects)
+    monkeypatch.setattr(project_context, "get_active_project", _pin_resolver("docs-external-id"))
     _pin(monkeypatch, "docs")
 
     route = await resolve_project_path_route("notes/x.md", project="team/docs", project_id=None)
@@ -2152,11 +2190,30 @@ async def test_strict_pin_accepts_a_qualified_spelling_of_the_pin(cloud_session,
 
 
 @pytest.mark.asyncio
+async def test_strict_pin_refuses_a_qualified_row_with_no_identity(monkeypatch):
+    """A locally routed listing carries no UUIDs, so it cannot prove a qualified spelling."""
+
+    async def fake_addressable_projects(*, context=None):
+        return [AddressableProject(name="team/docs", permalink="team/docs")]
+
+    async def explode(*args, **kwargs):
+        raise AssertionError("an unproven spelling must not be resolved")
+
+    monkeypatch.setattr(project_context, "addressable_projects", fake_addressable_projects)
+    monkeypatch.setattr(project_context, "get_active_project", explode)
+    _pin(monkeypatch, "docs")
+
+    with pytest.raises(ProjectConstraintError, match="cannot address 'team/docs'"):
+        await resolve_project_path_route("notes/x.md", project="team/docs", project_id=None)
+
+
+@pytest.mark.asyncio
 async def test_strict_pin_refuses_a_qualified_spelling_of_another_project(
     cloud_session, monkeypatch
 ):
     cloud_session("docs", "team/other")
     _pin(monkeypatch, "docs")
+    monkeypatch.setattr(project_context, "get_active_project", _pin_resolver("docs-external-id"))
 
     with pytest.raises(ProjectConstraintError, match="cannot address 'team/other'"):
         await resolve_project_path_route("notes/x.md", project="team/other", project_id=None)

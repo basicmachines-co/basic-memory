@@ -15,6 +15,7 @@ working, and a refusal leaves nothing behind.
 import uuid
 
 import pytest
+import pytest_asyncio
 from fastmcp.exceptions import ToolError
 
 import basic_memory.mcp.project_context as project_context
@@ -47,7 +48,7 @@ def pinned(test_project, monkeypatch):
     return test_project
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def note(app, pinned):
     """One note in the pinned project, to prove a call still reads it."""
     await bm_write(identifier="notes/pin.md", content="# Pin\n", project=pinned.name)
