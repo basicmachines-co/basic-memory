@@ -15,11 +15,13 @@ import functools
 import os
 from pathlib import Path
 
+from alembic import command
+from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import Connection, URL, create_engine, event, text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import DisconnectionError
-from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+from sqlalchemy.exc import DisconnectionError, ProgrammingError
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from basic_memory import db
 from basic_memory.models import Base
@@ -153,3 +155,88 @@ def _stamp_head(conn: Connection) -> None:
     head = ScriptDirectory(str(alembic_dir)).get_current_head()
     conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) PRIMARY KEY)"))
     conn.execute(text("INSERT INTO alembic_version (version_num) VALUES (:head)"), {"head": head})
+
+
+# --- Per-test reset ---
+# Tables the search repositories create themselves; Base.metadata does not model them.
+_SEARCH_TABLE_NAMES = frozenset({"search_index", "search_index_fts_chunks", "search_vector_chunks"})
+
+# alembic_version keeps its row: it records that this database is at head, and
+# stamping it again on every test would cost an Alembic run per test.
+_TABLE_NAMES_QUERY = text(
+    "SELECT relname FROM pg_class "
+    "WHERE relnamespace = current_schema()::regnamespace "
+    "AND relkind = 'r' AND relname <> 'alembic_version'"
+)
+
+
+def expected_table_names() -> frozenset[str]:
+    """Every table a clean test schema must have, resolved at call time.
+
+    Resolved per call because a test module can declare a model after conftest
+    import (``ModelTest`` in tests/repository/test_repository.py).
+    """
+    return frozenset(Base.metadata.tables) | _SEARCH_TABLE_NAMES
+
+
+async def reset_postgres_schema(engine: AsyncEngine, async_url: str) -> None:
+    """Clear the shared schema between tests, rebuilding it only when it was damaged."""
+    if await _schema_needs_rebuild(engine):
+        await rebuild_postgres_schema(engine, async_url)
+    try:
+        await _truncate_all_tables(engine)
+    except ProgrammingError:
+        # Trigger: a test altered a table the baseline expects (renamed a column,
+        # replaced it with a view), so TRUNCATE cannot clear every table.
+        # Why: TRUNCATE is one statement per test and repairs nothing; recreating
+        # the schema is the only path that restores the shape.
+        # Outcome: the schema is rebuilt once, then cleared as usual.
+        await rebuild_postgres_schema(engine, async_url)
+        await _truncate_all_tables(engine)
+
+
+async def rebuild_postgres_schema(engine: AsyncEngine, async_url: str) -> None:
+    """Recreate the whole test schema, then clear it."""
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+        for statement in SEARCH_SCHEMA:
+            await conn.execute(statement)
+        await _truncate_all_tables(conn)
+        alembic_version_exists = (
+            await conn.execute(text("SELECT to_regclass('public.alembic_version')"))
+        ).scalar() is not None
+
+    if not alembic_version_exists:
+        command.stamp(_alembic_config(async_url), "head")
+
+
+async def _truncate_all_tables(engine_or_connection: AsyncEngine | AsyncConnection) -> None:
+    """Clear every table in one statement, resetting identity columns."""
+    if isinstance(engine_or_connection, AsyncConnection):
+        await _truncate_tables_on(engine_or_connection)
+        return
+    async with engine_or_connection.begin() as conn:
+        await _truncate_tables_on(conn)
+
+
+async def _truncate_tables_on(conn: AsyncConnection) -> None:
+    table_names = [name for (name,) in await conn.execute(_TABLE_NAMES_QUERY)]
+    if not table_names:
+        return
+    quoted_names = ", ".join(f'"{name}"' for name in sorted(table_names))
+    await conn.execute(text(f"TRUNCATE TABLE {quoted_names} RESTART IDENTITY CASCADE"))
+
+
+async def _schema_needs_rebuild(engine: AsyncEngine) -> bool:
+    """Whether a table the baseline expects is gone, e.g. dropped by a test."""
+    async with engine.connect() as conn:
+        present = {name for (name,) in await conn.execute(_TABLE_NAMES_QUERY)}
+    return not expected_table_names() <= present
+
+
+def _alembic_config(async_url: str) -> Config:
+    cfg = Config()
+    cfg.set_main_option("script_location", str(Path(db.__file__).parent / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", async_url)
+    cfg.set_main_option("revision_environment", "false")
+    return cfg

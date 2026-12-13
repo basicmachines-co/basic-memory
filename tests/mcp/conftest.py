@@ -12,11 +12,11 @@ from httpx import AsyncClient, ASGITransport
 from basic_memory import db
 from basic_memory.api.app import app as fastapi_app
 from basic_memory.config_models import ProjectEntry
-from basic_memory.deps import get_engine_factory, get_app_config
 from basic_memory.models.project import Project
 from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.services.search_service import SearchService
 from basic_memory.mcp.server import mcp as mcp_server
+from app_state_overrides import install_test_app_state
 
 
 @pytest.fixture(scope="function")
@@ -56,17 +56,8 @@ def app(
 ) -> Generator[FastAPI, None, None]:
     """Create test FastAPI application."""
     app = fastapi_app
-    previous_overrides = dict(app.dependency_overrides)
-    app.dependency_overrides[get_app_config] = lambda: app_config
-    app.dependency_overrides[get_engine_factory] = lambda: engine_factory
-    try:
+    with install_test_app_state(app, app_config=app_config, engine_factory=engine_factory):
         yield app
-    finally:
-        # Trigger: the FastAPI app is a module-level singleton shared across tests.
-        # Why: stale dependency overrides can hold onto a disposed per-test engine
-        # and reopen SQLite connections during later unrelated tests.
-        # Outcome: restore the shared app's override table after each MCP test.
-        app.dependency_overrides = previous_overrides
 
 
 @pytest_asyncio.fixture(scope="function")

@@ -11,10 +11,17 @@ import pytest
 import pytest_asyncio
 
 from fake_embeddings import use_fake_embeddings
-from postgres_test_server import configured_postgres_sync_url, pooled_test_engine
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import text
+from fastapi_dependant_cache import (
+    clear as clear_dependant_cache,
+    install as install_dependant_cache,
+    restore as restore_dependant_cache,
+)
+from postgres_test_server import (
+    configured_postgres_sync_url,
+    pooled_test_engine,
+    reset_postgres_schema,
+)
+from sqlite_test_schema import SchemaScript, build_schema_script, restore_sqlite_schema
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -38,7 +45,6 @@ from basic_memory.index.watch_service import WatchService
 from basic_memory.indexing.relation_resolution import RepositoryRelationResolutionRuntime
 from basic_memory.markdown import EntityParser
 from basic_memory.markdown.markdown_processor import MarkdownProcessor
-from basic_memory.models import Base
 from basic_memory.models.knowledge import Entity
 from basic_memory.models.project import Project
 from basic_memory.repository.entity_repository import EntityRepository
@@ -73,6 +79,26 @@ def _fake_embeddings(request, monkeypatch):
     use_fake_embeddings(request, monkeypatch)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _cached_fastapi_dependants():
+    """Memoize FastAPI's per-request Depends parse; see tests/fastapi_dependant_cache.py."""
+    install_dependant_cache()
+    yield
+    restore_dependant_cache()
+
+
+@pytest.fixture(autouse=True)
+def _clear_fastapi_dependant_cache():
+    """Drop graphs parsed for an earlier test's override lambdas.
+
+    Why: a test that overrides a dependency on purpose hands FastAPI a per-test
+    callable, and keeping its parsed Dependant would pin the finished test's
+    objects for the whole session.
+    """
+    yield
+    clear_dependant_cache()
+
+
 @pytest.fixture(scope="session")
 def db_backend():
     """Determine database backend from environment variable.
@@ -102,44 +128,9 @@ def postgres_container(db_backend):
         yield postgres
 
 
-POSTGRES_EPHEMERAL_TABLES = [
-    "search_vector_embeddings",
-    "search_vector_index",
-]
-
-
 def _configured_postgres_sync_url() -> str | None:
     """Prefer an externally managed Postgres server when CI provides one."""
     return configured_postgres_sync_url()
-
-
-def _postgres_alembic_config(async_url: str) -> Config:
-    """Build Alembic config for stamping the shared Postgres test schema."""
-    alembic_dir = Path(db.__file__).parent / "alembic"
-    cfg = Config()
-    cfg.set_main_option("script_location", str(alembic_dir))
-    cfg.set_main_option(
-        "file_template",
-        "%%(year)d_%%(month).2d_%%(day).2d_%%(hour).2d%%(minute).2d-%%(rev)s_%%(slug)s",
-    )
-    cfg.set_main_option("timezone", "UTC")
-    cfg.set_main_option("revision_environment", "false")
-    cfg.set_main_option("sqlalchemy.url", async_url)
-    return cfg
-
-
-def _postgres_reset_tables() -> list[str]:
-    """Resolve the current ORM table set at reset time.
-
-    Some tests declare models after conftest import, so the list must stay dynamic.
-    """
-    return [table.name for table in Base.metadata.sorted_tables] + [
-        "search_index",
-        # Named, not left to search_index's CASCADE: a test that drops tables can
-        # leave this one without its foreign key, and its rows would then leak.
-        "search_index_fts_chunks",
-        "search_vector_chunks",
-    ]
 
 
 def _resolve_postgres_sync_url(postgres_container) -> str:
@@ -153,54 +144,17 @@ def _resolve_postgres_sync_url(postgres_container) -> str:
 
 async def _reset_postgres_test_schema(engine: AsyncEngine, async_url: str) -> None:
     """Restore the shared Postgres schema to a clean baseline."""
-    from basic_memory.models.search import (
-        CREATE_POSTGRES_SEARCH_INDEX_FTS,
-        CREATE_POSTGRES_SEARCH_INDEX_FTS_CHUNKS_INDEX,
-        CREATE_POSTGRES_SEARCH_INDEX_FTS_CHUNKS_SCRIPT_NGRAMS_INDEX,
-        CREATE_POSTGRES_SEARCH_INDEX_FTS_CHUNKS_TABLE,
-        CREATE_POSTGRES_SEARCH_INDEX_SCRIPT_NGRAMS_FTS,
-        CREATE_POSTGRES_SEARCH_INDEX_METADATA,
-        CREATE_POSTGRES_SEARCH_INDEX_PERMALINK,
-        CREATE_POSTGRES_SEARCH_INDEX_ENTITY_ID,
-        CREATE_POSTGRES_SEARCH_INDEX_RELATION_FROM_ID,
-        CREATE_POSTGRES_SEARCH_INDEX_TABLE,
-        CREATE_POSTGRES_SEARCH_VECTOR_CHUNKS_INDEX,
-        CREATE_POSTGRES_SEARCH_VECTOR_CHUNKS_LOCATION_INDEX,
-        CREATE_POSTGRES_SEARCH_VECTOR_CHUNKS_TABLE,
-    )
+    await reset_postgres_schema(engine, async_url)
 
-    async with engine.begin() as conn:
-        # Trigger: several tests intentionally drop or stub search tables to exercise recovery code.
-        # Why: TRUNCATE is much cheaper than drop_all/create_all, but it only works when the schema exists.
-        # Outcome: we recreate any missing core tables once, then clear rows for deterministic test setup.
-        await conn.run_sync(Base.metadata.create_all)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_TABLE)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_FTS)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_SCRIPT_NGRAMS_FTS)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_FTS_CHUNKS_TABLE)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_FTS_CHUNKS_INDEX)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_FTS_CHUNKS_SCRIPT_NGRAMS_INDEX)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_METADATA)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_PERMALINK)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_ENTITY_ID)
-        await conn.execute(CREATE_POSTGRES_SEARCH_INDEX_RELATION_FROM_ID)
-        await conn.execute(CREATE_POSTGRES_SEARCH_VECTOR_CHUNKS_TABLE)
-        await conn.execute(CREATE_POSTGRES_SEARCH_VECTOR_CHUNKS_INDEX)
-        await conn.execute(CREATE_POSTGRES_SEARCH_VECTOR_CHUNKS_LOCATION_INDEX)
 
-        for table_name in POSTGRES_EPHEMERAL_TABLES:
-            await conn.execute(text(f"DROP TABLE IF EXISTS {table_name} CASCADE"))
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def sqlite_schema_script(tmp_path_factory) -> SchemaScript:
+    """Render the SQLite test schema once per session.
 
-        await conn.execute(
-            text(f"TRUNCATE TABLE {', '.join(_postgres_reset_tables())} RESTART IDENTITY CASCADE")
-        )
-
-        alembic_version_exists = (
-            await conn.execute(text("SELECT to_regclass('public.alembic_version')"))
-        ).scalar() is not None
-
-    if not alembic_version_exists:
-        command.stamp(_postgres_alembic_config(async_url), "head")
+    Why: every test replays this script instead of compiling the same thirty DDL
+    statements again; see tests/sqlite_test_schema.py.
+    """
+    return await build_schema_script(tmp_path_factory.mktemp("sqlite-schema") / "template.db")
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
@@ -385,19 +339,12 @@ async def engine_factory(
     db_backend,
     postgres_container,
     postgres_engine,
+    sqlite_schema_script,
 ) -> AsyncGenerator[tuple[AsyncEngine, async_sessionmaker[AsyncSession]], None]:
     """Engine factory for SQLite or Postgres tests.
 
     Uses parameterized db_backend fixture to run tests against both backends.
     """
-    from basic_memory.models.search import (
-        CREATE_SEARCH_INDEX,
-        CREATE_SQLITE_SEARCH_VECTOR_CHUNKS,
-        CREATE_SQLITE_SEARCH_VECTOR_CHUNKS_LOCATION,
-        CREATE_SQLITE_SEARCH_VECTOR_CHUNKS_PROJECT_ENTITY,
-        CREATE_SQLITE_SEARCH_VECTOR_CHUNKS_UNIQUE,
-    )
-
     if db_backend == "postgres":
         assert postgres_engine is not None
         sync_url = _resolve_postgres_sync_url(postgres_container)
@@ -450,14 +397,7 @@ async def engine_factory(
             engine,
             session_maker,
         ):
-            # Create all tables via ORM, then add search_index via FTS5 DDL
-            async with engine.begin() as conn:
-                await conn.run_sync(Base.metadata.create_all)
-                await conn.execute(CREATE_SEARCH_INDEX)
-                await conn.execute(CREATE_SQLITE_SEARCH_VECTOR_CHUNKS)
-                await conn.execute(CREATE_SQLITE_SEARCH_VECTOR_CHUNKS_PROJECT_ENTITY)
-                await conn.execute(CREATE_SQLITE_SEARCH_VECTOR_CHUNKS_LOCATION)
-                await conn.execute(CREATE_SQLITE_SEARCH_VECTOR_CHUNKS_UNIQUE)
+            await restore_sqlite_schema(engine, sqlite_schema_script)
 
             # Yield after setup is complete
             yield engine, session_maker
