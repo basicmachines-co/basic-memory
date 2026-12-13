@@ -132,6 +132,36 @@ def test_an_unknown_shorthand_tag_is_an_enum_mismatch():
     assert result.warnings == ["Field 'tags' has invalid value(s): oncall (allowed: infra, hiring)"]
 
 
+def test_a_hash_prefixed_tag_list_satisfies_a_content_enum():
+    """`tags: ["#infra", hiring]` spells the tags the indexer stores."""
+    result = validate_note("pilot", _schema(TAGS_ENUM), [], [], {"tags": ["#infra", "hiring"]})
+
+    [field_result] = result.field_results
+    assert field_result.status == "present"
+    assert field_result.values == ["infra", "hiring"]
+    assert result.warnings == []
+
+
+def test_a_comma_inside_a_tag_list_item_satisfies_a_content_enum():
+    """`tags: ["infra, hiring"]` is the shorthand written as one list item."""
+    result = validate_note("pilot", _schema(TAGS_ENUM), [], [], {"tags": ["infra, hiring"]})
+
+    [field_result] = result.field_results
+    assert field_result.status == "present"
+    assert field_result.values == ["infra", "hiring"]
+    assert result.warnings == []
+
+
+def test_an_unknown_tag_in_a_list_is_an_enum_mismatch():
+    """The negative control: reading the tags adds no new members."""
+    result = validate_note("pilot", _schema(TAGS_ENUM), [], [], {"tags": ["#infra", "oncall"]})
+
+    [field_result] = result.field_results
+    assert field_result.status == "enum_mismatch"
+    assert field_result.values == ["infra", "oncall"]
+    assert result.warnings == ["Field 'tags' has invalid value(s): oncall (allowed: infra, hiring)"]
+
+
 def test_a_frontmatter_list_gives_one_value_per_item():
     topics = SchemaField(name="topics", type="string", required=True, is_array=True)
 
@@ -285,6 +315,35 @@ def test_tags_shorthand_satisfies_a_declared_array():
     assert field_result.status == "present"
     assert field_result.values == ["infra", "hiring"]
     assert result.warnings == []
+
+
+def test_a_tag_list_satisfies_a_declared_frontmatter_enum():
+    result = validate_note("pilot", _fm_schema(TAGS_ENUM), [], [], {"tags": ["#infra", "hiring"]})
+
+    [field_result] = result.field_results
+    assert field_result.status == "present"
+    assert field_result.values == ["infra", "hiring"]
+    assert result.warnings == []
+
+
+def test_a_tag_shorthand_satisfies_a_declared_frontmatter_enum():
+    result = validate_note("pilot", _fm_schema(TAGS_ENUM), [], [], {"tags": "infra, hiring"})
+
+    [field_result] = result.field_results
+    assert field_result.status == "present"
+    assert field_result.values == ["infra", "hiring"]
+    assert result.warnings == []
+
+
+def test_an_unknown_tag_in_a_list_fails_a_declared_frontmatter_enum():
+    result = validate_note("pilot", _fm_schema(TAGS_ENUM), [], [], {"tags": ["#infra", "oncall"]})
+
+    [field_result] = result.field_results
+    assert field_result.status == "enum_mismatch"
+    assert field_result.values == ["infra", "oncall"]
+    assert result.warnings == [
+        "Frontmatter key 'tags' has invalid value(s): oncall (allowed: infra, hiring)"
+    ]
 
 
 def test_empty_values_stay_present_because_cardinality_is_not_checked():
