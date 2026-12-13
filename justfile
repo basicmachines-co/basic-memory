@@ -7,6 +7,12 @@ PYTEST_SPLIT_FLAGS := env_var_or_default("BASIC_MEMORY_PYTEST_SPLIT_FLAGS", "")
 # Full suites run on every core. Postgres workers each get their own database
 # (tests/postgres_test_server.py). Set to "" to run a suite serially.
 PYTEST_XDIST_FLAGS := env_var_or_default("BASIC_MEMORY_PYTEST_XDIST_FLAGS", "-n auto")
+# Semantic suites fan out over two xdist workers: each worker starts its own
+# pgvector testcontainer and loads its own FastEmbed model, and two fits a CI
+# runner while more would only multiply container pulls and model loads.
+# `test-semantic` warms the model cache once, serially, before the workers
+# start. Set to "" to run the suite serially again.
+PYTEST_SEMANTIC_XDIST_FLAGS := env_var_or_default("BASIC_MEMORY_PYTEST_SEMANTIC_XDIST_FLAGS", "-n 2")
 # Coverage is off for the test-* recipes. CI turns it on for its Python 3.14 jobs
 # with "--cov --cov-report= --cov-fail-under=0" and COVERAGE_CORE=sysmon, then combines every job's
 # data in one coverage job.
@@ -384,9 +390,13 @@ test-benchmark:
     BASIC_MEMORY_ENV=test uv run pytest -p pytest_mock -v --no-cov {{PYTEST_FLAGS}} -m benchmark tests test-int
 
 # Run semantic search quality benchmarks (all combos)
+# Warm the shared FastEmbed cache once, serially. Two xdist workers that both
+# download on first use can leave a half-written snapshot in the shared cache,
+# which the provider purges as corruption and reports as a flaky NO_SUCHFILE.
 [positional-arguments]
 test-semantic *args:
-    BASIC_MEMORY_ENV=test uv run python scripts/run_tests.py test-int/semantic {{PYTEST_SPLIT_FLAGS}} "$@" -- -p pytest_mock -v --no-cov {{PYTEST_FLAGS}} -m semantic
+    BASIC_MEMORY_ENV=test uv run python -c "import asyncio; from basic_memory.repository.fastembed_provider import FastEmbedEmbeddingProvider; asyncio.run(FastEmbedEmbeddingProvider().embed_query('warm'))"
+    BASIC_MEMORY_ENV=test uv run python scripts/run_tests.py test-int/semantic {{PYTEST_SPLIT_FLAGS}} "$@" -- -p pytest_mock -v --no-cov {{PYTEST_FLAGS}} {{PYTEST_SEMANTIC_XDIST_FLAGS}} -m semantic
 
 # Run semantic benchmarks with JSON artifact output, then show report
 test-semantic-report:
