@@ -38,9 +38,10 @@ async def get_app_config(request: Request) -> BasicMemoryConfig:
     container = getattr(request.app.state, "container", None)
     if container is not None:
         return container.config
-    # Deferred import: importing basic_memory.api at module scope re-enters this
-    # package via api.app -> routers -> deps and fails as a circular import.
-    from basic_memory.api.container import resolve_container
+    # Deferred import: only the off-lifespan fallback needs the composition root,
+    # and importing it here would pull config, database and read-cache wiring into
+    # every deps import.
+    from basic_memory.runtime.api_container import resolve_container
 
     return resolve_container().config
 

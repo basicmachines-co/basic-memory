@@ -25,8 +25,9 @@ async def get_read_cache(request: Request) -> ReadCacheInvalidator | None:
     else:
         return container.read_cache
 
-    # Deferred import avoids api.app -> routers -> deps circular initialization.
-    from basic_memory.api.container import resolve_container
+    # Deferred import: only a request without a host-installed container needs the
+    # composition root.
+    from basic_memory.runtime.api_container import resolve_container
 
     return resolve_container().read_cache
 

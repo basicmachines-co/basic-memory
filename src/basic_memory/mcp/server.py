@@ -13,7 +13,6 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
 
 from basic_memory import __version__ as basic_memory_version
 from basic_memory import db
-from basic_memory.api.container import ApiContainer, installed_container
 from basic_memory.cli.auth import CLIAuth
 from basic_memory.index.note_content_materialization import drain_pending_materializations
 from basic_memory.db import scoped_session
@@ -26,6 +25,7 @@ from basic_memory.mcp.missing_project import MissingProjectMiddleware
 from basic_memory.read_cache import ReadCacheUnavailable
 from basic_memory.read_cache.redis import RedisReadCache
 from basic_memory.read_cache.lifecycle import open_redis_read_cache
+from basic_memory.runtime.api_container import ApiContainer, installed_container
 from basic_memory.services.initialization import initialize_app
 import logfire
 
