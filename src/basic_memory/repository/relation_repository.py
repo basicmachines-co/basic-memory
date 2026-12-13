@@ -13,6 +13,7 @@ from sqlalchemy import (
     case,
     delete,
     exists,
+    func,
     literal,
     or_,
     select,
@@ -278,6 +279,19 @@ def current_relation_snapshot_predicate(
             generation=expected_generation,
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class UnresolvedTargetName:
+    """One unresolved relation target text naming a note a context read returned.
+
+    ``title_matches`` is how many notes in the project hold that title, so the
+    caller can apply the resolver's own rule: a title names a target only while
+    exactly one note carries it.
+    """
+
+    to_name: str
+    title_matches: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -754,6 +768,60 @@ class RelationRepository(Repository[Relation]):
         )
         result = await self.execute_query(session, query, use_query_options=False)
         return result.scalars().all()
+
+    async def find_unresolved_incoming_links(
+        self, session: AsyncSession, *, names: Collection[str]
+    ) -> list[UnresolvedTargetName]:
+        """Find unresolved relation targets that name one of these notes.
+
+        A relation publication rewrites ``to_id`` to NULL and a later resolution
+        pass fills it back in, so an incoming edge is briefly invisible to a
+        graph traversal that joins on ``to_id``. This answers "does an unwired
+        link name this note?" for the notes a read just returned.
+
+        ``names`` are the caller's note permalink, title and file path: the same
+        forms ``_resolvable_unresolved_relations`` and ``LinkResolver`` treat as
+        an exact match. The generation fence is why a superseded row owned by an
+        in-flight publication is not reported -- the resolver cannot drain it at
+        that moment, and a flag that outlives its window would make callers
+        retry forever. The caller must still drop an ambiguous title
+        (``title_matches > 1``), which no pass will ever wire up either.
+        """
+        if not names:
+            return []
+
+        # Trigger: a caller needs to tell "not wired up yet" from "no incoming link".
+        # Why: count each candidate title in one statement instead of one query per
+        #      name, so the read costs a single bounded statement (#2206).
+        # Outcome: the caller applies the resolver's unique-title rule locally.
+        title_matches = (
+            select(func.count())
+            .select_from(Entity)
+            .where(
+                Entity.project_id == self.project_id,
+                Entity.title == Relation.to_name,
+            )
+            .scalar_subquery()
+        )
+        query = (
+            select(Relation.to_name, title_matches.label("title_matches"))
+            .where(
+                Relation.project_id == self.project_id,
+                Relation.to_id.is_(None),
+                Relation.to_name.in_(sorted(set(names))),
+                current_relation_generation_predicate(
+                    project_id=self.project_id,
+                    entity_id=Relation.from_id,
+                    generation=Relation.generation,
+                ),
+            )
+            .distinct()
+        )
+        result = await session.execute(query)
+        return [
+            UnresolvedTargetName(to_name=to_name, title_matches=matches)
+            for to_name, matches in result.tuples().all()
+        ]
 
     async def list_pending_search_refreshes(
         self,

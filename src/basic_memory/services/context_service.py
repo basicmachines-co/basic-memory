@@ -16,6 +16,7 @@ from basic_memory import db
 from basic_memory.repository.entity_repository import EntityRepository
 from basic_memory.repository.observation_repository import ObservationRepository
 from basic_memory.repository.postgres_search_repository import PostgresSearchRepository
+from basic_memory.repository.relation_repository import RelationRepository
 from basic_memory.repository.search_repository import SearchRepository, SearchIndexRow
 from basic_memory.schemas.memory import MemoryUrl, memory_url_path
 from basic_memory.schemas.search import SearchItemType
@@ -82,6 +83,9 @@ class ContextMetadata:
     # Whether related results may include entities from other projects. Response
     # shaping reads it so hydration never names an entity traversal did not allow.
     cross_project: bool = True
+    # Whether an incoming link to a returned note is written but not yet resolved.
+    # Interior flag: response shaping forwards it, readiness and pagination ignore it.
+    relations_pending: bool = False
 
 
 @dataclass
@@ -296,6 +300,25 @@ class ContextService:
                 )
             logger.debug(f"Found {len(related)} related results")
 
+            # Trigger: a relation publication rewrote its target id to NULL and
+            #   resolution has not run yet (#2206, seen through #500, #4255, #4398).
+            # Why: traversal joins relations on to_id, so the just-written incoming
+            #   edge is invisible; without this a caller reads the gap as "no
+            #   backlinks" and concludes. Checked AFTER traversal so anything this
+            #   read could not see is still observed -- checking first would let a
+            #   resolution landing in between report a false complete.
+            # Outcome: a flag that says "still settling", not readiness, not
+            #   has_more, not embeddings, and never a reason to wait on the writer.
+            relations_pending = False
+            if memory_url and primary:
+                with logfire.span(
+                    "memory.build_context.pending_incoming",
+                    domain="memory",
+                    action="build_context",
+                    phase="pending_incoming",
+                ):
+                    relations_pending = await self._incoming_edges_pending(primary)
+
             entity_ids = []
             for result in primary:
                 if result.type == SearchItemType.ENTITY.value:
@@ -331,6 +354,7 @@ class ContextService:
                 total_relations=sum(1 for r in related if r.type == SearchItemType.RELATION),
                 has_more=has_more,
                 cross_project=self.cross_project_traversal,
+                relations_pending=relations_pending,
             )
 
             with logfire.span(
@@ -377,6 +401,47 @@ class ContextService:
                     )
 
             return ContextResult(results=context_results, metadata=metadata)
+
+    async def _incoming_edges_pending(self, primary: List[SearchIndexRow]) -> bool:
+        """Whether an unresolved relation names one of these primary notes.
+
+        A publication upsert rewrites ``relation.to_id`` to NULL and a later
+        resolution pass fills it in, so the traversal above cannot see an
+        incoming edge written moments ago. This asks the resolver's own question
+        for the notes this read returned, so a caller can tell "not wired up
+        yet" from "no incoming link".
+
+        The match is exact and target-scoped: permalink and file path are unique,
+        and a title counts only while exactly one note in the project holds it.
+        A dangling or ambiguous target is never reported because no pass drains
+        it, which keeps the flag from sticking true after the graph settles.
+        """
+        exact_names: set[str] = set()
+        titles: set[str] = set()
+        for row in primary:
+            if row.type != SearchItemType.ENTITY.value:
+                continue
+            for name in (row.permalink, row.file_path):
+                if name:
+                    exact_names.add(name)
+            if row.title:
+                titles.add(row.title)
+        if not exact_names and not titles:
+            return False
+
+        # Constructed inline like NoteContentRepository in the batch indexer: the
+        # pending check reads one project's relations and must not widen
+        # ContextService's constructor, which every runtime already builds.
+        repository = RelationRepository(project_id=self.search_repository.project_id)
+        async with db.scoped_session(self._require_session_maker()) as session:
+            unresolved = await repository.find_unresolved_incoming_links(
+                session, names=exact_names | titles
+            )
+        return any(
+            candidate.to_name in exact_names
+            or (candidate.to_name in titles and candidate.title_matches == 1)
+            for candidate in unresolved
+        )
 
     async def find_related(
         self,

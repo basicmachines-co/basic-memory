@@ -241,6 +241,11 @@ JSON, accepts up to 50 primary results per page, and uses `max_related` to cap r
 results. Compact mode omits bodies and observations while preserving graph shape;
 read the selected notes before quoting their contents.
 
+`relations_pending` in a context result means an incoming link to a returned note
+was written but is not resolved yet, so an empty backlink list is not evidence
+that none exist; call `bm_context` again shortly rather than concluding. It is
+not pagination (`has_more`) and not readiness, so do not sleep or reindex for it.
+
 For continuity, search for the thread, read its latest checkpoint, follow relevant
 relations, and verify unresolved claims against current evidence.
 

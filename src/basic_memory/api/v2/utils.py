@@ -317,6 +317,7 @@ async def to_graph_context(
             page=page,
             page_size=page_size,
             has_more=context_result.metadata.has_more,
+            relations_pending=context_result.metadata.relations_pending,
         )
 
 

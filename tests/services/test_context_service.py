@@ -814,3 +814,180 @@ async def test_pattern_search_falls_back_for_legacy_unqualified_rows(context_ser
     permalinks = {result.primary_result.permalink for result in context.results}
     assert permalinks, "fallback did not match legacy rows"
     assert all(p and p.startswith("test-project/test/") for p in permalinks), permalinks
+
+
+@pytest.mark.asyncio
+async def test_build_context_reports_relations_pending_until_resolution(
+    context_service,
+    entity_service,
+    relation_repository,
+    entity_repository,
+    search_service,
+    app_config,
+    project_repository,
+    session_maker,
+    test_project: Project,
+):
+    """A written but unwired incoming link reads as pending, not as "no backlinks" (#2206).
+
+    A publication rewrites ``relation.to_id`` to NULL and a later resolution pass
+    fills it in. During that window the traversal cannot see the target's edge, so
+    the same read must say the graph is still settling.
+    """
+    from basic_memory.indexing.relation_resolution import RepositoryRelationResolutionRuntime
+    from basic_memory.repository.note_content_repository import NoteContentRepository
+    from basic_memory.schemas.base import Entity as EntitySchema
+    from basic_memory.services.bulk_link_resolver import BulkLinkResolver
+
+    plan, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="Fixture Plan",
+            note_type="plan",
+            directory="plans",
+            content="# Fixture Plan\n",
+        )
+    )
+    task, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="Fixture Task",
+            note_type="task",
+            directory="tasks/active",
+            content="# Fixture Task\n\n- depends_on [[Fixture Plan]]\n",
+        )
+    )
+
+    resolution = RepositoryRelationResolutionRuntime(
+        session_maker=session_maker,
+        relation_repository=relation_repository,
+        entity_repository=entity_repository,
+        note_content_repository=NoteContentRepository(project_id=test_project.id),
+        target_resolver=BulkLinkResolver(
+            entity_repository=entity_repository,
+            app_config=app_config,
+            project_repository=project_repository,
+        ),
+        entity_indexer=search_service,
+    )
+    await resolution.resolve_relations()
+
+    async with db.scoped_session(session_maker) as session:
+        relations = await relation_repository.find_all(session)
+        (relation,) = [row for row in relations if row.to_id == plan.id]
+        relation_id = relation.id
+    assert relation.from_id == task.id
+
+    plan_url = memory_url.validate_strings(f"memory://{plan.permalink}")
+    settled = await context_service.build_context(plan_url, depth=1, max_related=100)
+    assert settled.metadata.relations_pending is False
+    assert {row.id for row in settled.results[0].related_results if row.type == "entity"} == {
+        task.id
+    }
+
+    # --- The publication window: the edge is written, its target is not wired ---
+    async with db.scoped_session(session_maker) as session:
+        unwired = await session.get(Relation, relation_id)
+        assert unwired is not None
+        unwired.to_id = None
+
+    pending = await context_service.build_context(plan_url, depth=1, max_related=100)
+    assert pending.results[0].related_results == []
+    assert pending.metadata.relations_pending is True
+
+    # --- Resolution closes the window; the flag clears and the edge shows up ---
+    await resolution.resolve_relations()
+
+    resolved = await context_service.build_context(plan_url, depth=1, max_related=100)
+    assert resolved.metadata.relations_pending is False
+    assert {row.id for row in resolved.results[0].related_results if row.type == "entity"} == {
+        task.id
+    }
+
+
+@pytest.mark.asyncio
+async def test_build_context_ignores_links_no_pass_could_drain(
+    context_service,
+    entity_service,
+    search_service,
+    test_project: Project,
+):
+    """A dangling or ambiguous target never makes a returned note look pending.
+
+    Anything reported as pending must be drainable by a resolution pass, or a
+    caller retries forever. A link to a note that does not exist, and a title
+    two notes share, are the two permanent cases.
+    """
+    from basic_memory.schemas.base import Entity as EntitySchema
+
+    copies = []
+    for directory in ("coffee", "archive"):
+        entity, _ = await entity_service.create_or_update_entity(
+            EntitySchema(
+                title="Bean Origins",
+                note_type="note",
+                directory=directory,
+                content=f"# Bean Origins\n\nThe {directory} copy.\n",
+            )
+        )
+        copies.append(entity)
+    brewing, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="Brewing Notes",
+            note_type="note",
+            directory="coffee",
+            content="# Brewing Notes\n\n- informs [[Bean Origins]]\n- mentions [[No Such Note]]\n",
+        )
+    )
+    for entity in (*copies, brewing):
+        await search_service.index_entity(entity)
+
+    # An ambiguous title: no pass wires either note up, so neither reads pending.
+    for copy in copies:
+        ambiguous = await context_service.build_context(
+            memory_url.validate_strings(f"memory://{copy.permalink}"), depth=1
+        )
+        assert ambiguous.metadata.primary_count == 1
+        assert ambiguous.metadata.relations_pending is False
+
+    # A note with no incoming links at all, and a link that names nothing.
+    lonely = await context_service.build_context(
+        memory_url.validate_strings(f"memory://{brewing.permalink}"), depth=1
+    )
+    assert lonely.metadata.relations_pending is False
+
+
+@pytest.mark.asyncio
+async def test_incoming_edges_pending_needs_a_note_to_check(context_service, test_project):
+    """Only note rows can carry a name a link targets: nothing else costs a query."""
+    from datetime import datetime, timezone
+
+    from basic_memory.repository.search_index_row import SearchIndexRow
+    from basic_memory.schemas.search import SearchItemType
+
+    now = datetime.now(timezone.utc)
+
+    def row(row_type: str, *, permalink: str | None, title: str | None) -> SearchIndexRow:
+        return SearchIndexRow(
+            project_id=test_project.id,
+            id=1,
+            type=row_type,
+            file_path="notes/Some Note.md",
+            permalink=permalink,
+            title=title,
+            created_at=now,
+            updated_at=now,
+        )
+
+    # An observation or relation primary row names no note to look for.
+    assert (
+        await context_service._incoming_edges_pending(
+            [row(SearchItemType.OBSERVATION.value, permalink=None, title=None)]
+        )
+        is False
+    )
+    # A note row with no title still matches on its permalink.
+    assert (
+        await context_service._incoming_edges_pending(
+            [row(SearchItemType.ENTITY.value, permalink="notes/some-note", title=None)]
+        )
+        is False
+    )
