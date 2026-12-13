@@ -17,7 +17,7 @@ async def app(test_config, engine_factory, app_config) -> AsyncGenerator[FastAPI
     """Create FastAPI test application."""
     from basic_memory.api.app import app
 
-    with install_test_app_state(app, app_config=app_config, engine_factory=engine_factory):
+    with install_test_app_state(app, engine_factory=engine_factory):
         yield app
 
 
