@@ -1053,6 +1053,72 @@ async def test_recover_stuck_materializations_re_drives_failed_row(
     assert row.file_write_status == "synced"
 
 
+requires_unprivileged_user = pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="root can write a directory whatever its mode",
+)
+
+
+@requires_unprivileged_user
+@pytest.mark.asyncio
+async def test_recover_stuck_materializations_retries_failed_row_after_permissions_return(
+    session_maker,
+    test_project: Project,
+    sample_entity,
+    file_service: FileService,
+) -> None:
+    """A failed row a read-only directory caused stays readable and is re-driven later.
+
+    The pre-accept probe refuses the clear case, but an advisory miss still fails
+    after the accept (root, ACLs, network filesystems). That row must keep its
+    accepted bytes, be republished as 'failed' rather than 'writing', and land on
+    disk once the directory accepts writes.
+    """
+    markdown_content = "# Accepted but unwritable\n\nStill readable.\n"
+    await _seed_stuck_note_content(
+        session_maker,
+        project_id=test_project.id,
+        entity_id=sample_entity.id,
+        markdown_content=markdown_content,
+        db_version=1,
+        db_checksum="db-checksum-1",
+        file_write_status="failed",
+    )
+    repository = NoteContentRepository(project_id=test_project.id)
+    written = file_service.base_path / sample_entity.file_path
+    directory = written.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    directory.chmod(0o555)
+    try:
+        blocked = await recover_stuck_materializations(
+            session_maker=session_maker,
+            file_service=file_service,
+            project_id=test_project.id,
+        )
+        assert blocked.attempted == 1
+        assert not written.exists()
+        async with db.scoped_session(session_maker) as session:
+            row = await repository.get_by_entity_id(session, sample_entity.id)
+        assert row is not None
+        # Re-published as failed, never left mid-write, and still readable.
+        assert row.file_write_status == "failed"
+        assert row.markdown_content == markdown_content
+    finally:
+        directory.chmod(0o755)
+
+    recovered = await recover_stuck_materializations(
+        session_maker=session_maker,
+        file_service=file_service,
+        project_id=test_project.id,
+    )
+    assert recovered.written == 1
+    assert written.read_text(encoding="utf-8") == markdown_content
+    async with db.scoped_session(session_maker) as session:
+        row = await repository.get_by_entity_id(session, sample_entity.id)
+    assert row is not None
+    assert row.file_write_status == "synced"
+
+
 @pytest.mark.asyncio
 async def test_recover_stuck_materializations_returns_zero_when_none_stuck(
     session_maker,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import re
 from copy import deepcopy
 from itertools import dropwhile
@@ -58,6 +59,7 @@ from basic_memory.repository import (
 from basic_memory.repository.entity_repository import EntityMetadata, EntityRepository
 from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.runtime.note_move import normalize_note_move_destination_path
+from basic_memory.services import note_target_writability
 from basic_memory.schemas import Entity as EntitySchema
 from basic_memory.schemas.base import NoteType, Permalink
 from basic_memory.services.exceptions import EntityAlreadyExistsError
@@ -1130,6 +1132,28 @@ async def verify_move_destination_absent(
         )
 
 
+async def verify_note_target_writable(
+    dependencies: NotePreparationDependencies,
+    file_path: str,
+) -> None:
+    """Refuse a local note write whose destination the filesystem will not accept.
+
+    Trigger: local runtimes accept the note in the database and write the file
+    afterwards, so an unwritable destination used to surface only after the
+    accept, as a phantom note.
+    Why: one advisory metadata probe before the accept (see
+    ``note_target_writability``) refuses the clear case instead of committing
+    bytes that can never be materialized.
+    Outcome: ``PermissionError`` carrying the reason, errno and path; nothing has
+    been persisted when it is raised.
+    """
+    reason = note_target_writability.note_target_unwritable_reason(
+        dependencies.file_service.base_path, file_path
+    )
+    if reason is not None:
+        raise PermissionError(errno.EACCES, reason, file_path)
+
+
 async def resolve_deferred_self_relation(
     dependencies: NotePreparationDependencies,
     target: str,
@@ -1288,6 +1312,9 @@ class NotePreparation:
             source_file_path=source_file_path,
             destination_file_path=destination_file_path,
         )
+
+    async def verify_note_target_writable(self, file_path: str) -> None:
+        await verify_note_target_writable(self.dependencies, file_path)
 
     async def resolve_deferred_self_relation(
         self, target: str, entity: Entity, session: AsyncSession | None = None

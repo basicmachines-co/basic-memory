@@ -6,6 +6,7 @@ tag handling, error conditions, and edge cases from bug reports.
 """
 
 import json
+import os
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
@@ -14,6 +15,7 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
+import basic_memory.services.note_target_writability as note_target_writability
 from basic_memory.config import ConfigManager
 from basic_memory.index.note_content_materialization import drain_pending_materializations
 from basic_memory.schemas.project_info import ProjectItem
@@ -757,6 +759,95 @@ async def test_write_note_expected_checksum_replaces_only_the_revision_read(
         content = read.content[0].text  # pyright: ignore [reportAttributeAccessIssue]
         assert "Revision B." in content
         assert "Stale replacement." not in content
+
+
+def _refuse_every_target(base_path: Path, file_path: str) -> str:
+    """A deterministic writability refusal, so no real permissions are involved."""
+    return f"Cannot write '{base_path / file_path}': '{base_path}' is not writable by this process"
+
+
+requires_unprivileged_user = pytest.mark.skipif(
+    not hasattr(os, "geteuid") or os.geteuid() == 0,
+    reason="root can write a directory whatever its mode",
+)
+
+
+@pytest.mark.asyncio
+async def test_write_note_into_an_unwritable_directory_is_refused(
+    mcp_server, app, test_project, monkeypatch
+):
+    """A refused destination creates no phantom note: no file, no read, no search hit."""
+
+    async with Client(mcp_server) as client:
+        with monkeypatch.context() as patched:
+            patched.setattr(
+                note_target_writability, "note_target_unwritable_reason", _refuse_every_target
+            )
+            result = await client.call_tool(
+                "bm_write",
+                {
+                    "project": test_project.name,
+                    "title": "Phantom Note",
+                    "directory": "locked",
+                    "content": "# Phantom Note\n\nOnly-in-the-database body.",
+                },
+                raise_on_error=False,
+            )
+
+        assert result.is_error is True
+        text = result.content[0].text
+        assert text.startswith("FORBIDDEN:"), text
+        assert text.splitlines()[0].endswith("Nothing was written."), text
+
+        # Nothing was accepted, so nothing can be read or found by search either.
+        assert not (Path(test_project.path) / "locked" / "Phantom Note.md").exists()
+        found = await client.call_tool(
+            "bm_search",
+            {"project": test_project.name, "query": "Only-in-the-database body"},
+            raise_on_error=False,
+        )
+        assert "Phantom Note" not in found.content[0].text
+        read = await client.call_tool(
+            "bm_read",
+            {
+                "project": test_project.name,
+                "identifier": "locked/Phantom Note.md",
+                "output_format": "json",
+            },
+            raise_on_error=False,
+        )
+        assert read.is_error is True
+        assert json.loads(read.content[0].text)["error"] == "NOT_FOUND"
+
+
+@requires_unprivileged_user
+@pytest.mark.asyncio
+async def test_write_note_into_a_real_read_only_directory_is_refused(mcp_server, app, test_project):
+    """The real filesystem refusal, as an unprivileged user sees it."""
+    locked = Path(test_project.path) / "locked"
+    locked.mkdir(exist_ok=True)
+    locked.chmod(0o555)
+    try:
+        async with Client(mcp_server) as client:
+            result = await client.call_tool(
+                "bm_write",
+                {
+                    "project": test_project.name,
+                    "title": "Locked Note",
+                    "directory": "locked",
+                    "content": "# Locked Note\n\nBody.",
+                },
+                raise_on_error=False,
+            )
+    finally:
+        locked.chmod(0o755)
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert text.startswith("FORBIDDEN:"), text
+    assert str(locked) in text
+    assert text.splitlines()[0].endswith("Nothing was written."), text
+    assert list(locked.iterdir()) == []
 
 
 @pytest.mark.asyncio
