@@ -58,11 +58,14 @@ directory named `" specs "` is addressed by that exact spelling.
 root only when `--project` is omitted. Under `--project` that same spelling is
 an ordinary subfolder of that name, so drop the prefix.
 
-Without `--project` the configured default project is used. A path may start
-with the project's own name (`<project>/<path>`) when it agrees with `--project`;
-a prefix naming a different project is refused. Projects in another cloud
-workspace are addressed as `--project <workspace-slug>/<project>` or
-`--project <uuid>`; `bm project list` lists every workspace's projects.
+Without `--project` the configured default project is used, and a leading
+segment that names a project you can address routes there. With `--project` the
+whole PATH is inside that project, so a leading folder is always a folder even
+when it spells the project's own name or another project's (`--project main`
+with `main/docs` is the subfolder `main/docs`): drop a redundant prefix.
+Projects in another cloud workspace are addressed as
+`--project <workspace-slug>/<project>` or `--project <uuid>`; `bm project list`
+lists every workspace's projects.
 
 `--fields` is the SELECT to the predicates' WHERE: each hit comes back as the
 note's identity — title, permalink, file path, external id, last-updated — plus
