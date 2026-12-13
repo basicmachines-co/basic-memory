@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, cast
 
+import httpx
 import pytest
 import pytest_asyncio
 
@@ -808,7 +809,7 @@ async def test_resolve_workspace_project_identifier_handles_qualified_and_collis
     )
     index = _build_workspace_project_index((personal, acme), entries)
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -830,7 +831,7 @@ def _patch_index(monkeypatch, workspaces, entries):
 
     index = _build_workspace_project_index(workspaces, entries)
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -1024,7 +1025,7 @@ async def test_detect_project_from_memory_url_prefix_resolves_workspace_slug(mon
     )
     index = _build_workspace_project_index((personal, team), entries)
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -1163,7 +1164,7 @@ async def test_detect_project_from_identifier_prefix_resolves_workspace_with_loc
         ),
     )
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -1237,7 +1238,7 @@ async def test_detect_project_prefix_stays_inside_the_sessions_own_workspace(mon
         ),
     )
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -1307,7 +1308,7 @@ async def test_detect_project_prefix_prefers_a_mount_over_a_same_named_workspace
         ),
     )
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         raise AssertionError("a mount hit must not build the account-wide workspace index")
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -1352,7 +1353,7 @@ async def test_detect_project_prefix_claims_a_multi_segment_project(monkeypatch)
         (beta,), (WorkspaceProjectEntry(workspace=beta, project=nested),)
     )
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -1477,7 +1478,7 @@ async def test_resolve_workspace_qualified_memory_url_ignores_workspace_project_
     )
     index = _build_workspace_project_index((workspace,), entries)
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -1517,7 +1518,7 @@ async def test_resolve_workspace_qualified_memory_url_fails_on_duplicate_project
     )
     index = _build_workspace_project_index((team,), entries)
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -1558,7 +1559,7 @@ async def test_resolve_workspace_qualified_memory_url_uses_personal_canonical_pa
     )
     index = _build_workspace_project_index((personal,), entries)
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -1600,7 +1601,7 @@ async def test_resolve_workspace_qualified_memory_url_keeps_org_canonical_path_w
     )
     index = _build_workspace_project_index((team,), entries)
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -1714,7 +1715,7 @@ async def test_resolve_workspace_project_identifier_uses_active_workspace_for_du
     )
     index = _build_workspace_project_index((personal, acme), entries)
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -1770,7 +1771,7 @@ async def test_resolve_workspace_project_identifier_resolves_by_external_id(monk
     )
     index = _build_workspace_project_index((personal, acme), entries)
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -1807,7 +1808,7 @@ async def test_resolve_workspace_project_identifier_normalizes_uuid_forms(monkey
     )
     index = _build_workspace_project_index((workspace,), entries)
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
@@ -2062,7 +2063,7 @@ async def test_get_project_client_with_cloud_project_id_routes_to_workspace_with
         (WorkspaceProjectEntry(workspace=personal, project=cloud_project),),
     )
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     get_client_calls: list[dict[str, str | None]] = []
@@ -2095,7 +2096,9 @@ async def test_get_project_client_with_cloud_project_id_routes_to_workspace_with
         {"project_name": None, "workspace": None},
         {"project_name": None, "workspace": "personal-tenant"},
     ]
-    assert validated_projects == [cloud_uuid, cloud_uuid]
+    # The entry discovery returned already carries the project, so the workspace
+    # route does not pay a `QUERY /v2/projects/resolve` to re-ask for it (#2251).
+    assert validated_projects == [cloud_uuid]
 
 
 @pytest.mark.asyncio
@@ -2182,7 +2185,9 @@ async def test_get_project_client_clears_stale_cached_project_for_workspace_rout
     cached_project = await context.get_state("active_project")
     assert isinstance(cached_project, dict)
     assert cached_project["external_id"] == expected_uuid
-    assert calls["count"] == 1
+    # The stale cached project is replaced by the entry's own, and no resolve
+    # round-trip is spent asking the API for a project discovery just returned.
+    assert calls["count"] == 0
 
 
 @pytest.mark.asyncio
@@ -3596,7 +3601,7 @@ async def test_resolver_refreshes_index_on_miss(monkeypatch):
 
     calls = []
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         calls.append(force_refresh)
         return fresh if force_refresh else stale
 
@@ -3748,7 +3753,7 @@ async def test_unknown_project_with_cloud_credentials_lists_local_and_cloud(
     )
 
     # Cloud discovery is the network boundary; everything above it runs for real.
-    async def cloud_index(context=None, force_refresh=False):
+    async def cloud_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", cloud_index)
@@ -3772,3 +3777,265 @@ async def test_unknown_project_with_cloud_credentials_lists_local_and_cloud(
     message = str(exc.value)
     assert "research" in message
     assert "Local projects: test-project." in message
+
+
+# --- Cloud discovery: call counts and the on-disk cache (#2251) ---
+# A `bm tool` run has no FastMCP context, so `context=None` is the CLI shape.
+# These tests count the requests the cloud actually sees: a qualified
+# `<workspace>/<project>` must list one workspace's projects, and a second
+# contextless run must get its discovery from the disk cache.
+
+
+class _DiscoveryCalls:
+    """What the mocked cloud was asked for, in order."""
+
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+        self.project_listings: list[str | None] = []
+
+    def count(self, path: str) -> int:
+        return self.paths.count(path)
+
+
+class _FakeCloud:
+    """Three workspaces, and a transport that answers discovery for them."""
+
+    def __init__(self, config_manager, monkeypatch) -> None:
+        from basic_memory.schemas.project_info import ProjectItem
+
+        self.calls = _DiscoveryCalls()
+        self.workspaces = (
+            _workspace(
+                tenant_id="ws-tenant",
+                workspace_type="organization",
+                slug="ws",
+                name="Ws",
+                role="owner",
+            ),
+            _workspace(
+                tenant_id="team-tenant",
+                workspace_type="organization",
+                slug="team",
+                name="Team",
+                role="owner",
+            ),
+            _workspace(
+                tenant_id="personal-tenant",
+                workspace_type="personal",
+                slug="personal",
+                name="Personal",
+                role="owner",
+                is_default=True,
+            ),
+        )
+        self.projects: dict[str, list[ProjectItem]] = {
+            "ws-tenant": [_project("main", external_id="11111111-1111-1111-1111-111111111111")],
+            "team-tenant": [_project("docs", external_id="22222222-2222-2222-2222-222222222222")],
+            "personal-tenant": [
+                _project(
+                    "notes",
+                    external_id="33333333-3333-3333-3333-333333333333",
+                    is_default=True,
+                )
+            ],
+        }
+        self._install(config_manager, monkeypatch)
+
+    def _install(self, config_manager, monkeypatch) -> None:
+        import basic_memory.mcp.async_client as async_client
+
+        transport = httpx.MockTransport(self._handle)
+
+        @asynccontextmanager
+        async def control_plane(workspace=None, timeout=None):
+            async with httpx.AsyncClient(
+                base_url="https://cloud.test", transport=transport
+            ) as client:
+                yield client
+
+        @asynccontextmanager
+        async def proxy(workspace=None, timeout=None):
+            headers = {"X-Workspace-ID": workspace} if workspace else {}
+            async with httpx.AsyncClient(
+                base_url="https://cloud.test/proxy", transport=transport, headers=headers
+            ) as client:
+                yield client
+
+        monkeypatch.setattr(async_client, "get_cloud_control_plane_client", control_plane)
+        monkeypatch.setattr(async_client, "get_cloud_proxy_client", proxy)
+        config = config_manager.load_config()
+        config.cloud_api_key = "bmc_test123"
+        config.cloud_host = "https://cloud.test"
+        config_manager.save_config(config)
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        from basic_memory.schemas.cloud import WorkspaceListResponse
+        from basic_memory.schemas.project_info import ProjectList
+
+        path = request.url.path
+        if path.startswith("/proxy"):
+            path = path.removeprefix("/proxy") or "/"
+        self.calls.paths.append(path)
+        tenant = request.headers.get("X-Workspace-ID")
+
+        if path == "/workspaces/":
+            response = WorkspaceListResponse(
+                workspaces=list(self.workspaces), count=len(self.workspaces)
+            )
+            return httpx.Response(200, json=response.model_dump(mode="json"))
+
+        if path == "/v2/projects/":
+            self.calls.project_listings.append(tenant)
+            projects = self.projects.get(tenant or "", [])
+            default_project = next((item.name for item in projects if item.is_default), None)
+            listing = ProjectList(projects=projects, default_project=default_project)
+            return httpx.Response(200, json=listing.model_dump(mode="json"))
+
+        return httpx.Response(404, json={"detail": f"unexpected path {path}"})
+
+
+@pytest.mark.asyncio
+async def test_a_qualified_name_lists_only_its_own_workspace(config_manager, monkeypatch):
+    """A three-workspace account pays one project listing, not three (#2251)."""
+    import basic_memory.mcp.project_context as project_context
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+
+    entry = await project_context.resolve_workspace_project_identifier("ws/main")
+
+    assert entry.qualified_name == "ws/main"
+    assert cloud.calls.count("/workspaces/") == 1
+    assert cloud.calls.project_listings == ["ws-tenant"]
+    assert cloud.calls.count("/v2/projects/resolve") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_second_contextless_run_reuses_the_on_disk_discovery(config_manager, monkeypatch):
+    """The warm run `bm tool` repeats makes no discovery call at all (#2251)."""
+    import basic_memory.mcp.project_context as project_context
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+    await project_context.resolve_workspace_project_identifier("ws/main")
+    before = list(cloud.calls.paths)
+
+    entry = await project_context.resolve_workspace_project_identifier("ws/main")
+
+    assert entry.qualified_name == "ws/main"
+    assert cloud.calls.paths == before
+    assert cloud.calls.count("/workspaces/") == 1
+    assert cloud.calls.project_listings == ["ws-tenant"]
+
+
+@pytest.mark.asyncio
+async def test_an_unqualified_name_still_lists_every_workspace(config_manager, monkeypatch):
+    """Only a qualified spelling names its workspace; a bare name cannot."""
+    import basic_memory.mcp.project_context as project_context
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+
+    entry = await project_context.resolve_workspace_project_identifier("main")
+
+    assert entry.qualified_name == "ws/main"
+    assert sorted(cloud.calls.project_listings, key=str) == [
+        "personal-tenant",
+        "team-tenant",
+        "ws-tenant",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_warm_session_index_answers_a_qualified_name_without_http(
+    config_manager, monkeypatch
+):
+    """A session that already holds the full index does not re-fetch one workspace."""
+    import basic_memory.mcp.project_context as project_context
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+    context = ctx(ContextState())
+    await project_context.resolve_workspace_project_identifier("main", context=context)
+    before = list(cloud.calls.paths)
+
+    entry = await project_context.resolve_workspace_project_identifier("ws/main", context=context)
+
+    assert entry.qualified_name == "ws/main"
+    assert cloud.calls.paths == before
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_index_is_never_stored_in_session_state(config_manager, monkeypatch):
+    """A one-workspace snapshot must not poison a later unqualified lookup."""
+    import basic_memory.mcp.project_context as project_context
+
+    _FakeCloud(config_manager, monkeypatch)
+    context = ctx(ContextState())
+
+    await project_context.resolve_workspace_project_identifier("ws/main", context=context)
+
+    assert await context.get_state("workspace_project_index") is None
+
+
+@pytest.mark.asyncio
+async def test_a_project_named_like_a_qualified_route_resolves_on_the_wider_retry(
+    config_manager, monkeypatch
+):
+    """'ws/main' is equally a project named 'ws/main' living in another workspace."""
+    import basic_memory.mcp.project_context as project_context
+    from basic_memory.schemas.project_info import ProjectItem
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+    # Workspace 'ws' has no 'main', so the qualified reading misses and the retry
+    # sees the whole-permalink project in 'team'.
+    cloud.projects["ws-tenant"] = [
+        _project("docs", external_id="44444444-4444-4444-4444-444444444444")
+    ]
+    cloud.projects["team-tenant"] = [
+        ProjectItem(
+            id=7,
+            external_id="77777777-7777-7777-7777-777777777777",
+            name="ws/main",
+            path="/ws/main",
+            is_default=False,
+        )
+    ]
+
+    entry = await project_context.resolve_workspace_project_identifier("ws/main")
+
+    assert entry.workspace.slug == "team"
+    assert entry.project.name == "ws/main"
+    # The first pass read only 'ws'; only the retry widened to every workspace.
+    assert cloud.calls.project_listings == [
+        "ws-tenant",
+        "ws-tenant",
+        "team-tenant",
+        "personal-tenant",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_forced_refresh_refetches_and_rewrites_the_disk_cache(config_manager, monkeypatch):
+    import basic_memory.mcp.project_context as project_context
+    from basic_memory.mcp.discovery_cache import discovery_cache_path
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+    await project_context.resolve_workspace_project_identifier("ws/main")
+    before = list(cloud.calls.paths)
+
+    await project_context._ensure_workspace_project_index(force_refresh=True)
+
+    assert cloud.calls.paths != before
+    assert cloud.calls.count("/workspaces/") == 2
+    assert discovery_cache_path().exists()
+
+
+@pytest.mark.asyncio
+async def test_invalidating_project_caches_drops_the_disk_discovery(config_manager, monkeypatch):
+    import basic_memory.mcp.project_context as project_context
+    from basic_memory.mcp.discovery_cache import discovery_cache_path
+
+    _FakeCloud(config_manager, monkeypatch)
+    await project_context.resolve_workspace_project_identifier("ws/main")
+    assert discovery_cache_path().exists()
+
+    await project_context.invalidate_project_caches()
+
+    assert not discovery_cache_path().exists()
