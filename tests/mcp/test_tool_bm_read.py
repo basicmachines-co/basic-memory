@@ -741,6 +741,69 @@ async def test_a_literal_link_resolves_relative_to_its_source(client, test_proje
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("by_external_id", [False, True], ids=["name", "external_id"])
+async def test_a_literal_link_alias_resolves_relative_to_its_source(
+    client, test_project, by_external_id
+):
+    """`nested/release.md` from `plans/Start.md` names `plans/nested/Release.md`."""
+    project = str(test_project.external_id) if by_external_id else test_project.name
+    await _write(project, "Release", "Root copy", directory="nested")
+    await _write(project, "Release", "Nearby copy", directory="plans/nested")
+    await _write(project, "New_Plan", "Root plan", directory="nested")
+    await _write(project, "New_Plan", "Nearby plan", directory="plans/nested")
+
+    release = await read_json("nested/release.md", source_path="plans/Start.md", project=project)
+    plan = await read_json("nested/new-plan.md", source_path="plans/Start.md", project=project)
+
+    assert release["file_path"] == "plans/nested/Release.md"
+    assert "Nearby copy" in release["content"]
+    assert plan["file_path"] == "plans/nested/New_Plan.md"
+    assert "Nearby plan" in plan["content"]
+
+    with pytest.raises(ToolError, match="^NOT_FOUND:"):
+        await bm_read("nested/missing.md", source_path="plans/Start.md", project=project)
+
+
+@pytest.mark.asyncio
+async def test_a_source_relative_alias_collision_stays_unresolved(
+    client, test_project, test_files, project_repository, session_maker
+):
+    """Two nearby files sharing one alias make the literal link ambiguous, so NOT_FOUND."""
+    project_dir = test_files["image"].parent / "plans" / "nested"
+    project_dir.mkdir(parents=True, exist_ok=True)
+    (project_dir / "Collide_Note.md").write_text("---\ntitle: Collide_Note\n---\n\nUnderscore copy")
+    (project_dir / "Collide-Note.md").write_text("---\ntitle: Collide-Note\n---\n\nHyphen copy")
+    await LocalProjectIndexRunner(
+        project_repository=project_repository, session_maker=session_maker
+    ).index_project(test_project.id, force_full=True)
+
+    with pytest.raises(ToolError, match="^NOT_FOUND:"):
+        await bm_read(
+            "nested/COLLIDE-Note.md", source_path="plans/Start.md", project=test_project.name
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_literal_resource_link_resolves_relative_to_its_source(
+    client, test_project, test_files, project_repository, session_maker
+):
+    """`nested/source.txt` from `plans/Start.md` names `plans/nested/source.txt`."""
+    project_dir = test_files["image"].parent
+    (project_dir / "nested").mkdir(exist_ok=True)
+    (project_dir / "plans" / "nested").mkdir(parents=True, exist_ok=True)
+    (project_dir / "nested" / "source.txt").write_text("Root copy")
+    (project_dir / "plans" / "nested" / "source.txt").write_text("Nearby copy")
+    await LocalProjectIndexRunner(
+        project_repository=project_repository, session_maker=session_maker
+    ).index_project(test_project.id, force_full=True)
+
+    for project in (test_project.name, str(test_project.external_id)):
+        result = await read_json("nested/source.txt", source_path="plans/Start.md", project=project)
+        assert result["file_path"] == "plans/nested/source.txt"
+        assert result["content"] == "Nearby copy"
+
+
+@pytest.mark.asyncio
 async def test_a_literal_resource_path_never_falls_back_to_the_root_file(
     client, test_project, non_note_files
 ):
