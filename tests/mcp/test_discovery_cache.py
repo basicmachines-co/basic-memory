@@ -25,11 +25,20 @@ from basic_memory.mcp.discovery_cache import (
     discovery_cache_path,
     read_cached_projects,
     read_cached_workspaces,
+    reset_identity_memo,
     write_cached_projects,
     write_cached_workspaces,
 )
 from basic_memory.schemas.cloud import WorkspaceInfo
 from basic_memory.schemas.project_info import ProjectItem
+
+
+@pytest.fixture(autouse=True)
+def _forget_the_identity_memo():
+    """The derivation memo outlives one test's config; forget it between tests."""
+    reset_identity_memo()
+    yield
+    reset_identity_memo()
 
 
 def _config(
@@ -150,11 +159,20 @@ async def test_the_cache_identity_follows_the_token_not_the_account(config_home)
     write_identity = await cache_identity(write_key)
     assert read_identity["host"] == write_identity["host"]
     assert read_identity["credential"] != write_identity["credential"]
-    # Pinned to the keyed digest: CodeQL reads a bare hash of a credential as
-    # weak password hashing (py/weak-sensitive-data-hashing).
-    assert read_identity["credential"] != hashlib.sha256(b"bmc_same_account_read").hexdigest()[:16]
+    # Pinned to the slow PBKDF2 derivation: CodeQL reads a fast hash of a
+    # credential as weak password hashing (py/weak-sensitive-data-hashing).
+    expected = hashlib.pbkdf2_hmac(
+        "sha256",
+        b"bmc_same_account_read",
+        discovery_cache._FINGERPRINT_SALT,
+        discovery_cache._FINGERPRINT_ITERATIONS,
+        dklen=discovery_cache._FINGERPRINT_KEY_BYTES,
+    ).hex()
+    assert read_identity["credential"] == expected
 
     await write_cached_workspaces(read_key, [_workspace("ws-tenant", "ws")])
+    # The raw credential never lands on disk, only its fingerprint.
+    assert "bmc_same_account_read" not in discovery_cache_path().read_text(encoding="utf-8")
     assert await read_cached_workspaces(write_key) is None
 
 
@@ -363,3 +381,90 @@ async def test_clear_without_a_cache_file_is_a_no_op(config_home):
     await clear_discovery_cache()
 
     assert not discovery_cache_path().exists()
+
+
+@pytest.mark.asyncio
+async def test_one_derivation_per_credential_across_a_discovery_run(config_home, monkeypatch):
+    """A run reads and writes both sections: four identities, one slow derivation."""
+    config = _config()
+    derived: list[str] = []
+    real_pbkdf2 = hashlib.pbkdf2_hmac
+
+    def counting(hash_name, password, salt, iterations, dklen=None):
+        derived.append(password.decode("utf-8"))
+        return real_pbkdf2(hash_name, password, salt, iterations, dklen=dklen)
+
+    monkeypatch.setattr(discovery_cache.hashlib, "pbkdf2_hmac", counting)
+
+    await write_cached_workspaces(config, [_workspace("ws-tenant", "ws")])
+    await read_cached_workspaces(config)
+    await write_cached_projects(
+        config, "ws-tenant", [_project("main", "11111111-1111-1111-1111-111111111111")]
+    )
+    await read_cached_projects(config, "ws-tenant")
+
+    assert derived == ["bmc_test123"]
+
+    # A rotated key is a different credential, so it derives again.
+    await write_cached_workspaces(_config(api_key="bmc_rotated"), [_workspace("ws", "ws")])
+    assert derived == ["bmc_test123", "bmc_rotated"]
+
+
+@pytest.mark.asyncio
+async def test_a_payload_from_the_old_hmac_fingerprint_is_a_miss(config_home):
+    """No migration branch: the format changed, so an old file is a plain miss."""
+    config = _config()
+    old_fingerprint = "0123456789abcdef"  # the width the HMAC fingerprint had
+    _write_raw(
+        {
+            "host": config.cloud_host.rstrip("/"),
+            "credential": old_fingerprint,
+            "workspaces": {
+                "fetched_at": time.time(),
+                "items": [_workspace("ws-tenant", "ws").model_dump(mode="json")],
+            },
+        }
+    )
+
+    assert await read_cached_workspaces(config) is None
+
+    await write_cached_workspaces(config, [_workspace("ws-tenant", "ws")])
+    assert _read_raw()["credential"] != old_fingerprint
+    assert await read_cached_workspaces(config) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential", [12345, ["bmc_test123"], None])
+async def test_a_malformed_credential_is_a_miss(config_home, credential):
+    config = _config()
+    identity = await cache_identity(config)
+    _write_raw(
+        {
+            **identity,
+            "credential": credential,
+            "workspaces": {
+                "fetched_at": time.time(),
+                "items": [_workspace("ws-tenant", "ws").model_dump(mode="json")],
+            },
+        }
+    )
+
+    assert await read_cached_workspaces(config) is None
+
+
+@pytest.mark.asyncio
+async def test_a_payload_without_a_host_is_a_miss(config_home):
+    config = _config()
+    identity = await cache_identity(config)
+    identity.pop("host")
+    _write_raw(
+        {
+            **identity,
+            "workspaces": {
+                "fetched_at": time.time(),
+                "items": [_workspace("ws-tenant", "ws").model_dump(mode="json")],
+            },
+        }
+    )
+
+    assert await read_cached_workspaces(config) is None

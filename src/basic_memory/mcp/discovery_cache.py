@@ -24,7 +24,6 @@ Nothing here is used by a hosted runtime: every caller gates on
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import os
 import time
@@ -56,22 +55,58 @@ def discovery_cache_path() -> Path:
     return resolve_data_dir() / CACHE_DIR_NAME / DISCOVERY_CACHE_FILE_NAME
 
 
-# Public, non-secret namespace for the keyed digest below. It separates these
-# fingerprints from any other hash of the same token; it is NOT what separates
-# accounts.
-_CACHE_IDENTITY_KEY = b"basic-memory cloud discovery cache identity v1"
+# Public, non-secret salt for the derivation below. It separates these
+# fingerprints from any other PBKDF2 use of the same token; it is NOT what
+# separates accounts. It is fixed rather than per-install because the next
+# process has to recompute the same fingerprint.
+_FINGERPRINT_SALT = b"basic-memory cloud discovery cache fingerprint v1"
+
+# Deliberately slow, because the input is a credential. Paid once per process:
+# see the memo in ``_credential_fingerprint``.
+_FINGERPRINT_ITERATIONS = 200_000
+_FINGERPRINT_KEY_BYTES = 16
+
+# One derivation per credential per process. Holds the raw token in memory only
+# and is never serialized; ``reset_identity_memo`` clears it.
+_fingerprint_memo: tuple[str, str] | None = None
 
 
 def _credential_fingerprint(token: str) -> str:
     """A one-way label for one credential, stable for the life of that token.
 
-    HMAC-SHA256 rather than a bare digest: CodeQL reads a plain hash of a
-    credential as weak password hashing (py/weak-sensitive-data-hashing).
-    Isolation comes from the input, not the key: the whole resolved token is
-    digested, never the host, a user id, or a token's `sub` claim, which two
-    keys with different permissions can share.
+    PBKDF2-HMAC-SHA256 rather than a fast digest: CodeQL reads a plain or HMAC
+    hash of a credential as weak password hashing
+    (py/weak-sensitive-data-hashing), and a slow derivation is the documented
+    remedy. Isolation comes from the input, not the salt: the whole resolved
+    token is derived, never the host, a user id, or a token's `sub` claim, which
+    two keys with different permissions can share.
     """
-    return hmac.new(_CACHE_IDENTITY_KEY, token.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+    global _fingerprint_memo
+
+    # Trigger: one discovery run asks for its identity four times (a read and a
+    #   write per payload section).
+    # Why: the derivation is deliberately slow and the token cannot change
+    #   inside one process, so repeating it only adds latency to `bm tool`.
+    # Outcome: one derivation per credential; a rotated key derives again.
+    memo = _fingerprint_memo
+    if memo is not None and memo[0] == token:
+        return memo[1]
+
+    fingerprint = hashlib.pbkdf2_hmac(
+        "sha256",
+        token.encode("utf-8"),
+        _FINGERPRINT_SALT,
+        _FINGERPRINT_ITERATIONS,
+        dklen=_FINGERPRINT_KEY_BYTES,
+    ).hex()
+    _fingerprint_memo = (token, fingerprint)
+    return fingerprint
+
+
+def reset_identity_memo() -> None:
+    """Forget the memoized fingerprint. For tests; a new process starts empty."""
+    global _fingerprint_memo
+    _fingerprint_memo = None
 
 
 async def cache_identity(config: BasicMemoryConfig) -> dict[str, str]:
