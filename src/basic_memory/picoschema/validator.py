@@ -23,7 +23,9 @@ Enum membership compares the normalized (ISO 8601) text of a frontmatter value, 
 an unquoted `slot: 2026-12-12T10:30:00Z` matches the quoted enum
 "2026-12-12T10:30:00+00:00". A declared enum member written as an unquoted YAML
 timestamp is normalized the same way by the parser, so both sides compare ISO 8601
-text. Both checks read the single frontmatter dict the caller
+text. A bare `tags: infra, hiring` is note-format shorthand, so it is split into its
+tags before membership is compared and satisfies `tags(enum): [infra, hiring]`.
+Both checks read the single frontmatter dict the caller
 passes -- the authoritative accepted revision, pending file writes included.
 
 Validation is soft by default (warn mode). Unmatched observations and relations
@@ -104,14 +106,13 @@ def validate_note(
     rel_by_type = _group_relations(relations)
     # Trigger: an ordinary schema field is satisfied by a frontmatter key.
     # Why: the note's YAML may hold a date or datetime where the schema's enum quotes
-    #   the same instant, so membership must compare the indexer's ISO 8601 text.
-    # Outcome: an unquoted `slot: 2026-12-12T10:30:00Z` matches the quoted enum; the
-    #   raw dict is untouched, so declared-type checks keep the YAML type.
-    values_by_key = (
-        frontmatter_values(normalize_frontmatter_metadata(frontmatter))
-        if frontmatter is not None
-        else {}
-    )
+    #   the same instant, so membership must compare the indexer's ISO 8601 text. A
+    #   bare `tags: infra, hiring` is note-format shorthand the indexer splits into
+    #   tags, so membership compares its tags the same way.
+    # Outcome: an unquoted `slot: 2026-12-12T10:30:00Z` matches the quoted enum and
+    #   `tags: infra, hiring` matches `tags(enum): [infra, hiring]`; the raw dict is
+    #   untouched, so declared-type checks keep the YAML type.
+    values_by_key = _values_by_key(frontmatter) if frontmatter is not None else {}
 
     # Track which observation categories and relation types are matched by schema fields
     matched_categories: set[str] = set()
@@ -460,6 +461,22 @@ def _record_validation_issue(
             result.passed = False
         case unreachable:
             assert_never(unreachable)
+
+
+def _values_by_key(frontmatter: dict[str, Any]) -> dict[str, list[str]]:
+    """Each frontmatter key's comparable values, with the tags shorthand split.
+
+    Membership compares normalized text, one value per YAML item. A bare
+    `tags: infra, hiring` string is note-format shorthand the indexer already
+    splits into tags, so it is split here too; other keys keep one value per item.
+    """
+    normalized = normalize_frontmatter_metadata(frontmatter)
+    values = frontmatter_values(normalized)
+    for name in TAG_SHORTHAND_FIELDS:
+        shorthand = normalized.get(name)
+        if isinstance(shorthand, str):
+            values[name] = list(parse_tags(shorthand))
+    return values
 
 
 def _group_observations(observations: list[ObservationData]) -> dict[str, list[str]]:

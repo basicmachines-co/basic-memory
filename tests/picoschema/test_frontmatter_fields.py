@@ -92,6 +92,46 @@ def test_enum_checks_apply_to_frontmatter_values():
     assert result.warnings == ["Field 'status' has invalid value(s): blocked (allowed: open, done)"]
 
 
+# --- Tag shorthand in content enums (#2290 review) ---
+# A note's `tags: infra, hiring` is note-format shorthand the indexer splits into tags,
+# so an enum over tags compares the split tags, not the whole string.
+
+
+TAGS_ENUM = SchemaField(
+    name="tags", type="enum", required=True, is_enum=True, enum_values=["infra", "hiring"]
+)
+
+
+def test_shorthand_tags_satisfy_a_content_enum():
+    """The #2290 finding: `tags: infra, hiring` satisfies `tags(enum): [infra, hiring]`."""
+    result = validate_note("pilot", _schema(TAGS_ENUM), [], [], {"tags": "infra, hiring"})
+
+    [field_result] = result.field_results
+    assert field_result.status == "present"
+    assert field_result.values == ["infra", "hiring"]
+    assert result.warnings == []
+
+
+def test_a_tag_list_satisfies_a_content_enum():
+    """Control: the already-working list spelling still passes."""
+    result = validate_note("pilot", _schema(TAGS_ENUM), [], [], {"tags": ["infra", "hiring"]})
+
+    [field_result] = result.field_results
+    assert field_result.status == "present"
+    assert field_result.values == ["infra", "hiring"]
+    assert result.warnings == []
+
+
+def test_an_unknown_shorthand_tag_is_an_enum_mismatch():
+    """The negative control: splitting the shorthand adds no new members."""
+    result = validate_note("pilot", _schema(TAGS_ENUM), [], [], {"tags": "infra, oncall"})
+
+    [field_result] = result.field_results
+    assert field_result.status == "enum_mismatch"
+    assert field_result.values == ["infra", "oncall"]
+    assert result.warnings == ["Field 'tags' has invalid value(s): oncall (allowed: infra, hiring)"]
+
+
 def test_a_frontmatter_list_gives_one_value_per_item():
     topics = SchemaField(name="topics", type="string", required=True, is_array=True)
 

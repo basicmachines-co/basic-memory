@@ -2213,6 +2213,90 @@ async def test_a_different_unquoted_timestamp_fails_a_timestamp_enum_declaration
     assert slot["values"] == ["2026-12-12T11:00:00+00:00"]
 
 
+# --- Tag shorthand in content enums (#2290 review) ---
+# A note's `tags: infra, hiring` is note-format shorthand the indexer splits into tags,
+# so a content `tags(enum)` compares the split tags instead of the whole string.
+
+
+async def create_tag_enum_schema(
+    entity_service,
+    search_service,
+    *,
+    entity: str,
+):
+    """Create a strict schema note whose content `tags` enum allows two tags."""
+    schema_entity, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title=f"{entity} Schema",
+            directory="schemas",
+            note_type="schema",
+            entity_metadata={
+                "entity": entity,
+                "version": 1,
+                "schema": {"tags?(enum)": ["infra", "hiring"]},
+                "settings": {"validation": "strict"},
+            },
+            content="Schema with a tag enum.\n",
+        )
+    )
+    await search_service.index_entity(schema_entity)
+
+
+@pytest.mark.asyncio
+async def test_shorthand_tags_satisfy_a_strict_content_tag_enum(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """The #2290 finding: `tags: infra, hiring` passes `tags(enum): [infra, hiring]`."""
+    await create_tag_enum_schema(entity_service, search_service, entity="pilot_tag_enum")
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Shorthand tags enum",
+        note_type="pilot_tag_enum",
+        entity_metadata={"tags": "infra, hiring"},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["errors"] == []
+    tags = next(fr for fr in result["field_results"] if fr["field_name"] == "tags")
+    assert tags["status"] == "present"
+    assert tags["values"] == ["infra", "hiring"]
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_shorthand_tag_fails_a_strict_content_tag_enum(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """The negative control: splitting the shorthand adds no new members."""
+    await create_tag_enum_schema(entity_service, search_service, entity="pilot_tag_enum_bad")
+    note_entity = await create_typed_note(
+        entity_service,
+        search_service,
+        title="Shorthand tags enum bad",
+        note_type="pilot_tag_enum_bad",
+        entity_metadata={"tags": "infra, oncall"},
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is False
+    assert len(result["errors"]) == 1
+    assert "oncall" in result["errors"][0]
+    tags = next(fr for fr in result["field_results"] if fr["field_name"] == "tags")
+    assert tags["status"] == "enum_mismatch"
+    assert tags["values"] == ["infra", "oncall"]
+
+
 # --- Timestamp enums through strict validation (#2290 review) ---
 
 
