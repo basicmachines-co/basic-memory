@@ -23,6 +23,7 @@ from basic_memory.services.search_service import SearchService
 from basic_memory.utils import (
     build_permalink_resolution_candidates,
     generate_permalink,
+    has_non_markdown_file_extension,
     normalize_project_reference,
     permalink_comes_from_file_name,
 )
@@ -232,11 +233,11 @@ class LinkResolver:
         # Trigger: a literal resource path ('.png', '.txt') with an explicit project.
         # Why: the prefix-stripping readings below treat '<project>/assets/a.png' as the
         #   shorter 'assets/a.png', so a missing nested resource could select the root
-        #   file for a read, move or delete (#2293 review).
+        #   file for a read, move or delete (#2293 review). Only a real, non-Markdown
+        #   extension makes the text a file path; a dotted title or permalink
+        #   ('Release 2.0', 'main/release-2.0') keeps the ordinary resolution below.
         # Outcome: only a file stored at exactly that path resolves; a miss is None.
-        #   A suffix is what makes the text a resource path; a bare title or permalink
-        #   keeps the ordinary resolution below.
-        if literal_path and Path(link_text).suffix:
+        if literal_path and has_non_markdown_file_extension(link_text):
             found = await self.entity_repository.get_by_file_path(
                 session, link_text, load_relations=load_relations
             )

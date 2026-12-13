@@ -747,3 +747,21 @@ async def test_a_literal_resource_path_never_falls_back_to_the_root_file(
     """`<project>/source.txt` names a nested resource, never the root `source.txt` (#2293)."""
     with pytest.raises(ToolError, match="^NOT_FOUND:"):
         await bm_read(f"{test_project.name}/source.txt", project=test_project.name)
+
+
+@pytest.mark.asyncio
+async def test_a_dotted_title_and_permalink_still_resolve(client, test_project):
+    """`Release 2.0` is a title, not a file: '.0' is no extension (#2293 review)."""
+    project = test_project.name
+    await bm_write(
+        identifier="release-2.0.md",
+        content="---\ntitle: Release 2.0\n---\n# Release 2.0\n\nThe dotted note",
+        project=project,
+    )
+
+    by_title = await read_json("Release 2.0", project=project)
+    by_permalink = await read_json(f"{project}/release-2.0", project=project)
+
+    assert by_title["file_path"] == "release-2.0.md"
+    assert by_permalink["file_path"] == "release-2.0.md"
+    assert "The dotted note" in by_permalink["content"]
