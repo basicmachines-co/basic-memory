@@ -82,7 +82,8 @@ Plugin skills are namespaced under the plugin name:
 
 The hook scripts are zero-logic PEP 723 uv scripts: `uv run --quiet --script`
 resolves the exact `basic-memory==<version>` pinned in each script's inline
-metadata — the plugin release's own version — and the script invokes
+metadata — the core release version, so the hook runtime never outruns the
+server it runs beside — and the script invokes
 `basic-memory hook <event>` in-process with the hook JSON
 on stdin. All behavior lives in the released Python package — versioned,
 typed, and tested. Setting `BM_BIN` (a binary path or a quoted launcher

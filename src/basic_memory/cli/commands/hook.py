@@ -1028,7 +1028,9 @@ def flush(
 # matching this pattern and never touches user-authored hooks. Keying on the
 # ``hook <verb> --harness <harness>`` suffix (rather than the launcher prefix)
 # matches every launcher form we may write — ``basic-memory``, ``bm``, and the
-# ``uvx "basic-memory>=X"`` fallback — while staying distinctive to our CLI.
+# ``uvx "basic-memory==X"`` / ``uv tool run "basic-memory==X"`` fallbacks — while
+# staying distinctive to our CLI. Legacy ``>=X`` entries from older releases
+# match the same suffix, so reinstall/remove still cleans them up.
 # Keep the retired ``stop`` verb in the pattern so reinstall/remove cleans up
 # entries written by older releases.
 OWNED_HOOK_COMMAND_RE = re.compile(
@@ -1064,22 +1066,26 @@ def _hook_launcher() -> str:
     hook's version aligned with the user's install) but only when it ships the
     ``hook`` group, so a stale pre-hook binary on PATH is skipped rather than
     baked into the config; else a uvx (or ``uv tool run``, for installs that ship
-    uv without the uvx shim) fallback pinned to the running release floor so a
-    cold cache still fetches a CLI that ships ``hook``. With nothing resolvable we
-    still write the ``basic-memory`` form as a best effort — ``install`` warns
-    about the missing uv the fallback would otherwise need.
+    uv without the uvx shim) fallback pinned to the exact running release, so a
+    hook cannot outrun the install that wrote it and fetch a runtime that would
+    be newer than the user's server. Rerun ``bm hook install`` after upgrading.
+    With nothing resolvable we still write the ``basic-memory`` form as a best
+    effort — ``install`` warns about the missing uv the fallback would otherwise
+    need.
     """
     for binary in ("basic-memory", "bm"):
         if shutil.which(binary) and _supports_hook(binary):
             return binary
-    # Strip any .dev / +local / build suffix so the constraint is a clean release
-    # floor. Only this standalone fallback keeps a floor; the Claude shims pin
-    # the exact release, bumped by update_versions.
-    floor = basic_memory.__version__.split(".dev")[0].split("+")[0]
+    # Strip any .dev / +local / build suffix so the pin names a release that
+    # exists on PyPI — dev builds are never published. Exact, not a floor:
+    # a floor lets uv resolve a runtime newer than the install that wrote this
+    # entry. The Claude shims keep the same exact form, bumped by
+    # update_versions on core releases.
+    release = basic_memory.__version__.split(".dev")[0].split("+")[0]
     if shutil.which("uvx"):
-        return f'uvx "basic-memory>={floor}"'
+        return f'uvx "basic-memory=={release}"'
     if shutil.which("uv"):
-        return f'uv tool run "basic-memory>={floor}"'
+        return f'uv tool run "basic-memory=={release}"'
     return "basic-memory"
 
 

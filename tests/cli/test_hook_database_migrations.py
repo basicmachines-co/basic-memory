@@ -1,7 +1,7 @@
 """Harness lifecycle hooks must not migrate or seed the database they borrow (#2276).
 
 The Claude Code plugin's hook launchers resolve their own ``basic-memory`` runtime
-from a PEP 723 dependency floor, so that runtime can be newer than the server the
+from a PEP 723 dependency pin, so that runtime can be newer than the server the
 user installed. Both runtimes share one database and one ``alembic_version`` row:
 a hook-driven ``upgrade head`` moves the revision past an older server's migration
 chain and that server then dies with ``Can't locate revision identified by ...``.

@@ -116,9 +116,10 @@ LLM-summarized version is the planned enrichment (PreCompact has a ~600s budget)
 
 ### Hooks borrow the database, they never own it
 
-Both hook scripts run in a runtime that uv resolves from the plugin's exact
-`basic-memory==<version>` pin, so that runtime can be newer than the Basic Memory
-server you have installed.
+Both hook scripts run in a runtime that uv resolves from their exact
+`basic-memory==<version>` pin, which tracks the **core** release rather than the
+plugin's own version — so that runtime can be newer than the Basic Memory server
+you have installed if you upgraded the plugin without upgrading the server.
 Hooks therefore never migrate or seed the shared database: they borrow it, and fail
 open when the schema isn't theirs. A hook can then never move `alembic_version` past
 an older server's migration chain (which would break that server with

@@ -92,12 +92,15 @@ Memory's durable graph**, rather than a memory layer of its own. See
 
 ### Changed
 
-- **The hook launchers pin the exact released server version** (#2302).
+- **The hook launchers pin the exact core release version** (#2302).
   `session_start.py` and `pre_compact.py` declare `basic-memory==<version>` in
   their PEP 723 metadata instead of a `>=` floor, so `uv run --script` cannot
-  resolve a runtime newer than this plugin release — and so newer than an older
-  Basic Memory server whose database the hooks borrow. Release tooling bumps the
-  pin together with the package version.
+  resolve a runtime newer than the Basic Memory server whose database the hooks
+  borrow. The pin tracks the **core** release, not this plugin's own version:
+  `just set-version <v> --scope core` moves it, and a packages-only release
+  leaves it alone, since the pin selects the server rather than the plugin. The
+  standalone `bm hook install` fallback uses the same exact form
+  (`uvx "basic-memory==<running release>"`).
 
 - **`/basic-memory:bm-setup` is now `/basic-memory:bm-claude-code-setup`.** It configures
   this plugin for a repository, and its old name collided with the Basic Memory
