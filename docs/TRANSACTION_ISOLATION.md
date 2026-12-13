@@ -170,8 +170,7 @@ which retires a *destination*-path marker, runs inside that same session
 (`RepositoryNoteMaterializationPublisher.publish_written_file_state`), so it cannot fail
 on its own: a lock that reaches it takes the publish with it.
 
-The source marker runs after commit, in a transaction of its own, and in the opposite
-order to the one that would be fatal. `run_note_file_delete`
+The source marker runs after commit, in a transaction of its own. `run_note_file_delete`
 (`src/basic_memory/indexing/note_file_delete_runner.py`) performs the checksum-guarded
 storage delete first and only then calls `RepositoryMoveVacateClearer.clear_move_vacate` →
 `NoteFileVacateRepository.clear_vacate`, a checksum-guarded `DELETE`, through
