@@ -9,6 +9,18 @@ read is visible as a regression instead of a slow-path surprise.
 The project HOME matters as much as the count: each request must see its own
 project's config, sequentially and concurrently, because the file service reads
 notes under ``project_config.home``.
+
+Each expected count below is one validated-project read plus the route's own
+project reads, which this change leaves alone. The baseline with the old
+dependencies was one higher wherever config is consumed:
+
+- resource GET: 1 validated + 1 hot read view
+  (``load_note_content_read_view_with_default_repositories``) = 2 (was 3);
+- accepted-note PUT: 1 validated + 1 accept-transaction lookup
+  (``load_accepted_note_mutation_project``, before the note lock) = 2 (was 3);
+- QUERY placement: 1 validated + 1 route ``get_by_id`` for the permalink = 2
+  (was 3);
+- graph: 1 validated only = 1 (unchanged control).
 """
 
 from __future__ import annotations
