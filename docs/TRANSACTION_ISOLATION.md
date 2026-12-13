@@ -110,23 +110,41 @@ plus an `UPDATE note_content`, on file-backed databases:
 | Publish, writer releases once the contended UPDATE is issued | 10 s | 341.7 / 343.2 / 346.1 ms | `written` |
 | `run_note_materialization`, writer holds throughout | 200 ms | 413.4 / 416.0 / 416.1 ms | `writing` |
 | `run_note_materialization`, writer holds throughout | 10 s | 20043.2 / 20047.6 ms | `writing` |
-| `run_note_materialization`, release on entry to the failure-status publisher | 200 ms | 316.5 / 318.7 / 316.0 ms | `failed` |
-| `run_note_materialization`, release on entry to the failure-status publisher | 10 s | 15065.9 / 15067.0 ms | `failed` |
+| `run_note_materialization`, release on entry to the failure-status publisher | 200 ms | 224.3 / 225.9 ms | `failed` |
+| `run_note_materialization`, release on entry to the failure-status publisher | 10 s | 10035.1 / 10032.2 ms | `failed` |
 
-The waits are recorded probe numbers, not assertions. They were taken while developing
-`test-int/test_sqlite_materialization_lock_recovery.py`: three runs of the test bodies at
-the 200 ms override, and two runs of a throwaway probe at the production `busy_timeout`
-for the two 10 s `run_note_materialization` rows, which CI should not spend twenty
-seconds repeating. The committed tests assert no elapsed bound at all. The claim and
-publish tests prove contention with a statement barrier instead of a sleep: a
-`before_cursor_execute` listener sets a `threading.Event` when the `UPDATE note_content`
-statement reaches SQLite while the holder still owns the lock, the test asserts the task
-is not done, and only then releases the holder. The exhausted-lock test counts the two
-real `SQLITE_BUSY` attempts rather than timing the two budgets, and the late-release
-test synchronizes with the failure handler instead of racing the holder's wake. Of the
-PRAGMAs those tests change, only `busy_timeout` matters to lock timing; the second engine
-is also built without the config object, so its `mmap_size`/`page_size` differ from the
-default connection's, which does not affect waiting.
+The waits are recorded probe numbers, not assertions. The claim and publish rows come from
+three runs of the test bodies at the production budget. The two `failed` rows were
+measured with the committed synchronized flow, two probe runs each: the failure handler's
+status-publisher wrapper frees and joins the holder on entry, so the status `UPDATE` never
+waits. An earlier sleep-timed release measured 316.5 / 318.7 / 316.0 ms at the 200 ms
+override and 15065.9 / 15067.0 ms at the production budget; those numbers described a
+release *after* entry and are superseded. The two "holds throughout" rows at the
+production budget come from two probe runs, which CI should not spend twenty seconds
+repeating.
+
+The committed tests assert no elapsed bound at all. The claim and publish tests prove
+contention with a statement barrier instead of a sleep: a `before_cursor_execute` listener
+sets a `threading.Event` when the `UPDATE note_content` statement reaches SQLite while the
+holder still owns the lock, the test asserts the task is not done, and only then releases
+the holder. The exhausted-lock test counts the two real `SQLITE_BUSY` attempts rather than
+timing the two budgets, and the late-release test synchronizes with the failure handler
+instead of racing the holder's wake. Of the PRAGMAs those tests change, only `busy_timeout`
+matters to lock timing; the second engine is also built without the config object, so its
+`mmap_size`/`page_size` differ from the default connection's, which does not affect
+waiting.
+
+End to end, a lock that outlives the budget costs **two** budgets, not one. The failing
+write is the publish, and `run_note_materialization`'s failure handler answers it by
+publishing a `failed` status from a new session; that second UPDATE waits its own budget
+while the lock is still held, and it too raises. With the default budget a persistently
+locked note therefore holds a materialization worker for roughly 20 s, and the
+`OperationalError` that escapes is the status write's rather than the publish's — the
+committed test pins that with `attempts[1] is escaped.value`. If the holder lets go before
+the status write, the status write commits with nothing left to wait for and the row ends
+`failed` after about one budget, the publish's own `SQLITE_BUSY` being what escapes. The
+two scenarios are alternatives in the table, never additions. Neither retries: the second
+wait is the failure path's single status write.
 
 An ordinary transient writer inside the budget is absorbed because pysqlite's legacy
 transaction mode emits no `BEGIN` for a `SELECT`: the planning reads in
