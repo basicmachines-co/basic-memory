@@ -165,7 +165,9 @@ Two different transactions can meet a lock during a move, and they fail differen
 
 The destination publish owns the first. That session already holds SQLite's write lock
 from its NoteContent CAS `UPDATE`, so contention surfaces there and rolls the whole
-publish back — the row stays `writing` for the sweep described above. `clear_vacate_path`,
+publish back; the end state is the one described above, not a separate one. The row stays
+`writing` when the failure handler's status write also expires, and ends `failed` when the
+holder lets go before that write lands; the sweep repairs either. `clear_vacate_path`,
 which retires a *destination*-path marker, runs inside that same session
 (`RepositoryNoteMaterializationPublisher.publish_written_file_state`), so it cannot fail
 on its own: a lock that reaches it takes the publish with it.
