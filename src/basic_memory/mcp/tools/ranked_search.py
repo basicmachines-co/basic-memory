@@ -610,14 +610,16 @@ async def _memory_permalink_spellings(
     if remainder is None:
         return None
     # Split the written path where the remainder starts, so a display-name project or
-    # workspace segment is rewritten without touching the note's own path.
+    # workspace segment is rewritten without touching the note's own path. A project
+    # permalink can carry '/', so how many segments it owns is counted, never assumed:
+    # 'team/docs' is one project, and must not become 'team/team/docs'.
     written_segments = path.split("/")
     prefix_segments = written_segments[: len(written_segments) - len(remainder.split("/"))]
-    workspace_segment = "/".join(prefix_segments[:-1])
-    canonical_prefix = (
-        f"{generate_permalink(workspace_segment)}/{target.project.permalink}"
-        if workspace_segment
-        else target.project.permalink
+    project_segments = target.project.permalink.count("/") + 1
+    workspace_segments = prefix_segments[: max(len(prefix_segments) - project_segments, 0)]
+    canonical_prefix = "/".join(
+        [generate_permalink(segment) for segment in workspace_segments]
+        + target.project.permalink.split("/")
     )
     spellings = [f"{canonical_prefix}/{remainder}" if remainder else canonical_prefix]
     if not include_project and remainder:

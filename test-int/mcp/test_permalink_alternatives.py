@@ -475,3 +475,37 @@ async def test_prefix_disabled_memory_url_finds_the_short_permalink(
 
     assert [row["permalink"] for row in response.data["results"]] == ["notes/shared"]
     assert response.data["total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_slash_bearing_project_permalink_memory_url_resolves(
+    mcp_server, client, test_project, tmp_path_factory
+):
+    """A project permalink can carry '/': 'team/docs' is one project, not a workspace (#2293).
+
+    The memory URL's prefix is the whole project permalink, so no segment of it may be
+    read as a workspace slug -- that would search 'team/team/docs/notes/x' and miss the
+    note whose stored permalink is 'team/docs/notes/x'.
+    """
+    home = tmp_path_factory.mktemp("team-docs")
+    async with Client(mcp_server) as mcp:
+        await mcp.call_tool("bm_project_create", {"name": "team/docs", "path": str(home)})
+        await mcp.call_tool(
+            "bm_write",
+            {
+                "project": "team/docs",
+                "identifier": "notes/x.md",
+                "content": "# X\n\nA note in a slash-bearing project.",
+            },
+        )
+        response = await mcp.call_tool(
+            "bm_search",
+            {
+                "project": "team/docs",
+                "query": "memory://team/docs/notes/x",
+                "output_format": "json",
+            },
+        )
+
+    assert [row["permalink"] for row in response.data["results"]] == ["team/docs/notes/x"]
+    assert response.data["total"] == 1
