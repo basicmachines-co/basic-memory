@@ -29,6 +29,15 @@ from basic_memory.document_ingestion.bounded_process import (
 PDF_INSPECTOR_ENGINE = "firecrawl/pdf-inspector"
 PDF_INSPECTOR_WORKER_MODULE = "basic_memory.document_ingestion.pdf_inspector_worker"
 
+# pdf-inspector hands its work to a native thread pool, and glibc gives every
+# thread its own 64 MiB malloc arena. On an 8-CPU host that pool reserves ~340
+# MiB of address space it never touches, so a one-page document reaches ~510 MiB
+# of VmSize at ~71 MiB resident and then aborts on its first 1 MiB allocation:
+# the worker's own 512 MiB RLIMIT_AS is already spent on reservations. Capping
+# the arena count keeps the same run near 129 MiB of VmSize and ~72 MiB
+# resident, inside the unchanged limit.
+PDF_INSPECTOR_WORKER_ENV_DEFAULTS = {"MALLOC_ARENA_MAX": "1"}
+
 
 class PdfInspectorPdfType(StrEnum):
     """PDF classifications exposed by pdf-inspector."""
@@ -154,6 +163,7 @@ class PdfInspector:
                     pdf_bytes,
                     timeout_seconds=self.limits.timeout_seconds,
                     max_output_bytes=self.limits.max_output_bytes,
+                    env_defaults=PDF_INSPECTOR_WORKER_ENV_DEFAULTS,
                 )
             except BoundedProcessSpawnError as error:
                 raise PdfInspectorProcessError(
