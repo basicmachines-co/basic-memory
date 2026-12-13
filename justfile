@@ -60,6 +60,13 @@ test-unit-sqlite *args:
 # them, and the Postgres integration suite covers MCP against Postgres end to end.
 POSTGRES_UNIT_EXCLUDES := "--exclude tests/mcp --exclude tests/cli"
 
+# CLI, agent and stdio transport integration suites are left out on Postgres: they drive
+# CliRunner, agent wiring and real subprocesses, none of which speak SQL, and the stdio
+# server's child environment carries no BASIC_MEMORY_TEST_POSTGRES so it runs SQLite
+# inside anyway. The SQLite job still runs them, and every DB, search, sync and
+# MCP-data integration test stays on Postgres.
+POSTGRES_INT_EXCLUDES := "--exclude test-int/cli --exclude test-int/test_pydantic_ai_capability.py --exclude test-int/mcp/test_note_changed_events_stdio.py"
+
 # Run unit tests against Postgres; e.g. just test-unit-postgres --splits 3 --group 1
 [positional-arguments]
 test-unit-postgres *args:
@@ -75,7 +82,7 @@ test-int-sqlite *args:
 # a killed process does not prove that the selected suite finished successfully.
 [positional-arguments]
 test-int-postgres *args:
-    BASIC_MEMORY_ENV=test BASIC_MEMORY_TEST_POSTGRES=1 uv run python scripts/run_tests.py test-int {{PYTEST_SPLIT_FLAGS}} "$@" -- -p pytest_mock -v {{PYTEST_COV_FLAGS}} {{PYTEST_XDIST_FLAGS}} {{PYTEST_FLAGS}} -m "not semantic and not benchmark"
+    BASIC_MEMORY_ENV=test BASIC_MEMORY_TEST_POSTGRES=1 uv run python scripts/run_tests.py test-int {{POSTGRES_INT_EXCLUDES}} {{PYTEST_SPLIT_FLAGS}} "$@" -- -p pytest_mock -v {{PYTEST_COV_FLAGS}} {{PYTEST_XDIST_FLAGS}} {{PYTEST_FLAGS}} -m "not semantic and not benchmark"
 
 # Run the named test files or directories for local iteration. Name the tests your
 # change touches; CI runs the full SQLite + Postgres matrix. There is no change-based
