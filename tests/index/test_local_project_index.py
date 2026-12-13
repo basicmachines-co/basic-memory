@@ -2871,6 +2871,7 @@ class RuntimeFactoryEntityService:
 class RecordingLocalIndexProjectDependencyProvider:
     dependencies: LocalIndexProjectDependencies
     seen_projects: list[Project] = field(default_factory=list)
+    seen_session_makers: list[async_sessionmaker[AsyncSession] | None] = field(default_factory=list)
 
     async def dependencies_for_project(
         self,
@@ -2878,8 +2879,8 @@ class RecordingLocalIndexProjectDependencyProvider:
         *,
         session_maker: async_sessionmaker[AsyncSession] | None = None,
     ) -> LocalIndexProjectDependencies:
-        del session_maker
         self.seen_projects.append(project)
+        self.seen_session_makers.append(session_maker)
         return self.dependencies
 
 
@@ -2916,12 +2917,49 @@ async def test_local_project_index_runtime_factory_composes_inline_runtime(
     runtime = await factory.runtime_for_project(project)
 
     assert dependency_provider.seen_projects == [project]
+    assert dependency_provider.seen_session_makers == [None]
     assert isinstance(runtime.observed_file_source, LocalProjectIndexObservedFileSource)
     assert isinstance(runtime.change_detector, ChangeDetector)
     assert isinstance(runtime.maintenance_runner, StoreProjectIndexMaintenanceRunner)
     assert isinstance(runtime.completion_relation_runtime, RepositoryRelationResolutionRuntime)
     assert isinstance(runtime.batch_enqueuer, LocalProjectIndexBatchEnqueuer)
     assert runtime.batch_size == 3
+
+
+async def test_local_project_index_runtime_factory_uses_the_host_session_maker(
+    tmp_path: Path,
+) -> None:
+    """The runtime reads the database its host serves, not a second engine from config."""
+    dependencies = LocalIndexProjectDependencies(
+        file_service=FileService(tmp_path),
+        file_indexer=RecordingMarkdownFileIndexer(),
+        file_batch_indexer=RecordingBatchIndexer(),
+        session_maker=async_sessionmaker(),
+        project_id=12,
+        entity_repository=RuntimeFactoryEntityRepository(),
+        relation_repository=RuntimeFactoryRelationRepository(),
+        link_resolver=RuntimeFactoryLinkResolver(),
+        search_service=RuntimeFactorySearchIndex(),
+        entity_service=RuntimeFactoryEntityService(),
+    )
+    dependency_provider = RecordingLocalIndexProjectDependencyProvider(dependencies)
+    host_session_maker: async_sessionmaker[AsyncSession] = async_sessionmaker()
+
+    factory = LocalProjectIndexRuntimeFactory(
+        dependency_provider=dependency_provider,
+        session_maker=host_session_maker,
+    )
+    project = Project(
+        id=12,
+        external_id="project-12",
+        name="Local",
+        permalink="local",
+        path="local-project",
+    )
+
+    await factory.dependencies_for_project(project)
+
+    assert dependency_provider.seen_session_makers == [host_session_maker]
 
 
 @dataclass(frozen=True)
