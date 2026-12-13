@@ -43,6 +43,7 @@ from basic_memory.mcp.project_context_identifiers import (
 from basic_memory.mcp.workspace_project_index import (
     WorkspaceProjectEntry,
     WorkspaceProjectIndex,
+    WorkspaceProjectLookupMiss,
     build_workspace_project_index,
     resolve_workspace_project_from_index,
 )
@@ -1916,6 +1917,63 @@ async def test_qualified_name_beats_a_colliding_whole_permalink():
         index, "22222222-2222-2222-2222-222222222222"
     )
     assert by_id.project.name == "acme/docs"
+
+
+@pytest.mark.asyncio
+async def test_a_scoped_index_does_not_decide_a_whole_permalink_reading():
+    """A one-workspace snapshot cannot answer a workspace-agnostic reading.
+
+    'ws/main' resolves to whichever workspace holds a project of that name,
+    with the default workspace breaking ties. A scoped index holds only the
+    workspace the caller named, so its match is that workspace's project by
+    construction — accepting it would route the same command to two different
+    tenants depending on which snapshot answered (#2305 review).
+    """
+    ws = WorkspaceInfo(
+        tenant_id="ws-tenant",
+        workspace_type="organization",
+        slug="ws",
+        name="Ws",
+        role="editor",
+        is_default=False,
+    )
+    team = WorkspaceInfo(
+        tenant_id="team-tenant",
+        workspace_type="organization",
+        slug="team",
+        name="Team",
+        role="editor",
+        is_default=False,
+    )
+    ws_main = WorkspaceProjectEntry(
+        workspace=ws,
+        project=ProjectItem(
+            id=2,
+            external_id="22222222-2222-2222-2222-222222222222",
+            name="ws/main",
+            path="/app/data/ws/main",
+        ),
+    )
+    team_main = WorkspaceProjectEntry(
+        workspace=team,
+        project=ProjectItem(
+            id=3,
+            external_id="33333333-3333-3333-3333-333333333333",
+            name="ws/main",
+            path="/app/data/ws/main",
+        ),
+    )
+
+    scoped = build_workspace_project_index((ws, team), (ws_main,), scoped_workspace=ws)
+    with pytest.raises(WorkspaceProjectLookupMiss):
+        await resolve_workspace_project_from_index(scoped, "ws/main")
+
+    # The full index is what decides, and with no default workspace it is ambiguous.
+    full = build_workspace_project_index((ws, team), (ws_main, team_main))
+    with pytest.raises(ValueError, match="exists in multiple workspaces") as raised:
+        await resolve_workspace_project_from_index(full, "ws/main")
+    assert "ws/ws/main" in str(raised.value)
+    assert "team/ws/main" in str(raised.value)
 
 
 @pytest.mark.asyncio

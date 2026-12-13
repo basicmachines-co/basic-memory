@@ -4012,6 +4012,71 @@ async def test_a_project_named_like_a_qualified_route_resolves_on_the_wider_retr
 
 
 @pytest.mark.asyncio
+async def test_a_whole_permalink_fallback_widens_before_it_picks_a_workspace(
+    config_manager, monkeypatch
+):
+    """'ws/main' must be decided over every workspace, never on the scoped read.
+
+    A scoped index holds one workspace, so its whole-permalink match is that
+    workspace's project by construction. Accepting it would resolve inside 'ws'
+    here and jump to the default workspace's same-named project on a full index
+    — same command, two tenants, depending on which snapshot answered.
+    """
+    import basic_memory.mcp.project_context as project_context
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+    cloud.projects["ws-tenant"] = [
+        _project("ws/main", id=8, external_id="88888888-8888-8888-8888-888888888888")
+    ]
+    # 'personal' is the fixture's default workspace; its same-named project wins ties.
+    cloud.projects["personal-tenant"] = [
+        _project("ws/main", id=9, external_id="99999999-9999-9999-9999-999999999999")
+    ]
+
+    entry = await project_context.resolve_workspace_project_identifier("ws/main")
+
+    assert entry.workspace.slug == "personal"
+    assert entry.project.external_id == "99999999-9999-9999-9999-999999999999"
+    # The scoped read, then the widening retry over every workspace.
+    assert cloud.calls.project_listings == [
+        "ws-tenant",
+        "ws-tenant",
+        "team-tenant",
+        "personal-tenant",
+    ]
+    assert cloud.calls.count("/v2/projects/resolve") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_whole_permalink_fallback_widens_and_reports_ambiguity(
+    config_manager,
+    monkeypatch,
+):
+    """The widened pass is what decides ambiguity, so the scoped read must not."""
+    import basic_memory.mcp.project_context as project_context
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+    cloud.projects["ws-tenant"] = [
+        _project("ws/main", id=8, external_id="88888888-8888-8888-8888-888888888888")
+    ]
+    cloud.projects["team-tenant"] = [
+        _project("ws/main", id=9, external_id="99999999-9999-9999-9999-999999999999")
+    ]
+
+    with pytest.raises(ValueError, match="exists in multiple workspaces") as raised:
+        await project_context.resolve_workspace_project_identifier("ws/main")
+
+    assert "ws/ws/main" in str(raised.value)
+    assert "team/ws/main" in str(raised.value)
+    assert cloud.calls.project_listings == [
+        "ws-tenant",
+        "ws-tenant",
+        "team-tenant",
+        "personal-tenant",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_forced_refresh_refetches_and_rewrites_the_disk_cache(config_manager, monkeypatch):
     import basic_memory.mcp.project_context as project_context
     from basic_memory.mcp.discovery_cache import discovery_cache_path

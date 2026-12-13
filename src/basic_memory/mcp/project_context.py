@@ -552,8 +552,10 @@ async def _ensure_workspace_project_index(
     workspace_scope is the workspace half of a '<workspace>/<project>' spelling.
     When it names a workspace, discovery lists that workspace's projects and no
     other's, which is the fan-out #2251 reported. The result is then a partial
-    index: it is never stored in session state, where a later unqualified lookup
-    would see one workspace and silently misroute.
+    index, marked scoped_workspace: it is never stored in session state, where a
+    later unqualified lookup would see one workspace and silently misroute, and
+    it refuses a reading that needs every workspace to decide (the
+    whole-permalink fallback), so the caller widens once before accepting it.
     """
     if force_refresh and context is None:
         # Trigger: a contextless lookup missed, so the caller retried with force_refresh.
@@ -628,6 +630,7 @@ async def _ensure_workspace_project_index(
         workspaces,
         entries,
         failed_workspaces=tuple(failed_workspaces),
+        scoped_workspace=scoped_workspace,
     )
     if failed_workspaces and successful_fetches == 0 and scoped_workspace is None:
         # Trigger: every workspace in a full sweep failed. A scoped sweep asks one
@@ -689,7 +692,10 @@ async def resolve_workspace_project_identifier(
     A miss is retried once against the full index. That pays for the fan-out only
     when the first reading was wrong, and it is what keeps a project literally
     named 'acme/docs' reachable: it lives in whichever workspace holds it, which
-    the qualified reading never looked at.
+    the qualified reading never looked at. A scoped index is partial, so a
+    reading that needs every workspace to decide — the whole-permalink fallback,
+    where 'ws/main' may be a project of that name in any workspace — reports a
+    miss there and is only accepted on the widened, full index.
     """
     workspace_identifier, _project_identifier = _split_qualified_project_identifier(project)
     if workspace_identifier is None:

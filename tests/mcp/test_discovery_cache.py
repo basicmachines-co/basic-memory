@@ -7,6 +7,7 @@ write into a developer's real data dir.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -132,6 +133,29 @@ async def test_another_credential_is_a_miss(config_home):
     await write_cached_workspaces(_config(api_key="bmc_first"), [_workspace("ws-tenant", "ws")])
 
     assert await read_cached_workspaces(_config(api_key="bmc_second")) is None
+
+
+@pytest.mark.asyncio
+async def test_the_cache_identity_follows_the_token_not_the_account(config_home):
+    """Two keys for one account can carry different permissions.
+
+    Isolation therefore has to follow the whole credential: keying the
+    fingerprint on a shared user or a token's `sub` claim would serve one key's
+    project list to another.
+    """
+    read_key = _config(api_key="bmc_same_account_read")
+    write_key = _config(api_key="bmc_same_account_write")
+
+    read_identity = await cache_identity(read_key)
+    write_identity = await cache_identity(write_key)
+    assert read_identity["host"] == write_identity["host"]
+    assert read_identity["credential"] != write_identity["credential"]
+    # Pinned to the keyed digest: CodeQL reads a bare hash of a credential as
+    # weak password hashing (py/weak-sensitive-data-hashing).
+    assert read_identity["credential"] != hashlib.sha256(b"bmc_same_account_read").hexdigest()[:16]
+
+    await write_cached_workspaces(read_key, [_workspace("ws-tenant", "ws")])
+    assert await read_cached_workspaces(write_key) is None
 
 
 @pytest.mark.asyncio
