@@ -189,6 +189,22 @@ class LinkResolver:
         #   aliases, which name the same file) can match; a miss is None, which the
         #   tools report as NOT_FOUND.
         if literal_path and runtime_file_path_is_markdown_note(link_text):
+            # Trigger: the read names the note a link was written in.
+            # Why: 'nested/Release.md' from 'plans/Start.md' is that link's exact
+            #   source-relative target, and the same step a link resolution takes.
+            #   Only the exact relative path counts, so a nearby note never shadows
+            #   the literal target (#2293 review).
+            # Outcome: the nearby note wins when it exists; otherwise the literal
+            #   path below still decides.
+            source_relative = await self._exact_source_relative_path(
+                session=session,
+                link_text=link_text,
+                source_path=source_path,
+                load_relations=load_relations,
+            )
+            if source_relative is not None:
+                return EntityMatch(entity=source_relative, exact=True)
+
             # A note that declares this exact string as its permalink keeps it: that is a
             # stored identity (#2024), not a shorter spelling of the path.
             claimed = await self.entity_repository.get_by_permalink(
@@ -203,6 +219,24 @@ class LinkResolver:
             )
             if len(titled) == 1:
                 return EntityMatch(entity=titled[0], exact=True)
+            found = await self.entity_repository.get_by_file_path(
+                session, link_text, load_relations=load_relations
+            )
+            if found:
+                return EntityMatch(entity=found, exact=True)
+            alias = await self.entity_repository.get_unique_by_file_path_alias(
+                session, link_text, load_relations=load_relations
+            )
+            return EntityMatch(entity=alias, exact=True) if alias else None
+
+        # Trigger: a literal resource path ('.png', '.txt') with an explicit project.
+        # Why: the prefix-stripping readings below treat '<project>/assets/a.png' as the
+        #   shorter 'assets/a.png', so a missing nested resource could select the root
+        #   file for a read, move or delete (#2293 review).
+        # Outcome: only a file stored at exactly that path resolves; a miss is None.
+        #   A suffix is what makes the text a resource path; a bare title or permalink
+        #   keeps the ordinary resolution below.
+        if literal_path and Path(link_text).suffix:
             found = await self.entity_repository.get_by_file_path(
                 session, link_text, load_relations=load_relations
             )
@@ -401,6 +435,39 @@ class LinkResolver:
             Tuple of (normalized_text, alias or None)
         """
         return normalize_link_text(link_text)
+
+    async def _exact_source_relative_path(
+        self,
+        *,
+        session: AsyncSession,
+        link_text: str,
+        source_path: Optional[str],
+        load_relations: bool,
+    ) -> Optional[Entity]:
+        """The file a link names relative to the note it was written in, when it exists.
+
+        Only the exact spelling counts, with and without a '.md' suffix. The forgiving
+        alias spelling stays deferred to :meth:`_resolve_in_project`, so a nearby file
+        cannot shadow the literal target a supplied project asks for.
+        """
+        if source_path is None or "/" not in source_path or "/" not in link_text:
+            return None
+        source_folder = source_path.rsplit("/", 1)[0]
+        if not source_folder:
+            return None
+        relative_path = f"{source_folder}/{link_text}"
+        spellings = (
+            (relative_path,)
+            if relative_path.endswith(".md")
+            else (f"{relative_path}.md", relative_path)
+        )
+        for spelling in spellings:
+            entity = await self.entity_repository.get_by_file_path(
+                session, spelling, load_relations=load_relations
+            )
+            if entity:
+                return entity
+        return None
 
     async def _resolve_in_project(
         self,

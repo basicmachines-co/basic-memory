@@ -724,3 +724,26 @@ async def test_read_link_uses_the_source_folder(client, test_project):
         result = await read_json(link, source_path="plans/Start.md", project=project)
         assert result["file_path"] == "plans/Release.md"
         assert "Nearby copy" in result["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_literal_link_resolves_relative_to_its_source(client, test_project):
+    """`nested/Release.md` from `plans/Start.md` names `plans/nested/Release.md` (#2293)."""
+    project = test_project.name
+    await _write(project, "Release", "Root copy", directory="nested")
+    await _write(project, "Release", "Nearby copy", directory="plans/nested")
+    await _write(project, "Start", "[[nested/Release]]", directory="plans")
+
+    result = await read_json("nested/Release.md", source_path="plans/Start.md", project=project)
+
+    assert result["file_path"] == "plans/nested/Release.md"
+    assert "Nearby copy" in result["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_literal_resource_path_never_falls_back_to_the_root_file(
+    client, test_project, non_note_files
+):
+    """`<project>/source.txt` names a nested resource, never the root `source.txt` (#2293)."""
+    with pytest.raises(ToolError, match="^NOT_FOUND:"):
+        await bm_read(f"{test_project.name}/source.txt", project=test_project.name)
