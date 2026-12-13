@@ -200,7 +200,9 @@ def _format_context_markdown(graph: GraphContext, project: str, *, compact: bool
         "bodies; read chosen notes with bm_read. When `relations_pending` is true, a "
         "link that names a returned note has been written but not resolved yet: a "
         "missing backlink is not proof the note has none. Retry shortly instead of "
-        "concluding or sleeping."
+        "concluding or sleeping. `output_format='json'`, the default, returns results (each "
+        "primary result with its observations, relations and related results), the metadata "
+        "block, has_more and relations_pending."
     ),
     tags={"navigation"},
     annotations={
@@ -225,7 +227,7 @@ async def bm_context(
         ),
     ],
     depth: Annotated[
-        int, Field(ge=1, le=MAX_CONTEXT_DEPTH, description="Relation hops to follow (1-5).")
+        int, Field(ge=1, le=MAX_CONTEXT_DEPTH, description="Relation hops to follow.")
     ] = 1,
     since: Since = "7d",
     all_time: Annotated[
@@ -236,7 +238,7 @@ async def bm_context(
         Field(
             ge=0,
             le=MAX_CONTEXT_RELATED_RESULTS,
-            description="Most related results to return (0-100).",
+            description="Most related results to return; 0 returns none.",
         ),
     ] = 10,
     compact: Annotated[
@@ -250,7 +252,7 @@ async def bm_context(
             ge=1,
             le=MAX_CONTEXT_PAGE_SIZE,
             validation_alias=AliasChoices("page_size", "limit", "per_page"),
-            description=f"Primary results per page (1-{MAX_CONTEXT_PAGE_SIZE}).",
+            description="Primary results per page.",
         ),
     ] = 10,
     output_format: OutputFormat = "json",

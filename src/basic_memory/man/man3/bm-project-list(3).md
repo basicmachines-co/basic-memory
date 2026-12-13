@@ -35,7 +35,7 @@ The shell counterpart is `bm project list`.
 
 ## PARAMETERS
 
-- **output_format** (optional, default: "text")
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
 

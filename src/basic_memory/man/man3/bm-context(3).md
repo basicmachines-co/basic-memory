@@ -49,14 +49,14 @@ than concluding "no backlinks": do not sleep, and do not reindex.
 
 - **identifier** (string, required) — Where to start: a note path, permalink, memory:// URL, or a pattern such as 'specs/*'. A path or pattern is inside the project you name, so do not repeat the project name in it.
 - **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule.
-- **depth** (integer, optional, default: 1) — Relation hops to follow (1-5).
+- **depth** (integer, optional, default: 1) — Relation hops to follow.
 - **since** (string, optional, default: "7d") — How far back to look: '7d', '24h', '2 days ago', 'last week', or a date. Windows shorter than one day are widened to one day.
 - **all_time** (boolean, optional, default: False) — Ignore since and include older connections.
-- **max_related** (integer, optional, default: 10) — Most related results to return (0-100).
+- **max_related** (integer, optional, default: 10) — Most related results to return; 0 returns none.
 - **compact** (boolean, optional, default: False) — Omit note bodies and observations; keep the graph shape.
-- **page** (integer, optional, default: 1) — Page number.
-- **page_size** (integer, optional, default: 10) — Primary results per page (1-50).
-- **output_format** (optional, default: "json")
+- **page** (integer, optional, default: 1) — Page number, counted from 1. A result that has more names the call that fetches the next page.
+- **page_size** (integer, optional, default: 10) — Primary results per page.
+- **output_format** (string, optional, default: "json") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
 

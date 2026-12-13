@@ -32,7 +32,8 @@ from basic_memory.schemas.directory import DirectoryListResponse, DirectorySortO
         "title, date and id. `project` is required; '/' lists its root. Discover projects "
         "with bm_project_list(). Filter files with `glob` "
         "and order them with `sort`. For a recursive search by name or frontmatter, use "
-        "bm_find."
+        "bm_find. `output_format='json'` returns nodes (each a folder or a file, with its "
+        "path, title and id), total, page, page_size and has_more."
     ),
     tags={"navigation", "notes"},
     annotations={

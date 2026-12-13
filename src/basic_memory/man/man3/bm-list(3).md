@@ -43,9 +43,9 @@ The shell counterpart is ls(1).
 - **path** (string, optional, default: "/") — A directory in the project, e.g. 'specs' or 'specs/active'. '/' is the project root. A leading folder is always a folder, even when it matches a project name.
 - **glob** (string | null, optional, default: None) — File-name glob, e.g. '*.md' or '*meeting*'.
 - **sort** (string | null, optional, default: None) — File order. Folders always come first.
-- **page** (integer, optional, default: 1) — Page number.
-- **page_size** (integer, optional, default: 10) — Results per page (1-100).
-- **output_format** (optional, default: "text")
+- **page** (integer, optional, default: 1) — Page number, counted from 1. A result that has more names the call that fetches the next page.
+- **page_size** (integer, optional, default: 10) — Results per page. A result that has more names the next call.
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
 

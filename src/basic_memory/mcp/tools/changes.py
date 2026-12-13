@@ -5,7 +5,7 @@ journal. note.changed events carry that position; a client that sees a jump, or 
 truncated event stream, reads what it missed here and continues from `next_after`.
 """
 
-from typing import Annotated, Any
+from typing import Annotated
 
 from fastmcp import Context
 from pydantic import Field
@@ -15,7 +15,11 @@ from basic_memory.mcp.note_targets import open_project_target
 from basic_memory.mcp.refusals import refusal
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.tool_params import OutputFormat, ProjectParam
-from basic_memory.schemas.v2.project_changes import CursorAheadOfHeadDetail, ProjectChange
+from basic_memory.schemas.v2.project_changes import (
+    CursorAheadOfHeadDetail,
+    ProjectChange,
+    ProjectChangesResponse,
+)
 
 MAX_CHANGES_PAGE = 1000
 
@@ -27,7 +31,10 @@ MAX_CHANGES_PAGE = 1000
         "List a project's note changes (created, updated, moved, deleted) after a journal "
         "position, oldest first. Positions rise by one per change. Pass after=0 for the "
         "whole journal, or the last position you saw (from a note.changed event or an "
-        "earlier call) to catch up; continue from next_after while has_more is true."
+        "earlier call) to catch up; continue from next_after while has_more is true. Each "
+        "change carries position, operation, file_path, previous_file_path (a move), "
+        "db_checksum, source and user_id; the page carries head, the position every change "
+        "is committed up to, next_after, has_more, and after."
     ),
     tags={"navigation", "notes"},
     annotations={
@@ -49,7 +56,7 @@ async def bm_changes(
     *,
     project: ProjectParam,
     context: Context | None = None,
-) -> str | dict[str, Any]:
+) -> str | ProjectChangesResponse:
     """Read one page of the project's change journal."""
     async with open_project_target("/", project, context, output_format=output_format) as target:
         page = await ProjectClient(target.client).list_changes(
@@ -83,6 +90,9 @@ async def bm_changes(
         )
         for change in page.changes
     ]
+    # The JSON result is the page's own dump, so an in-process caller reads a plain dict;
+    # the return annotation names the model, which is what the advertised output schema
+    # describes.
     if output_format == "json":
         return page.model_copy(update={"changes": changes}).model_dump(mode="json")
     return _format_text(changes, head=page.head, next_after=page.next_after, more=page.has_more)

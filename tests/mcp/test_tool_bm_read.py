@@ -10,12 +10,14 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from fastmcp import Client
 from fastmcp.exceptions import ToolError
 from mcp.types import EmbeddedResource, ImageContent
 from PIL import Image as PILImage
 
 from basic_memory import db
 from basic_memory.index.local_project import LocalProjectIndexRunner
+from basic_memory.mcp.server import mcp
 from basic_memory.mcp.tools import bm_read, bm_write
 from basic_memory.workspace_context import workspace_permalink_context
 
@@ -280,6 +282,70 @@ async def test_a_text_file_reads_a_line_range(client, test_project, non_note_fil
     assert text.startswith("Lines 2-3 of 5; next: start_line=4, end_line=5")
     assert "frontmatter" not in text
     assert "3: Call me Ishmael." in text
+
+
+@pytest.mark.asyncio
+async def test_the_file_payloads_are_the_ones_the_description_names(
+    client, test_project, non_note_files
+):
+    """bm_read documents three JSON shapes; pin the two file ones against the prose."""
+    description = (
+        next(
+            tool.description
+            for tool in await mcp.list_tools(run_middleware=False)
+            if tool.name == "bm_read"
+        )
+        or ""
+    )
+
+    whole = await read_json(non_note_files["json"], project=test_project.name)
+    sliced = await read_json(
+        non_note_files["txt"], project=test_project.name, start_line=1, end_line=2
+    )
+
+    stated_whole = {"title", "file_path", "content_type", "content", "checksum"}
+    stated_sliced = {
+        "title",
+        "file_path",
+        "content_type",
+        "content",
+        "start_line",
+        "end_line",
+        "total_lines",
+        "has_more",
+        "next_start_line",
+        "next_end_line",
+    }
+
+    assert set(whole) == stated_whole
+    assert set(sliced) == stated_sliced
+    for key in stated_whole | stated_sliced:
+        assert key in description, key
+
+    # The same two shapes on the wire: bm_read advertises no output schema, so the
+    # in-memory client returns the dict bare (no `result` wrapper as bm_changes has).
+    async with Client(mcp) as mcp_client:
+        whole_wire = await mcp_client.call_tool(
+            "bm_read",
+            {
+                "identifier": non_note_files["json"],
+                "output_format": "json",
+                "project": test_project.name,
+            },
+        )
+        sliced_wire = await mcp_client.call_tool(
+            "bm_read",
+            {
+                "identifier": non_note_files["txt"],
+                "output_format": "json",
+                "project": test_project.name,
+                "start_line": 1,
+                "end_line": 2,
+            },
+        )
+
+    assert set(whole_wire.structured_content or {}) == stated_whole
+    assert set(sliced_wire.structured_content or {}) == stated_sliced
 
 
 @pytest.mark.asyncio

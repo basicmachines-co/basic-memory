@@ -160,7 +160,14 @@ MAX_PAGE_SIZE = 100
 
 Page = Annotated[
     int,
-    Field(ge=1, validation_alias=AliasChoices("page", "page_number"), description="Page number."),
+    Field(
+        ge=1,
+        validation_alias=AliasChoices("page", "page_number"),
+        description=(
+            "Page number, counted from 1. A result that has more names the call that "
+            "fetches the next page."
+        ),
+    ),
 ]
 
 PageSize = Annotated[
@@ -169,7 +176,7 @@ PageSize = Annotated[
         ge=1,
         le=MAX_PAGE_SIZE,
         validation_alias=AliasChoices("page_size", "limit", "per_page"),
-        description=f"Results per page (1-{MAX_PAGE_SIZE}).",
+        description="Results per page. A result that has more names the next call.",
     ),
 ]
 
@@ -211,7 +218,16 @@ class Pagination:
 
 # --- Output ---
 
-type OutputFormat = Literal["text", "json"]
+OUTPUT_FORMAT_DESCRIPTION = (
+    "`text` renders the result to read; `json` returns the same result as structured "
+    "content, in the shape this tool's description gives. A refusal is an error in both "
+    "formats, and an image or document comes back as the file itself, not as structured "
+    "content. The default differs per tool."
+)
+
+# The format is an argument of its own, not a rendering hint: the same call returns the
+# same facts either way, so a description names what comes back, never a second query.
+OutputFormat = Annotated[Literal["text", "json"], Field(description=OUTPUT_FORMAT_DESCRIPTION)]
 
 # --- Filters and item kinds ---
 
