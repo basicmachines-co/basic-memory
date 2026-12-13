@@ -225,6 +225,19 @@ class LinkResolver:
             )
             if found:
                 return EntityMatch(entity=found, exact=True)
+            # Trigger: the source-relative spelling differs from the stored path only in
+            #   case or underscores ('nested/release.md' for 'plans/nested/Release.md').
+            # Why: the link still names that nearby file; the project-wide alias below
+            #   looks the identifier up at the project root instead and misses it.
+            # Outcome: the unique nearby alias wins; a collision or a miss keeps None.
+            nearby = await self._alias_source_relative_path(
+                session=session,
+                link_text=link_text,
+                source_path=source_path,
+                load_relations=load_relations,
+            )
+            if nearby is not None:
+                return EntityMatch(entity=nearby, exact=True)
             alias = await self.entity_repository.get_unique_by_file_path_alias(
                 session, link_text, load_relations=load_relations
             )
@@ -238,6 +251,18 @@ class LinkResolver:
         #   ('Release 2.0', 'main/release-2.0') keeps the ordinary resolution below.
         # Outcome: only a file stored at exactly that path resolves; a miss is None.
         if literal_path and has_non_markdown_file_extension(link_text):
+            # Trigger: a nested resource link ('nested/source.txt') from 'plans/Start.md'.
+            # Why: a resource link is relative to the note it was written in, so the
+            #   nearby file outranks a root file of the same name.
+            # Outcome: the source-relative file wins when it exists; the exact path as
+            #   written and the project-wide alias still follow.
+            relative_path = self._source_relative_path(link_text, source_path)
+            if relative_path is not None:
+                nearby = await self.entity_repository.get_by_file_path(
+                    session, relative_path, load_relations=load_relations
+                )
+                if nearby:
+                    return EntityMatch(entity=nearby, exact=True)
             found = await self.entity_repository.get_by_file_path(
                 session, link_text, load_relations=load_relations
             )
@@ -437,6 +462,26 @@ class LinkResolver:
         """
         return normalize_link_text(link_text)
 
+    def _source_relative_path(self, link_text: str, source_path: Optional[str]) -> Optional[str]:
+        """The path a link names relative to the note it was written in, as written.
+
+        Both sides must be nested: a root source folder has no folder of its own to be
+        relative to, and a bare name is a project-wide identifier, not a relative path.
+        """
+        if source_path is None or "/" not in source_path or "/" not in link_text:
+            return None
+        source_folder = source_path.rsplit("/", 1)[0]
+        if not source_folder:
+            return None
+        return f"{source_folder}/{link_text}"
+
+    @staticmethod
+    def _source_relative_spellings(relative_path: str) -> tuple[str, ...]:
+        """The spellings that can name the same Markdown file: the '.md' form, then as written."""
+        if relative_path.endswith(".md"):
+            return (relative_path,)
+        return (f"{relative_path}.md", relative_path)
+
     async def _exact_source_relative_path(
         self,
         *,
@@ -448,22 +493,42 @@ class LinkResolver:
         """The file a link names relative to the note it was written in, when it exists.
 
         Only the exact spelling counts, with and without a '.md' suffix. The forgiving
-        alias spelling stays deferred to :meth:`_resolve_in_project`, so a nearby file
-        cannot shadow the literal target a supplied project asks for.
+        alias spelling is a separate, later step, so a nearby file cannot shadow the
+        literal target a supplied project asks for.
         """
-        if source_path is None or "/" not in source_path or "/" not in link_text:
+        relative_path = self._source_relative_path(link_text, source_path)
+        if relative_path is None:
             return None
-        source_folder = source_path.rsplit("/", 1)[0]
-        if not source_folder:
-            return None
-        relative_path = f"{source_folder}/{link_text}"
-        spellings = (
-            (relative_path,)
-            if relative_path.endswith(".md")
-            else (f"{relative_path}.md", relative_path)
-        )
-        for spelling in spellings:
+        for spelling in self._source_relative_spellings(relative_path):
             entity = await self.entity_repository.get_by_file_path(
+                session, spelling, load_relations=load_relations
+            )
+            if entity:
+                return entity
+        return None
+
+    async def _alias_source_relative_path(
+        self,
+        *,
+        session: AsyncSession,
+        link_text: str,
+        source_path: Optional[str],
+        load_relations: bool,
+    ) -> Optional[Entity]:
+        """The source-relative file whose spelling differs only in case or underscore.
+
+        Trigger: a literal link such as 'nested/release.md' written in 'plans/Start.md'.
+        Why: the file is stored as 'plans/nested/Release.md', so only the forgiving alias
+          finds it; the project-wide alias lookup would look for 'release.md' at the
+          root instead, and a fuzzy search would let a neighbour shadow the link target.
+        Outcome: the unique nearby alias resolves; a collision or a miss is None, and the
+          literal lookups after this decide.
+        """
+        relative_path = self._source_relative_path(link_text, source_path)
+        if relative_path is None:
+            return None
+        for spelling in self._source_relative_spellings(relative_path):
+            entity = await self.entity_repository.get_unique_by_file_path_alias(
                 session, spelling, load_relations=load_relations
             )
             if entity:
