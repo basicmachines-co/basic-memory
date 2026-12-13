@@ -53,9 +53,10 @@ Only the surrounding separators and a leading `./` are notation — the plain
 listing reads them the same way, so one `PATH` names one subtree with or
 without `--meta`. Everything else belongs to the path, including whitespace: a
 directory named `" specs "` is addressed by that exact spelling.
-`PATH` may also start with the project's own name
-(`bm find myproject --meta ... --project myproject`) — that prefix is a mount
-point rather than a subtree, and scopes to that project's root.
+`PATH` may start with the name of a project you can address
+(`bm find myproject/docs --meta ...`), which scopes the call to that project's
+root only when `--project` is omitted. Under `--project` that same spelling is
+an ordinary subfolder of that name, so drop the prefix.
 
 Without `--project` the configured default project is used. A path may start
 with the project's own name (`<project>/<path>`) when it agrees with `--project`;

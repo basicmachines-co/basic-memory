@@ -158,8 +158,12 @@ Project names are user-specific. To discover what's available before scoping a s
 bm_project_list()
 ```
 
-A qualified `memory://` URL (e.g. `memory://research/papers/crdt`) must agree
-with `project`; the prefix does not replace that required parameter.
+A `memory://` URL (e.g. `memory://research/papers/crdt`) names a note by its
+stored permalink, and its prefix routes a call when you omit `project`. When you
+pass `project` too, that prefix is never compared with it — the whole path is
+inside the named project, so `bm_read(identifier="memory://research/papers/crdt",
+project="main")` reads the nested path `research/papers/crdt` in project main (or
+finds nothing). Drop a prefix that names the project you pass.
 
 For an explicitly broader search, use one of these scopes instead:
 

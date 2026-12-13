@@ -49,8 +49,9 @@ the destination is never replaced, and a locked note is refused. A directory
 moves note by note; files that are not notes stay, and the result lists
 whatever did not move.
 
-A `destination` that starts with another project's name, without
-`destination_project`, is refused rather than becoming a folder of that name.
+A `destination` that starts with another project's name is a folder of that
+name inside `project`; pass `destination_project` to move into that other
+project itself.
 
 ## PARAMETERS
 
