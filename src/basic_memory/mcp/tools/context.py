@@ -14,6 +14,7 @@ from pydantic import AliasChoices, Field
 from basic_memory.config import ConfigManager
 from basic_memory.mcp.clients import MemoryClient
 from basic_memory.mcp.note_targets import open_project_target
+from basic_memory.mcp.observation_categories import NON_ASSERTION_CONTEXT_CLAUSE
 from basic_memory.mcp.project_context_identifiers import canonical_memory_path_for_active_route
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.refusals import refusal
@@ -202,7 +203,7 @@ def _format_context_markdown(graph: GraphContext, project: str, *, compact: bool
         "missing backlink is not proof the note has none. Retry shortly instead of "
         "concluding or sleeping. `output_format='json'`, the default, returns results (each "
         "primary result with its observations, relations and related results), the metadata "
-        "block, has_more and relations_pending."
+        "block, has_more and relations_pending. " + NON_ASSERTION_CONTEXT_CLAUSE
     ),
     tags={"navigation"},
     annotations={
