@@ -14,6 +14,7 @@ from fastmcp import Client
 from httpx import AsyncClient
 
 from basic_memory import db
+import basic_memory.services.note_target_writability as note_target_writability
 from basic_memory.index.local_project import (
     LocalProjectIndexRuntimeFactory,
     run_local_project_index_for_project,
@@ -1994,3 +1995,60 @@ async def test_move_into_existing_local_folder_named_after_project_succeeds(
             },
         )
         assert "Body of Incoming Dir Note." in read_moved.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_move_note_to_an_unwritable_destination_is_refused(
+    mcp_server, app, test_project, monkeypatch
+):
+    """A move into an unwritable destination keeps the source note and its file."""
+
+    def refuse(base_path: Path, file_path: str) -> str:
+        return (
+            f"Cannot write '{base_path / file_path}': '{base_path}' is not writable by this process"
+        )
+
+    async with Client(mcp_server) as client:
+        created = await client.call_tool(
+            "bm_write",
+            {
+                "project": test_project.name,
+                "title": "Move Guard Note",
+                "directory": "source",
+                "content": "# Move Guard Note\n\nThis note stays where it is.",
+                "output_format": "json",
+            },
+        )
+        note = json.loads(created.content[0].text)
+        source = Path(test_project.path) / note["file_path"]
+        original = source.read_text(encoding="utf-8")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(note_target_writability, "note_target_unwritable_reason", refuse)
+            moved = await client.call_tool(
+                "bm_move",
+                {
+                    "project": test_project.name,
+                    "identifier": note["permalink"],
+                    "destination": "locked/moved-note.md",
+                },
+                raise_on_error=False,
+            )
+
+        assert moved.is_error is True
+        text = moved.content[0].text
+        assert text.startswith("FORBIDDEN:"), text
+        assert text.splitlines()[0].endswith("Nothing was moved."), text
+        # The source is intact and the destination was never created.
+        assert source.exists()
+        assert source.read_text(encoding="utf-8") == original
+        assert not (Path(test_project.path) / "locked" / "moved-note.md").exists()
+        read = await client.call_tool(
+            "bm_read",
+            {
+                "project": test_project.name,
+                "identifier": note["permalink"],
+                "include_frontmatter": False,
+            },
+        )
+        assert "This note stays where it is." in read.content[0].text

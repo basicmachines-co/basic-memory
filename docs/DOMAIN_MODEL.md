@@ -227,6 +227,16 @@ the resulting file version and checksum, and publishes the derived graph and sea
 The DB-first accept path does not create a proprietary document model: the accepted value is still
 Markdown, and materialization produces the portable file representation.
 
+On a local runtime, where the filesystem is the source of truth, an accepted write first probes the
+note's destination (the nearest existing directory inside the project, plus the file itself on
+Windows, where replacing a read-only file fails) and refuses a clearly unwritable one before the
+accept: the API answers 403/`FORBIDDEN`, nothing is stored, and none of the tools' state exists to
+be read. The probe is advisory, not a guarantee — a process running as root or with
+`CAP_DAC_OVERRIDE` reads as writable, POSIX ACLs and network filesystems can disagree, and it is a
+snapshot taken before the write. A miss keeps the behavior above: the accepted bytes stay readable,
+the row is published with `file_write_status='failed'`, and startup recovery or
+`bm reindex --search` re-drives materialization once the destination is writable (#2221).
+
 ### Project Registry Authority
 
 Project discovery differs by runtime. Local flows reconcile configured projects with the local
