@@ -124,8 +124,8 @@ async def test_a_permalink_only_frontmatter_keeps_its_fences(
     # would be read as the copy's frontmatter and leave the body.
     body = "\n---\nexample: value\n---\nBody\n"
     (Path(test_project.path) / "notes").mkdir()
-    (Path(test_project.path) / "notes/plan.md").write_text(
-        f"---\npermalink: notes/plan\n---\n{body}", encoding="utf-8"
+    (Path(test_project.path) / "notes/plan.md").write_bytes(
+        f"---\npermalink: notes/plan\n---\n{body}".encode("utf-8")
     )
     await LocalProjectIndexRunner(
         project_repository=project_repository, session_maker=session_maker
@@ -141,6 +141,12 @@ async def test_a_permalink_only_frontmatter_keeps_its_fences(
     moved = await _read(second_project, "inbox/plan.md")
     assert "example" not in moved["frontmatter"]
     assert remove_frontmatter(moved["content"], strip=False) == body
+    # The rewrite regenerates only the frontmatter block, so the bytes after the
+    # closing fence are the note's own body, blank separator line included.
+    _, _, stored_body = (
+        (Path(second_project.path) / "inbox/plan.md").read_bytes().split(b"---\n", 2)
+    )
+    assert stored_body == body.encode("utf-8")
 
 
 @pytest.mark.parametrize(
