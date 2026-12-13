@@ -10,7 +10,7 @@ from typing import Any, Literal
 from basic_memory.mcp.note_targets import PathQualifier
 from basic_memory.schemas.v2.entity import EntityResponseV2
 
-type NoteChangeAction = Literal["created", "updated", "edited", "moved"]
+type NoteChangeAction = Literal["created", "updated", "edited", "moved", "unchanged"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +33,9 @@ class NoteChange:
     requested_file_path: str | None = None
     # Where a moved note was.
     previous_file_path: str | None = None
+    # True when the server answered from the request's idempotency key rather than
+    # changing anything: the result is the first call's, not a second write.
+    replayed: bool = False
 
     @classmethod
     def of(
@@ -43,6 +46,7 @@ class NoteChange:
         paths: PathQualifier,
         requested_file_path: str | None = None,
         previous_file_path: str | None = None,
+        replayed: bool = False,
     ) -> "NoteChange":
         """Describe `note` as the API returned it after the change."""
         # A requested path equal to the written one adds nothing.
@@ -57,6 +61,7 @@ class NoteChange:
             previous_file_path=(
                 None if previous_file_path is None else paths.path(previous_file_path)
             ),
+            replayed=replayed,
         )
 
     def as_json(self) -> dict[str, Any]:
@@ -75,8 +80,18 @@ class NoteChange:
                 headline = f"Moved {self.previous_file_path} to {self.file_path}"
             case "created" | "updated" | "edited":
                 headline = f"{self.action.capitalize()} {self.file_path}"
+            case "unchanged":
+                headline = (
+                    f"Already written: {self.file_path}. "
+                    "This content was already saved; nothing changed."
+                )
         if detail is not None:
             headline += f" ({detail})"
+        # Trigger: the server replayed this request's idempotency key.
+        # Why: the caller must be able to tell a first result from a repeat of it.
+        # Outcome: the report says the change was already applied under that key.
+        if self.replayed:
+            headline += " - already applied (same idempotency_key)"
         lines = [headline]
         if self.requested_file_path is not None:
             lines.append(f"requested: {self.requested_file_path}")

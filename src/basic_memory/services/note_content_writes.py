@@ -7,7 +7,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from types import TracebackType
-from typing import Literal, Protocol, assert_never
+from typing import Any, Literal, Protocol, assert_never
 from uuid import UUID
 
 import logfire
@@ -17,7 +17,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.config_models import note_write_lock_timeout_seconds_from_environment
-from basic_memory.file_utils import ParseError, has_frontmatter, parse_frontmatter
+from basic_memory.file_utils import (
+    ParseError,
+    has_frontmatter,
+    parse_frontmatter,
+    remove_frontmatter,
+)
 
 from basic_memory.indexing.accepted_note_mutation_runner import (
     ACCEPTED_NOTE_DELETE_SOURCE,
@@ -71,11 +76,18 @@ from basic_memory.services.note_write_lock_timeout import (
 )
 from basic_memory.schemas.base import Entity as EntitySchema
 from basic_memory.schemas.request import EditEntityRequest
+from basic_memory.indexing.note_content_read_repair_runner import (
+    NoteContentReadView,
+    note_content_response_payload_from_read_view,
+)
+from basic_memory.models import Entity
 from basic_memory.repository.entity_repository import EntityRepository
+from basic_memory.repository.note_content_repository import NoteContentRepository
 from basic_memory.services.note_write_outcomes import (
     AlreadyExists,
     Created,
     Updated,
+    Unchanged,
     TargetMoved,
     Locked,
     Rejected,
@@ -258,6 +270,78 @@ async def accepted_note_transaction(
         async with _TimedCommit(session.begin()):
             await set_note_write_lock_timeout(session, lock_timeout_seconds)
             yield session
+
+
+def _canonical_frontmatter_value(value: Any) -> Any:
+    """Reduce a frontmatter value to a form both sides of a comparison agree on.
+
+    A stored note round-trips its frontmatter through YAML, which turns dates, numbers and
+    nested maps into Python objects, while a request carries the JSON a tool received.
+    Comparing canonical forms keeps a date or an integer from reading as a change.
+    """
+    match value:
+        case None | bool() | str():
+            return value
+        case Mapping() as mapping:
+            return {str(key): _canonical_frontmatter_value(item) for key, item in mapping.items()}
+        case list() | tuple() as items:
+            return [_canonical_frontmatter_value(item) for item in items]
+        case _:
+            return str(value)
+
+
+def note_write_would_change_nothing(data: EntitySchema, stored_markdown: str) -> bool:
+    """Whether writing ``data`` over ``stored_markdown`` would leave the note as it is.
+
+    An agent whose write succeeded but whose response was lost retries with the same
+    content. The refusal a path that already holds a note used to get reads as "the note is
+    not there", so the agent appends what it already wrote. The write changes nothing when
+    the body is byte-identical and every frontmatter key the request supplies -- from the
+    content, ``title``, ``note_type``, ``tags`` and ``metadata`` -- already has that value
+    in the stored note.
+
+    A key this cannot compare counts as a difference, so the caller still gets the refusal
+    it would get without this check.
+    """
+    if not has_frontmatter(stored_markdown):
+        return False
+
+    request_markdown = data.content or ""
+    has_request_frontmatter = has_frontmatter(request_markdown)
+    request_body = (
+        remove_frontmatter(request_markdown, strip=False)
+        if has_request_frontmatter
+        else request_markdown
+    )
+    # The written document puts the body after the closing fence separated by a blank line
+    # when the content carries no frontmatter of its own, and directly after it when it does
+    # (`schema_to_markdown`'s body separator). Compare the body the same way.
+    written_body = request_body if has_request_frontmatter else f"\n{request_body}"
+    if written_body != remove_frontmatter(stored_markdown, strip=False):
+        return False
+
+    # The written frontmatter is title and type from the arguments, then the content's own
+    # keys, then ``metadata``; the content's title, type and permalink are not frontmatter
+    # keys of the write (the permalink comes from the resolved path), so they are not
+    # compared here.
+    supplied: dict[str, Any] = {"title": data.title, "type": data.note_type}
+    if has_request_frontmatter:
+        supplied.update(
+            {
+                key: value
+                for key, value in parse_frontmatter(request_markdown).items()
+                if key not in ("title", "type", "permalink")
+            }
+        )
+    supplied.update(data.entity_metadata or {})
+
+    stored_frontmatter = parse_frontmatter(stored_markdown)
+    return all(
+        key in stored_frontmatter
+        and _canonical_frontmatter_value(stored_frontmatter[key])
+        == _canonical_frontmatter_value(value)
+        for key, value in supplied.items()
+    )
 
 
 class NoteContentMutationService:
@@ -715,6 +799,14 @@ class NoteContentMutationService:
                     # the request can belong to a different note, such as one moved
                     # away from this path that kept its permalink (#1634).
                     if not overwrite:
+                        unchanged = await self._unchanged_write_payload(
+                            session,
+                            project_id=project.id,
+                            entity=existing,
+                            data=data,
+                        )
+                        if unchanged is not None:
+                            return Unchanged(unchanged)
                         return AlreadyExists(data.file_path, existing_note)
                     target = existing_note
                 elif overwrite:
@@ -830,6 +922,32 @@ class NoteContentMutationService:
                     )
                 case _:
                     raise
+
+    async def _unchanged_write_payload(
+        self,
+        session: AsyncSession,
+        *,
+        project_id: int,
+        entity: Entity,
+        data: EntitySchema,
+    ) -> RuntimeNoteContentResponsePayload | None:
+        """The stored note's payload when this write would change nothing, else None."""
+        stored = await NoteContentRepository(project_id=project_id).get_by_entity_id(
+            session, entity.id
+        )
+        if stored is None:
+            return None
+        if not note_write_would_change_nothing(data, stored.markdown_content):
+            return None
+        payload = note_content_response_payload_from_read_view(
+            NoteContentReadView(entity=entity, note_content=stored)
+        )
+        # Trigger: the note has no accepted markdown payload to answer with.
+        # Why: only a projected note can be reported as already written.
+        # Outcome: the write refuses as it did before this outcome existed.
+        if payload is None:  # pragma: no cover - stored markdown implies a note payload
+            return None
+        return payload
 
     async def create_note(
         self,

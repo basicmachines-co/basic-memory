@@ -46,6 +46,7 @@ from basic_memory.schemas.v2.note_write import (
     NoteLocked,
     NoteRevisionConflict,
     NoteTargetMoved,
+    NoteUnchanged,
     NoteUpdated,
 )
 
@@ -270,7 +271,7 @@ async def _write_copy(
     match outcome:
         case NoteCreated(entity=written):
             return written
-        case NoteAlreadyExists() | NoteTargetMoved():
+        case NoteAlreadyExists() | NoteTargetMoved() | NoteUnchanged():
             raise refusal(
                 "ALREADY_EXISTS",
                 f"A note already exists at '{shown}' in project '{target.project.name}'. "

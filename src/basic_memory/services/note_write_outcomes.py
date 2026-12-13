@@ -6,6 +6,7 @@ from basic_memory.indexing.accepted_note_mutation_runner import (
     AcceptedNoteMutationChange,
     AcceptedNoteMutationRejection,
 )
+from basic_memory.runtime.note_content_responses import RuntimeNoteContentResponsePayload
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +25,17 @@ class Created:
 @dataclass(frozen=True, slots=True)
 class Updated:
     change: AcceptedNoteMutationChange
+
+
+@dataclass(frozen=True, slots=True)
+class Unchanged:
+    """The path already holds exactly what this write asked for, so nothing was written.
+
+    ``payload`` is the stored note's accepted payload: the same thing a create or an
+    update returns, so a repeated write answers with the note that is already there.
+    """
+
+    payload: RuntimeNoteContentResponsePayload
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,5 +78,12 @@ class Rejected:
 
 
 type WriteOutcome = (
-    Created | Updated | AlreadyExists | TargetMoved | Locked | RevisionConflict | Rejected
+    Created
+    | Updated
+    | Unchanged
+    | AlreadyExists
+    | TargetMoved
+    | Locked
+    | RevisionConflict
+    | Rejected
 )

@@ -1,7 +1,7 @@
 """One path-addressed write, with expected outcomes preserved across HTTP."""
 
 from dataclasses import asdict
-from typing import Annotated, assert_never
+from typing import Annotated, Any, Mapping, assert_never
 
 import logfire
 from fastapi import APIRouter, HTTPException, Path
@@ -11,6 +11,7 @@ from basic_memory.deps import (
     EntityRepositoryV2ExternalDep,
     NoteContentMaterializationProviderDep,
     NoteContentMutationServiceDep,
+    NoteContentQueryServiceDep,
     ProjectExternalIdPathDep,
     ProjectRepositoryDep,
     RelationResolutionSchedulerDep,
@@ -24,6 +25,7 @@ from basic_memory.schemas.v2.note_write import (
     NoteLocked,
     NoteRevisionConflict,
     NoteTargetMoved,
+    NoteUnchanged,
     NoteUpdated,
     WriteNoteRequest,
     WriteNoteResponse,
@@ -39,12 +41,54 @@ from basic_memory.services.note_write_outcomes import (
     Rejected,
     RevisionConflict,
     TargetMoved,
+    Unchanged,
     Updated,
 )
+from basic_memory.services.write_receipts import (
+    ReceiptClaim,
+    ReceiptInProgress,
+    ReceiptKeyReused,
+    ReceiptReplay,
+    WriteReceiptService,
+    write_receipt_payload_hash,
+)
+from basic_memory.api.v2.write_receipt_http import (
+    IDEMPOTENCY_KEY_REUSED,
+    WRITE_IN_PROGRESS,
+    idempotency_conflict,
+    replayed_note_entity,
+)
+from basic_memory.services.note_content_reads import NoteContentQueryService
 from basic_memory.utils import build_permalink_resolution_candidates
 from basic_memory.workspace_context import current_workspace_permalink_context
 
 router = APIRouter()
+
+
+async def _replayed_write_response(
+    *,
+    project_external_id: str,
+    stored: Mapping[str, Any],
+    note_content_query_service: NoteContentQueryService,
+) -> WriteNoteResponse:
+    """Answer a retried write with the first call's outcome, marked as a replay."""
+    entity = await replayed_note_entity(
+        project_external_id=project_external_id,
+        stored=stored,
+        note_content_query_service=note_content_query_service,
+    )
+    match stored.get("kind"):
+        case "created":
+            return NoteCreated(entity=entity, replayed=True)
+        case "updated":
+            return NoteUpdated(entity=entity, replayed=True)
+        case "unchanged":
+            return NoteUnchanged(entity=entity, replayed=True)
+        case _:  # pragma: no cover - only these kinds are ever recorded
+            raise idempotency_conflict(
+                code=IDEMPOTENCY_KEY_REUSED,
+                message="The recorded outcome of this idempotency_key is unreadable",
+            )
 
 
 @router.post("/write", response_model=WriteNoteResponse)
@@ -57,6 +101,7 @@ async def write_note(
     session_maker: SessionMakerDep,
     note_content_mutation_service: NoteContentMutationServiceDep,
     note_content_materialization_provider: NoteContentMaterializationProviderDep,
+    note_content_query_service: NoteContentQueryServiceDep,
     relation_resolution_scheduler: RelationResolutionSchedulerDep,
     app_config: AppConfigDep,
 ) -> WriteNoteResponse:
@@ -83,6 +128,52 @@ async def write_note(
                 else None
             ),
         )
+
+        # Trigger: the caller sent an idempotency_key.
+        # Why: a retry of a write whose response was lost must land once, and it must answer
+        # with what the first call did rather than writing the note again.
+        # Outcome: this call owns the key and completes or abandons it, or it answers from
+        # the receipt the first call left and changes nothing.
+        receipts = WriteReceiptService(session_maker=session_maker)
+        claim: ReceiptClaim | None = None
+        if data.idempotency_key is not None:
+            begun = await receipts.begin(
+                project_id=project.id,
+                idempotency_key=data.idempotency_key,
+                operation="write",
+                payload_hash=write_receipt_payload_hash(
+                    operation="write",
+                    project_external_id=project_external_id,
+                    target=data.note.file_path,
+                    payload=data.model_dump(mode="json", exclude={"idempotency_key"}),
+                ),
+            )
+            match begun:
+                case ReceiptClaim():
+                    claim = begun
+                case ReceiptReplay(response=stored):
+                    return await _replayed_write_response(
+                        project_external_id=project_external_id,
+                        stored=stored,
+                        note_content_query_service=note_content_query_service,
+                    )
+                case ReceiptKeyReused():
+                    raise idempotency_conflict(
+                        code=IDEMPOTENCY_KEY_REUSED,
+                        message=(
+                            "This idempotency_key was already used for a different write. "
+                            "Nothing was written."
+                        ),
+                    )
+                case ReceiptInProgress():
+                    raise idempotency_conflict(
+                        code=WRITE_IN_PROGRESS,
+                        message=(
+                            "Another write with this idempotency_key is still running. "
+                            "Retry shortly."
+                        ),
+                    )
+
         try:
             outcome = await note_content_mutation_service.write_note(
                 project_external_id=project_external_id,
@@ -97,44 +188,76 @@ async def write_note(
             )
         except NoteContentMutationServiceError as error:
             raise HTTPException(status_code=error.status_code, detail=error.detail) from error
-        match outcome:
-            case Created(change=change) | Updated(change=change):
-                accepted = await note_content_materialization_provider.materialize_write_change(
-                    change
-                )
-                entity = EntityResponseV2.model_validate(
-                    runtime_note_content_payload_as_dict(accepted.payload)
-                )
-                # The materialization job embeds the note after indexing its file
-                # (#1732); relation resolution stays a runtime-injected scheduler.
-                relation_resolution_scheduler.schedule_relation_resolution(project_id=project_id)
-                match outcome:
-                    case Created():
-                        return NoteCreated(entity=entity)
-                    case Updated():
-                        return NoteUpdated(entity=entity)
-                    case _:
-                        assert_never(outcome)
-            case AlreadyExists(file_path=file_path, note=existing):
-                # existing is None only when no note can be named at the path.
-                return NoteAlreadyExists(
-                    file_path=file_path,
-                    external_id=existing.external_id if existing else None,
-                    permalink=existing.permalink if existing else None,
-                )
-            case TargetMoved(note=note):
-                return NoteTargetMoved(**asdict(note))
-            case Locked(message=message):
-                return NoteLocked(message=message)
-            case RevisionConflict(file_path=file_path, current_db_checksum=current, note=note):
-                return NoteRevisionConflict(
-                    file_path=file_path,
-                    db_checksum=current,
-                    title=note.title if note else None,
-                    permalink=note.permalink if note else None,
-                )
-            case Rejected(rejection=rejection):
-                error = note_content_mutation_error_from_rejection(rejection)
-                raise HTTPException(status_code=error.status_code, detail=error.detail)
-            case _:
-                assert_never(outcome)
+
+        # A refused write leaves no receipt, so a corrected retry with the same key runs
+        # instead of answering with a refusal that is no longer true.
+        written = False
+        receipt_response: dict[str, Any] = {}
+        try:
+            match outcome:
+                case Created(change=change) | Updated(change=change):
+                    accepted = await note_content_materialization_provider.materialize_write_change(
+                        change
+                    )
+                    entity = EntityResponseV2.model_validate(
+                        runtime_note_content_payload_as_dict(accepted.payload)
+                    )
+                    # The materialization job embeds the note after indexing its file
+                    # (#1732); relation resolution stays a runtime-injected scheduler.
+                    relation_resolution_scheduler.schedule_relation_resolution(
+                        project_id=project_id
+                    )
+                    match outcome:
+                        case Created():
+                            response: WriteNoteResponse = NoteCreated(entity=entity)
+                        case _:
+                            response = NoteUpdated(entity=entity)
+                    written = True
+                    receipt_response = {
+                        "kind": response.kind,
+                        "external_id": entity.external_id,
+                        "db_checksum": entity.db_checksum,
+                    }
+                case Unchanged(payload=payload):
+                    # Nothing was written, so nothing is materialized or resolved: the
+                    # stored note already is what this write asked for.
+                    entity = EntityResponseV2.model_validate(
+                        runtime_note_content_payload_as_dict(payload)
+                    )
+                    response = NoteUnchanged(entity=entity)
+                    written = True
+                    receipt_response = {
+                        "kind": response.kind,
+                        "external_id": entity.external_id,
+                        "db_checksum": entity.db_checksum,
+                    }
+                case AlreadyExists(file_path=file_path, note=existing):
+                    # existing is None only when no note can be named at the path.
+                    response = NoteAlreadyExists(
+                        file_path=file_path,
+                        external_id=existing.external_id if existing else None,
+                        permalink=existing.permalink if existing else None,
+                    )
+                case TargetMoved(note=note):
+                    response = NoteTargetMoved(**asdict(note))
+                case Locked(message=message):
+                    response = NoteLocked(message=message)
+                case RevisionConflict(file_path=file_path, current_db_checksum=current, note=note):
+                    response = NoteRevisionConflict(
+                        file_path=file_path,
+                        db_checksum=current,
+                        title=note.title if note else None,
+                        permalink=note.permalink if note else None,
+                    )
+                case Rejected(rejection=rejection):
+                    error = note_content_mutation_error_from_rejection(rejection)
+                    raise HTTPException(status_code=error.status_code, detail=error.detail)
+                case _:
+                    assert_never(outcome)
+        finally:
+            if claim is not None and not written:
+                await receipts.abandon(claim=claim)
+
+        if claim is not None:
+            await receipts.finish(claim=claim, response=receipt_response)
+        return response

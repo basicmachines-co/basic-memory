@@ -130,6 +130,18 @@ async def bm_edit(
             description="Edit only while the note is still this revision (from bm_read).",
         ),
     ] = None,
+    idempotency_key: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=200,
+            description=(
+                "Makes a retried edit land once. Send the same key on a retry of an edit "
+                "whose response never arrived: the retry answers with the first call's "
+                "result instead of applying the change again."
+            ),
+        ),
+    ] = None,
     output_format: OutputFormat = "text",
     *,
     project: ProjectParam,
@@ -180,7 +192,10 @@ async def bm_edit(
             )
         try:
             edited = await KnowledgeClient(target.client, target.project.external_id).patch_entity(
-                note.external_id, edit, base_checksum=expected_checksum
+                note.external_id,
+                edit,
+                base_checksum=expected_checksum,
+                idempotency_key=idempotency_key,
             )
         except ToolError as error:
             raise note_change_failure(
@@ -192,7 +207,9 @@ async def bm_edit(
                 project=project,
             ) from error
 
-    change = NoteChange.of(edited, action="edited", paths=target.paths)
+    change = NoteChange.of(
+        edited.entity, action="edited", paths=target.paths, replayed=edited.replayed
+    )
     if output_format == "json":
         return {**change.as_json(), "command": command}
     return "\n".join(change.text_lines(detail=command))

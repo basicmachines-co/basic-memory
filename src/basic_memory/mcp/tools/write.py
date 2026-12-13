@@ -46,6 +46,7 @@ from basic_memory.schemas.v2.note_write import (
     NoteLocked,
     NoteRevisionConflict,
     NoteTargetMoved,
+    NoteUnchanged,
     NoteUpdated,
 )
 from basic_memory.utils import coerce_dict, nfc_path, parse_tags, validate_project_path
@@ -172,6 +173,18 @@ async def bm_write(
             )
         ),
     ] = False,
+    idempotency_key: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=200,
+            description=(
+                "Makes a retried write land once. Send the same key on a retry of a write "
+                "whose response never arrived: the retry answers with the first call's "
+                "result instead of writing again."
+            ),
+        ),
+    ] = None,
     output_format: OutputFormat = "text",
     *,
     project: ProjectParam,
@@ -258,6 +271,7 @@ async def bm_write(
                 overwrite=effective_overwrite,
                 expected_checksum=expected_checksum,
                 replace_frontmatter=replace_frontmatter,
+                idempotency_key=idempotency_key,
             )
         except ToolError as error:
             raise note_change_failure(
@@ -270,11 +284,14 @@ async def bm_write(
             ) from error
 
         # --- Outcomes ---
+        replayed = False
         match outcome:
-            case NoteCreated(entity=written):
+            case NoteCreated(entity=written, replayed=replayed):
                 action = "created"
-            case NoteUpdated(entity=written):
+            case NoteUpdated(entity=written, replayed=replayed):
                 action = "updated"
+            case NoteUnchanged(entity=written, replayed=replayed):
+                action = "unchanged"
             case NoteAlreadyExists(file_path=file_path):
                 shown = target.paths.path(file_path)
                 raise refusal(
@@ -331,6 +348,7 @@ async def bm_write(
         action=action,
         paths=target.paths,
         requested_file_path=_requested_path(placement),
+        replayed=replayed,
     )
     if output_format == "json":
         return {

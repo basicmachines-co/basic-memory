@@ -658,3 +658,122 @@ async def test_note_type_is_validated_as_an_argument(client, test_project, note_
     assert "note_type" in result.content[0].text  # pyright: ignore[reportAttributeAccessIssue]
     with pytest.raises(ToolError, match="^NOT_FOUND:"):
         await bm_read(identifier="notes/typed.md", project=test_project.name)
+
+
+# --- Retried writes ---
+
+
+@pytest.mark.asyncio
+async def test_repeating_an_identical_write_reports_unchanged(client, test_project):
+    first = await write_json(
+        identifier="notes/plan.md", content="# Plan\n\n- ship it\n", project=test_project.name
+    )
+
+    second = await write_json(
+        identifier="notes/plan.md", content="# Plan\n\n- ship it\n", project=test_project.name
+    )
+
+    assert second["action"] == "unchanged"
+    assert second["file_path"] == first["file_path"]
+    # The checksum is the note that is already there, so the caller can go on from it.
+    assert second["checksum"] == first["checksum"]
+    assert second["replayed"] is False
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_write_says_the_content_was_already_saved(client, test_project):
+    content = "# Plan\n"
+
+    await write_text(identifier="notes/plan.md", content=content, project=test_project.name)
+    repeated = await write_text(
+        identifier="notes/plan.md", content=content, project=test_project.name
+    )
+
+    assert repeated.startswith(
+        "Already written: notes/plan.md. This content was already saved; nothing changed."
+    )
+
+
+@pytest.mark.asyncio
+async def test_repeating_an_identical_write_with_frontmatter_reports_unchanged(
+    client, test_project
+):
+    content = "---\ntitle: Plan\nstatus: draft\ntags:\n  - plan\n---\n\n# Plan\n\n- ship it\n"
+
+    first = await write_json(identifier="notes/plan.md", content=content, project=test_project.name)
+    second = await write_json(
+        identifier="notes/plan.md", content=content, project=test_project.name
+    )
+
+    assert second["action"] == "unchanged"
+    assert second["checksum"] == first["checksum"]
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_differs_is_still_refused(client, test_project):
+    await bm_write(identifier="notes/a.md", content="One", project=test_project.name)
+
+    with pytest.raises(ToolError, match="^ALREADY_EXISTS:.*\nTry instead: bm_edit"):
+        await bm_write(identifier="notes/a.md", content="One plus more", project=test_project.name)
+
+
+@pytest.mark.asyncio
+async def test_a_keyed_write_replays_the_first_result(client, test_project):
+    first = await write_json(
+        identifier="notes/keyed.md",
+        content="# Keyed\n",
+        idempotency_key="write-once",
+        project=test_project.name,
+    )
+
+    second = await write_json(
+        identifier="notes/keyed.md",
+        content="# Keyed\n",
+        idempotency_key="write-once",
+        project=test_project.name,
+    )
+
+    assert first["replayed"] is False
+    assert second["action"] == "created"
+    assert second["replayed"] is True
+    assert second["checksum"] == first["checksum"]
+
+
+@pytest.mark.asyncio
+async def test_a_keyed_write_replay_names_itself_in_text(client, test_project):
+    await write_text(
+        identifier="notes/keyed.md",
+        content="# Keyed\n",
+        idempotency_key="write-once",
+        project=test_project.name,
+    )
+
+    repeated = await write_text(
+        identifier="notes/keyed.md",
+        content="# Keyed\n",
+        idempotency_key="write-once",
+        project=test_project.name,
+    )
+
+    assert repeated.startswith("Created notes/keyed.md")
+    assert "already applied (same idempotency_key)" in repeated
+
+
+@pytest.mark.asyncio
+async def test_reusing_a_write_key_for_another_payload_is_refused(client, test_project):
+    await write_json(
+        identifier="notes/keyed.md",
+        content="# Keyed\n",
+        idempotency_key="write-once",
+        project=test_project.name,
+    )
+
+    with pytest.raises(ToolError, match="IDEMPOTENCY_KEY_REUSED"):
+        await bm_write(
+            identifier="notes/keyed.md",
+            content="# Different\n",
+            idempotency_key="write-once",
+            project=test_project.name,
+        )
+
+    assert "Different" not in (await bm_read("notes/keyed.md", project=test_project.name))

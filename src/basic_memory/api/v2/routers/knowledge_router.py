@@ -30,6 +30,14 @@ from basic_memory.services.link_resolver import normalize_link_text
 from basic_memory.services import directory_moves
 from basic_memory.services.directory_deletes import DirectoryDeleteServiceError
 from basic_memory.services.note_content_writes import NoteContentMutationServiceError
+from basic_memory.services.write_receipts import (
+    ReceiptClaim,
+    ReceiptInProgress,
+    ReceiptKeyReused,
+    ReceiptReplay,
+    WriteReceiptService,
+    write_receipt_payload_hash,
+)
 from basic_memory.ignore_utils import (
     IGNORED_PATH_REJECTION_DETAIL,
     load_gitignore_patterns,
@@ -76,8 +84,15 @@ from basic_memory.read_cache.routes import (
 )
 from basic_memory.runtime.note_content import (
     NOTE_CONTENT_BASE_CHECKSUM_HEADER,
+    NOTE_CONTENT_IDEMPOTENCY_REPLAYED_HEADER,
     runtime_note_content_payload_as_dict,
     runtime_note_content_payload_as_json_bytes,
+)
+from basic_memory.api.v2.write_receipt_http import (
+    IDEMPOTENCY_KEY_REUSED,
+    WRITE_IN_PROGRESS,
+    idempotency_conflict,
+    replayed_note_entity,
 )
 from basic_memory.schemas import DeleteEntitiesResponse
 from basic_memory.schemas.base import Entity
@@ -1178,6 +1193,10 @@ async def edit_entity_by_id(
     note_content_mutation_service: NoteContentMutationServiceDep,
     note_content_materialization_provider: NoteContentMaterializationProviderDep,
     relation_resolution_scheduler: RelationResolutionSchedulerDep,
+    project_repository: ProjectRepositoryDep,
+    session_maker: SessionMakerDep,
+    note_content_query_service: NoteContentQueryServiceDep,
+    response: Response,
     entity_id: str = Path(..., description="Entity external ID (UUID)"),
     base_checksum: Annotated[
         str | None,
@@ -1215,24 +1234,96 @@ async def edit_entity_by_id(
             data.operation,
         )
 
-        try:
-            accepted = await note_content_mutation_service.edit_note(
-                project_external_id=project_external_id,
-                entity_external_id=entity_id,
-                data=data,
-                user_profile_id=None,
-                source="api",
-                base_checksum=base_checksum,
+        # Trigger: the caller sent an idempotency_key.
+        # Why: an append or prepend applied twice duplicates its text, and a retried edit
+        # whose response was lost must apply once and answer with what the first call did.
+        # Outcome: this call owns the key and completes or abandons it, or it answers from
+        # the receipt the first call left and edits nothing.
+        claim: ReceiptClaim | None = None
+        receipts: WriteReceiptService | None = None
+        if data.idempotency_key is not None:
+            async with session_maker() as session:
+                project = await project_repository.get_by_id(session, project_id)
+            if project is None:
+                raise HTTPException(status_code=404, detail="Project not found")
+            receipts = WriteReceiptService(session_maker=session_maker)
+            begun = await receipts.begin(
+                project_id=project.id,
+                idempotency_key=data.idempotency_key,
+                operation="edit",
+                payload_hash=write_receipt_payload_hash(
+                    operation="edit",
+                    project_external_id=project_external_id,
+                    target=entity_id,
+                    payload=data.model_dump(mode="json", exclude={"idempotency_key"}),
+                ),
             )
-        except NoteContentMutationServiceError as error:
-            raise HTTPException(status_code=error.status_code, detail=error.detail) from error
+            match begun:
+                case ReceiptClaim():
+                    claim = begun
+                case ReceiptReplay(response=stored):
+                    response.headers[NOTE_CONTENT_IDEMPOTENCY_REPLAYED_HEADER] = "true"
+                    return await replayed_note_entity(
+                        project_external_id=project_external_id,
+                        stored=stored,
+                        note_content_query_service=note_content_query_service,
+                    )
+                case ReceiptKeyReused():
+                    raise idempotency_conflict(
+                        code=IDEMPOTENCY_KEY_REUSED,
+                        message=(
+                            "This idempotency_key was already used for a different edit. "
+                            "Nothing was changed."
+                        ),
+                    )
+                case ReceiptInProgress():
+                    raise idempotency_conflict(
+                        code=WRITE_IN_PROGRESS,
+                        message=(
+                            "Another edit with this idempotency_key is still running. "
+                            "Retry shortly."
+                        ),
+                    )
 
-        accepted = await note_content_materialization_provider.materialize_write_change(accepted)
-        result = entity_response_from_note_content_payload(accepted.payload)
-        _schedule_post_write_followups(
-            relation_resolution_scheduler=relation_resolution_scheduler,
-            project_id=project_id,
-        )
+        # A refused or failed edit leaves no receipt, so a corrected retry with the same key
+        # runs instead of answering with an outcome that is no longer true.
+        applied = False
+        try:
+            try:
+                accepted = await note_content_mutation_service.edit_note(
+                    project_external_id=project_external_id,
+                    entity_external_id=entity_id,
+                    data=data,
+                    user_profile_id=None,
+                    source="api",
+                    base_checksum=base_checksum,
+                )
+            except NoteContentMutationServiceError as error:
+                raise HTTPException(status_code=error.status_code, detail=error.detail) from error
+
+            # The mutation committed; from here a retry must not apply it a second time.
+            applied = True
+            accepted = await note_content_materialization_provider.materialize_write_change(
+                accepted
+            )
+            result = entity_response_from_note_content_payload(accepted.payload)
+            _schedule_post_write_followups(
+                relation_resolution_scheduler=relation_resolution_scheduler,
+                project_id=project_id,
+            )
+        finally:
+            if receipts is not None and claim is not None and not applied:
+                await receipts.abandon(claim=claim)
+
+        if claim is not None and receipts is not None:
+            await receipts.finish(
+                claim=claim,
+                response={
+                    "kind": "edited",
+                    "external_id": result.external_id,
+                    "db_checksum": result.db_checksum,
+                },
+            )
 
         logger.debug(
             f"API v2 response: external_id={entity_id}, operation='{data.operation}', status_code=202"

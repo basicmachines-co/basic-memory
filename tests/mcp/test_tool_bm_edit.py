@@ -635,3 +635,127 @@ async def test_appended_observations_and_relations_are_indexed(
     assert entity is not None
     assert {o.category for o in entity.observations} == {"design", "implementation"}
     assert {r.relation_type for r in entity.outgoing_relations} == {"implements", "relates_to"}
+
+
+# --- Retried edits ---
+
+
+@pytest.mark.asyncio
+async def test_two_keyed_appends_apply_the_text_once(client, test_project):
+    project_name = test_project.name
+    await _seed(project_name)
+
+    first = await edit_json(
+        identifier="notes/plan.md",
+        command="append",
+        content="keyed tail",
+        idempotency_key="append-once",
+        project=project_name,
+    )
+    second = await edit_json(
+        identifier="notes/plan.md",
+        command="append",
+        content="keyed tail",
+        idempotency_key="append-once",
+        project=project_name,
+    )
+
+    assert first["replayed"] is False
+    assert second["replayed"] is True
+    # The retry answers with the first call's revision, not with a new one.
+    assert second["checksum"] == first["checksum"]
+    assert (await body(project_name)).count("keyed tail") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_append_says_it_was_already_applied(client, test_project):
+    project_name = test_project.name
+    await _seed(project_name)
+
+    await bm_edit(
+        identifier="notes/plan.md",
+        command="append",
+        content="keyed tail",
+        idempotency_key="append-once",
+        project=project_name,
+    )
+    repeated = await bm_edit(
+        identifier="notes/plan.md",
+        command="append",
+        content="keyed tail",
+        idempotency_key="append-once",
+        project=project_name,
+    )
+
+    assert isinstance(repeated, str)
+    assert "already applied (same idempotency_key)" in repeated
+
+
+@pytest.mark.asyncio
+async def test_appends_without_a_key_still_append_twice(client, test_project):
+    project_name = test_project.name
+    await _seed(project_name)
+
+    for _ in range(2):
+        await edit_json(
+            identifier="notes/plan.md", command="append", content="twice", project=project_name
+        )
+
+    # Two appends of the same text are two intents: only a key can tell them apart.
+    assert (await body(project_name)).count("twice") == 2
+
+
+@pytest.mark.asyncio
+async def test_reusing_an_edit_key_for_another_payload_is_refused(client, test_project):
+    project_name = test_project.name
+    await _seed(project_name)
+
+    await edit_json(
+        identifier="notes/plan.md",
+        command="append",
+        content="first tail",
+        idempotency_key="edit-once",
+        project=project_name,
+    )
+
+    with pytest.raises(ToolError, match="IDEMPOTENCY_KEY_REUSED"):
+        await bm_edit(
+            identifier="notes/plan.md",
+            command="append",
+            content="other tail",
+            idempotency_key="edit-once",
+            project=project_name,
+        )
+
+    text = await body(project_name)
+    assert "first tail" in text
+    assert "other tail" not in text
+
+
+@pytest.mark.asyncio
+async def test_a_refused_keyed_edit_leaves_no_receipt(client, test_project):
+    project_name = test_project.name
+    checksum = await _seed(project_name)
+
+    with pytest.raises(ToolError):
+        await bm_edit(
+            identifier="notes/plan.md",
+            command="append",
+            content="late tail",
+            idempotency_key="retry-me",
+            expected_checksum="0" * 64,
+            project=project_name,
+        )
+
+    # The key was released, so the corrected retry applies instead of replaying a refusal.
+    retried = await edit_json(
+        identifier="notes/plan.md",
+        command="append",
+        content="late tail",
+        idempotency_key="retry-me",
+        expected_checksum=checksum,
+        project=project_name,
+    )
+
+    assert retried["replayed"] is False
+    assert (await body(project_name)).count("late tail") == 1
