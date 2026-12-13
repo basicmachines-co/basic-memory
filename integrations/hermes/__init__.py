@@ -105,26 +105,48 @@ _HERMES_TO_BM: dict[str, str] = {
 # schemas omit those properties.
 _GLOBAL_TOOLS: frozenset = frozenset({"bm_projects", "bm_workspaces"})
 
+# These arguments have the same names on the Hermes and MCP surfaces.
+_SEARCH_FIELDS: dict[str, dict[str, Any]] = {
+    "query": {"type": "string", "description": "Search text. Optional with a filter."},
+    "filters": {"type": "object", "description": "Frontmatter fields to match."},
+    "path": {"type": "string", "description": "Restrict results to this folder tree."},
+    "since": {"type": "string", "description": "Time window, for example 30d."},
+    "items": {
+        "type": "array",
+        "items": {"enum": ["note", "observation", "relation"], "type": "string"},
+        "description": "Which kinds of matches to return.",
+    },
+    "categories": {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Observation categories, for example decision.",
+    },
+    "note_types": {
+        "type": "array",
+        "items": {"type": "string"},
+        "description": "Limit matches by the note's frontmatter type.",
+    },
+}
+
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "bm_search",
         "description": (
             "Search the Basic Memory knowledge graph for notes, decisions, observations. "
             "Use it before answering questions about prior work, since the answer may "
-            "already be documented. Returns ranked notes; follow up with bm_read for "
+            "already be documented. Supply text or filters. Follow up with bm_read for "
             "full content."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Search terms (semantic + full-text)."},
+                **_SEARCH_FIELDS,
                 "limit": {
                     "type": "integer",
                     "description": "Max results (default 10).",
                     "default": 10,
                 },
             },
-            "required": ["query"],
         },
     },
     {
@@ -999,7 +1021,11 @@ def _translate_args(
             )
 
     if hermes_tool == "bm_search":
-        out["query"] = args["query"]
+        if not any(args.get(field) for field in _SEARCH_FIELDS):
+            raise KeyError("query or at least one filter")
+        for field in _SEARCH_FIELDS:
+            if args.get(field) is not None:
+                out[field] = args[field]
         if "limit" in args and args["limit"] is not None:
             out["page_size"] = int(args["limit"])
     elif hermes_tool == "bm_read":

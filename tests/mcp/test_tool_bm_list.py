@@ -67,6 +67,8 @@ async def test_glob_filters_files(client, test_project):
 
     files = [node["name"] for node in payload["nodes"] if node["type"] == "file"]
     assert files == ["Beta.md"]
+    directories = [node["name"] for node in payload["nodes"] if node["type"] == "directory"]
+    assert directories == ["archive"]
 
 
 @pytest.mark.asyncio
