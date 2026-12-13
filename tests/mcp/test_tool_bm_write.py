@@ -908,3 +908,29 @@ async def test_a_refused_keyed_write_records_no_receipt(client, test_project, se
             .all()
         )
     assert [(row.status, row.operation) for row in recorded] == [("done", "write")]
+
+
+@pytest.mark.asyncio
+async def test_repeating_a_write_with_a_content_type_reports_unchanged(client, test_project):
+    # The content's own `type:` is what the note is stored with, so the retry must compare
+    # against it and not against the argument's default.
+    content = "---\ntype: plan\n---\n\n- [goal] ship\n"
+
+    first = await write_json(
+        identifier="plans/launch.md", content=content, project=test_project.name
+    )
+    second = await write_json(
+        identifier="plans/launch.md", content=content, project=test_project.name
+    )
+
+    assert second["action"] == "unchanged"
+    assert second["checksum"] == first["checksum"]
+
+
+@pytest.mark.asyncio
+async def test_repeating_an_identical_empty_write_reports_unchanged(client, test_project):
+    first = await write_json(identifier="notes/e.md", content="", project=test_project.name)
+    second = await write_json(identifier="notes/e.md", content="", project=test_project.name)
+
+    assert second["action"] == "unchanged"
+    assert second["checksum"] == first["checksum"]

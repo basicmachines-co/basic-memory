@@ -315,24 +315,32 @@ def note_write_would_change_nothing(data: EntitySchema, stored_markdown: str) ->
     )
     # The written document puts the body after the closing fence separated by a blank line
     # when the content carries no frontmatter of its own, and directly after it when it does
-    # (`schema_to_markdown`'s body separator). Compare the body the same way.
-    written_body = request_body if has_request_frontmatter else f"\n{request_body}"
+    # (`schema_to_markdown`'s body separator). An empty body has no separator at all
+    # (`dump_frontmatter` omits it), so compare the body the way the write renders it.
+    written_body = (
+        "" if not request_body else request_body if has_request_frontmatter else f"\n{request_body}"
+    )
     if written_body != remove_frontmatter(stored_markdown, strip=False):
         return False
 
-    # The written frontmatter is title and type from the arguments, then the content's own
-    # keys, then ``metadata``; the content's title, type and permalink are not frontmatter
-    # keys of the write (the permalink comes from the resolved path), so they are not
-    # compared here.
-    supplied: dict[str, Any] = {"title": data.title, "type": data.note_type}
-    if has_request_frontmatter:
-        supplied.update(
-            {
-                key: value
-                for key, value in parse_frontmatter(request_markdown).items()
-                if key not in ("title", "type", "permalink")
-            }
-        )
+    content_frontmatter = parse_frontmatter(request_markdown) if has_request_frontmatter else {}
+
+    # The written frontmatter is title and the note type, then the content's own keys, then
+    # ``metadata``. A content-supplied ``type:`` is what the write stores -- preparation lets
+    # it win over the argument -- so the effective type is compared, not the argument alone.
+    supplied: dict[str, Any] = {
+        "title": data.title,
+        "type": content_frontmatter.get("type", data.note_type),
+    }
+    # The content's title, type and permalink are not frontmatter keys of the write (the
+    # permalink comes from the resolved path), so they are not compared here.
+    supplied.update(
+        {
+            key: value
+            for key, value in content_frontmatter.items()
+            if key not in ("title", "type", "permalink")
+        }
+    )
     supplied.update(data.entity_metadata or {})
 
     stored_frontmatter = parse_frontmatter(stored_markdown)

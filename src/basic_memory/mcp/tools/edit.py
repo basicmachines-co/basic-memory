@@ -191,12 +191,20 @@ async def bm_edit(
                 output_format=output_format,
             )
         try:
-            edited = await KnowledgeClient(target.client, target.project.external_id).patch_entity(
-                note.external_id,
-                edit,
-                base_checksum=expected_checksum,
-                idempotency_key=idempotency_key,
-            )
+            editor = KnowledgeClient(target.client, target.project.external_id)
+            # Send the key only when there is one, so the request body stays as it was for
+            # every caller that does not use one.
+            if idempotency_key is None:
+                edited = await editor.patch_entity(
+                    note.external_id, edit, base_checksum=expected_checksum
+                )
+            else:
+                edited = await editor.patch_entity(
+                    note.external_id,
+                    edit,
+                    base_checksum=expected_checksum,
+                    idempotency_key=idempotency_key,
+                )
         except ToolError as error:
             raise note_change_failure(
                 error,

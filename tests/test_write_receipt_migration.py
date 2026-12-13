@@ -34,6 +34,14 @@ def test_write_receipt_migration_upgrades_and_downgrades(receipt_migration_datab
     command.upgrade(config, "head")
 
     assert "write_receipt" in set(inspect(engine).get_table_names())
+
+    # Trigger: the revision runs again on a database that already has the table.
+    # Why: a retry after a failed build stamps back and re-runs the revisions above it, and a
+    # bare create_table would fail with DuplicateTable instead of finishing the retry.
+    # Outcome: the upgrade is a no-op instead of an error.
+    command.stamp(config, "0048")
+    command.upgrade(config, "head")
+    assert "write_receipt" in set(inspect(engine).get_table_names())
     columns = {column["name"] for column in inspect(engine).get_columns("write_receipt")}
     assert columns == RECEIPT_COLUMNS
 

@@ -30,7 +30,13 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    """Create the write_receipt table."""
+    """Create the write_receipt table, re-runnable after a retry."""
+    # Trigger: the table is already there.
+    # Why: a retried migration must not fail with DuplicateTable, and a Postgres retry after
+    # a failed build re-runs every revision from the stamped one.
+    # Outcome: the upgrade is a no-op instead of an error.
+    if "write_receipt" in sa.inspect(op.get_bind()).get_table_names():
+        return
     op.create_table(
         "write_receipt",
         sa.Column("id", sa.Integer(), nullable=False),
@@ -49,5 +55,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Drop the write_receipt table."""
+    """Drop the write_receipt table, re-runnable like the upgrade."""
+    if "write_receipt" not in sa.inspect(op.get_bind()).get_table_names():
+        return
     op.drop_table("write_receipt")
