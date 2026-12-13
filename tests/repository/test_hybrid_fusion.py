@@ -165,6 +165,7 @@ def fake_vector_retrieval(
     min_similarity: float = 0.0,
     embed_query: AsyncMock | None = None,
     index_name: str = "sqlite-vec",
+    hybrid_no_text_min_similarity: float | None = None,
 ) -> VectorRetrieval:
     """A semantic stack whose adapter is never consulted: tests stub the neighbour stage.
 
@@ -189,6 +190,7 @@ def fake_vector_retrieval(
         embedding_model="fake:384",
         vector_k=vector_k,
         min_similarity=min_similarity,
+        hybrid_no_text_min_similarity=hybrid_no_text_min_similarity,
     )
 
 

@@ -29,6 +29,7 @@ from basic_memory.repository.search_reader import (
 from basic_memory.repository.search_repository_base import ChunkManifestRow, SearchIndexKey
 from basic_memory.repository.search_scope import ProjectScope
 from basic_memory.repository.search_trace import SearchTraceCollector
+from basic_memory.repository.similar_notes_floor import hybrid_no_text_min_similarity
 from basic_memory.repository.semantic_vector_index_factory import (
     create_semantic_vector_index,
     semantic_embedding_identity,
@@ -62,6 +63,9 @@ class SearchRepository(Protocol):
 
     @property
     def configured_similar_notes_min_similarity(self) -> float: ...
+
+    @property
+    def configured_hybrid_no_text_min_similarity(self) -> float | None: ...
 
     @property
     def configured_reranker_model(self) -> str | None: ...
@@ -299,6 +303,7 @@ def create_search_reader(
         embedding_model=semantic_embedding_identity(embedding_provider),
         vector_k=app_config.semantic_vector_k,
         min_similarity=app_config.semantic_min_similarity,
+        hybrid_no_text_min_similarity=hybrid_no_text_min_similarity(app_config),
     )
     rerank_provider = create_rerank_provider(app_config)
     rerank = (

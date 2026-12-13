@@ -314,6 +314,15 @@ installs only patch releases; minor and major releases are announced with
   longer stop on `null` message fields or thinking and tool-use blocks (#2230, #2231).
   Thanks @GEM-ICE.
 
+- **#1718**: Hybrid search no longer answers a query it has no real match for with its
+  nearest neighbours. When full-text search returns no candidate at all, on the default
+  FastEmbed model with the default `semantic_min_similarity`, vector rows below 0.65 are
+  now dropped before fusion: over 240 notes gibberish queries scored at most 0.6339 while
+  a correct vector-only paraphrase scored 0.6820. A query with any full-text candidate, a
+  tuned `semantic_min_similarity`, an explicit `min_similarity` (including `0`), another
+  embedding model, and `semantic` or `text` search are unchanged. Rows are dropped, never
+  rescored, so the ranking and pagination of what remains is the same.
+
 ### Performance
 
 - Hybrid search runs its full-text and vector legs at the same time and reads one
@@ -1066,8 +1075,8 @@ These come from a security review of the codebase (CodeRabbit deep scan).
   lists only notes scoring 0.70 or higher: rewrites of an existing note scored 0.77 to
   0.93, and unrelated neighbors at most 0.67. Other embedding models keep
   `semantic_min_similarity`, since their scores sit on a different scale. Hybrid
-  search's handling of gibberish queries is unchanged; the measurements showed no
-  threshold that separates it from real matches.
+  search's handling of gibberish queries was left alone here; a later fix gives it a
+  narrower rule of its own (see the #1718 entry under v1.1.0).
 - **#1716**: A note's `created_at` no longer resets on every edit, move or reindex.
   Without a frontmatter `created`, the parser falls back to the file's ctime, which each
   atomic rewrite or rename moves, and reindexing an existing note copied that time into

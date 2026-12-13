@@ -23,7 +23,10 @@ from basic_memory.repository.embedding_provider import (
     EmbeddingProvider,
     embedding_provider_identity,
 )
-from basic_memory.repository.similar_notes_floor import similar_notes_min_similarity
+from basic_memory.repository.similar_notes_floor import (
+    hybrid_no_text_min_similarity,
+    similar_notes_min_similarity,
+)
 from basic_memory.repository.embedding_provider_factory import (
     configured_embedding_provider_identity,
 )
@@ -337,6 +340,15 @@ class SearchRepositoryBase(ABC):
         return self._semantic_min_similarity if floor is None else floor
 
     @property
+    def configured_hybrid_no_text_min_similarity(self) -> float | None:
+        """Return the floor a vector-only hybrid search applies here, or None.
+
+        The measured floor belongs to the default embedding setup and the default
+        search floor; any other model or tuned floor keeps its own behavior.
+        """
+        return hybrid_no_text_min_similarity(self._app_config)
+
+    @property
     def configured_reranker_model(self) -> str | None:
         """Return the configured reranker identity without invoking it."""
         return self._rerank_provider.model_name if self._rerank_provider is not None else None
@@ -442,6 +454,7 @@ class SearchRepositoryBase(ABC):
             embedding_model=self._embedding_model_key(),
             vector_k=self._semantic_vector_k,
             min_similarity=self._semantic_min_similarity,
+            hybrid_no_text_min_similarity=hybrid_no_text_min_similarity(self._app_config),
         )
         return SemanticSearch(self.session_maker, self.scope, self._fts, vector, self._reranking())
 

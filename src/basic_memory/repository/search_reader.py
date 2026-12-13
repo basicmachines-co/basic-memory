@@ -166,6 +166,10 @@ class VectorRetrieval:
     embedding_model: str
     vector_k: int
     min_similarity: float
+    # Floor a hybrid search applies when its full-text leg finds nothing and the query
+    # names no min_similarity; None keeps the old behavior. Decided by the server from
+    # its own config (see hybrid_no_text_min_similarity in similar_notes_floor).
+    hybrid_no_text_min_similarity: float | None = None
 
     @property
     def external(self) -> bool:
@@ -281,6 +285,22 @@ class CandidateWindow:
 
         ranked.sort(key=lambda item: item.score or 0.0, reverse=True)
         return ranked
+
+    def above_floor(self, floor: float) -> "CandidateWindow":
+        """This window with the rows whose best chunk scores below ``floor`` dropped.
+
+        Rows are only ever removed: their scores, chunk positions and relative order
+        stay exactly as the unfiltered window had them, so a filtered window ranks,
+        fuses and paginates over its remaining rows the same way the whole one did.
+        """
+        kept = [key for key, similarity in self.similarity_by_key.items() if similarity >= floor]
+        kept_keys = set(kept)
+        return replace(
+            self,
+            similarity_by_key={key: self.similarity_by_key[key] for key in kept},
+            chunks_by_key={key: self.chunks_by_key[key] for key in kept},
+            rows={key: row for key, row in self.rows.items() if key in kept_keys},
+        )
 
 
 def _location_values(
@@ -1580,6 +1600,38 @@ class SemanticSearch:
         fts_results, fts_ms = fts_task.result()
         window, vector_ms = vector_task.result()
         vector_results = window.ranked_rows()[:candidate_limit]
+        # Trigger: the full-text leg returned no candidate at all (it reads from
+        #     offset 0, so this is emptiness, never a page that came up short), the
+        #     query names no min_similarity, and this server's setup carries the floor
+        #     measured for vector-only hybrid search.
+        # Why: with no lexical candidate every fused score is a raw cosine similarity,
+        #     so a query with no real match answers with its nearest neighbours. On the
+        #     measured model that noise topped out at 0.6339, under a real paraphrase's
+        #     0.682 (see HYBRID_NO_TEXT_MIN_SIMILARITY).
+        # Outcome: rows whose best chunk scores below the floor leave the candidate
+        #     window before fusion. Nothing is rescored, re-embedded or re-queried, so
+        #     the rows that remain keep their order, scores and positions, and every
+        #     page of the query sees the same filtered window.
+        floor = self.vector.hybrid_no_text_min_similarity
+        if not fts_results and query.min_similarity is None and floor is not None:
+            below_floor = [row for row in vector_results if (row.score or 0.0) < floor]
+            if below_floor and trace is not None and trace.vector is not None:
+                trace.vector = build_vector_stage(
+                    previous=trace.vector,
+                    threshold_rejections=(
+                        *trace.vector.threshold_rejections,
+                        *(
+                            BelowThreshold(
+                                key=(row.type, row.id),
+                                similarity=row.score or 0.0,
+                                threshold=floor,
+                            )
+                            for row in below_floor
+                        ),
+                    ),
+                )
+            window = window.above_floor(floor)
+            vector_results = window.ranked_rows()[:candidate_limit]
         # Trigger: a filtered window widened past candidate_limit chunks and hydrated
         # more rows than the fusion window it returns.
         # Why: rows cut here never fuse — left in the trace they would surface as

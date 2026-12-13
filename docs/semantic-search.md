@@ -243,7 +243,10 @@ do not run a local command.
 
 This is lexical matching, independent of the configured embedding model. Vector and hybrid search
 quality in these languages still depends on choosing a multilingual embedding model such as
-multilingual MiniLM or multilingual E5 configured above.
+multilingual MiniLM or multilingual E5 configured above. On the default English model a
+script query has no lexical match on an English vault and its nearest neighbours are noise;
+hybrid search drops the ones below its measured floor (`### hybrid`), so the query returns
+nothing instead of an unrelated note.
 
 ### OpenAI
 
@@ -456,6 +459,26 @@ bm_search("authentication security", mode="hybrid")
 ```
 
 Score-based fusion uses the formula `max(vec, fts) + bonus * min(vec, fts)` to preserve the dominant signal while rewarding results found by both methods.
+
+When the full-text leg finds nothing at all, every fused score is a raw cosine similarity,
+so a query with no real match would answer with its nearest neighbours. On the default
+FastEmbed model (`bge-small-en-v1.5`) with the default `semantic_min_similarity`, hybrid
+search drops vector rows below **0.65** in that case. Measured over 240 notes: gibberish
+queries scored at most 0.6339, while a correct vector-only paraphrase of an indexed topic
+scored 0.6820. The floor applies only when all of these hold:
+
+- the embedding setup is exactly the shipped FastEmbed one (model, dimensions and
+  prefixes); other models rank on their own scale, where the measured band means nothing,
+- `semantic_min_similarity` is still the default (0.55); a value you tuned is left alone,
+- the query passes no explicit `min_similarity` (a `0` included),
+- full-text search returned no candidate, even after its relaxed OR fallback.
+
+It is not a global cutoff. A hybrid search whose full-text leg finds anything keeps every
+vector row, and `semantic` and `text` search are unchanged. Rows below the floor are
+dropped, never rescored, so the ranking and pagination of the rows that remain are the
+ones they had. On an English-only model it also does not make a cross-language query
+work: such a query has no full-text leg and its nearest neighbours are noise, which the
+floor drops rather than returns as an answer.
 
 ### When to Use Which
 
@@ -693,6 +716,11 @@ Hybrid search uses score-based fusion to merge FTS and vector results:
 4. Sort by fused score
 
 The dominant signal (whichever source scored higher) is preserved, and dual-source agreement adds a bonus. Unlike rank-based fusion, this approach retains score magnitude — a strong vector match stays strong even without an FTS hit.
+
+Before step 3, one narrow case drops rows instead of fusing them: when step 1 returned no
+candidate at all and this server carries the measured floor, vector rows below 0.65 leave
+the window (see [`hybrid`](#hybrid)). Everything else about the fused ranking is
+unchanged, because the rows that remain keep their exact scores and order.
 
 ### Observation-Level Results
 
