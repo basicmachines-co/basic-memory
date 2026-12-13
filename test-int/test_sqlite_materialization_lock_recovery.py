@@ -31,14 +31,18 @@ Behavior that motivates the assertions below:
   ``recover_stuck_materializations`` sweep re-drives the row through the same
   db_version-guarded preflight/publisher and marks it ``synced``.
 
-Known limitation, not covered here: a move/vacate under lock pressure.
-``RepositoryNoteMaterializationPublisher.clear_vacate_path`` runs inside the publish
-session, so a lock there rolls the whole publish back with it (the row stays
-recoverable as above). The ``InlineNoteFileDeleteEnqueuer``/``RepositoryMoveVacateClearer``
-pair runs after commit in its own session, where the lock surfaces as
-``cleanup_enqueue_failed=True`` on the result and the old path waits for the next
-project index instead of being deleted. No test drives a move while a writer holds
-this lock; ``docs/TRANSACTION_ISOLATION.md`` records the limitation.
+A move's source cleanup is covered by
+``test_source_marker_clear_lock_keeps_the_source_delete_and_the_stale_marker``.
+``run_note_file_delete`` deletes the checksum-guarded source object *first*, then
+``RepositoryMoveVacateClearer.clear_move_vacate`` retires its marker in its own
+post-commit session, so a lock that outlives the budget leaves the source already deleted
+and the marker row behind; ``enqueue_cleanup_file`` records that as
+``cleanup_enqueue_failed=True`` on an otherwise ``written`` result. The stale marker
+suppresses a later byte-identical object at that path (the move-orphan gate) and is
+retired by a materialization to that path or by ``recover_move_vacates``; it never leaves
+the old file on disk. The destination marker (``clear_vacate_path``) instead runs inside
+the publish session, so it can only fail with the whole publish.
+``docs/TRANSACTION_ISOLATION.md`` records both paths.
 
 The exhaustion tests are the only deviation from production PRAGMAs: they override
 ``busy_timeout`` to 200 ms so the budget expires inside a test, and state so where
@@ -50,6 +54,7 @@ import sqlite3
 import threading
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -61,9 +66,13 @@ from basic_memory import db
 from basic_memory.index.note_content_materialization import (
     InlineNoteFileDeleteEnqueuer,
     LocalNoteContentStorage,
+    recover_move_vacates,
     recover_stuck_materializations,
 )
-from basic_memory.indexing.note_file_delete_runner import RepositoryMoveVacateClearer
+from basic_memory.indexing.note_file_delete_runner import (
+    MoveVacateClearer,
+    RepositoryMoveVacateClearer,
+)
 from basic_memory.indexing.note_materialization_runner import (
     ContentStoreNoteMaterializationFileWriter,
     NoteMaterializationFileWriter,
@@ -77,6 +86,7 @@ from basic_memory.indexing.note_materialization_runner import (
 )
 from basic_memory.models import Entity, NoteContent, Project
 from basic_memory.repository.note_content_repository import NoteContentRepository
+from basic_memory.repository.note_file_vacate_repository import NoteFileVacateRepository
 from basic_memory.runtime.note_content import (
     RuntimeNoteMaterializationJobRequest,
     RuntimeNoteMaterializationResult,
@@ -85,6 +95,11 @@ from basic_memory.runtime.note_content import (
 from basic_memory.runtime.note_materialization import (
     RuntimePreparedNoteWrite,
     RuntimeWrittenFileState,
+)
+from basic_memory.runtime.storage import (
+    ProjectId,
+    RuntimeFileChecksum,
+    RuntimeFilePath,
 )
 from basic_memory.services.file_service import FileService
 
@@ -142,6 +157,8 @@ def _materialization_inputs(
     entity_id: int,
     file_path: str,
     db_checksum: str,
+    cleanup_file_path: str | None = None,
+    cleanup_file_checksum: str | None = None,
 ) -> tuple[RuntimeNoteMaterializationJobRequest, RuntimeWrittenFileState]:
     request = RuntimeNoteMaterializationJobRequest(
         project_id=project_id,
@@ -149,6 +166,8 @@ def _materialization_inputs(
         db_version=1,
         db_checksum=db_checksum,
         source="api",
+        cleanup_file_path=cleanup_file_path,
+        cleanup_file_checksum=cleanup_file_checksum,
     )
     written_file = RuntimeWrittenFileState(
         file_path=file_path,
@@ -340,6 +359,62 @@ class _LockBarrierWriter:
         self.written.set()
         await self.lock_held.wait()
         return written_file
+
+
+class _LockBarrierVacateClearer:
+    """The real move-vacate clearer, with a lock holder that spans its marker DELETE.
+
+    The barrier is the only addition. It lets the test take SQLite's write lock as
+    ``clear_move_vacate`` starts, so the marker ``DELETE`` -- the statement
+    ``run_note_file_delete`` issues *after* it already deleted the guarded source object
+    -- is the one that parks in the busy handler.
+    """
+
+    def __init__(
+        self,
+        inner: MoveVacateClearer,
+        *,
+        engine: AsyncEngine,
+        entity_id: int,
+        lock_held: asyncio.Event,
+        release_lock: asyncio.Event,
+        raised: list[OperationalError],
+    ) -> None:
+        self.inner = inner
+        self.engine = engine
+        self.entity_id = entity_id
+        self.lock_held = lock_held
+        self.release_lock = release_lock
+        self.raised = raised
+
+    async def clear_move_vacate(
+        self,
+        *,
+        project_id: ProjectId,
+        file_path: RuntimeFilePath,
+        file_checksum: RuntimeFileChecksum | None,
+    ) -> None:
+        holder_task = asyncio.create_task(
+            _hold_note_content_lock(
+                self.engine,
+                self.entity_id,
+                held=self.lock_held,
+                release=self.release_lock,
+            )
+        )
+        try:
+            await asyncio.wait_for(self.lock_held.wait(), timeout=10)
+            await self.inner.clear_move_vacate(
+                project_id=project_id,
+                file_path=file_path,
+                file_checksum=file_checksum,
+            )
+        except OperationalError as exc:
+            self.raised.append(exc)
+            raise
+        finally:
+            self.release_lock.set()
+            await asyncio.wait_for(holder_task, timeout=10)
 
 
 @pytest.mark.asyncio
@@ -773,3 +848,131 @@ async def test_publish_preserves_a_newer_accepted_generation_without_a_retry(
     assert note_content.file_version == 1
     assert entity.mtime == original_mtime
     assert entity.size == original_size
+
+
+@pytest.mark.asyncio
+async def test_source_marker_clear_lock_keeps_the_source_delete_and_the_stale_marker(
+    engine_factory,
+    test_project: Project,
+    config_home: Path,
+) -> None:
+    """A lock on the post-commit marker clear cannot resurrect the moved source object.
+
+    ``run_note_file_delete`` deletes the checksum-guarded source object first and only
+    then calls ``RepositoryMoveVacateClearer.clear_move_vacate`` in its own session, so
+    the holder taken inside the clearer spans the marker ``DELETE`` alone: the source is
+    already gone when that write expires. The marker left behind is bookkeeping -- it
+    gates a later byte-identical object at that path -- and ``recover_move_vacates``
+    retires it without touching newer bytes.
+    """
+    engine, session_maker = engine_factory
+    _require_sqlite(engine)
+
+    source_path = "notes/moved-from.md"
+    file_path = "notes/moved-to.md"
+    markdown = "# Moved\n\nThe accepted destination copy.\n"
+    db_checksum = "move-db-checksum"
+    entity_id = await _seed_materializing_note(
+        session_maker,
+        project_id=test_project.id,
+        file_path=file_path,
+        markdown=markdown,
+        db_checksum=db_checksum,
+    )
+
+    source_bytes = b"# Moved\n\nThe source object the move left behind.\n"
+    source_checksum = sha256(source_bytes).hexdigest()
+    source_file = config_home / source_path
+    source_file.parent.mkdir(parents=True, exist_ok=True)
+    source_file.write_bytes(source_bytes)
+    vacate_repository = NoteFileVacateRepository(project_id=test_project.id)
+    async with db.scoped_session(session_maker) as session:
+        await vacate_repository.record_vacate(
+            session,
+            entity_id=entity_id,
+            file_path=source_path,
+            file_checksum=source_checksum,
+        )
+
+    request, _ = _materialization_inputs(
+        project_id=test_project.id,
+        entity_id=entity_id,
+        file_path=file_path,
+        db_checksum=db_checksum,
+        cleanup_file_path=source_path,
+        cleanup_file_checksum=source_checksum,
+    )
+    file_service = FileService(config_home)
+    storage = LocalNoteContentStorage(file_service)
+
+    short_engine, short_session_maker = _short_budget_engine(engine, SHORT_BUDGET_MS)
+    lock_held = asyncio.Event()
+    release_lock = asyncio.Event()
+    clear_attempts: list[OperationalError] = []
+    try:
+        await _assert_busy_timeout(short_engine, SHORT_BUDGET_MS)
+        result = await asyncio.wait_for(
+            run_note_materialization(
+                request,
+                preflight=RepositoryNoteMaterializationPreflight(session_maker=short_session_maker),
+                writer=ContentStoreNoteMaterializationFileWriter(storage),
+                publisher=RepositoryNoteMaterializationPublisher(session_maker=short_session_maker),
+                status_publisher=RepositoryNoteMaterializationStatusPublisher(
+                    session_maker=short_session_maker
+                ),
+                cleanup_enqueuer=InlineNoteFileDeleteEnqueuer(
+                    storage,
+                    vacate_clearer=_LockBarrierVacateClearer(
+                        RepositoryMoveVacateClearer(session_maker=short_session_maker),
+                        engine=engine,
+                        entity_id=entity_id,
+                        lock_held=lock_held,
+                        release_lock=release_lock,
+                        raised=clear_attempts,
+                    ),
+                ),
+            ),
+            timeout=10,
+        )
+    finally:
+        release_lock.set()
+        await short_engine.dispose()
+
+    # Exactly one budget expired and it was the marker write's: the publish had already
+    # committed, so only the post-commit cleanup ever met the lock.
+    assert [_busy_code(attempt) for attempt in clear_attempts] == [sqlite3.SQLITE_BUSY]
+    # The cleanup failure is recorded on a successful write, not as a rolled-back publish.
+    assert result.status is RuntimeNoteMaterializationStatus.written
+    assert result.cleanup_enqueue_failed is True
+
+    # The guarded storage delete ran first, so the source object is gone for good.
+    assert not source_file.exists()
+    assert (config_home / file_path).read_text(encoding="utf-8") == markdown
+    materialized = await _note_content_row(session_maker, entity_id)
+    assert materialized.file_write_status == "synced"
+    assert materialized.file_version == 1
+    assert materialized.file_checksum == sha256(markdown.encode("utf-8")).hexdigest()
+
+    # Only the marker outlived its source object: stale bookkeeping, not a duplicate file.
+    async with db.scoped_session(session_maker) as session:
+        markers = await vacate_repository.load_vacate_markers(session, [source_path])
+    assert markers[source_path].file_checksum == source_checksum
+
+    # Different bytes at the vacated path are newer data, never the moved note's leftover.
+    newer_source = "# Moved\n\nNew bytes written at the vacated path.\n"
+    source_file.write_text(newer_source, encoding="utf-8")
+    recovered = await recover_move_vacates(
+        session_maker=session_maker,
+        file_service=file_service,
+        project_id=test_project.id,
+    )
+
+    assert recovered == 1
+    assert source_file.read_text(encoding="utf-8") == newer_source
+    assert (config_home / file_path).read_text(encoding="utf-8") == markdown
+    async with db.scoped_session(session_maker) as session:
+        remaining_markers = await vacate_repository.load_vacate_markers(session, [source_path])
+    assert remaining_markers == {}
+    converged = await _note_content_row(session_maker, entity_id)
+    assert converged.file_write_status == "synced"
+    assert converged.file_version == 1

@@ -159,17 +159,37 @@ read-only snapshots; no materialization transaction pins one.
 
 ### Move/Vacate Under Lock Pressure
 
-Move cleanup is only partly covered by the tests above, and the gap is deliberate.
-`RepositoryNoteMaterializationPublisher.clear_vacate_path` runs inside the publish
-session, so a lock that reaches it rolls the whole publish back with that transaction and
-the row stays recoverable exactly as described above. The
-`InlineNoteFileDeleteEnqueuer`/`RepositoryMoveVacateClearer` pair runs after commit, in its
-own session; there a lock is not fatal — `enqueue_cleanup_file` records it as
-`cleanup_enqueue_failed=True` on the result (`note_materialization_runner.py`) — and the
-vacated old path is left on disk, showing up as a duplicate note on the next project index
-until cleanup runs. No test in `test-int/test_sqlite_materialization_lock_recovery.py`
-drives a move or a vacate while a writer holds the lock, so that path is documented here
-rather than pinned there.
+Two different transactions can meet a lock during a move, and they fail differently.
+`test_source_marker_clear_lock_keeps_the_source_delete_and_the_stale_marker` in
+`test-int/test_sqlite_materialization_lock_recovery.py` pins the second one.
+
+The destination publish owns the first. That session already holds SQLite's write lock
+from its NoteContent CAS `UPDATE`, so contention surfaces there and rolls the whole
+publish back — the row stays `writing` for the sweep described above. `clear_vacate_path`,
+which retires a *destination*-path marker, runs inside that same session
+(`RepositoryNoteMaterializationPublisher.publish_written_file_state`), so it cannot fail
+on its own: a lock that reaches it takes the publish with it.
+
+The source marker runs after commit, in a transaction of its own, and in the opposite
+order to the one that would be fatal. `run_note_file_delete`
+(`src/basic_memory/indexing/note_file_delete_runner.py`) performs the checksum-guarded
+storage delete first and only then calls `RepositoryMoveVacateClearer.clear_move_vacate` →
+`NoteFileVacateRepository.clear_vacate`, a checksum-guarded `DELETE`, through
+`db.scoped_session`. Every guarded outcome — deleted, already absent, or changed before
+the delete — is evidence the source object is no longer pending, so a lock that outlives
+the budget at the marker `DELETE` leaves the source **already deleted** and the marker row
+intact. `enqueue_cleanup_file` catches that `OperationalError` and records it as
+`cleanup_enqueue_failed=True` on an otherwise `written` result: one budget, paid after the
+materialization is durable, and no retry.
+
+A surviving marker is stale bookkeeping, not a leftover file: the object it guarded is
+gone, so it cannot produce a duplicate note on the next scan. Its only effect is
+`_apply_move_orphan_gate` (`src/basic_memory/indexing/file_index_checking.py`), which
+downgrades a later object at that path to `current` instead of reading it as a new note
+when its bytes still match the marker's recorded checksum. It is retired by a
+materialization *to* that path (`clear_vacate_path`, path-only, in the publish session) or
+by `recover_move_vacates`, which re-runs the same guarded delete — bytes that no longer
+match are left untouched — and then clears the marker.
 
 ### Convergence After Exhaustion
 
@@ -201,5 +221,7 @@ For a concurrency-sensitive persistence change:
   (immediate `SQLITE_BUSY`) before reaching for a retry.
 - Count the whole path, not one transaction: the local materialization failure handler pays a second
   `busy_timeout` for its status write, so a locked note costs two budgets.
+- Treat a move's post-commit source marker clear as its own failure, separate from the destination
+  publish: a stale marker suppresses byte-identical reuse, it does not leave the old file behind.
 - Add a PostgreSQL test for both winner orderings and use timeouts so a lock cycle fails loudly.
 - Keep network and filesystem I/O outside database transactions.
