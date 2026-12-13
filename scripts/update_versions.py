@@ -103,8 +103,10 @@ def set_npm_lock_version(data: dict[str, Any], version: str) -> None:
         root_package["version"] = version
 
 
-# Claude Code uv hook scripts whose released dependency floor moves with each
-# package release. Codex hook refs are managed by `just set-codex-hook-version`.
+# Claude Code uv hook scripts whose released dependency pin moves with each
+# package release. An exact `==` pin, not a floor: a floor lets uv resolve a
+# runtime newer than the plugin release — and so newer than an older installed
+# server (#2302). Codex hook refs are managed by `just set-codex-hook-version`.
 HOOK_SCRIPTS = (
     "plugins/claude-code/hooks/session_start.py",
     "plugins/claude-code/hooks/pre_compact.py",
@@ -154,14 +156,14 @@ def _update_packages(version: str, *, dry_run: bool) -> None:
         lambda data: set_package_version(data, npm_package_version(version)),
         dry_run=dry_run,
     )
-    # The script floor is a pip requirement spec, so it keeps the Python
+    # The script pin is a pip requirement spec, so it keeps the Python
     # version form (0.21.3b1), not the npm semver mapping. Anchored to the
     # PEP 723 dependencies line so a prose mention can never match instead.
     for script in HOOK_SCRIPTS:
         update_text(
             script,
-            r'^#     "basic-memory>=[^"]+",$',
-            f'#     "basic-memory>={version}",',
+            r'^#     "basic-memory==[^"]+",$',
+            f'#     "basic-memory=={version}",',
             dry_run=dry_run,
         )
     update_text(

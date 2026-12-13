@@ -81,15 +81,16 @@ Plugin skills are namespaced under the plugin name:
 ### What the hooks execute
 
 The hook scripts are zero-logic PEP 723 uv scripts: `uv run --quiet --script`
-resolves `basic-memory>=<floor>` (pinned in each script's inline metadata) and
-the script invokes `basic-memory hook <event>` in-process with the hook JSON
+resolves the exact `basic-memory==<version>` pinned in each script's inline
+metadata — the plugin release's own version — and the script invokes
+`basic-memory hook <event>` in-process with the hook JSON
 on stdin. All behavior lives in the released Python package — versioned,
 typed, and tested. Setting `BM_BIN` (a binary path or a quoted launcher
 string) overrides the uv-managed environment, e.g. for development against a
 local checkout. Two disclosures:
 
-- **Network fetch on first run.** uv downloads `basic-memory` from PyPI at a
-  pinned minimum version (bumped by release tooling); later runs use uv's
+- **Network fetch on first run.** uv downloads `basic-memory` from PyPI at that
+  exact pinned version (bumped by release tooling); later runs use uv's
   cache.
 - **Event capture is on by default.** Setting `captureEvents: false` disables
   lifecycle-event envelopes. Other values fail closed. Envelopes contain bounded

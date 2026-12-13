@@ -36,7 +36,7 @@ _SCRIPT_SEED = (
     "# /// script\n"
     '# requires-python = ">=3.12"\n'
     "# dependencies = [\n"
-    '#     "basic-memory>=0.0.0",\n'
+    '#     "basic-memory==0.0.0",\n'
     '#     "fastmcp==4.0.0b1",\n'
     "# ]\n"
     "# ///\n"
@@ -47,7 +47,7 @@ _SCRIPT_SEED = (
 
 
 def _bumped_script(version: str) -> str:
-    return _SCRIPT_SEED.replace("basic-memory>=0.0.0", f"basic-memory>={version}")
+    return _SCRIPT_SEED.replace("basic-memory==0.0.0", f"basic-memory=={version}")
 
 
 def _pi_lock_manifest(version: str) -> dict[str, object]:
@@ -115,7 +115,7 @@ def test_update_versions_writes_npm_semver_prerelease(
     pi_lock = json.loads((tmp_path / "integrations/pi/package-lock.json").read_text())
     assert pi_lock["version"] == "0.21.3-beta.1"
     assert pi_lock["packages"][""]["version"] == "0.21.3-beta.1"
-    # The script floor is a pip requirement spec: Python prerelease form, not npm.
+    # The script pin is a pip requirement spec: Python prerelease form, not npm.
     for script in update_versions.HOOK_SCRIPTS:
         assert (tmp_path / script).read_text() == _bumped_script("0.21.3b1")
 
@@ -182,10 +182,10 @@ def test_scope_packages_leaves_core_untouched(
     assert _codex_plugin_version(tmp_path) == "0.21.6"
 
 
-def test_scope_packages_bumps_dependency_floor_in_every_hook_script(
+def test_scope_packages_bumps_dependency_pin_in_every_hook_script(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # Regression: the scripts' PEP 723 floor must track the release, or a cold
+    # Regression: the scripts' PEP 723 pin must track the release, or a cold
     # `uv run --script` resolves a basic-memory too old to ship `bm hook`.
     # Seeding the full realistic shape also pins the anchored pattern against
     # the docstring's version-less launcher mention.

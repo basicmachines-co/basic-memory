@@ -1073,7 +1073,8 @@ def _hook_launcher() -> str:
         if shutil.which(binary) and _supports_hook(binary):
             return binary
     # Strip any .dev / +local / build suffix so the constraint is a clean release
-    # floor (the shims pin the same way, bumped by update_versions).
+    # floor. Only this standalone fallback keeps a floor; the Claude shims pin
+    # the exact release, bumped by update_versions.
     floor = basic_memory.__version__.split(".dev")[0].split("+")[0]
     if shutil.which("uvx"):
         return f'uvx "basic-memory>={floor}"'

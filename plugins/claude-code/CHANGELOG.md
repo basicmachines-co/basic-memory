@@ -92,6 +92,13 @@ Memory's durable graph**, rather than a memory layer of its own. See
 
 ### Changed
 
+- **The hook launchers pin the exact released server version** (#2302).
+  `session_start.py` and `pre_compact.py` declare `basic-memory==<version>` in
+  their PEP 723 metadata instead of a `>=` floor, so `uv run --script` cannot
+  resolve a runtime newer than this plugin release — and so newer than an older
+  Basic Memory server whose database the hooks borrow. Release tooling bumps the
+  pin together with the package version.
+
 - **`/basic-memory:bm-setup` is now `/basic-memory:bm-claude-code-setup`.** It configures
   this plugin for a repository, and its old name collided with the Basic Memory
   connector's own account setup (`basic-memory-setup`, served over MCP) in chats where
@@ -100,8 +107,8 @@ Memory's durable graph**, rather than a memory layer of its own. See
 
 - **Hooks are now zero-logic uv scripts** (SPEC-55, #997). `session_start.py`
   and `pre_compact.py` are self-contained PEP 723 scripts run via
-  `uv run --quiet --script`: uv resolves `basic-memory>=<floor>` (floor bumped
-  by release tooling) and the script invokes
+  `uv run --quiet --script`: uv resolves the exact `basic-memory==<version>`
+  pinned by release tooling and the script invokes
   `basic-memory hook <event> --harness claude` in-process with the hook JSON
   on stdin. `BM_BIN` overrides the uv-managed environment for development.
   The brief/checkpoint logic lives in the released package; lifecycle envelopes
