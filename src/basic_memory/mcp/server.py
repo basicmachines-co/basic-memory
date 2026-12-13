@@ -11,6 +11,7 @@ from loguru import logger
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
 
+from basic_memory import __version__ as basic_memory_version
 from basic_memory import db
 from basic_memory.api.container import ApiContainer, installed_container
 from basic_memory.cli.auth import CLIAuth
@@ -267,10 +268,42 @@ BASIC_MEMORY_INSTRUCTIONS = (
     "https://docs.basicmemory.com/llms.txt first, then only the relevant linked /raw/...md page."
 )
 
+
+BASIC_MEMORY_SERVER_NAME = "Basic Memory"
+BASIC_MEMORY_SERVER_TITLE = "Basic Memory"
+# Copied from pyproject.toml's description so the handshake and the package agree by wording.
+BASIC_MEMORY_SERVER_DESCRIPTION = (
+    "Local-first knowledge management combining Zettelkasten with knowledge graphs"
+)
+BASIC_MEMORY_SERVER_WEBSITE_URL = "https://basicmemory.com"
+
+
+def set_server_display_identity(server: FastMCP, *, title: str, description: str) -> None:
+    """Advertise a human title and a short description in the MCP `serverInfo`.
+
+    Trigger: FastMCP 4.2.7's constructor takes `name`, `instructions`, `version`,
+    `website_url` and `icons`, but no `title` or `description`.
+    Why: the MCP SDK `Server` carries all six fields into `serverInfo`, so the two
+    missing ones are set on the low-level server FastMCP builds.
+    Outcome: the `initialize` handshake names the product and what it is, instead of
+    leaving both empty for the client to guess.
+
+    The attributes are set before any session starts: the SDK caches the identity dump
+    on first use, so mutating it later would not reach clients.
+    """
+    server._mcp_server.title = title
+    server._mcp_server.description = description
+
+
 mcp = FastMCP(
-    name="Basic Memory",
+    name=BASIC_MEMORY_SERVER_NAME,
     instructions=BASIC_MEMORY_INSTRUCTIONS,
+    version=basic_memory_version,
+    website_url=BASIC_MEMORY_SERVER_WEBSITE_URL,
     lifespan=lifespan,
+)
+set_server_display_identity(
+    mcp, title=BASIC_MEMORY_SERVER_TITLE, description=BASIC_MEMORY_SERVER_DESCRIPTION
 )
 mcp.add_middleware(MCPClientInfoMiddleware())
 # Outside MissingProjectMiddleware, so its refusals get structured content too.
