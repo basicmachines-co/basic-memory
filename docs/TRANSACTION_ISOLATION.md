@@ -95,6 +95,72 @@ window where a same-version materialization leaves `synced`, writes the file, an
 Do not hold database locks across the storage probe. Candidate equality bridges the two systems
 without a distributed transaction and keeps transient projection lag eventually consistent.
 
+## Local SQLite Lock Behavior
+
+Every SQLite connection opens with WAL and `PRAGMA busy_timeout=10000`
+(`_configure_sqlite_connection` in `src/basic_memory/db.py`). The local
+materialization transactions in
+`src/basic_memory/indexing/note_materialization_runner.py` rely on that handler and
+carry no retry of their own. Measured while a second connection held `BEGIN IMMEDIATE`
+plus an `UPDATE note_content`, on file-backed databases:
+
+| Path | Budget | Measured wait | End state |
+| --- | --- | --- | --- |
+| Claim, writer releases after 250 ms | 10 s | 336.7 / 337.9 / 339.1 ms | claim commits |
+| Publish, writer releases after 250 ms | 10 s | 341.7 / 343.2 / 346.1 ms | `written` |
+| `run_note_materialization`, writer holds throughout | 200 ms | 413.4 / 416.0 / 416.1 ms | `writing` |
+| `run_note_materialization`, writer holds throughout | 10 s | 20043.2 / 20047.6 ms | `writing` |
+| `run_note_materialization`, writer releases inside the status write | 200 ms | 316.5 / 318.7 / 316.0 ms | `failed` |
+| `run_note_materialization`, writer releases inside the status write | 10 s | 15065.9 / 15067.0 ms | `failed` |
+
+The rows come from `test-int/test_sqlite_materialization_lock_recovery.py`: three local
+runs of the committed tests at the 200 ms override and at the production budget for the
+transient cases, and two runs of a throwaway probe with production `busy_timeout` for the
+two 10 s `run_note_materialization` rows, which the committed tests do not repeat (they
+assert bounds, not timings, and CI should not spend twenty seconds proving it). The 200 ms
+override is the only deviation from production PRAGMAs anywhere in that file.
+
+End to end, a lock that outlives the budget costs **two** budgets, not one. The failing
+write is the publish, and `run_note_materialization`'s failure handler answers it by
+publishing a `failed` status from a new session; that second UPDATE waits its own budget
+while the lock is still held, and it too raises. With the default budget a persistently
+locked note therefore holds a materialization worker for roughly 20 s, and the
+`OperationalError` that escapes is the status write's rather than the publish's. If the
+holder releases inside the second budget the status write commits and the row ends
+`failed` (15065.9 / 15067.0 ms when the release comes 15 s in); if it does not, both
+writes roll back and the row stays `writing` with the file already on disk. Neither case
+retries, and
+neither is a retry loop: the second wait is the failure path's single status write.
+
+An ordinary transient writer inside the budget is absorbed because pysqlite's legacy
+transaction mode emits no `BEGIN` for a `SELECT`: the planning reads in
+`publish_written_file_state` run in autocommit, so the following `UPDATE` opens a fresh
+deferred transaction and the busy handler applies. A pinned read snapshot behaves
+differently: `pin_sqlite_read_snapshot` holds an explicit `BEGIN` for multi-statement
+read consistency (relation publication,
+`src/basic_memory/repository/relation_repository.py`), and a write attempted from that
+snapshot fails immediately with `SQLITE_BUSY` without invoking the handler, because no
+amount of waiting makes that upgrade legal. That is why pinning stays confined to
+read-only snapshots; no materialization transaction pins one.
+
+### Convergence After Exhaustion
+
+No retry is added inside the request. A bounded retry cannot outlast a persistent holder,
+and every extra attempt would add its own budget on top of the two the failure path
+already pays. The row is repaired by the existing sweep instead.
+`recover_stuck_materializations` (`src/basic_memory/index/note_content_materialization.py`)
+finds `writing`/`pending`/`failed` rows (`find_stuck_materializations` in
+`src/basic_memory/repository/note_content_repository.py`), re-drives them through the same
+db_version-guarded preflight/publisher, writes the file, and marks the note `synced`. It
+runs at startup (`recover_project_materializations` in
+`src/basic_memory/services/initialization.py`) and from `bm reindex --search`. The
+recovery request is rebuilt from the row's own accepted `db_version`/`db_checksum`, so a
+newer accepted write still wins the compare-and-swap and the older attempt no-ops as
+`stale`.
+
+This section is local-SQLite only; PostgreSQL behavior and its lock protocol are
+unchanged.
+
 ## Review Checklist
 
 For a concurrency-sensitive persistence change:
@@ -103,5 +169,9 @@ For a concurrency-sensitive persistence change:
 - Prefer a conditional write with row-count or `RETURNING` evidence.
 - If a lock is necessary, preserve NoteContent-before-Entity order and keep the locked set narrow.
 - Do not infer PostgreSQL safety from SQLite.
+- On SQLite, name whether a wait is a transient writer (busy handler) or a pinned read snapshot
+  (immediate `SQLITE_BUSY`) before reaching for a retry.
+- Count the whole path, not one transaction: the local materialization failure handler pays a second
+  `busy_timeout` for its status write, so a locked note costs two budgets.
 - Add a PostgreSQL test for both winner orderings and use timeouts so a lock cycle fails loudly.
 - Keep network and filesystem I/O outside database transactions.

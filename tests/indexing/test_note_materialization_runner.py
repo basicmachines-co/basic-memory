@@ -1,5 +1,6 @@
 """Tests for portable note materialization orchestration."""
 
+import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from types import SimpleNamespace, TracebackType
@@ -8,6 +9,7 @@ from contextlib import AbstractAsyncContextManager
 from uuid import UUID
 
 import pytest
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory.indexing.note_materialization_runner import (
@@ -64,6 +66,21 @@ class FakePreflight:
     ) -> NoteMaterializationPreflightResult:
         self.requests.append(request)
         return self.result
+
+
+class FailingPreflight:
+    """A preflight provider whose claim raises before any file work starts."""
+
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.requests: list[RuntimeNoteMaterializationJobRequest] = []
+
+    async def prepare_note_materialization(
+        self,
+        request: RuntimeNoteMaterializationJobRequest,
+    ) -> NoteMaterializationPreflightResult:
+        self.requests.append(request)
+        raise self.error
 
 
 class FakeWriter:
@@ -1560,6 +1577,43 @@ async def test_run_note_materialization_marks_other_storage_errors_failed(error)
             ),
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_run_note_materialization_propagates_non_lock_operational_error_unchanged() -> None:
+    """Only a lock surfaces as a lock; any other DB error keeps its own cause.
+
+    The claim runs outside the broad failure handler, so a `no such table` style
+    OperationalError is not rewritten into a 'failed' materialization status and is
+    not a retry candidate: nothing was claimed, and hiding the real error would
+    report a database defect as a transient note-write failure.
+    """
+    request = materialization_request()
+    error = OperationalError(
+        "UPDATE note_content SET file_write_status='writing'",
+        {},
+        sqlite3.OperationalError("no such table: note_content"),
+    )
+    status_publisher = FakeStatusPublisher()
+
+    with pytest.raises(OperationalError) as raised:
+        await run_note_materialization(
+            request,
+            preflight=FailingPreflight(error),
+            writer=FakeWriter(),
+            publisher=FakePublisher(
+                RuntimeNoteMaterializationResult(
+                    entity_id=42,
+                    status=RuntimeNoteMaterializationStatus.written,
+                    reason="should not be used",
+                )
+            ),
+            status_publisher=status_publisher,
+            cleanup_enqueuer=FakeCleanupEnqueuer(),
+        )
+
+    assert raised.value is error
+    assert status_publisher.calls == []
 
 
 @pytest.mark.asyncio
