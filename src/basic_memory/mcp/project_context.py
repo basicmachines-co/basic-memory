@@ -68,6 +68,15 @@ from basic_memory.mcp.project_context_identifiers import (
     split_qualified_project_identifier as _split_qualified_project_identifier_impl,
     split_workspace_slug_prefix as _split_workspace_slug_prefix,
 )
+from basic_memory.mcp.discovery_cache import (
+    cache_identity,
+    clear_cached_workspaces,
+    clear_discovery_cache,
+    read_cached_projects,
+    read_cached_workspaces,
+    write_cached_projects,
+    write_cached_workspaces,
+)
 from basic_memory.mcp.workspace_project_index import (
     WORKSPACE_PROJECT_INDEX_STATE_KEY as _WORKSPACE_PROJECT_INDEX_STATE_KEY,
     FailedWorkspace,
@@ -77,6 +86,7 @@ from basic_memory.mcp.workspace_project_index import (
     build_workspace_project_index as _build_workspace_project_index,
     clear_cached_active_project as _clear_cached_active_project,
     clear_cached_active_workspace_for_local_route as _clear_cached_active_workspace_for_local_route,
+    find_workspace_identifier as _find_workspace_identifier,
     format_qualified_choices as _format_qualified_choices_impl,
     get_cached_active_project as _get_cached_active_project,
     get_cached_active_workspace as _get_cached_active_workspace,
@@ -369,8 +379,15 @@ async def _resolve_workspace_route(
     return WorkspaceMemoryUrlResolution(entry=entry, canonical_path=canonical_path), remainder
 
 
-async def get_available_workspaces(context: Optional[Context] = None) -> list[WorkspaceInfo]:
-    """Load available cloud workspaces for the current authenticated user."""
+async def get_available_workspaces(
+    context: Optional[Context] = None, *, identity: dict[str, str] | None = None
+) -> list[WorkspaceInfo]:
+    """Load available cloud workspaces for the current authenticated user.
+
+    ``identity`` is the discovery run's already-derived cache identity; a caller
+    that has one passes it so the on-disk cache is keyed without re-deriving the
+    credential fingerprint. Omitted, each cache call derives its own.
+    """
     if context:
         cached_raw = await context.get_state("available_workspaces")
         if isinstance(cached_raw, list):
@@ -392,8 +409,21 @@ async def get_available_workspaces(context: Optional[Context] = None) -> list[Wo
     from basic_memory.mcp.async_client import (
         build_discovery_timeout,
         get_cloud_control_plane_client,
+        is_factory_mode,
     )
     from basic_memory.mcp.api_calls import call_get
+
+    config = ConfigManager().config
+    # Trigger: a contextless CLI run (`bm tool` calls tools with context=None).
+    # Why: with no session state every invocation started cold, re-running
+    #   workspace discovery before it could route the project it was given (#2251).
+    # Outcome: a fresh on-disk discovery answers with no HTTP call; a miss falls
+    #   through to the control plane and is written back for the next run.
+    use_disk_cache = context is None and not is_factory_mode()
+    if use_disk_cache:
+        cached_workspaces = await read_cached_workspaces(config, identity=identity)
+        if cached_workspaces is not None:
+            return cached_workspaces
 
     async with get_cloud_control_plane_client(timeout=build_discovery_timeout()) as client:
         response = await call_get(client, "/workspaces/")
@@ -404,14 +434,78 @@ async def get_available_workspaces(context: Optional[Context] = None) -> list[Wo
             "available_workspaces",
             [ws.model_dump() for ws in workspace_list.workspaces],
         )
+    elif use_disk_cache:
+        await write_cached_workspaces(config, workspace_list.workspaces, identity=identity)
 
     return workspace_list.workspaces
 
 
+async def _workspaces_for_qualified_scope(
+    context: Optional[Context] = None,
+    *,
+    identity: dict[str, str] | None,
+    workspace_scope: Optional[str],
+) -> tuple[WorkspaceInfo, ...]:
+    """The account's workspaces, re-listed once when the cache lacks the named one.
+
+    A contextless run answers discovery from ``cloud-discovery.json`` (#2251), and
+    that file can predate the workspace a qualified name points at: a workspace
+    created, or access granted, from another machine. Trusting it would sweep every
+    workspace for a name that should have scoped, or report the name as absent,
+    until the file ages out (#2305 review). The cached list still answers the
+    common case, where the workspace it named is in it.
+    """
+    config = ConfigManager().config
+    # Trigger: a contextless qualified read — the only shape whose cached workspace
+    #   list can be missing the workspace the name just picked.
+    # Why: probe before the fetch below, never after it. A cold run writes the
+    #   section it fetches, so a later probe would read that fresh write back as
+    #   "the cache answered" and re-list for nothing.
+    # Outcome: None means the cache did not answer, which leaves a cold run on
+    #   exactly the request count it had.
+    cached_workspaces = (
+        await read_cached_workspaces(config, identity=identity)
+        if identity is not None and workspace_scope is not None
+        else None
+    )
+
+    workspaces = tuple(await get_available_workspaces(context=context, identity=identity))
+
+    # Trigger: the cache answered for a qualified name, and nothing in it is the
+    #   workspace that name names — an empty cached list included.
+    # Why: a still-absent workspace falls back to the widening sweep and its
+    #   errors anyway, so the refresh only has to make a gain visible; a name that
+    #   matches more than one cached workspace matches, and must keep raising its
+    #   ambiguity rather than be "refreshed" away.
+    # Outcome: drop the workspace section and list once more. The project listings
+    #   survive, a refresh happens at most once per run, and a second miss is
+    #   authoritative.
+    if (
+        cached_workspaces is not None
+        and workspace_scope is not None
+        and not any(
+            workspace_matches_exact_identifier(workspace, workspace_scope)
+            for workspace in cached_workspaces
+        )
+    ):
+        await clear_cached_workspaces(config, identity=identity)
+        return tuple(await get_available_workspaces(context=context, identity=identity))
+
+    return workspaces
+
+
 async def invalidate_workspace_project_index(context: Optional[Context] = None) -> None:
-    """Invalidate the cached cloud workspace/project lookup index."""
+    """Invalidate the cached cloud workspace/project lookup index.
+
+    Both copies go: the session state a hosted run keeps, and the on-disk
+    discovery a contextless CLI run reads — so a project created or deleted by
+    one `bm tool` call is addressable (or gone) on the next one instead of
+    waiting out the cache TTL. Clearing an absent file is a no-op, which is
+    what a hosted runtime always has.
+    """
     if context:
         await context.set_state(_WORKSPACE_PROJECT_INDEX_STATE_KEY, None)
+    await clear_discovery_cache()
 
 
 async def invalidate_project_caches(context: Optional[Context] = None) -> None:
@@ -443,8 +537,14 @@ async def invalidate_project_caches(context: Optional[Context] = None) -> None:
 async def _fetch_workspace_project_entries(
     workspace: WorkspaceInfo,
     context: Optional[Context] = None,
+    *,
+    identity: dict[str, str] | None = None,
 ) -> tuple[WorkspaceProjectEntry, ...]:
-    """Fetch projects for one workspace and tag each project with workspace metadata."""
+    """Fetch projects for one workspace and tag each project with workspace metadata.
+
+    ``identity`` is the discovery run's already-derived cache identity, so a
+    fan-out over several workspaces shares one slow credential derivation.
+    """
     from basic_memory.mcp.async_client import (
         build_discovery_timeout,
         get_client,
@@ -452,6 +552,21 @@ async def _fetch_workspace_project_entries(
         is_factory_mode,
     )
     from basic_memory.mcp.clients import ProjectClient
+
+    config = ConfigManager().config
+    # Trigger: a contextless CLI run routing a project in this workspace.
+    # Why: one `GET /v2/projects/` per workspace per invocation is the fan-out
+    #   #2251 measured; the listing changes rarely, and the TTL bounds how long
+    #   a new project stays invisible.
+    # Outcome: a fresh cached listing answers with no HTTP call.
+    use_disk_cache = context is None and not is_factory_mode()
+    if use_disk_cache:
+        cached_projects = await read_cached_projects(config, workspace.tenant_id, identity=identity)
+        if cached_projects is not None:
+            return tuple(
+                WorkspaceProjectEntry(workspace=workspace, project=project)
+                for project in cached_projects
+            )
 
     client_context = (
         get_client(workspace=workspace.tenant_id)
@@ -474,6 +589,13 @@ async def _fetch_workspace_project_entries(
             entry_project = project.model_copy(update={"is_default": True})
         entries.append(WorkspaceProjectEntry(workspace=workspace, project=entry_project))
 
+    if use_disk_cache:
+        # The default-project correction above is part of what a warm run has to
+        # see, so cache the corrected entries rather than the raw listing.
+        await write_cached_projects(
+            config, workspace.tenant_id, [entry.project for entry in entries], identity=identity
+        )
+
     if context:  # pragma: no cover
         await context.info(
             f"Discovered {len(entries)} cloud projects in workspace {workspace.slug}"
@@ -486,33 +608,84 @@ async def _ensure_workspace_project_index(
     context: Optional[Context] = None,
     *,
     force_refresh: bool = False,
+    workspace_scope: Optional[str] = None,
 ) -> WorkspaceProjectIndex:
     """Build or load the session-local workspace/project lookup index.
 
     force_refresh bypasses the cached index and rebuilds from discovery —
     used by resolve_workspace_project_identifier when a lookup misses (#956).
+    For a contextless run it drops the on-disk discovery too: with no session
+    state to bypass, the file would otherwise answer the retry with the same
+    stale payload.
+
+    workspace_scope is the workspace half of a '<workspace>/<project>' spelling.
+    When it names a workspace, discovery lists that workspace's projects and no
+    other's, which is the fan-out #2251 reported. The result is then a partial
+    index, marked scoped_workspace: it is never stored in session state, where a
+    later unqualified lookup would see one workspace and silently misroute, and
+    it refuses a reading that needs every workspace to decide (the
+    whole-permalink fallback), so the caller widens once before accepting it.
     """
+    if force_refresh and context is None:
+        # Trigger: a contextless lookup missed, so the caller retried with force_refresh.
+        # Why: the on-disk discovery is what answered the first attempt, and there
+        #   is no session state whose bypass would reach the network.
+        # Outcome: clear the file; the fetch below re-lists and the write restores it.
+        await clear_discovery_cache()
+
     if context and not force_refresh:
         cached_raw = await context.get_state(_WORKSPACE_PROJECT_INDEX_STATE_KEY)
         cached_index = _workspace_project_index_from_state(cached_raw)
         if cached_index is not None:
             return cached_index
 
-    workspaces = tuple(await get_available_workspaces(context=context))
+    # Trigger: a contextless CLI run, where one index build reads and writes the
+    #   discovery cache up to four times (both sections, read and write).
+    # Why: the credential fingerprint is a deliberately slow PBKDF2 derivation,
+    #   and holding it in a module-level memo would keep the raw token alive
+    #   for the process; deriving it here costs one derivation per run.
+    # Outcome: the derived identity is threaded into every cache call below. A
+    #   hosted run (context) or a factory-mode client keeps session state and
+    #   resolves its own credentials, so it never derives eagerly.
+    from basic_memory.mcp.async_client import is_factory_mode
+
+    identity = (
+        await cache_identity(ConfigManager().config)
+        if context is None and not is_factory_mode()
+        else None
+    )
+
+    workspaces = await _workspaces_for_qualified_scope(
+        context, identity=identity, workspace_scope=workspace_scope
+    )
     if not workspaces:
         raise ValueError(
             "No accessible workspaces found for this account. "
             "Ensure you have an active subscription and tenant access."
         )
 
+    # Trigger: the identifier named a workspace ('<workspace>/<project>').
+    # Why: the workspace half is checked against the list just fetched, so the
+    #   scoped sweep costs no extra discovery call; a segment that matches no
+    #   workspace (or an ambiguous display name) has to fall back, because
+    #   'acme/docs' may equally be a project whose own name contains '/'.
+    # Outcome: only that workspace's projects are listed, or, on a fallback, all.
+    scoped_workspace = (
+        _match_workspace_scope(workspaces, workspace_scope) if workspace_scope is not None else None
+    )
+
+    fetch_targets = (scoped_workspace,) if scoped_workspace is not None else workspaces
     fetched_results = await asyncio.gather(
-        *[_fetch_workspace_project_entries(workspace, context=context) for workspace in workspaces],
+        *[
+            _fetch_workspace_project_entries(workspace, context=context, identity=identity)
+            for workspace in fetch_targets
+        ],
         return_exceptions=True,
     )
     entries_list: list[WorkspaceProjectEntry] = []
     failed_workspaces: list[FailedWorkspace] = []
     successful_fetches = 0
-    for workspace, result in zip(workspaces, fetched_results, strict=True):
+    for workspace, result in zip(fetch_targets, fetched_results, strict=True):
         if isinstance(result, BaseException):
             if not isinstance(result, Exception):
                 raise result
@@ -544,14 +717,23 @@ async def _ensure_workspace_project_index(
         workspaces,
         entries,
         failed_workspaces=tuple(failed_workspaces),
+        scoped_workspace=scoped_workspace,
     )
-    if failed_workspaces and successful_fetches == 0:
+    if failed_workspaces and successful_fetches == 0 and scoped_workspace is None:
+        # Trigger: every workspace in a full sweep failed. A scoped sweep asks one
+        #   workspace, so its failure stays in the index instead: the lookup reports
+        #   it as a miss with the workspace's own reason, and the retry widens to
+        #   the full index, which is what decides the error the caller finally sees.
         raise ValueError(
             "Unable to discover projects in any accessible workspace. "
             f"Failed workspaces: {index.failure_summary}"
         )
 
-    if context:
+    # Trigger: discovery covered only the scoped workspace.
+    # Why: this index is a partial view; caching it would make a later unqualified
+    #   lookup, or the default-project search, see one workspace and misroute.
+    # Outcome: only a full index is stored in session state.
+    if context and scoped_workspace is None:
         await context.set_state(
             _WORKSPACE_PROJECT_INDEX_STATE_KEY,
             _workspace_project_index_to_state(index),
@@ -567,12 +749,48 @@ async def ensure_workspace_project_index(
     return await _ensure_workspace_project_index(context=context)
 
 
+def _match_workspace_scope(
+    workspaces: tuple[WorkspaceInfo, ...],
+    workspace_identifier: str,
+) -> Optional[WorkspaceInfo]:
+    """The workspace a qualified identifier names, or None when it names none.
+
+    None also covers an ambiguous display name: the scoped read cannot pick one,
+    and guessing would run the call against a tenant the caller did not single
+    out, so the full index answers instead — its lookup raises the ambiguity.
+    """
+    try:
+        return _find_workspace_identifier(workspaces, workspace_identifier)
+    except ValueError:
+        return None
+
+
 async def resolve_workspace_project_identifier(
     project: str,
     context: Optional[Context] = None,
 ) -> WorkspaceProjectEntry:
-    """Resolve a project by external_id (UUID), qualified name, or unqualified name."""
-    index = await _ensure_workspace_project_index(context=context)
+    """Resolve a project by external_id (UUID), qualified name, or unqualified name.
+
+    A '<workspace>/<project>' spelling names its workspace, so discovery lists that
+    workspace alone: no other workspace can hold the project it names (#2251).
+    Everything else — a UUID, a bare name — still sweeps every workspace, because
+    only the sweep can say where it lives.
+
+    A miss is retried once against the full index. That pays for the fan-out only
+    when the first reading was wrong, and it is what keeps a project literally
+    named 'acme/docs' reachable: it lives in whichever workspace holds it, which
+    the qualified reading never looked at. A scoped index is partial, so a
+    reading that needs every workspace to decide — the whole-permalink fallback,
+    where 'ws/main' may be a project of that name in any workspace — reports a
+    miss there and is only accepted on the widened, full index.
+    """
+    workspace_identifier, _project_identifier = _split_qualified_project_identifier(project)
+    if workspace_identifier is None:
+        index = await _ensure_workspace_project_index(context=context)
+    else:
+        index = await _ensure_workspace_project_index(
+            context=context, workspace_scope=workspace_identifier
+        )
     try:
         return await _resolve_workspace_project_from_index(index, project, context)
     except WorkspaceProjectLookupMiss:
@@ -795,20 +1013,23 @@ async def get_active_project(
 
 
 async def _active_project_for_workspace_entry(
-    client: AsyncClient,
     entry: WorkspaceProjectEntry,
     context: Optional[Context] = None,
 ) -> ProjectItem:
-    """Validate a workspace-index project on its cloud route, by external id.
+    """Return the project a workspace-index entry already names.
 
-    The bare name is ambiguous across routes and workspaces; the external id is
-    not. A cached project counts only when its external id is the entry's, so a
-    same-named project cached earlier in the session is never reused.
+    The discovery listing the entry came from carries the whole ``ProjectItem``,
+    so asking ``QUERY /v2/projects/resolve`` for it only re-answers what the
+    caller holds — a third discovery round-trip for a call that already has the
+    answer (#2251). A cached project counts only when its external id is the
+    entry's, so a same-named project cached earlier in the session is never
+    reused.
     """
     cached_project = await _get_cached_active_project(context)
     if cached_project is not None and cached_project.external_id == entry.project.external_id:
         return cached_project
-    return await get_active_project(client, entry.project.external_id, context)
+    await _set_cached_active_project(context, entry.project)
+    return entry.project
 
 
 async def resolve_project_and_path(
@@ -2034,12 +2255,11 @@ async def get_project_client(
                 #   name sent the request to a same-named local project and
                 #   dropped the workspace, so reads and writes hit the wrong
                 #   project without any error.
-                # Outcome: route by the resolved workspace alone, and validate by
-                #   external id so a same-named project on another route, or in
-                #   the session cache, cannot stand in for it.
+                # Outcome: route by the resolved workspace alone; the validated
+                #   project is the one discovery already returned for that entry.
                 async with get_client(workspace=workspace_id) as client:
                     active_project = await _active_project_for_workspace_entry(
-                        client, resolved_entry, context
+                        resolved_entry, context
                     )
                     yield client, active_project
         return

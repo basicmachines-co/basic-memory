@@ -61,6 +61,11 @@ class WorkspaceProjectIndex:
     entries_by_permalink: dict[str, tuple[WorkspaceProjectEntry, ...]]
     entries_by_external_id: dict[str, WorkspaceProjectEntry] = field(default_factory=dict)
     failed_workspaces: tuple[FailedWorkspace, ...] = ()
+    # The one workspace this snapshot's entries cover when discovery was scoped
+    # to a '<workspace>/<project>' spelling. None means the whole account. A
+    # scoped snapshot answers workspace-local readings only; see
+    # resolve_workspace_project_from_index.
+    scoped_workspace: Optional[WorkspaceInfo] = None
 
     def failure_for(self, workspace: WorkspaceInfo) -> FailedWorkspace | None:
         return next(
@@ -239,6 +244,7 @@ def build_workspace_project_index(
     entries: tuple[WorkspaceProjectEntry, ...],
     *,
     failed_workspaces: tuple[FailedWorkspace, ...] = (),
+    scoped_workspace: Optional[WorkspaceInfo] = None,
 ) -> WorkspaceProjectIndex:
     """Build permalink and external_id lookup tables for workspace-project entries."""
     grouped: dict[str, list[WorkspaceProjectEntry]] = {}
@@ -256,6 +262,7 @@ def build_workspace_project_index(
         },
         entries_by_external_id=by_external_id,
         failed_workspaces=failed_workspaces,
+        scoped_workspace=scoped_workspace,
     )
 
 
@@ -361,6 +368,22 @@ async def resolve_workspace_project_from_index(
         for entry in index.entries_by_permalink.get(generate_permalink(project_identifier), ())
     )
     if not qualified_hit and whole_permalink in index.entries_by_permalink:
+        # Trigger: the qualified reading misses, but the whole identifier spells
+        #   a project permalink that exists.
+        # Why: that reading is workspace-agnostic - it resolves to whichever
+        #   workspace holds the project, with the default workspace breaking a
+        #   tie - so a one-workspace snapshot cannot decide it. 'ws/main' would
+        #   resolve inside 'ws' on a scoped read and jump to the default
+        #   workspace's same-named project on a full one, silently, for the same
+        #   command (#2305 review).
+        # Outcome: report a miss; the caller widens to the full index and only
+        #   then accepts the fallback, so default selection and ambiguity are
+        #   decided over every workspace.
+        if index.scoped_workspace is not None:
+            raise WorkspaceProjectLookupMiss(
+                f"Project '{project}' may name a whole project permalink, "
+                "which needs every workspace to decide."
+            )
         workspace_identifier, project_identifier = None, project
 
     project_permalink = generate_permalink(project_identifier)

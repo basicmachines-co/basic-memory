@@ -109,7 +109,7 @@ def routes(monkeypatch):
         ),
     )
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     routes_taken: list[str] = []

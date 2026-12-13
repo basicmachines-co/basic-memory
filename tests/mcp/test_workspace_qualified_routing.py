@@ -108,7 +108,7 @@ async def same_name_setup(app, config_manager, engine_factory, tmp_path_factory,
         ),
     )
 
-    async def fake_index(context=None, force_refresh=False):
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
         return index
 
     cloud_workspaces: list[str | None] = []
