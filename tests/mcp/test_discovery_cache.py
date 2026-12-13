@@ -21,6 +21,7 @@ from basic_memory.mcp import discovery_cache
 from basic_memory.mcp.discovery_cache import (
     DISCOVERY_CACHE_TTL_SECONDS,
     cache_identity,
+    clear_cached_workspaces,
     clear_discovery_cache,
     discovery_cache_path,
     read_cached_projects,
@@ -116,6 +117,20 @@ async def test_writing_one_section_keeps_the_other(config_home):
 
     assert await read_cached_workspaces(config) is not None
     assert await read_cached_projects(config, "ws-tenant") is not None
+
+
+@pytest.mark.asyncio
+async def test_clearing_the_workspaces_keeps_the_project_listings(config_home):
+    """A stale workspace list costs one re-list, not every workspace's projects."""
+    config = _config()
+    ws_main = _project("main", "11111111-1111-1111-1111-111111111111")
+    await write_cached_workspaces(config, [_workspace("ws-tenant", "ws")])
+    await write_cached_projects(config, "ws-tenant", [ws_main])
+
+    await clear_cached_workspaces(config)
+
+    assert await read_cached_workspaces(config) is None
+    assert await read_cached_projects(config, "ws-tenant") == (ws_main,)
 
 
 @pytest.mark.asyncio

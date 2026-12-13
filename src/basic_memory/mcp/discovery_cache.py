@@ -251,6 +251,22 @@ async def write_cached_workspaces(
     )
 
 
+async def clear_cached_workspaces(
+    config: BasicMemoryConfig, *, identity: dict[str, str] | None = None
+) -> None:
+    """Forget the cached workspace list, keeping every cached project listing.
+
+    A qualified name whose workspace is missing from a cached list re-lists the
+    account's workspaces once (#2305 review). Only this section goes: the project
+    listings of the workspaces that list named are still right, and re-fetching
+    them is the fan-out #2251 removed.
+    """
+    payload_identity = identity if identity is not None else await cache_identity(config)
+    payload = _read_payload(payload_identity)
+    payload.pop(_WORKSPACES_SECTION, None)
+    _write_payload(payload_identity, payload)
+
+
 async def read_cached_projects(
     config: BasicMemoryConfig, tenant_id: str, *, identity: dict[str, str] | None = None
 ) -> Optional[tuple[ProjectItem, ...]]:

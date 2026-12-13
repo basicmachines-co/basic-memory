@@ -15,6 +15,7 @@ import pytest_asyncio
 
 from basic_memory import db
 from basic_memory.mcp.project_context import DetectedProjectRoute, resolve_project_and_path
+from basic_memory.schemas.cloud import WorkspaceInfo
 from basic_memory.workspace_context import workspace_permalink_context
 from tests.mcp.conftest import ContextState, ctx
 
@@ -3817,7 +3818,7 @@ class _FakeCloud:
         from basic_memory.schemas.project_info import ProjectItem
 
         self.calls = _DiscoveryCalls()
-        self.workspaces = (
+        self.workspaces: tuple[WorkspaceInfo, ...] = (
             _workspace(
                 tenant_id="ws-tenant",
                 workspace_type="organization",
@@ -3937,6 +3938,129 @@ async def test_a_second_contextless_run_reuses_the_on_disk_discovery(config_mana
     assert cloud.calls.paths == before
     assert cloud.calls.count("/workspaces/") == 1
     assert cloud.calls.project_listings == ["ws-tenant"]
+
+
+@pytest.mark.asyncio
+async def test_a_workspace_gained_since_the_cached_list_is_relisted_once(
+    config_manager, monkeypatch
+):
+    """A workspace created between two `bm tool` runs is not 'unknown' (#2305 review)."""
+    import basic_memory.mcp.project_context as project_context
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+    await project_context.resolve_workspace_project_identifier("ws/main")
+    warmed_listings = list(cloud.calls.project_listings)
+
+    # The account gained a workspace the warm run's cached list cannot know about.
+    cloud.workspaces = (
+        *cloud.workspaces,
+        _workspace(
+            tenant_id="new-tenant",
+            workspace_type="organization",
+            slug="new",
+            name="New",
+            role="owner",
+        ),
+    )
+    cloud.projects["new-tenant"] = [
+        _project("main", id=2, external_id="44444444-4444-4444-4444-444444444444")
+    ]
+
+    entry = await project_context.resolve_workspace_project_identifier("new/main")
+
+    assert entry.qualified_name == "new/main"
+    # One re-list of the workspaces, and only the gained workspace's projects.
+    assert cloud.calls.count("/workspaces/") == 2
+    assert cloud.calls.project_listings[len(warmed_listings) :] == ["new-tenant"]
+    assert cloud.calls.count("/v2/projects/resolve") == 0
+
+    before = list(cloud.calls.paths)
+    again = await project_context.resolve_workspace_project_identifier("new/main")
+    assert again.qualified_name == "new/main"
+    assert cloud.calls.paths == before
+
+
+@pytest.mark.asyncio
+async def test_a_workspace_missing_from_the_fresh_list_still_widens(config_manager, monkeypatch):
+    """A second miss is authoritative: one re-list, then today's widening sweep."""
+    import basic_memory.mcp.project_context as project_context
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+    await project_context.resolve_workspace_project_identifier("ws/main")
+    warmed_listings = list(cloud.calls.project_listings)
+
+    with pytest.raises(ValueError, match="Workspace 'ghost' was not found"):
+        await project_context.resolve_workspace_project_identifier("ghost/main")
+
+    # Exactly one extra `GET /workspaces/` - never a retry loop.
+    assert cloud.calls.count("/workspaces/") == 2
+    # The sweep widened, and only the workspaces the warm run had not listed paid.
+    assert cloud.calls.project_listings[len(warmed_listings) :] == [
+        "team-tenant",
+        "personal-tenant",
+    ]
+
+    before = list(cloud.calls.paths)
+    entry = await project_context.resolve_workspace_project_identifier("ws/main")
+    assert entry.qualified_name == "ws/main"
+    assert cloud.calls.paths == before
+
+
+@pytest.mark.asyncio
+async def test_an_empty_cached_workspace_list_is_refreshed_for_a_qualified_name(
+    config_manager, monkeypatch
+):
+    """An empty cached list is a stale list, not an account without workspaces."""
+    import basic_memory.mcp.discovery_cache as discovery_cache
+    import basic_memory.mcp.project_context as project_context
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+    await discovery_cache.write_cached_workspaces(config_manager.load_config(), [])
+
+    entry = await project_context.resolve_workspace_project_identifier("ws/main")
+
+    assert entry.qualified_name == "ws/main"
+    assert cloud.calls.count("/workspaces/") == 1
+    assert cloud.calls.project_listings == ["ws-tenant"]
+
+
+@pytest.mark.asyncio
+async def test_an_ambiguous_workspace_name_is_not_refreshed_away(config_manager, monkeypatch):
+    """Two cached workspaces sharing the display name match, so the list stands."""
+    import basic_memory.mcp.discovery_cache as discovery_cache
+    import basic_memory.mcp.project_context as project_context
+
+    cloud = _FakeCloud(config_manager, monkeypatch)
+    # Neither slug is 'ws', so the display name alone has to decide - and it names
+    # two workspaces, which the refresh must leave to the lookup's own error.
+    cloud.workspaces = (
+        _workspace(
+            tenant_id="ws-tenant",
+            workspace_type="organization",
+            slug="ws-one",
+            name="Ws",
+            role="owner",
+        ),
+        *cloud.workspaces[1:],
+        _workspace(
+            tenant_id="ws-two-tenant",
+            workspace_type="organization",
+            slug="ws-two",
+            name="Ws",
+            role="owner",
+        ),
+    )
+    cloud.projects["ws-two-tenant"] = [
+        _project("main", id=2, external_id="44444444-4444-4444-4444-444444444444")
+    ]
+    await discovery_cache.write_cached_workspaces(
+        config_manager.load_config(), list(cloud.workspaces)
+    )
+
+    with pytest.raises(ValueError, match="matched multiple workspaces"):
+        await project_context.resolve_workspace_project_identifier("Ws/main")
+
+    assert cloud.calls.count("/workspaces/") == 0
 
 
 @pytest.mark.asyncio

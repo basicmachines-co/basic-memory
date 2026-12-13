@@ -70,6 +70,7 @@ from basic_memory.mcp.project_context_identifiers import (
 )
 from basic_memory.mcp.discovery_cache import (
     cache_identity,
+    clear_cached_workspaces,
     clear_discovery_cache,
     read_cached_projects,
     read_cached_workspaces,
@@ -439,6 +440,60 @@ async def get_available_workspaces(
     return workspace_list.workspaces
 
 
+async def _workspaces_for_qualified_scope(
+    context: Optional[Context] = None,
+    *,
+    identity: dict[str, str] | None,
+    workspace_scope: Optional[str],
+) -> tuple[WorkspaceInfo, ...]:
+    """The account's workspaces, re-listed once when the cache lacks the named one.
+
+    A contextless run answers discovery from ``cloud-discovery.json`` (#2251), and
+    that file can predate the workspace a qualified name points at: a workspace
+    created, or access granted, from another machine. Trusting it would sweep every
+    workspace for a name that should have scoped, or report the name as absent,
+    until the file ages out (#2305 review). The cached list still answers the
+    common case, where the workspace it named is in it.
+    """
+    config = ConfigManager().config
+    # Trigger: a contextless qualified read — the only shape whose cached workspace
+    #   list can be missing the workspace the name just picked.
+    # Why: probe before the fetch below, never after it. A cold run writes the
+    #   section it fetches, so a later probe would read that fresh write back as
+    #   "the cache answered" and re-list for nothing.
+    # Outcome: None means the cache did not answer, which leaves a cold run on
+    #   exactly the request count it had.
+    cached_workspaces = (
+        await read_cached_workspaces(config, identity=identity)
+        if identity is not None and workspace_scope is not None
+        else None
+    )
+
+    workspaces = tuple(await get_available_workspaces(context=context, identity=identity))
+
+    # Trigger: the cache answered for a qualified name, and nothing in it is the
+    #   workspace that name names — an empty cached list included.
+    # Why: a still-absent workspace falls back to the widening sweep and its
+    #   errors anyway, so the refresh only has to make a gain visible; a name that
+    #   matches more than one cached workspace matches, and must keep raising its
+    #   ambiguity rather than be "refreshed" away.
+    # Outcome: drop the workspace section and list once more. The project listings
+    #   survive, a refresh happens at most once per run, and a second miss is
+    #   authoritative.
+    if (
+        cached_workspaces is not None
+        and workspace_scope is not None
+        and not any(
+            workspace_matches_exact_identifier(workspace, workspace_scope)
+            for workspace in cached_workspaces
+        )
+    ):
+        await clear_cached_workspaces(config, identity=identity)
+        return tuple(await get_available_workspaces(context=context, identity=identity))
+
+    return workspaces
+
+
 async def invalidate_workspace_project_index(context: Optional[Context] = None) -> None:
     """Invalidate the cached cloud workspace/project lookup index.
 
@@ -600,7 +655,9 @@ async def _ensure_workspace_project_index(
         else None
     )
 
-    workspaces = tuple(await get_available_workspaces(context=context, identity=identity))
+    workspaces = await _workspaces_for_qualified_scope(
+        context, identity=identity, workspace_scope=workspace_scope
+    )
     if not workspaces:
         raise ValueError(
             "No accessible workspaces found for this account. "
