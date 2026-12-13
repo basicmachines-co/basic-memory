@@ -38,6 +38,19 @@ def _anyio_worker_threads() -> list[threading.Thread]:
 
 
 @pytest.mark.asyncio
+async def test_get_app_config_reads_the_test_override(app_config):
+    """A config installed for the test wins over the composition root.
+
+    Why: tests mutate their config (upload limits, feature flags) and must reach
+    the request without a dependency override; see tests/app_state_overrides.py.
+    """
+    app = FastAPI()
+    app.state.app_config_override = app_config
+
+    assert await get_app_config(_request_for(app)) is app_config
+
+
+@pytest.mark.asyncio
 async def test_get_app_config_reads_lifespan_container(app_config):
     """API requests get the config the lifespan stored on app.state."""
     app = FastAPI()

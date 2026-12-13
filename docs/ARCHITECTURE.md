@@ -156,16 +156,15 @@ async def get_entity(
    creates a fresh one — the `ConfigManager` read stays inside
    `ApiContainer.create()`.
 
-Tests install their own engine on `app.state` (`app.state.engine`,
-`app.state.session_maker` — `tests/app_state_overrides.py`), the same seam
-`get_engine_factory` reads off a running app. They do not touch
-`app.dependency_overrides`: FastAPI rebuilds every route's `Depends` graph with
-`get_dependant` on each request while that table is non-empty, and the app
-fixtures serve thousands of requests. Config stays on its normal path
-(`app.state.container` from a host's lifespan, otherwise `resolve_container()`),
-so a host that installs its container later, with its read cache, still wins. A
-test that overrides a dependency for real still works — it is memoized
-(`tests/fastapi_dependant_cache.py`) and removed again at teardown.
+Tests install their own config and engine on `app.state`
+(`app.state.app_config_override`, `app.state.engine`, `app.state.session_maker` —
+`tests/app_state_overrides.py`), which are the first things the providers read.
+They do not touch `app.dependency_overrides`: FastAPI rebuilds every route's
+`Depends` graph with `get_dependant` on each request while that table is
+non-empty, and the app fixtures serve thousands of requests. `app.state.container`
+is left alone, so a host that installs its container later, with its read cache,
+still wins. A test that overrides a dependency for real still works — it is
+memoized (`tests/fastapi_dependant_cache.py`) and removed again at teardown.
 
 ## Runtime Package Boundaries
 

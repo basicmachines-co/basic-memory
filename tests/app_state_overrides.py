@@ -1,18 +1,16 @@
-"""Install a test's database through the host seam the app already reads.
+"""Install a test's config and database through host seams the app already reads.
 
-The FastAPI app is a module-level singleton. Tests used to hand it their engine
-with ``app.dependency_overrides``, which makes FastAPI rebuild the route's whole
-``Depends`` graph with ``get_dependant`` on every request. They now use the seam
-``get_engine_factory`` already reads — ``app.state.engine`` and
-``app.state.session_maker`` — so the override table stays empty and the parsed
-graph is reused.
+The FastAPI app is a module-level singleton. Tests used to hand it their config
+and engine with ``app.dependency_overrides``, which makes FastAPI rebuild the
+route's whole ``Depends`` graph with ``get_dependant`` on every request. They now
+use seams the app reads first — ``app.state.app_config_override`` for config and
+``app.state.engine``/``session_maker`` for the database — so the override table
+stays empty and the parsed graph is reused.
 
-Config deliberately stays on its normal path (``app.state.container`` when an API
-or MCP host installed one, otherwise ``resolve_container()``): hosts such as the
-MCP lifespan install their container *after* the fixture runs, and a container
-parked on ``app.state`` would shadow the read cache they install. See
-``fastapi_dependant_cache.py`` for the test files that override a dependency on
-purpose.
+``app.state.container`` is deliberately left alone: the MCP lifespan installs its
+own container, read cache included, after the fixture runs, and a container
+parked here would shadow it. See ``fastapi_dependant_cache.py`` for the test files
+that override a dependency on purpose.
 """
 
 from collections.abc import Iterator
@@ -21,9 +19,11 @@ from contextlib import contextmanager
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
+from basic_memory.config import BasicMemoryConfig
+
 _MISSING_STATE_VALUE = object()
 
-_TEST_STATE_ATTRIBUTES = ("engine", "session_maker")
+_TEST_STATE_ATTRIBUTES = ("app_config_override", "engine", "session_maker")
 
 
 def _restore_state_attribute(app: FastAPI, name: str, previous_value: object) -> None:
@@ -50,15 +50,17 @@ def override_app_state_attribute(app: FastAPI, name: str, value: object) -> Iter
 def install_test_app_state(
     app: FastAPI,
     *,
+    app_config: BasicMemoryConfig,
     engine_factory: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
 ) -> Iterator[None]:
-    """Point the shared app at this test's database, then restore it."""
+    """Point the shared app at this test's config and database, then restore it."""
     engine, session_maker = engine_factory
     previous_values = {
         name: getattr(app.state, name, _MISSING_STATE_VALUE) for name in _TEST_STATE_ATTRIBUTES
     }
     previous_dependency_overrides = dict(app.dependency_overrides)
 
+    app.state.app_config_override = app_config
     app.state.engine = engine
     app.state.session_maker = session_maker
 
