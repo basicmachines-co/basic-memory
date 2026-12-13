@@ -1179,10 +1179,11 @@ async def detect_project_from_identifier_prefix(
 # caller meant. One question settles it: does the call already say which project
 # it means?
 #
-#   1. An explicit project (param or env constraint) says so. The remaining path
-#      is inside that project and nothing reroutes it. A prefix naming a
-#      *different* addressable mount still conflicts rather than being silently
-#      preferred — that is a contradiction in one call, not an ambiguity.
+#   1. An explicit project (param, env constraint, or project_id) says so. The
+#      whole path is inside that project and nothing reroutes, strips or refuses
+#      it: a leading folder is always a folder, even when it spells that project
+#      or another project's name (#2219). The caller already resolved the
+#      ambiguity, so there is nothing left to infer or agree about.
 #   2. Otherwise the leading segments are read as a route, but only when they
 #      name an accessible workspace AND a project inside it. A path that merely
 #      looks workspace-shaped ('notes/2026/foo') matches nothing and stays
@@ -1206,9 +1207,8 @@ async def detect_project_from_identifier_prefix(
 # qualified path spelling. With 'team' an addressable project, 'team/docs/x' is
 # project 'team', path 'docs/x' — never workspace 'team', project 'docs'. Those
 # projects stay addressable through the project param (project='team/docs' with
-# the project-relative path 'x'), which is the escape hatch the prefix-conflict
-# message already teaches, so nothing becomes unreachable — only differently
-# spelled.
+# the project-relative path 'x'), so nothing becomes unreachable — only
+# differently spelled.
 
 
 @dataclass(frozen=True)
@@ -1219,8 +1219,11 @@ class ProjectPathRoute:
     ``path`` is the caller's input byte-for-byte and ``project`` is the
     explicit value that was passed (or None, meaning the existing default
     resolution chain applies — only reachable when the session addresses at
-    most one project; several addressable projects refuse instead).
-    ``stripped=True`` means a project prefix was recognized: ``project``
+    most one project; several addressable projects refuse instead). A supplied
+    project always lands here, so a caller that named its project gets its path
+    back untouched.
+    ``stripped=True`` means a project prefix was recognized on an
+    omitted-project route: ``project``
     is the canonical config name (or workspace-qualified name) and ``path`` is
     the remainder with no leading slash, "" meaning the project root.
 
@@ -1237,10 +1240,6 @@ class ProjectPathRoute:
     path: str
     stripped: bool
     project_id: Optional[str] = None
-
-
-class ProjectPrefixConflictError(ValueError):
-    """Explicit project param and the path's project prefix name different projects."""
 
 
 class UnqualifiedPathRefusedError(ValueError):
@@ -1549,68 +1548,6 @@ async def _detect_workspace_qualified_route(
     return resolution.project_identifier, remainder, resolution.entry.project.external_id
 
 
-def _workspace_qualifies(qualified: str, bare: str) -> bool:
-    """True when ``qualified`` is ``bare`` with exactly one workspace slug in front.
-
-    Asking "is this identifier workspace-qualified?" of a single string is not
-    answerable — a project name may contain '/', so 'Research/2026' and
-    'acme/docs' have the same shape. Comparing two spellings of the *same*
-    project is answerable without any candidate set, because a workspace slug is
-    exactly one segment: the qualified spelling is the bare one plus exactly one
-    leading segment. That is the whole rule, and it is why 'acme/Research/2026'
-    qualifies 'Research/2026' while it does not qualify a project named '2026'.
-    """
-    qualified_permalink = generate_permalink(qualified)
-    bare_permalink = generate_permalink(bare)
-    return qualified_permalink.endswith(f"/{bare_permalink}") and (
-        qualified_permalink.count("/") - bare_permalink.count("/") == 1
-    )
-
-
-def _agreed_route_project(
-    detected: str,
-    explicit: str,
-    addressable: tuple[AddressableProject, ...],
-) -> str | None:
-    """The project both spellings name, or None when they name different projects.
-
-    Identity first, spelling only as a last resort. When ``explicit`` names a
-    project this session addresses, the question is settled without looking at
-    the strings at all: the two either name the same addressable project or two
-    different ones, and two different ones are a conflict. Deciding that by
-    shape instead read 'team/docs' as a workspace-qualified spelling of 'docs'
-    and served the wrong project, silently, in a config where both exist.
-
-    The shape comparison survives for exactly one case: ``explicit`` names no
-    addressable project, so it addresses another workspace. There is no local
-    identity to compare against — resolving it would take the workspace
-    discovery that rule 1 deliberately does not run when a project was named —
-    and a workspace slug is exactly one segment, so the qualified spelling is
-    the bare one plus exactly one leading segment. That is a genuine fallback
-    for identities this session cannot resolve, not a shortcut around ones it
-    can.
-
-    Returns the more-qualified spelling, so an explicit '<workspace>/<project>'
-    outlives a bare prefix match: a local project can shadow a same-named
-    project in another workspace, and dropping the explicitly named workspace
-    would silently reroute the call to the local shadow.
-    """
-    if generate_permalink(detected) == generate_permalink(explicit):
-        return detected
-
-    # Both name projects this session can address, and they are not the same
-    # one — a contradiction in a single call, whatever their spellings suggest.
-    explicit_permalink = generate_permalink(explicit)
-    if any(project.permalink == explicit_permalink for project in addressable):
-        return None
-
-    if _workspace_qualifies(explicit, detected):
-        return explicit
-    if _workspace_qualifies(detected, explicit):
-        return detected
-    return None
-
-
 OTHER_WORKSPACES_HINT = (
     "projects in other workspaces are addressed as '<workspace-slug>/<project>/<path>' "
     "or by project UUID; bm_project_list() lists them"
@@ -1723,15 +1660,15 @@ async def resolve_project_path_route(
 ) -> ProjectPathRoute:
     """Resolve a tool's path/identifier into an effective project route.
 
-    First-segment project resolution (#1415), in order:
+    Project resolution (#1415), in order:
 
     1. ``project_id`` (UUID) bypasses parsing entirely — comparing a path
        prefix against a UUID would need an API round-trip.
     2. An explicit project (the ``BASIC_MEMORY_MCP_PROJECT`` constraint, else
-       the ``project`` param) wins: an agreeing path prefix is stripped, a
-       disagreeing one raises ProjectPrefixConflictError — never silently
-       preferring either. Agreement keeps the more-qualified spelling: an
-       explicit '<workspace>/<project>' outlives a bare local prefix match.
+       the ``project`` param) settles it: the whole path is inside that project,
+       byte-for-byte, and a leading folder is always a folder even when it
+       spells this project or another one. Name, 'workspace/project' and UUID
+       all follow this one rule (#2219).
     3. Otherwise leading segments naming an addressable project route there
        with the remainder as the project-relative path.
     4. Otherwise an explicitly workspace-qualified '<workspace>/<project>[/<path>]'
@@ -1744,18 +1681,36 @@ async def resolve_project_path_route(
        UnqualifiedPathRefusedError instead of silently defaulting; a session
        that addresses at most one project keeps today's default resolution.
 
-    Rules 3 and 5 read the set from ``addressable_projects``, the session's own
-    projects, so a project the session lists can never go unrecognized as a path
-    prefix (#1421). Rule 3 deliberately precedes rule
-    4; see the mount-precedence note above this section for the collision that
-    ordering resolves and the spelling it costs.
+    Rule 2 never strips, so ``stripped=True`` now only ever comes from rule 3 or
+    4 — an omitted-project route. Rules 3 and 5 read the set from
+    ``addressable_projects``, the session's own projects, so a project the
+    session lists can never go unrecognized as a path prefix (#1421). Rule 3
+    deliberately precedes rule 4; see the mount-precedence note above this
+    section for the collision that ordering resolves and the spelling it costs.
     """
     if project_id is not None:
         return ProjectPathRoute(project=project, path=path, stripped=False, project_id=project_id)
 
-    # The env constraint is ProjectResolver's priority 1, so it participates in
-    # agree/strip and conflict exactly like the param it outranks.
-    explicit = os.environ.get("BASIC_MEMORY_MCP_PROJECT") or project
+    # --- Rule 2: a supplied project settles the route ---
+    # Trigger: a project was named by param, by the BASIC_MEMORY_MCP_PROJECT env
+    #   constraint, or by project_id (which returned above).
+    # Why: a project selects once and the whole path is inside it — one rule for
+    #   a name, 'workspace/project' and a UUID alike, so a leading folder is
+    #   always a folder even when it spells this project or another project
+    #   (#2219). Inferring, stripping or refusing
+    #   a prefix here is the ambiguity the caller already resolved.
+    # Outcome: no mount claim, no workspace discovery, no agreement, no
+    #   conflict, no strip, and no UUID lookup — the path is untouched.
+    constraint = os.environ.get("BASIC_MEMORY_MCP_PROJECT")
+    explicit = constraint or project
+    if explicit is not None:
+        config = ConfigManager().config
+        return ProjectPathRoute(
+            project=_canonicalize_project_name(explicit, config),
+            path=path,
+            stripped=False,
+        )
+
     config = ConfigManager().config
     candidate = normalize_project_reference(_identifier_path(path)).strip("/")
 
@@ -1785,36 +1740,6 @@ async def resolve_project_path_route(
             detected = mount.name
             mount_project_id = mount.external_id
 
-    # --- Rule 3b: the explicit project's own permalink, spelled as the prefix ---
-    # Trigger: a project was named, no mount claimed the segments, and the path
-    #   begins with that same project's permalink.
-    # Why: rule 2 already strips a prefix that agrees with the explicit project;
-    #   that only worked for spellings the mount table recognizes, so a
-    #   workspace-qualified project reached it solely through rule 4's discovery
-    #   — which the precedence order now (correctly) declines to run when a
-    #   project was named. The agreement is decidable right here without any
-    #   network: it is the caller's own two spellings of one project.
-    # Outcome: cat("acme/docs/foo", project="acme/docs") reads 'foo', and a path
-    #   from a routed ls("acme/docs") round-trips with the project param set.
-    if detected is None and explicit is not None:
-        # Trigger: the candidate is exactly the explicit display-name spelling,
-        #   normalized without discarding its extension.
-        # Why: the permalink parser must preserve a terminal extension to keep a
-        #   same-named note from becoming a root claim, while the explicit
-        #   project supplies the identity that makes this root unambiguous.
-        # Outcome: project="team/docs.txt" plus path="team/docs.txt" names that
-        #   root; a relative "docs.txt" still remains a note inside it.
-        explicit_root = generate_permalink(candidate, split_extension=False) == generate_permalink(
-            explicit, split_extension=False
-        )
-        explicit_claim = (
-            (generate_permalink(explicit), "")
-            if explicit_root
-            else _split_project_permalink_prefix(candidate, (generate_permalink(explicit),))
-        )
-        if explicit_claim is not None:
-            detected, remainder = explicit, explicit_claim[1]
-
     # --- Rule 4: explicitly workspace-qualified spellings for everything else ---
     # Trigger: no addressable project claimed the leading segments, the input has
     #   more than one segment, and no project was named.
@@ -1830,38 +1755,10 @@ async def resolve_project_path_route(
     #   the refusal below instead of being searched for across every accessible
     #   workspace — that search read another tenant's same-named project under
     #   an ordinary project-relative path (#1421).
-    if detected is None and "/" in candidate and explicit is None:
+    if detected is None and "/" in candidate:
         qualified = await _detect_workspace_qualified_route(candidate, config, context=context)
         if qualified is not None:
             detected, remainder, mount_project_id = qualified
-
-    if explicit is not None:
-        if detected is None:
-            return ProjectPathRoute(
-                project=_canonicalize_project_name(explicit, config), path=path, stripped=False
-            )
-        routed = _agreed_route_project(detected, explicit, addressable or ())
-        if routed is not None:
-            # Trigger: the explicit spelling is workspace-qualified while the
-            #   path prefix matched an unqualified local config name.
-            # Why: the explicitly named workspace must survive, or the call
-            #   silently reroutes to a same-named local shadow.
-            # Outcome: when the explicit spelling wins it also drops the mount
-            #   id that names this session's own workspace; every other
-            #   agreement keeps the detected (canonical) spelling and stays
-            #   bound to the mount that matched.
-            prefer_explicit = routed is explicit
-            return ProjectPathRoute(
-                project=_canonicalize_project_name(routed, config),
-                path=remainder,
-                stripped=True,
-                project_id=None if prefer_explicit else mount_project_id,
-            )
-        raise ProjectPrefixConflictError(
-            f"path names project '{detected}' but project '{explicit}' was passed — "
-            f"pass project='{detected}', or keep project='{explicit}' and drop the "
-            f"'{detected}/' prefix"
-        )
 
     if detected is not None:
         return ProjectPathRoute(

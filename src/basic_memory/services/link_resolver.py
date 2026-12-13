@@ -17,11 +17,13 @@ from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.services.exceptions import AmbiguousIdentifierError
 from basic_memory.services.note_placement import note_path_readings
 from basic_memory.repository.search_repository import create_search_repository
+from basic_memory.runtime.storage import runtime_file_path_is_markdown_note
 from basic_memory.schemas.search import SearchQuery, SearchItemType
 from basic_memory.services.search_service import SearchService
 from basic_memory.utils import (
     build_permalink_resolution_candidates,
     generate_permalink,
+    has_non_markdown_file_extension,
     normalize_project_reference,
     permalink_comes_from_file_name,
 )
@@ -101,6 +103,7 @@ class LinkResolver:
         source_path: Optional[str] = None,
         load_relations: bool = True,
         session: AsyncSession | None = None,
+        literal_path: bool = False,
     ) -> Optional[Entity]:
         """Resolve an entity without leaving the resolver's project scope.
 
@@ -113,6 +116,7 @@ class LinkResolver:
             source_path=source_path,
             load_relations=load_relations,
             session=session,
+            literal_path=literal_path,
         )
         return match.entity if match else None
 
@@ -124,6 +128,7 @@ class LinkResolver:
         source_path: Optional[str] = None,
         load_relations: bool = True,
         session: AsyncSession | None = None,
+        literal_path: bool = False,
     ) -> Optional[EntityMatch]:
         """Like :meth:`resolve_entity`, also reporting whether the match was exact."""
         clean_text, _ = self._normalize_link_text(identifier)
@@ -153,6 +158,7 @@ class LinkResolver:
                 strict=strict,
                 source_path=source_path,
                 load_relations=load_relations,
+                literal_path=literal_path,
             )
 
     async def _resolve_in_current_project(
@@ -164,12 +170,84 @@ class LinkResolver:
         strict: bool,
         source_path: Optional[str],
         load_relations: bool,
+        literal_path: bool = False,
     ) -> Optional[EntityMatch]:
         """Resolve in this resolver's project: exact spellings first, fuzzy search last.
 
         Shared by resolve_link and resolve_entity so entity reads and link
         resolution accept the same routed identifiers.
+
+        A ``literal_path`` identifier is read as the path inside this project and
+        nothing else (see the branch below), which is what a supplied project means.
         """
+        # Trigger: a caller that supplied an explicit project passes a file path
+        #   ('main/docs/note.md') and marks it literal.
+        # Why: the path names that file. Reading it as a permalink, or peeling off a
+        #   leading project prefix, would let a missing nested note select the shorter
+        #   'docs/note.md' -- and a read, edit, move or delete would act on the wrong
+        #   note.
+        # Outcome: only that file (its verbatim permalink claim, and its spelling
+        #   aliases, which name the same file) can match; a miss is None, which the
+        #   tools report as NOT_FOUND.
+        if literal_path and runtime_file_path_is_markdown_note(link_text):
+            # Trigger: the read names the note a link was written in.
+            # Why: 'nested/Release.md' from 'plans/Start.md' is that link's exact
+            #   source-relative target, and the same step a link resolution takes.
+            #   Only the exact relative path counts, so a nearby note never shadows
+            #   the literal target (#2293 review).
+            # Outcome: the nearby note wins when it exists; otherwise the literal
+            #   path below still decides.
+            source_relative = await self._exact_source_relative_path(
+                session=session,
+                link_text=link_text,
+                source_path=source_path,
+                load_relations=load_relations,
+            )
+            if source_relative is not None:
+                return EntityMatch(entity=source_relative, exact=True)
+
+            # A note that declares this exact string as its permalink keeps it: that is a
+            # stored identity (#2024), not a shorter spelling of the path.
+            claimed = await self.entity_repository.get_by_permalink(
+                session, link_text, load_relations=load_relations
+            )
+            if claimed:
+                return EntityMatch(entity=claimed, exact=True)
+            # A title can end in '.md' (frontmatter `title: notes.md`), and a path-shaped
+            # identifier still resolves it by title, in the same order the default path uses.
+            titled = await self.entity_repository.get_by_title(
+                session, link_text, load_relations=load_relations
+            )
+            if len(titled) == 1:
+                return EntityMatch(entity=titled[0], exact=True)
+            found = await self.entity_repository.get_by_file_path(
+                session, link_text, load_relations=load_relations
+            )
+            if found:
+                return EntityMatch(entity=found, exact=True)
+            alias = await self.entity_repository.get_unique_by_file_path_alias(
+                session, link_text, load_relations=load_relations
+            )
+            return EntityMatch(entity=alias, exact=True) if alias else None
+
+        # Trigger: a literal resource path ('.png', '.txt') with an explicit project.
+        # Why: the prefix-stripping readings below treat '<project>/assets/a.png' as the
+        #   shorter 'assets/a.png', so a missing nested resource could select the root
+        #   file for a read, move or delete (#2293 review). Only a real, non-Markdown
+        #   extension makes the text a file path; a dotted title or permalink
+        #   ('Release 2.0', 'main/release-2.0') keeps the ordinary resolution below.
+        # Outcome: only a file stored at exactly that path resolves; a miss is None.
+        if literal_path and has_non_markdown_file_extension(link_text):
+            found = await self.entity_repository.get_by_file_path(
+                session, link_text, load_relations=load_relations
+            )
+            if found:
+                return EntityMatch(entity=found, exact=True)
+            alias = await self.entity_repository.get_unique_by_file_path_alias(
+                session, link_text, load_relations=load_relations
+            )
+            return EntityMatch(entity=alias, exact=True) if alias else None
+
         project_permalink = await self._get_current_project_permalink(session)
 
         # Trigger: the identifier may start with this project's own routing prefix, as a
@@ -358,6 +436,39 @@ class LinkResolver:
             Tuple of (normalized_text, alias or None)
         """
         return normalize_link_text(link_text)
+
+    async def _exact_source_relative_path(
+        self,
+        *,
+        session: AsyncSession,
+        link_text: str,
+        source_path: Optional[str],
+        load_relations: bool,
+    ) -> Optional[Entity]:
+        """The file a link names relative to the note it was written in, when it exists.
+
+        Only the exact spelling counts, with and without a '.md' suffix. The forgiving
+        alias spelling stays deferred to :meth:`_resolve_in_project`, so a nearby file
+        cannot shadow the literal target a supplied project asks for.
+        """
+        if source_path is None or "/" not in source_path or "/" not in link_text:
+            return None
+        source_folder = source_path.rsplit("/", 1)[0]
+        if not source_folder:
+            return None
+        relative_path = f"{source_folder}/{link_text}"
+        spellings = (
+            (relative_path,)
+            if relative_path.endswith(".md")
+            else (f"{relative_path}.md", relative_path)
+        )
+        for spelling in spellings:
+            entity = await self.entity_repository.get_by_file_path(
+                session, spelling, load_relations=load_relations
+            )
+            if entity:
+                return entity
+        return None
 
     async def _resolve_in_project(
         self,

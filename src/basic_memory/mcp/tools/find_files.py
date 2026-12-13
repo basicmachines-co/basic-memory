@@ -146,7 +146,7 @@ async def bm_find(
             return _format_hits(hits, path, next_call=next_call)
 
         # --- Listing arm ---
-        list_path = f"/{target.route.path}" if target.route.stripped else path
+        list_path = path
         listing = await DirectoryClient(target.client, target.project.external_id).list(
             list_path,
             depth=depth,

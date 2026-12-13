@@ -65,7 +65,7 @@ async def bm_list(
 ) -> str | dict[str, Any]:
     """List one directory level within the required project."""
     async with open_project_target(path, project, context, output_format=output_format) as target:
-        list_path = f"/{target.route.path}" if target.route.stripped else path
+        list_path = path
         listing = await DirectoryClient(target.client, target.project.external_id).list(
             list_path,
             depth=1,

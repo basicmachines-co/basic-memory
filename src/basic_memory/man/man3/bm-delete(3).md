@@ -34,7 +34,7 @@ be undone.
 
 ## PARAMETERS
 
-- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule.
 - **identifier** (string | null, optional, default: None) — The note to delete: a path, permalink, memory:// URL or exact title.
 - **path** (string | null, optional, default: None) — The directory to delete, with everything in it.
 - **recursive** (boolean, optional, default: False) — Required true to delete a directory and everything under it.

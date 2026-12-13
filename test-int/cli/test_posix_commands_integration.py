@@ -588,19 +588,21 @@ def check_verbs_address_another_project(test_project) -> None:
     assert titles(bm_json("grep", "second", *SECOND)) == {"Second Note"}
     assert bm_json("grep", "second")["results"] == []
 
-    # A path qualified with the named project strips the prefix and answers in
-    # the qualified spelling, so a returned path is accepted again.
-    listing = bm_json("ls", "second-project/notes", *SECOND)
-    [node] = listing["nodes"]
-    assert node["file_path"] == "second-project/notes/Second Note.md"
-    assert bm_json("cat", node["file_path"], *SECOND)["title"] == "Second Note"
-    found = bm_json("find", "second-project", "--meta", "status=active", *SECOND)
-    assert [row["file_path"] for row in found["results"]] == [node["file_path"]]
-    # An unqualified call keeps project-relative paths.
+    # A path is inside the project --project names, so a leading folder that spells
+    # the project is a folder of that name, not a prefix to strip (#2293).
+    assert bm_json("ls", "second-project/notes", *SECOND)["nodes"] == []
     assert bm_json("ls", "notes", *SECOND)["nodes"][0]["file_path"] == "notes/Second Note.md"
+    payload = bm_json("cat", "notes/second-note", *SECOND)
+    assert payload["title"] == "Second Note"
+    assert payload["file_path"] == "notes/Second Note.md"
+    found = bm_json("find", "--meta", "status=active", *SECOND)
+    assert [row["file_path"] for row in found["results"]] == ["notes/Second Note.md"]
 
-    # A prefix naming a different project than --project is refused.
-    assert "second-project" in refusal("cat", "second-project/notes/second-note")
+    # Without --project the string is a path in the default project, not a project
+    # switch: only --project (or a memory:// URL) selects another project.
+    assert "No note matches 'second-project/notes/second-note'" in refusal(
+        "cat", "second-project/notes/second-note"
+    )
 
     # --project also takes a project's external id.
     write_note("Home Note", "notes", "# Home Note")
@@ -626,25 +628,33 @@ def check_routed_cat_never_rewrites_note_frontmatter(second_project: Path) -> No
     block, _, _ = rest.partition("\n---")
     assert yaml.safe_load(block) == payload["frontmatter"]
     assert payload["frontmatter"]["file_path"] == "imports/source.md"
-    assert payload["file_path"] == "second-project/notes/Imported Note.md"
+    # An extension-free qualified identifier still resolves by stored permalink, and
+    # the answer stays project-relative (#2293).
+    assert payload["file_path"] == "notes/Imported Note.md"
 
 
 def check_tree_under_a_display_name_project(tmp_path_factory) -> None:
-    """A project named with a space and capitals answers in its permalink
-    spelling ('my-research/specs/...'); tree must strip that, not the caller's
-    'My Research/specs', or the project segment nests under the root."""
+    """A project named with a space and capitals answers project-relative paths.
+
+    'My Research/specs' is a folder inside the project named 'My Research', so it is
+    printed as the nested folder it is, while 'specs' is the root-level folder.
+    """
     home = tmp_path_factory.mktemp("my-research-home")
     added = bm("project", "add", "My Research", str(home))
     assert added.exit_code == 0, added.output
     write_note("Plan", "specs/auth", "# Plan", project="My Research")
+    write_note("Nested Plan", "My Research/specs/auth", "# Nested Plan", project="My Research")
     research = ["--project", "My Research"]
 
-    qualified = bm_text("tree", "My Research/specs", *research)
+    nested = bm_text("tree", "My Research/specs", *research)
     relative = bm_text("tree", "specs", *research)
 
-    assert qualified.splitlines() == ["My Research/specs", "└── auth/", "    └── Plan.md"]
-    # Only the printed root differs between the two spellings of one folder.
-    assert qualified.splitlines()[1:] == relative.splitlines()[1:]
+    assert nested.splitlines() == [
+        "My Research/specs",
+        "└── auth/",
+        "    └── Nested Plan.md",
+    ]
+    assert relative.splitlines() == ["specs", "└── auth/", "    └── Plan.md"]
 
 
 def test_verbs_with_two_projects(second_project, test_project, tmp_path_factory):

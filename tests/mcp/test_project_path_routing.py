@@ -1,9 +1,9 @@
 """Direct unit tests for resolve_project_path_route (#1415, #1421).
 
-The resolver is the single routing seam for the posix tools: '<project>/path'
-inputs route by first segment, an explicit project must agree with a path
-prefix, and unqualified input refuses instead of defaulting whenever more than
-one project is addressable. The local-config tests drive the function
+The resolver is the single routing seam for the posix tools: a supplied project
+settles the call and the whole path is inside it, an omitted project routes by
+first segment, and unqualified input refuses instead of defaulting whenever more
+than one project is addressable. The local-config tests drive the function
 branch-by-branch against configs written through the test ConfigManager; no API
 client is involved there because local-config matching never leaves the
 process. The cloud section at the bottom stands up a factory-mode session,
@@ -24,15 +24,12 @@ import basic_memory.mcp.project_context as project_context
 from basic_memory.config import ConfigManager
 from basic_memory.config_models import ProjectEntry
 from basic_memory.mcp.project_context import (
-    AddressableProject,
     addressable_projects,
     DetectedProjectRoute,
     ProjectPathRoute,
-    ProjectPrefixConflictError,
     AmbiguousMountError,
     OTHER_WORKSPACES_HINT,
     UnqualifiedPathRefusedError,
-    _agreed_route_project,
     detect_project_from_identifier_prefix,
     invalidate_project_caches,
     resolve_project_path_route,
@@ -231,9 +228,9 @@ async def test_multi_segment_mount_agrees_with_explicit_workspace_spelling(
         "research/2026/notes/x", project="acme/Research/2026", project_id=None
     )
 
-    # The explicitly named workspace survives, and the mount id goes with it.
+    # The explicit spelling is used as given and the path stays inside it.
     assert route == ProjectPathRoute(
-        project="acme/Research/2026", path="notes/x", stripped=True, project_id=None
+        project="acme/Research/2026", path="research/2026/notes/x", stripped=False
     )
 
 
@@ -312,36 +309,6 @@ async def test_colliding_mount_exact_root_prefers_raw_display_name(
 
 
 @pytest.mark.asyncio
-async def test_sibling_slash_bearing_project_conflicts_with_its_prefix(
-    config_manager, tmp_path_factory
-):
-    """'docs' and 'team/docs' are two projects, not two spellings of one.
-
-    The path names the 'team/docs' mount while the caller named 'docs', so this
-    is the ordinary prefix conflict — but the shape heuristic read the extra
-    leading segment as a workspace qualifier, made them agree, and discarded the
-    explicit selection to read the other project instead.
-    """
-    config = config_manager.load_config()
-    config.projects["docs"] = ProjectEntry(path=str(tmp_path_factory.mktemp("docs-sibling")))
-    config.projects["team/docs"] = ProjectEntry(
-        path=str(tmp_path_factory.mktemp("team-docs-sibling"))
-    )
-    config_manager.save_config(config)
-
-    with pytest.raises(ProjectPrefixConflictError) as excinfo:
-        await resolve_project_path_route("team/docs/note", project="docs", project_id=None)
-
-    assert "team/docs" in str(excinfo.value)
-    assert "'docs' was passed" in str(excinfo.value)
-
-    # Each project is still reachable by naming it and giving a relative path.
-    for name in ("docs", "team/docs"):
-        route = await resolve_project_path_route(f"{name}/note", project=name, project_id=None)
-        assert route == ProjectPathRoute(project=name, path="note", stripped=True)
-
-
-@pytest.mark.asyncio
 async def test_glob_first_segment_never_routes(multi_project_config):
     """split_project_prefix's '*' guard: a glob first segment is search input,
     not a mount — it falls through to the multi-project refusal."""
@@ -349,63 +316,104 @@ async def test_glob_first_segment_never_routes(multi_project_config):
         await resolve_project_path_route("second-*/notes/foo", project=None, project_id=None)
 
 
-# --- rule 2: explicit project agree/strip/conflict ---
+# --- rule 2: a supplied project settles the route ---
+# One rule for a name, 'workspace/project' and a UUID: the whole path is inside
+# the selected project, so a leading folder is always a folder — even when it
+# spells that project or another project's name (#2219).
 
 
 @pytest.mark.asyncio
 async def test_explicit_project_canonicalized_when_no_prefix(multi_project_config):
-    """No recognized prefix: the path passes through untouched and the explicit
-    project is canonicalized to its config spelling."""
+    """A relative path passes through untouched and the explicit project is
+    canonicalized to its config spelling."""
     route = await resolve_project_path_route("notes/foo", project="my-research", project_id=None)
 
     assert route == ProjectPathRoute(project="My Research", path="notes/foo", stripped=False)
 
 
 @pytest.mark.asyncio
-async def test_agreeing_prefix_strips_with_explicit_project(multi_project_config):
+async def test_explicit_project_keeps_a_matching_prefix_as_a_folder(multi_project_config):
+    """project='My Research' with 'my-research/notes/foo' reads a folder named
+    my-research inside the project; nothing is stripped."""
     route = await resolve_project_path_route(
         "my-research/notes/foo", project="My Research", project_id=None
     )
 
-    assert route == ProjectPathRoute(project="My Research", path="notes/foo", stripped=True)
+    assert route == ProjectPathRoute(
+        project="My Research", path="my-research/notes/foo", stripped=False
+    )
 
 
 @pytest.mark.asyncio
-async def test_same_named_note_is_not_read_as_its_own_project(multi_project_config):
-    """A note whose file stem equals its project's name resolves as a
-    project-relative path, not as a prefix claim with an empty remainder
-    (#1458). Without the fix, rule 3b's extension-stripping match claims
-    'second-project.txt' as the project itself, leaving 'cat' unable to tell
-    it apart from a bare project-root reference."""
+async def test_explicit_project_keeps_another_projects_prefix_as_a_folder(multi_project_config):
+    """A leading segment naming a different project is that folder, not a conflict."""
     route = await resolve_project_path_route(
-        "second-project.txt", project="second-project", project_id=None
+        "second-project/notes/foo", project="My Research", project_id=None
     )
 
     assert route == ProjectPathRoute(
-        project="second-project", path="second-project.txt", stripped=False
+        project="My Research", path="second-project/notes/foo", stripped=False
     )
 
 
 @pytest.mark.asyncio
-async def test_conflicting_prefix_raises_naming_both(multi_project_config):
-    """The conflict message names both projects and offers both spellings."""
-    with pytest.raises(ProjectPrefixConflictError) as excinfo:
-        await resolve_project_path_route(
-            "second-project/notes/foo", project="My Research", project_id=None
-        )
+async def test_explicit_project_keeps_a_folder_named_after_a_sibling_project(
+    config_manager, tmp_path_factory
+):
+    """'docs' and 'team/docs' are two projects; inside 'docs', 'team/docs/note'
+    is the literal nested path and the sibling mount is never consulted."""
+    config = config_manager.load_config()
+    config.projects["docs"] = ProjectEntry(path=str(tmp_path_factory.mktemp("docs-sibling")))
+    config.projects["team/docs"] = ProjectEntry(
+        path=str(tmp_path_factory.mktemp("team-docs-sibling"))
+    )
+    config_manager.save_config(config)
 
-    assert str(excinfo.value) == (
-        "path names project 'second-project' but project 'My Research' was passed — "
-        "pass project='second-project', or keep project='My Research' and drop the "
-        "'second-project/' prefix"
+    route = await resolve_project_path_route("team/docs/note", project="docs", project_id=None)
+
+    assert route == ProjectPathRoute(project="docs", path="team/docs/note", stripped=False)
+
+    # The sibling is still reachable by naming it, with its own relative path.
+    sibling = await resolve_project_path_route("note", project="team/docs", project_id=None)
+    assert sibling == ProjectPathRoute(project="team/docs", path="note", stripped=False)
+
+
+@pytest.mark.asyncio
+async def test_explicit_project_never_consults_the_mount_table(multi_project_config, monkeypatch):
+    """A selected project settles routing without any mount listing: no claim,
+    no workspace discovery, no agreement, no conflict."""
+
+    async def _boom(*args, **kwargs):
+        raise AssertionError("a supplied project must not consult addressable_projects")
+
+    monkeypatch.setattr(project_context, "addressable_projects", _boom)
+
+    route = await resolve_project_path_route(
+        "second-project/notes/foo", project="My Research", project_id=None
+    )
+
+    assert route == ProjectPathRoute(
+        project="My Research", path="second-project/notes/foo", stripped=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_explicit_workspace_qualified_project_keeps_its_path(multi_project_config):
+    """An explicit '<workspace>/<project>' param is used as given and its path
+    stays inside it, even when a local project shadows the bare name."""
+    route = await resolve_project_path_route(
+        "second-project/notes/foo", project="other/second-project", project_id=None
+    )
+
+    assert route == ProjectPathRoute(
+        project="other/second-project", path="second-project/notes/foo", stripped=False
     )
 
 
 # --- workspace-qualified spellings ---
-# The agreement helper is a pure function; driving the qualified spellings
-# through it directly avoids standing up cloud workspace discovery. The
-# remainder is no longer derived separately — it comes from the same parse that
-# matched the route, so the qualified-path tests below pin it end to end.
+# These tests drive the permalink splitter directly: it is the one place a path
+# becomes (project, project-relative path), and it only runs on an
+# omitted-project route now.
 
 
 def test_split_project_permalink_prefix_matches_whole_permalinks_longest_first():
@@ -455,78 +463,6 @@ async def test_workspace_resolvers_reject_non_routes_without_discovery():
     cloud round trip."""
     assert await resolve_workspace_qualified_memory_url("second-project/notes/x") is None
     assert await resolve_workspace_qualified_identifier("single-segment") is None
-
-
-def test_agreed_route_project_across_mixed_qualification():
-    """A workspace-qualified spelling agrees with the unqualified spelling of
-    the same project, in either direction, and the more-qualified one carries
-    the route; different projects never agree.
-
-    This is the fallback path, reached only when the explicit spelling names no
-    project this session addresses — so there is no identity to compare and the
-    shapes are all there is. Then segment count decides, not the mere presence
-    of a slash: a workspace slug is exactly one segment, so 'acme/Research/2026'
-    qualifies the project 'Research/2026' while it does not qualify a project
-    named '2026'.
-    """
-    outside = ()
-
-    assert _agreed_route_project("research", "other/research", outside) == "other/research"
-    assert _agreed_route_project("other/research", "research", outside) == "other/research"
-    assert _agreed_route_project("second-project", "other/research", outside) is None
-
-    # Slash-bearing project names: the escape hatch has to keep working.
-    assert (
-        _agreed_route_project("Research/2026", "acme/Research/2026", outside)
-        == "acme/Research/2026"
-    )
-    # ...without agreeing with a different project that merely shares a tail.
-    assert _agreed_route_project("2026", "acme/Research/2026", outside) is None
-    # A mount named after a workspace still conflicts with that workspace route.
-    assert _agreed_route_project("team", "team/docs", outside) is None
-
-
-def test_agreed_route_project_prefers_identity_over_shape():
-    """When the explicit spelling names a project this session addresses, the
-    answer comes from identity and the shapes are never consulted.
-
-    'team/docs' beside 'docs' are two real projects, not one project spelled two
-    ways. Reading the extra leading segment as a workspace qualifier made them
-    agree, so an explicit project='docs' was silently discarded and the call read
-    the other project instead of conflicting.
-    """
-    addressable = (
-        AddressableProject(name="docs", permalink="docs"),
-        AddressableProject(name="team/docs", permalink="team/docs"),
-    )
-
-    assert _agreed_route_project("team/docs", "docs", addressable) is None
-    assert _agreed_route_project("docs", "team/docs", addressable) is None
-
-    # The same project under two spellings still agrees, by permalink equality.
-    assert _agreed_route_project("Team/Docs", "team/docs", addressable) == "Team/Docs"
-
-    # With no such project addressable, the shape fallback still applies.
-    assert _agreed_route_project("team/docs", "docs", ()) == "team/docs"
-
-
-@pytest.mark.asyncio
-async def test_explicit_workspace_qualified_project_survives_local_prefix_agreement(
-    multi_project_config,
-):
-    """An explicit '<workspace>/<project>' param carries the route even when the
-    path prefix matches a same-named local project — the explicitly named
-    workspace is never silently swapped for the local shadow."""
-    route = await resolve_project_path_route(
-        "second-project/notes/foo", project="other/second-project", project_id=None
-    )
-
-    assert route == ProjectPathRoute(
-        project="other/second-project", path="notes/foo", stripped=True
-    )
-
-
-# --- rule 4: multi-project refusal messages ---
 
 
 @pytest.mark.asyncio
@@ -580,22 +516,18 @@ async def test_empty_config_passes_through(empty_project_config):
 
 
 @pytest.mark.asyncio
-async def test_env_constraint_agreeing_prefix_strips(multi_project_config, monkeypatch):
+async def test_env_constraint_keeps_paths_relative(multi_project_config, monkeypatch):
+    """The constraint is an explicit project, so one rule applies: its own
+    permalink in the path is a folder like any other."""
     monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECT", "second-project")
 
     route = await resolve_project_path_route(
         "second-project/notes/foo", project=None, project_id=None
     )
 
-    assert route == ProjectPathRoute(project="second-project", path="notes/foo", stripped=True)
-
-
-@pytest.mark.asyncio
-async def test_env_constraint_conflicting_prefix_refuses(multi_project_config, monkeypatch):
-    monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECT", "test-project")
-
-    with pytest.raises(ProjectPrefixConflictError, match="but project 'test-project' was passed"):
-        await resolve_project_path_route("second-project/notes/foo", project=None, project_id=None)
+    assert route == ProjectPathRoute(
+        project="second-project", path="second-project/notes/foo", stripped=False
+    )
 
 
 @pytest.mark.asyncio
@@ -1115,11 +1047,9 @@ async def test_explicit_cross_workspace_extension_project_name_routes_root(cloud
     """An explicit qualified display name makes its extension-bearing root unambiguous."""
     cloud_session("research", "engineering", "docs.txt")
 
-    route = await resolve_project_path_route(
-        "team/docs.txt", project="team/docs.txt", project_id=None
-    )
+    route = await resolve_project_path_route("", project="team/docs.txt", project_id=None)
 
-    assert route == ProjectPathRoute(project="team/docs.txt", path="", stripped=True)
+    assert route == ProjectPathRoute(project="team/docs.txt", path="", stripped=False)
 
 
 @pytest.mark.asyncio
@@ -1230,11 +1160,9 @@ async def test_cloud_slug_collision_shadowed_project_stays_addressable(cloud_ses
     relative = await resolve_project_path_route("x", project="team/docs", project_id=None)
     assert relative == ProjectPathRoute(project="team/docs", path="x", stripped=False)
 
-    agreeing = await resolve_project_path_route("docs/x", project="team/docs", project_id=None)
-    assert agreeing == ProjectPathRoute(project="team/docs", path="x", stripped=True)
-
-    with pytest.raises(ProjectPrefixConflictError, match="path names project 'team'"):
-        await resolve_project_path_route("team/docs/x", project="team/docs", project_id=None)
+    # The shadowed spelling is an ordinary folder inside the named project.
+    literal = await resolve_project_path_route("team/docs/x", project="team/docs", project_id=None)
+    assert literal == ProjectPathRoute(project="team/docs", path="team/docs/x", stripped=False)
 
 
 @pytest.mark.asyncio
@@ -1551,23 +1479,20 @@ async def test_workspace_shaped_path_routes_even_with_one_mount(cross_workspace_
 
 
 @pytest.mark.asyncio
-async def test_named_project_strips_its_own_qualified_prefix(cross_workspace_session):
-    """Rule 2 — an agreeing prefix strips — has to hold for the qualified
-    spelling too, and it is decidable without any network.
+async def test_named_project_keeps_its_qualified_prefix_in_the_path(cross_workspace_session):
+    """A supplied project settles the route, so the qualified spelling it was
+    given stays part of the path — the folder 'acme/docs' inside it.
 
-    Only rule 4's discovery used to recognize a workspace-qualified project in
-    the path, and the precedence order now declines to run that when a project
-    was named. So the caller's own two spellings of one project stopped
-    agreeing: 'foo' was read as 'acme/docs/foo'. It also broke the round trip,
-    since a routed ls("acme/docs") returns exactly this prefixed form.
+    Nothing reroutes, agrees or strips: reading 'acme/docs/foo' as 'foo' would
+    silently change which note a write lands on.
     """
     cross_workspace_session(session_projects=("research",), default_projects=("docs",))
 
     route = await resolve_project_path_route("acme/docs/foo", project="acme/docs", project_id=None)
 
-    assert route == ProjectPathRoute(project="acme/docs", path="foo", stripped=True)
+    assert route == ProjectPathRoute(project="acme/docs", path="acme/docs/foo", stripped=False)
 
-    # A prefix that is NOT the named project still stays part of the path.
+    # A prefix that is NOT the named project stays part of the path too.
     unrelated = await resolve_project_path_route(
         "acme/docs/foo", project="research", project_id=None
     )
@@ -1614,15 +1539,17 @@ async def test_workspace_route_still_wins_when_the_path_could_not_resolve(
 
 
 @pytest.mark.asyncio
-async def test_cloud_explicit_qualified_project_drops_the_mount_id(cross_workspace_session):
-    """The escape hatch keeps working: an explicit '<workspace>/<project>' names
-    a workspace of its own, so it must not inherit the mount's id and be routed
-    back to this session's tenant."""
+async def test_cloud_explicit_qualified_project_takes_no_mount_id(cross_workspace_session):
+    """An explicit '<workspace>/<project>' names a workspace of its own, so it
+    must not inherit a mount's id and be routed back to this session's tenant;
+    its path is inside it, untouched."""
     cross_workspace_session()
 
     route = await resolve_project_path_route("docs/x", project="acme/docs", project_id=None)
 
-    assert route == ProjectPathRoute(project="acme/docs", path="x", stripped=True, project_id=None)
+    assert route == ProjectPathRoute(
+        project="acme/docs", path="docs/x", stripped=False, project_id=None
+    )
 
 
 @pytest.mark.asyncio

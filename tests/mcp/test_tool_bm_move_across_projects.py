@@ -261,17 +261,22 @@ async def test_the_same_project_is_an_ordinary_move(client, test_project):
 
 
 @pytest.mark.asyncio
-async def test_a_destination_naming_another_project_points_at_destination_project(
+async def test_a_destination_naming_another_project_is_a_folder_inside(
     client, test_project, second_project
 ):
+    """A destination folder named after a sibling project is created inside the
+    selected project; use `destination_project` to actually cross projects."""
     await _write(test_project, "notes/plan.md")
 
-    with pytest.raises(ToolError, match=f"destination_project='{second_project.name}'"):
-        await bm_move(
-            identifier="notes/plan.md",
-            destination=f"{second_project.permalink}/plan.md",
-            project=test_project.name,
-        )
+    result = await bm_move(
+        identifier="notes/plan.md",
+        destination=f"{second_project.permalink}/plan.md",
+        project=test_project.name,
+        output_format="json",
+    )
+    assert isinstance(result, dict)
+
+    assert result["file_path"] == f"{second_project.permalink}/plan.md"
 
 
 class FailingRequests(httpx.AsyncBaseTransport):

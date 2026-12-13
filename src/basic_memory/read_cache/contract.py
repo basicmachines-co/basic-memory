@@ -42,7 +42,7 @@ class ReadCacheOperation(StrEnum):
     link_resolve = "link_resolve_v2"
     project_resolve = "project_resolve"
     recent_activity = "recent_activity"
-    resolve = "resolve_v2"
+    resolve = "resolve_v3"
     resource = "resource"
     search = "search"
 

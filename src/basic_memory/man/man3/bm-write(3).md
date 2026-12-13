@@ -29,6 +29,12 @@ bm_write(content, project, identifier=None, title=None, directory=None,
 Writes a whole note. Give the file path as `identifier` (`notes/plan.md`), or a
 `title` plus a `directory`. With a path the file lands exactly there.
 
+When you supply `project`, give the path within that project. Do not prepend the
+project name or ID: a leading folder is always a folder, even when it matches a
+project, so `project="main"` with `main/notes/x.md` creates a nested folder
+`main` (and a doubled permalink) rather than `notes/x.md`. Drop the redundant
+prefix, especially in writes.
+
 The title comes from the content's frontmatter `title:`, then the `title`
 argument, then the file name. A `# Heading` in the content does not set it.
 
@@ -55,8 +61,8 @@ observations and relations with bm_context.
 ## PARAMETERS
 
 - **content** (string, required) — The note's Markdown; it may start with frontmatter. On overwrite, frontmatter keys the note already has are kept unless this content sets them or `replace_frontmatter` is true.
-- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
-- **identifier** (string | null, optional, default: None) — File path for the note, e.g. 'notes/plan.md'; '.md' is added when missing. '<project>/path' writes into another project. Use instead of title + directory.
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule.
+- **identifier** (string | null, optional, default: None) — File path for the note inside `project`, e.g. 'notes/plan.md'; '.md' is added when missing. A leading folder is always a folder, even one named like the project. Use instead of title + directory.
 - **title** (string | null, optional, default: None) — Note title. With `directory`, it also names the file. With `identifier`, it is used when the content has no frontmatter title.
 - **directory** (string | null, optional, default: None) — Folder for a note addressed by title, e.g. 'meetings'; '/' is the root.
 - **note_type** (string, optional, default: "note") — Frontmatter `type:`. A `type:` in the content wins.

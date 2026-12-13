@@ -289,3 +289,33 @@ async def test_mcp_tools_have_title_and_tags():
     for tool in tool_list:
         assert tool.title, f"Tool '{tool.name}' is missing a 'title' annotation"
         assert tool.tags, f"Tool '{tool.name}' is missing 'tags' annotation"
+
+
+@pytest.mark.asyncio
+async def test_project_and_path_descriptions_state_the_relative_path_rule():
+    """The schemas model-facing callers read say one rule for a supplied
+    project: give the path within it and never prepend the project name.
+
+    This is the durable form of the acceptance criterion that the rendered
+    tools/list descriptions must not contradict themselves.
+    """
+    tools_by_name = {tool.name: tool for tool in await mcp.list_tools()}
+    checked = [
+        "bm_read",
+        "bm_write",
+        "bm_list",
+        "bm_find",
+        "bm_move",
+        "bm_delete",
+        "bm_edit",
+        "bm_context",
+    ]
+
+    for name in checked:
+        description = tools_by_name[name].description or ""
+        properties = tools_by_name[name].parameters.get("properties", {})
+        project_text = (properties.get("project") or {}).get("description", "")
+        assert "Do not prepend the project name or ID" in project_text, name
+        assert "A leading folder is always a folder" in project_text, name
+        for text in (description, project_text):
+            assert "must agree" not in text, name

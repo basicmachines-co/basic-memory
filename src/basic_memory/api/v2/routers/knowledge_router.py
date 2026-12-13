@@ -363,8 +363,15 @@ async def resolve_identifier(
                     referenced_project = await project_repository.get_by_permalink(
                         session, generate_permalink(project_prefix)
                     )
+            # Trigger: the caller marked the identifier as a literal path inside the route
+            # project (`literal_path`, used by the note tools).
+            # Why: a leading folder is a folder even when it spells another project's name,
+            # so it must not be read as a qualified cross-project reference.
+            # Outcome: the prefix is left to ordinary path/title/permalink resolution.
             qualified_other_project = (
-                referenced_project is not None and referenced_project.id != project_id
+                referenced_project is not None
+                and referenced_project.id != project_id
+                and not data.literal_path
             )
 
             try:
@@ -372,6 +379,7 @@ async def resolve_identifier(
                     data.identifier,
                     source_path=data.source_path,
                     strict=True if qualified_other_project else data.strict,
+                    literal_path=data.literal_path,
                     session=session,
                 )
             except AmbiguousIdentifierError as exc:
@@ -383,6 +391,7 @@ async def resolve_identifier(
                         data.identifier,
                         source_path=data.source_path,
                         strict=False,
+                        literal_path=data.literal_path,
                         session=session,
                     )
                 else:

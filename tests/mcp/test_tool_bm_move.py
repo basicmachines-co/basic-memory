@@ -117,29 +117,28 @@ async def test_markdown_suffix_may_change(client, test_project):
 
 
 @pytest.mark.asyncio
-async def test_project_qualified_destination(client, test_project):
+async def test_destination_is_a_path_inside_the_project(client, test_project):
+    """With project supplied, neither identifier nor destination carries a
+    project prefix, and the returned paths are project-relative."""
     await _note(test_project.name)
-    prefix = test_project.permalink
 
     result = await move_json(
-        identifier=f"{prefix}/notes/plan.md",
-        destination=f"{prefix}/archive/plan.md",
-        project=test_project.name,
+        identifier="notes/plan.md", destination="archive/plan.md", project=test_project.name
     )
 
-    assert result["file_path"] == f"{prefix}/archive/plan.md"
-    assert result["previous_file_path"] == f"{prefix}/notes/plan.md"
+    assert result["file_path"] == "archive/plan.md"
+    assert result["previous_file_path"] == "notes/plan.md"
 
 
 @pytest.mark.asyncio
-async def test_destination_prefix_matches_any_spelling_of_the_project(client, test_project):
-    """'TEST-PROJECT/archive/' names the same project as 'test-project/...'."""
+async def test_a_destination_folder_named_like_the_project_is_a_folder(client, test_project):
+    """A leading folder is always a folder, even when it spells the project."""
     await _note(test_project.name)
     prefix = test_project.permalink
 
     result = await move_json(
-        identifier=f"{prefix}/notes/plan.md",
-        destination=f"{prefix.upper()}/archive/",
+        identifier="notes/plan.md",
+        destination=f"{prefix}/archive/",
         project=test_project.name,
     )
 
@@ -148,20 +147,15 @@ async def test_destination_prefix_matches_any_spelling_of_the_project(client, te
 
 @pytest.mark.asyncio
 async def test_project_root_destination(client, test_project):
-    """'<project>/' is that project's root, for notes and directories alike."""
+    """'/' is the project root, for notes and directories alike."""
     await _note(test_project.name)
     await _note(test_project.name, "archive/drafts/a.md")
-    prefix = test_project.permalink
 
-    note = await move_json(
-        identifier=f"{prefix}/notes/plan.md", destination=f"{prefix}/", project=test_project.name
-    )
-    directory = await move_json(
-        path=f"{prefix}/archive/drafts", destination=f"{prefix}/", project=test_project.name
-    )
+    note = await move_json(identifier="notes/plan.md", destination="/", project=test_project.name)
+    directory = await move_json(path="archive/drafts", destination="/", project=test_project.name)
 
-    assert note["file_path"] == f"{prefix}/plan.md"
-    assert directory["moved_files"] == [f"{prefix}/drafts/a.md"]
+    assert note["file_path"] == "plan.md"
+    assert directory["moved_files"] == ["drafts/a.md"]
 
 
 @pytest.mark.asyncio
@@ -337,18 +331,38 @@ async def test_invalid_arguments(client, test_project, arguments, code, message)
 
 
 @pytest.mark.asyncio
-async def test_destination_naming_another_project(client, test_project, second_project):
+async def test_a_destination_naming_another_project_is_a_folder(
+    client, test_project, second_project
+):
+    """A destination folder named after a sibling project is a folder inside
+    this one; crossing projects is `destination_project`'s job (#2219)."""
     await _note(test_project.name)
+    result = await move_json(
+        identifier="notes/plan.md",
+        destination=f"{second_project.permalink}/plan.md",
+        project=test_project.name,
+    )
 
-    with pytest.raises(ToolError, match=f"^UNSUPPORTED: .*project '{second_project.name}'"):
-        await bm_move(
-            identifier="notes/plan.md",
-            destination=f"{second_project.permalink}/plan.md",
-            project=test_project.name,
-        )
+    assert result["file_path"] == f"{second_project.permalink}/plan.md"
 
 
 @pytest.mark.asyncio
+@pytest.mark.asyncio
+async def test_a_move_stays_in_the_selected_project(client, test_project, second_project):
+    """The same relative path exists in two projects; a move with project set
+    changes only the selected project."""
+    await _note(test_project.name)
+    await _note(second_project.name)
+
+    result = await move_json(
+        identifier="notes/plan.md", destination="archive/plan.md", project=test_project.name
+    )
+
+    assert result["file_path"] == "archive/plan.md"
+    copied = await bm_read("notes/plan.md", project=second_project.name)
+    assert "Body" in str(copied)
+
+
 async def test_guarded_move_of_a_deleted_note(client, test_project, monkeypatch):
     """A vanished revision says so; it never suggests expected_checksum='None'."""
     written = await _note(test_project.name)
@@ -374,13 +388,9 @@ async def test_guarded_move_of_a_deleted_note(client, test_project, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_missing_directory_hint_is_qualified(client, test_project):
-    prefix = test_project.permalink
-
-    with pytest.raises(ToolError, match=f"bm_list\\(path='{prefix}', project="):
-        await bm_move(
-            path=f"{prefix}/nope", destination=f"{prefix}/archive", project=test_project.name
-        )
+async def test_missing_directory_hint_is_relative(client, test_project):
+    with pytest.raises(ToolError, match="bm_list\\(path='/', project="):
+        await bm_move(path="nope", destination="archive", project=test_project.name)
 
 
 @pytest.mark.parametrize(
