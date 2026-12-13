@@ -12,7 +12,6 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
 
 from basic_memory import db
-from basic_memory.api.container import ApiContainer, installed_container
 from basic_memory.cli.auth import CLIAuth
 from basic_memory.index.note_content_materialization import drain_pending_materializations
 from basic_memory.db import scoped_session
@@ -116,6 +115,13 @@ async def lifespan(app: FastMCP):
     # Create container and read config (single point of config access)
     container = McpContainer.create()
     config = container.config
+
+    # Trigger: the API container is only handed to local ASGI requests from this
+    #   lifespan; a cloud-routed MCP server never serves the local API.
+    # Why: importing it at module scope pulled in the FastAPI app and every router,
+    #   about 1.3s of a ~3s forced-cloud tool registration (#1731).
+    # Outcome: startup pays for the API only when a server actually starts it.
+    from basic_memory.api.container import ApiContainer, installed_container
 
     # Trigger: the enable_project_delete and read_only config flags (both off by default).
     # Why: deleting a project removes it for every client, and a shared knowledge base
