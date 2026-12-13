@@ -794,6 +794,33 @@ bm cloud check --name research --one-way   # faster, one direction
 
 Compares checksums between local and the default Personal workspace remote. No files are transferred. Use `bm cloud pull --dry-run` / `bm cloud push --dry-run` to preview differences instead.
 
+## Workspace Billing and Usage
+
+```bash
+bm cloud billing usage
+bm cloud billing usage --workspace acme
+bm cloud billing usage --workspace 11111111-1111-1111-1111-111111111111
+bm cloud billing usage --json
+```
+
+`bm cloud billing usage` reads the current billing period for one workspace and prints its credit usage. It only reads: it changes no plan, spending limit, or billing setting, and it shows no project-level numbers because the Cloud does not expose them.
+
+**Picking the workspace.** `--workspace` accepts a workspace slug, display name, or tenant ID. Without it, the command uses the workspace set with `bm cloud workspace set-default`. If neither exists, the command stops and says so instead of guessing, and it never falls back to another workspace when the chosen one cannot be resolved.
+
+**What it prints.** The Cloud answers in one of three shapes, and the command prints each as it is:
+
+| `kind` | Meaning |
+|---|---|
+| `usage_plan` | The period's credits are counted: included credits, credits used, overage credits, the date the count is good through, and a per-component breakdown. |
+| `usage_pending` | The workspace is on a usage plan but this period has not been counted yet. Included credits are shown; no usage numbers exist. |
+| `not_on_usage_plan` | The workspace is not metered by a usage plan. The Cloud's reason is printed and nothing is estimated. |
+
+**Credits are not money.** Every figure is in credits, the unit the Cloud meters. The command never converts credits to dollars, never treats them as a prepaid wallet balance, and never presents *included credits remaining* as a balance: it is `included_credits - credits_used`, floored at zero. Overage credits are reported on their own line and are never added into credits used.
+
+**Access.** Reading usage needs a billing manager role in the target workspace. A `403` prints a clean "access denied" message naming the workspace; a `401` points at `bm cloud login` / `bm cloud api-key save`. Neither response body nor any credential is echoed.
+
+**JSON.** `--json` prints the Cloud response as JSON with its `kind` preserved. Credit fields stay decimals, which Pydantic v2 serialises as JSON strings (for example `"12.5"`), so precision survives the round trip; parse them as decimal strings rather than floats.
+
 ## Security
 
 - **Authentication**: OAuth 2.1 with PKCE flow
@@ -867,6 +894,14 @@ bm project ls --name <project>          # Default target: local
 bm project ls --name <project> --local
 bm project ls --name <project> --cloud
 bm project ls --name <project> --cloud --path <subpath>
+```
+
+### Workspace Billing
+
+```bash
+bm cloud billing usage                  # This period's credit usage for the default workspace
+bm cloud billing usage --workspace <slug|name|tenant_id>
+bm cloud billing usage --json           # Cloud response as JSON (credits as decimal strings)
 ```
 
 ### Legacy (Personal only)
