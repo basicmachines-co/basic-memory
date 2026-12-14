@@ -13,7 +13,7 @@ locks:
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -271,17 +271,13 @@ async def test_publisher_addresses_the_observation_rows_it_just_minted(
 
 
 @pytest.mark.asyncio
-async def test_republishing_rebuilds_the_projection_against_the_new_row_ids(
+async def test_republishing_updates_valid_time_on_a_retained_observation(
     sample_entity: Entity,
     observation_repository: ObservationRepository,
     relation_repository: RelationRepository,
     session_maker: async_sessionmaker[AsyncSession],
 ):
-    """Re-indexing re-mints observation ids, and the projection follows them.
-
-    This is the invariant that makes the shared transaction necessary: if the temporal
-    write ran later, it would address ids the observation wipe had already discarded.
-    """
+    """Changing only the qualifier must update time on the same fact."""
     temporal_repository = MemoryTimeIndexRepository(project_id=sample_entity.project_id)
     publisher = RelationGenerationPublisher(
         relation_repository=relation_repository,
@@ -304,6 +300,10 @@ async def test_republishing_rebuilds_the_projection_against_the_new_row_ids(
             entity_id=sample_entity.id, generation=1, relations=[], observations=[observation]
         )
     ).generation_is_current
+    async with db.scoped_session(session_maker) as session:
+        [original] = await observation_repository.find_by_entity(session, sample_entity.id)
+    updated = _assertion("[2026-06-10,2026-08-01)")
+    observation = replace(observation, temporal=(updated,))
     assert (
         await publisher.publish(
             entity_id=sample_entity.id, generation=1, relations=[], observations=[observation]
@@ -314,7 +314,10 @@ async def test_republishing_rebuilds_the_projection_against_the_new_row_ids(
         observations = await observation_repository.find_by_entity(session, sample_entity.id)
         rows = await temporal_repository.find_by_entity(session, sample_entity.id)
 
-    assert [row.source_id for row in rows] == [observation.id for observation in observations]
+    assert [obs.id for obs in observations] == [original.id]
+    assert [(row.source_id, row.source_text) for row in rows] == [
+        (original.id, updated.source_text)
+    ]
 
 
 @dataclass(slots=True)

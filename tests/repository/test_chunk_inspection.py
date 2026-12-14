@@ -462,7 +462,7 @@ async def test_current_chunks_missing_from_manifest_mark_index_behind(
     assert inspection.stale is True
     assert isinstance(inspection.freshness, ChunkIndexBehindRows)
     assert inspection.freshness.missing_chunk_count == 1
-    assert inspection.freshness.entity_fingerprint_indexed == (
+    assert inspection.freshness.entity_fingerprint_indexed != (
         inspection.freshness.entity_fingerprint_current
     )
 
@@ -672,7 +672,7 @@ async def test_inspection_marks_manifest_stale_after_search_row_changes(
     inspection = await inspect_entity_chunks(search_repository, sample_entity, file_service)
 
     assert inspection.stale is True
-    assert inspection.readiness.stale == 3
+    assert inspection.readiness.stale == 1
     assert inspection.readiness.ready == 0
     assert isinstance(inspection.freshness, ChunkIndexBehindRows)
 
@@ -712,20 +712,20 @@ async def test_source_hash_mismatch_marks_note_index_behind(
 
     inspection = await inspect_entity_chunks(search_repository, sample_entity, file_service)
 
-    assert inspection.entity_fingerprint_indexed == inspection.entity_fingerprint_current
+    assert inspection.entity_fingerprint_indexed != inspection.entity_fingerprint_current
     assert inspection.readiness.stale == 1
     assert inspection.stale is True
     assert isinstance(inspection.freshness, ChunkIndexBehindRows)
 
 
 @pytest.mark.asyncio
-async def test_inspection_uses_all_stored_fingerprints_for_note_staleness(
+async def test_inspection_accepts_reused_chunks_from_earlier_edits(
     search_repository,
     session_maker,
     sample_entity,
     file_service,
 ):
-    """A mixed shard manifest is stale even when its first row has the current fingerprint."""
+    """Unmoved chunks keep their original fingerprint after a sibling edit."""
     await search_repository.init_search_index()
     rows = _search_rows(sample_entity.project_id, sample_entity.id)
     await search_repository.bulk_index_items(rows)
@@ -754,12 +754,9 @@ async def test_inspection_uses_all_stored_fingerprints_for_note_staleness(
 
     inspection = await inspect_entity_chunks(search_repository, sample_entity, file_service)
 
-    assert inspection.entity_fingerprint_indexed == tuple(
-        sorted({inspection.entity_fingerprint_current, "older-shard-fingerprint"})
-    )
-    assert inspection.stale is True
-    assert inspection.readiness.ready == 2
-    assert inspection.readiness.stale == 1
+    assert inspection.entity_fingerprint_indexed == inspection.entity_fingerprint_current
+    assert inspection.readiness.ready == 3
+    assert inspection.readiness.stale == 0
 
 
 @pytest.mark.asyncio
@@ -1065,7 +1062,7 @@ async def test_unknown_file_freshness_preserves_stale_manifest_evidence(
 
     assert isinstance(inspection.freshness, ChunkFreshnessUnknown)
     assert inspection.stale is True
-    assert inspection.readiness.stale == 3
+    assert inspection.readiness.stale == 1
     assert inspection.entity_fingerprint_indexed != inspection.entity_fingerprint_current
 
 
@@ -1111,7 +1108,7 @@ def test_lineage_without_note_content_is_inconclusive():
 def test_classify_chunk_status_covers_closed_status_space():
     """The pure classifier owns all four mutually exclusive chunk states."""
     current = CurrentSourceHashes(
-        by_chunk_key={"entity:1:0": "current-source"},
+        by_chunk_key={"entity:1:0": ("current-source", 1, 0)},
         entity_fingerprint="current-entity",
     )
     identity = ConfiguredVectorIdentity(
@@ -1134,6 +1131,7 @@ def test_classify_chunk_status_covers_closed_status_space():
     )
 
     assert classify_chunk_status(stored, current, identity, {"entity:1:0"}) == "ready"
+    assert classify_chunk_status(replace(stored, chunk_index=1), current, identity, None) == "stale"
     # None = physical storage not inspectable (semantic disabled or external index):
     # status stays manifest-only.
     assert classify_chunk_status(stored, current, identity, None) == "ready"

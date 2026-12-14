@@ -811,3 +811,52 @@ async def test_replace_observations_for_generation_is_project_scoped(
     async with db.scoped_session(session_maker) as session:
         observations = await other_repository.find_by_entity(session, other_entity_id)
     assert [observation.content for observation in observations] == ["other current"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_observations_returns_surviving_ids_in_document_order(
+    observation_repository: ObservationRepository,
+    sample_entity: Entity,
+    session_maker: async_sessionmaker[AsyncSession],
+):
+    await _add_note_content_generation(session_maker, sample_entity, generation=1)
+
+    async def publish(*items: AcceptedObservationWrite) -> tuple[int, ...]:
+        async with db.scoped_session(session_maker) as session:
+            result = await observation_repository.replace_observations_for_generation(
+                session, entity_id=sample_entity.id, generation=1, observations=items
+            )
+            return result.observation_ids
+
+    a = AcceptedObservationWrite("Same", None, "first", ["tag"])
+    b = AcceptedObservationWrite("Same", "note", "second", ["tag"])
+    c = AcceptedObservationWrite("Other", "fact", None, None)
+    first, second, duplicate, other = await publish(a, b, a, c)
+    assert await publish(c, a, a, b) == (other, first, duplicate, second)
+    assert await publish(b, c) == (second, other)
+    async with db.scoped_session(session_maker) as session:
+        rows = await observation_repository.find_by_entity(session, sample_entity.id)
+        assert {row.id: row.duplicate_index for row in rows} == {second: 0, other: 0}
+
+
+@pytest.mark.asyncio
+async def test_legacy_observation_acquires_hash_on_publication(
+    observation_repository: ObservationRepository,
+    sample_entity: Entity,
+    sample_observation: Observation,
+    session_maker: async_sessionmaker[AsyncSession],
+):
+    assert sample_observation.source_hash is None
+    await _add_note_content_generation(session_maker, sample_entity, generation=1)
+    fact = AcceptedObservationWrite(
+        sample_observation.content, sample_observation.category, sample_observation.context, []
+    )
+    async with db.scoped_session(session_maker) as session:
+        result = await observation_repository.replace_observations_for_generation(
+            session, entity_id=sample_entity.id, generation=1, observations=[fact]
+        )
+    async with db.scoped_session(session_maker) as session:
+        [stored] = await observation_repository.find_by_entity(session, sample_entity.id)
+        assert stored.source_hash and len(stored.source_hash) == 64
+        assert stored.content == fact.content
+        assert result.observation_ids == (stored.id,)

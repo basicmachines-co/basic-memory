@@ -1238,7 +1238,7 @@ async def _oversized_note_manifest(session_maker, project_id: int) -> dict[str, 
     async with db.scoped_session(session_maker) as session:
         result = await session.execute(
             text(
-                "SELECT c.chunk_key, c.id, c.source_type, c.source_row_id, "
+                "SELECT c.xmin::text AS version, c.chunk_key, c.id, c.source_type, c.source_row_id, "
                 "c.entity_fingerprint, c.embedding_status, e.chunk_id IS NOT NULL AS has_vector "
                 "FROM search_vector_chunks c "
                 "LEFT JOIN search_vector_embeddings e ON e.chunk_id = c.id "
@@ -1272,9 +1272,7 @@ async def test_postgres_edit_to_oversized_note_prepares_only_what_changed(
 ):
     """One edited section of an oversized note must not cost one statement per chunk (#1786).
 
-    Any edit changes the note fingerprint, so every reused chunk needs its fingerprint
-    and (after a rewrite recreates observation rows) its location moved. Doing that
-    one row at a time made each pass cost the whole note in database round trips.
+    Recreated observations need new source pointers. Unmoved sections keep their rows.
     """
     await _skip_if_pgvector_unavailable(session_maker)
     monkeypatch.setattr(
@@ -1331,10 +1329,9 @@ async def test_postgres_edit_to_oversized_note_prepares_only_what_changed(
         assert after[chunk_key].id == before[chunk_key].id
         assert after[chunk_key].embedding_status == "ready" and after[chunk_key].has_vector
 
-    # Every chunk carries the new fingerprint and points at the recreated rows.
-    fingerprints_after = {row.entity_fingerprint for row in after.values()}
-    assert len(fingerprints_after) == 1
-    assert fingerprints_after != {row.entity_fingerprint for row in before.values()}
+        if after[chunk_key].source_type == "entity":
+            assert after[chunk_key].version == before[chunk_key].version
+
     observation_row_ids = {
         row.source_row_id for row in after.values() if row.source_type == "observation"
     }

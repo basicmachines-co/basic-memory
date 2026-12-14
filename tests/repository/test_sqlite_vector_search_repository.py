@@ -1324,7 +1324,7 @@ async def test_sqlite_chunk_upsert_and_delete_lifecycle(search_repository):
 
 @pytest.mark.asyncio
 async def test_sqlite_rewrite_moves_reused_chunks_in_one_statement(search_repository):
-    """A note rewrite moves every reused chunk's fingerprint and location set-based (#1786)."""
+    """A note rewrite repairs only relocated chunks set-based (#1786)."""
     if not isinstance(search_repository, SQLiteSearchRepository):
         pytest.skip("sqlite-vec repository behavior is local SQLite-only.")
 
@@ -1406,7 +1406,8 @@ async def test_sqlite_rewrite_moves_reused_chunks_in_one_statement(search_reposi
     assert len(reused_keys) == len(after) - 1
     for chunk_key in reused_keys:
         assert after[chunk_key].id == before[chunk_key].id
-    assert len({row.entity_fingerprint for row in after.values()}) == 1
+        if after[chunk_key].source_type == "entity":
+            assert after[chunk_key].entity_fingerprint == before[chunk_key].entity_fingerprint
     assert {row.source_row_id for row in after.values() if row.source_type == "relation"} == {
         600,
         601,
