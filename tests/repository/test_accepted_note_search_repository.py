@@ -35,8 +35,11 @@ class _RecordingSession:
     def get_bind(self) -> _Bind:
         return self._bind
 
-    async def execute(self, statement: Any, params: dict[str, Any]) -> None:
+    async def execute(
+        self, statement: Any, params: dict[str, Any]
+    ) -> list[tuple[int, str, int, bytes]]:
         self.executed.append((str(statement), params))
+        return []
 
 
 @pytest.mark.asyncio
@@ -559,3 +562,60 @@ async def test_accepted_append_reuses_prefix_and_clears_graph_hits(
     assert [hit.id for hit in await search_repository.search("newtail")] == [42]
     await publish("short")
     assert not await search_repository.search("newtail")
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres
+async def test_large_append_sends_changed_chunks_and_repairs_damaged_grams(
+    search_repository, session_maker
+):
+    if not isinstance(search_repository, PostgresSearchRepository):
+        pytest.skip("Postgres chunk transfer only")
+    project = search_repository.project_id
+    repository = AcceptedNoteSearchRepository(project_id=project)
+    now = datetime.now(UTC)
+    prefix = "测试 " * 5000
+
+    async def refresh(body: str) -> list[int]:
+        sent = []
+
+        def trace(conn, cursor, statement, parameters, context, many):
+            if "INSERT INTO search_index_fts_chunks" in statement:
+                sent.extend(
+                    part["chunk_index"]
+                    for part in json.loads(context.compiled_parameters[0]["chunks"])
+                )
+
+        row = build_accepted_note_search_row(
+            entity_id=33,
+            title="Thread",
+            note_type="note",
+            entity_metadata=None,
+            permalink="thread",
+            file_path="thread.md",
+            search_content=body,
+            created_at=now,
+            updated_at=now,
+            project_id=project,
+        )
+        async with db.scoped_session(session_maker) as session:
+            engine = session.get_bind().engine
+            event.listen(engine, "before_cursor_execute", trace)
+            try:
+                await repository.refresh_entity(session, row)
+            finally:
+                event.remove(engine, "before_cursor_execute", trace)
+        return sent
+
+    assert await refresh(prefix) == [0, 1, 2]
+    assert await refresh(prefix + "reply") == [2]
+    assert await refresh(prefix + "reply") == []
+    async with db.scoped_session(session_maker) as session:
+        await session.execute(
+            text(
+                "UPDATE search_index_fts_chunks SET script_ngrams='' WHERE project_id=:project AND search_index_id=33 AND chunk_index=0"
+            ),
+            {"project": project},
+        )
+    assert await refresh(prefix + "reply") == [0]
+    assert await refresh(prefix + "reply") == []

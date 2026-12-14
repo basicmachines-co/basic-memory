@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from hashlib import sha256
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -131,7 +132,43 @@ async def prune_search_rows(
     )
 
 
-def _chunk_batches(documents: Sequence[SearchDocument]) -> tuple[list[int], list[str]]:
+type ChunkKey = tuple[int, str, int]
+
+
+async def _stored_digests(
+    session: AsyncSession, project_id: int, documents: Sequence[SearchDocument]
+) -> dict[ChunkKey, bytes]:
+    """Read one bounded-width digest per existing position on multi-chunk documents.
+
+    Parent upserts already hold the row locks. Hash the actual stored text and
+    grams together so stale grams or a changed tokenizer still trigger repair.
+    PostgreSQL text cannot contain NUL, making it an unambiguous separator.
+    """
+    large = [doc for doc in documents if doc.content and len(doc.content) > POSTGRES_FTS_CHUNK_SIZE]
+    if not large:
+        return {}
+    rows = await session.execute(
+        text("""
+        SELECT search_index_id,search_index_type,chunk_index,
+               sha256(convert_to(chunk_text,'UTF8') || decode('00','hex') ||
+                      convert_to(script_ngrams,'UTF8'))
+          FROM search_index_fts_chunks
+         WHERE project_id = :project_id AND (search_index_id, search_index_type) IN (
+             SELECT * FROM unnest(CAST(:ids AS INTEGER[]),CAST(:types AS VARCHAR[]))
+         )
+    """),
+        {
+            "project_id": project_id,
+            "ids": [doc.id for doc in large],
+            "types": [doc.type for doc in large],
+        },
+    )
+    return {(row_id, kind, index): digest for row_id, kind, index, digest in rows}
+
+
+def _chunk_batches(
+    documents: Sequence[SearchDocument], stored: dict[ChunkKey, bytes]
+) -> tuple[list[int], list[str]]:
     counts = []
     chunks = []
     for doc in documents:
@@ -139,13 +176,20 @@ def _chunk_batches(documents: Sequence[SearchDocument]) -> tuple[list[int], list
         counts.append(len(parts))
         for index, content in parts:
             content = content.replace("\x00", "")
+            grams = build_script_ngrams(content)
+            previous = stored.get((doc.id, doc.type, index))
+            if (
+                previous is not None
+                and previous == sha256(content.encode() + b"\0" + grams.encode()).digest()
+            ):
+                continue
             chunks.append(
                 {
                     "search_index_id": doc.id,
                     "search_index_type": doc.type,
                     "chunk_index": index,
                     "chunk_text": content,
-                    "script_ngrams": build_script_ngrams(content),
+                    "script_ngrams": grams,
                 }
             )
     return counts, slice_postgres_fts_chunk_json_batches(chunks)
@@ -157,7 +201,8 @@ async def reconcile_fts_chunks(
     """Remove obsolete tails, then filter out equal chunks before generating tsvectors."""
     if not documents:
         return
-    counts, batches = await asyncio.to_thread(_chunk_batches, documents)
+    stored = await _stored_digests(session, project_id, documents)
+    counts, batches = await asyncio.to_thread(_chunk_batches, documents, stored)
     await session.execute(
         text("""
         DELETE FROM search_index_fts_chunks AS old
