@@ -406,6 +406,7 @@ class SearchService:
         offset: int,
         allow_relaxed: bool = False,
         session: AsyncSession | None = None,
+        display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
     ) -> List[SearchIndexRow]:
         if trace is None:
@@ -427,6 +428,7 @@ class SearchService:
                 offset=offset,
                 allow_relaxed=allow_relaxed,
                 session=session,
+                display_limit=display_limit,
             )
         return await self.repository.search(
             search_text=search_text,
@@ -446,6 +448,7 @@ class SearchService:
             offset=offset,
             allow_relaxed=allow_relaxed,
             session=session,
+            display_limit=display_limit,
             trace=trace,
         )
 
@@ -456,6 +459,7 @@ class SearchService:
         offset=0,
         session: AsyncSession | None = None,
         *,
+        display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
     ) -> List[SearchIndexRow]:
         """Search across all indexed content.
@@ -464,6 +468,9 @@ class SearchService:
         1. Exact permalink: finds direct matches for a specific path
         2. Pattern match: handles * wildcards in paths
         3. Text search: full-text search across title/content
+
+        ``display_limit`` hydrates preview text for at most that many leading rows;
+        see ``SearchReader.search``.
         """
         prepared = self.prepare_query(query)
         if prepared is None:
@@ -506,6 +513,7 @@ class SearchService:
                 offset=offset,
                 allow_relaxed=allow_relaxed,
                 session=session,
+                display_limit=display_limit,
                 trace=trace,
             )
 

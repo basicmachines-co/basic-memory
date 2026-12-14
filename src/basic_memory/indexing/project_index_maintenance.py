@@ -657,13 +657,15 @@ def _build_move_batch_update_values(
     target_paths_by_old_path: dict[str, str],
     target_paths_by_entity_id: dict[int, str],
     content_updates_by_entity_id: dict[int, ProjectIndexMovedFileContentUpdate],
+    version_bumped_entity_ids: Collection[int],
 ) -> _MoveBatchUpdateValues:
     """Assemble the parallel CASE assignments for entity/note_content/search_index.
 
     Every table repoints file_path in one statement; when content repair was
     planned, the checksum/permalink/markdown columns join those same statements
     so the batch transaction stamps rows that agree with the post-commit file
-    writes.
+    writes. A rewrite that changes the note's bytes also advances its accepted
+    revision in that same note_content statement.
     """
     entity_values: dict[str, object] = {
         "file_path": case(target_paths_by_old_path, value=Entity.file_path)
@@ -729,6 +731,30 @@ def _build_move_batch_update_values(
             markdown_by_entity_id,
             value=NoteContent.entity_id,
             else_=NoteContent.markdown_content,
+        )
+
+    if version_bumped_entity_ids:
+        # Trigger: content repair planned different bytes for this note.
+        # Why: the accepted revision identity must stay unique and monotonic, or the
+        #      journal records two different checksums under one db_version;
+        #      find_accepted_content_versions (MAX(db_version)) then cannot see the
+        #      pre-move bytes as superseded, so the promotion guard cannot refuse a
+        #      stale read of them.
+        # Outcome: this row carries N+1 while the prior journal row keeps N and its
+        #      checksum. file_version moves with db_version so a failed post-commit
+        #      write still converges on the next scan.
+        next_version_by_entity_id = {
+            entity_id: NoteContent.db_version + 1 for entity_id in sorted(version_bumped_entity_ids)
+        }
+        note_content_values["db_version"] = case(
+            next_version_by_entity_id,
+            value=NoteContent.entity_id,
+            else_=NoteContent.db_version,
+        )
+        note_content_values["file_version"] = case(
+            next_version_by_entity_id,
+            value=NoteContent.entity_id,
+            else_=NoteContent.file_version,
         )
 
     return _MoveBatchUpdateValues(
@@ -837,6 +863,22 @@ class RepositoryProjectIndexMaintenanceStore:
                     entity_ids=tuple(replaced_entity_ids),
                     external_vector_cleaner=self.external_vector_cleaner,
                 )
+                # Trigger: the planned rewrite stamps bytes that differ from the
+                #   note's indexed checksum.
+                # Why: the accepted revision is the identity of those bytes; reusing
+                #   the pre-move version would journal two checksums under one
+                #   revision and hide the old bytes from the promotion guard.
+                # Outcome: only a byte-changing rewrite advances the row, so a
+                #   path-only move or a planner that returns identical bytes keeps
+                #   its revision.
+                row_checksums_by_entity_id = {
+                    int(row["id"]): row["checksum"] for row in target_rows
+                }
+                version_bumped_entity_ids = {
+                    entity_id
+                    for entity_id, content_update in content_plan.updates_by_entity_id.items()
+                    if row_checksums_by_entity_id[entity_id] != content_update.checksum
+                }
                 await self._execute_move_batch_updates(
                     session,
                     updated_old_paths=updated_old_paths,
@@ -845,6 +887,7 @@ class RepositoryProjectIndexMaintenanceStore:
                         target_paths_by_old_path=target_paths_by_old_path,
                         target_paths_by_entity_id=target_paths_by_entity_id,
                         content_updates_by_entity_id=content_plan.updates_by_entity_id,
+                        version_bumped_entity_ids=version_bumped_entity_ids,
                     ),
                 )
                 # Journal last: claiming positions locks the project row until commit.

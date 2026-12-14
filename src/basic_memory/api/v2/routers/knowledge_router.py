@@ -21,12 +21,15 @@ from typing import Annotated
 from fastapi import APIRouter, Header, HTTPException, Query, Request, Response, Path, status
 from loguru import logger
 from pydantic import Field, TypeAdapter
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import logfire
 from basic_memory import db
 from basic_memory.file_utils import has_frontmatter
+from basic_memory.models import Project
+from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.services.exceptions import AmbiguousIdentifierError
-from basic_memory.services.link_resolver import normalize_link_text
+from basic_memory.services.link_resolver import LinkResolver, normalize_link_text
 from basic_memory.services import directory_moves
 from basic_memory.services.directory_deletes import DirectoryDeleteServiceError
 from basic_memory.services.note_content_writes import NoteContentMutationServiceError
@@ -115,6 +118,13 @@ from basic_memory.workspace_context import workspace_slug_for_canonical_permalin
 from basic_memory.schemas.v2 import (
     EntityResolveRequest,
     EntityResolveResponse,
+    LinkResolveBatchAmbiguous,
+    LinkResolveBatchItem,
+    LinkResolveBatchMissing,
+    LinkResolveBatchRequest,
+    LinkResolveBatchResolved,
+    LinkResolveBatchResponse,
+    LinkResolveBatchTarget,
     LinkResolveRequest,
     LinkResolveResponse,
     EntityResponseV2,
@@ -352,7 +362,14 @@ async def resolve_identifier(
     ) as span:
         logger.debug("API v2 request: resolve_identifier for {!r}", data.identifier)
 
-        entity = await entity_repository.get_by_external_id(session, data.identifier)
+        # Trigger: this endpoint returns identity only -- external_id, ids, permalink, path
+        # and title. Why: the caller follows a resolve with ``get_entity``/``bm_read``,
+        # which hydrates the note graph again, so eager loading observations and relations
+        # here is duplicated work (#7009). Outcome: every lookup below passes
+        # ``load_relations=False``; the resolve ships scalar rows only.
+        entity = await entity_repository.get_by_external_id(
+            session, data.identifier, load_relations=False
+        )
         resolution_method = "external_id" if entity else "search"
         # Only fuzzy search can guess; every other way of finding the note is exact.
         exact = entity is not None
@@ -368,7 +385,11 @@ async def resolve_identifier(
             normalized_identifier = normalize_project_reference(link_identifier).strip("/")
             project_prefix, separator, _ = normalized_identifier.partition("/")
             referenced_project = None
-            if separator:
+            # Trigger: the identifier is a literal path inside the route project.
+            # Why: ``referenced_project`` is read only by ``qualified_other_project``,
+            # which already requires ``not data.literal_path``, so these project lookups
+            # can never change the answer. Outcome: skip three database round trips.
+            if separator and not data.literal_path:
                 referenced_project = await project_repository.get_by_name(session, project_prefix)
                 if referenced_project is None:
                     referenced_project = await project_repository.get_by_name_case_insensitive(
@@ -395,6 +416,7 @@ async def resolve_identifier(
                     source_path=data.source_path,
                     strict=True if qualified_other_project else data.strict,
                     literal_path=data.literal_path,
+                    load_relations=False,
                     session=session,
                 )
             except AmbiguousIdentifierError as exc:
@@ -407,6 +429,7 @@ async def resolve_identifier(
                         source_path=data.source_path,
                         strict=False,
                         literal_path=data.literal_path,
+                        load_relations=False,
                         session=session,
                     )
                 else:
@@ -532,6 +555,81 @@ async def place_note(
                 return OutsideProjectPlacementResponse(readings=list(readings), path=path)
 
 
+@dataclass(frozen=True, slots=True)
+class _ResolvedLinkTarget:
+    """One resolved wikilink answer and the project whose note it names."""
+
+    response: LinkResolveResponse
+    target_project_id: int
+
+
+async def _resolved_link_target(
+    *,
+    identifier: str,
+    source_path: str | None,
+    strict: bool,
+    link_resolver: LinkResolver,
+    project_repository: ProjectRepository,
+    session: AsyncSession,
+    target_projects: dict[int, Project],
+) -> _ResolvedLinkTarget | None:
+    """Resolve one wikilink, or ``None`` when no note matches.
+
+    The single route and the batch both answer through here, so a batch item cannot
+    drift from the single answer it replaces. ``AmbiguousIdentifierError`` escapes
+    untouched, because each caller maps it to its own 409.
+    """
+    # Trigger: a resolve returns the target's identity, not its note graph.
+    # Why: a resolve is followed by ``get_entity``/``bm_read``, which hydrates
+    # observations and relations for the note it finally returns, so eager loading
+    # them here only duplicates that work (#7009 via #7237/#7239). Outcome: the
+    # lookup runs without the selectin loads and answers from scalar columns.
+    entity = await link_resolver.resolve_link(
+        identifier,
+        source_path=source_path,
+        strict=strict,
+        load_relations=False,
+        session=session,
+    )
+    if entity is None:
+        return None
+
+    # Trigger: several targets resolved into the same target project.
+    # Why: a batch would otherwise load one project row per target.
+    # Outcome: the request memo answers every later target of that project.
+    target_project = target_projects.get(entity.project_id)
+    if target_project is None:
+        loaded_project = await project_repository.get_by_id(session, entity.project_id)
+        if loaded_project is None:  # pragma: no cover
+            raise HTTPException(
+                status_code=500,
+                detail="Resolved link target references an unknown project",
+            )
+        target_project = loaded_project
+        target_projects[entity.project_id] = target_project
+
+    resolution_method = "search"
+    if entity.permalink == identifier:
+        resolution_method = "permalink"
+    elif entity.title == identifier:
+        resolution_method = "title"
+    elif entity.file_path == identifier:
+        resolution_method = "path"
+
+    return _ResolvedLinkTarget(
+        response=LinkResolveResponse(
+            external_id=entity.external_id,
+            entity_id=entity.id,
+            target_project_external_id=target_project.external_id,
+            permalink=entity.permalink,
+            file_path=entity.file_path,
+            title=entity.title,
+            resolution_method=resolution_method,
+        ),
+        target_project_id=entity.project_id,
+    )
+
+
 # QUERY only, like /resolve: a safe read with a body. Answers inside the route project
 # are cached until its names change; see the note at the end of the handler.
 @router.api_route(
@@ -582,34 +680,22 @@ async def resolve_link(
         logger.debug(f"API v2 request: resolve_link for '{data.identifier}'")
 
         try:
-            entity = await link_resolver.resolve_link(
-                data.identifier,
+            answer = await _resolved_link_target(
+                identifier=data.identifier,
                 source_path=data.source_path,
                 strict=data.strict,
+                link_resolver=link_resolver,
+                project_repository=project_repository,
                 session=session,
+                target_projects={},
             )
         except AmbiguousIdentifierError as exc:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
-        if not entity:
+        if answer is None:
             raise HTTPException(
                 status_code=404, detail=f"Link target not found: '{data.identifier}'"
             )
-
-        target_project = await project_repository.get_by_id(session, entity.project_id)
-        if not target_project:  # pragma: no cover
-            raise HTTPException(
-                status_code=500,
-                detail="Resolved link target references an unknown project",
-            )
-
-        resolution_method = "search"
-        if entity.permalink == data.identifier:
-            resolution_method = "permalink"
-        elif entity.title == data.identifier:
-            resolution_method = "title"
-        elif entity.file_path == data.identifier:
-            resolution_method = "path"
 
         # Trigger: the link resolved into another project.
         # Why: the answer changes with that project's names, and only the route
@@ -617,18 +703,132 @@ async def resolve_link(
         # Outcome: serve it uncached. A link the route project resolves itself is
         #   answered before any other project is consulted, so it depends on the
         #   route project's names alone, like /resolve.
-        if entity.project_id != project_id:
+        if answer.target_project_id != project_id:
             skip_read_cache_store(request)
 
-        return LinkResolveResponse(
-            external_id=entity.external_id,
-            entity_id=entity.id,
-            target_project_external_id=target_project.external_id,
-            permalink=entity.permalink,
-            file_path=entity.file_path,
-            title=entity.title,
-            resolution_method=resolution_method,
+        return answer.response
+
+
+async def _link_batch_item(
+    target: LinkResolveBatchTarget,
+    *,
+    link_resolver: LinkResolver,
+    project_repository: ProjectRepository,
+    session: AsyncSession,
+    target_projects: dict[int, Project],
+) -> LinkResolveBatchItem:
+    """Answer one batch target with its own 200, 404 or 409 outcome."""
+    try:
+        answer = await _resolved_link_target(
+            identifier=target.identifier,
+            source_path=target.source_path,
+            # Trigger: a batch answers a page of links at once.
+            # Why: a guessed fuzzy match would put one note's identity behind a
+            #   link that named another, and the caller cannot tell which item
+            #   guessed. Outcome: every item is exact, like ``strict: true``.
+            strict=True,
+            link_resolver=link_resolver,
+            project_repository=project_repository,
+            session=session,
+            target_projects=target_projects,
         )
+    except AmbiguousIdentifierError as exc:
+        return LinkResolveBatchAmbiguous(
+            identifier=target.identifier,
+            source_path=target.source_path,
+            detail=str(exc),
+        )
+
+    if answer is None:
+        return LinkResolveBatchMissing(
+            identifier=target.identifier,
+            source_path=target.source_path,
+            detail=f"Link target not found: '{target.identifier}'",
+        )
+    return LinkResolveBatchResolved(
+        identifier=target.identifier,
+        source_path=target.source_path,
+        link=answer.response,
+    )
+
+
+# QUERY only, like /links/resolve: a safe read with a body. Deliberately no cached_read
+# dependency, so the route never serves or stores an entry (ReadCacheRoute caches only
+# the routes that carry one). One item may depend on another project's names, which the
+# route project's names group does not track, so there is no group that could retire the
+# whole answer.
+@router.api_route(
+    "/links/resolve-batch",
+    methods=["QUERY"],
+    response_model=LinkResolveBatchResponse,
+    include_in_schema=False,
+)
+async def resolve_links_batch(
+    project_id: ProjectExternalIdPathDep,
+    source_project_external_id: Annotated[
+        str,
+        Path(
+            alias="project_id",
+            description="Source/default project external UUID for wikilink resolution",
+        ),
+    ],
+    data: LinkResolveBatchRequest,
+    link_resolver: LinkResolverV2ExternalDep,
+    project_repository: ProjectRepositoryDep,
+    session: SessionDep,
+) -> LinkResolveBatchResponse:
+    """Resolve many wikilinks from the route project in one request.
+
+    The route project is the source/default context and owns every ``source_path``: each
+    target is the wikilink a note in the route project carries. A qualified reference may
+    still select another target project. Hosted callers must authorize every returned
+    ``target_project_external_id`` separately before exposing target metadata.
+
+    Items keep request order, and a repeated target is answered once and repeated in
+    place. Each item carries its own outcome, so a missing (404) or ambiguous (409)
+    target leaves its siblings answered. Unexpected failures are not masked: they fail
+    the request as a whole rather than becoming an item.
+    """
+    with logfire.span(
+        "api.request.knowledge.resolve_link_batch",
+        entrypoint="api",
+        domain="knowledge",
+        action="resolve_link_batch",
+        source_project_id=project_id,
+        source_project_external_id=source_project_external_id,
+        batch_size=len(data.targets),
+    ):
+        logger.debug(f"API v2 request: resolve_links_batch for {len(data.targets)} targets")
+
+        # Trigger: two targets spell the same identifier from the same source.
+        # Why: a note body can link the same note more than once, and the answer
+        #   for that pair is identical. Outcome: the pair costs one lookup and the
+        #   stored answer is repeated in place. ``source_path`` is part of the key:
+        #   the same identifier from a different source resolves separately.
+        answers: dict[tuple[str, str | None], LinkResolveBatchItem] = {}
+        # One project row per distinct target project, however many targets name it.
+        target_projects: dict[int, Project] = {}
+        items: list[LinkResolveBatchItem] = []
+        # Trigger: a batch resolves many targets in one request.
+        # Why: every target runs on the request's session, and a session must never
+        #   be used concurrently, so the targets are resolved one after another.
+        # Outcome: no gather, no per-target session, one transaction for the batch.
+        for target in data.targets:
+            key = (target.identifier, target.source_path)
+            answer = answers.get(key)
+            if answer is None:
+                answer = await _link_batch_item(
+                    target,
+                    link_resolver=link_resolver,
+                    project_repository=project_repository,
+                    session=session,
+                    target_projects=target_projects,
+                )
+                answers[key] = answer
+            items.append(answer)
+
+        logger.debug(f"API v2 response: resolve_links_batch answered {len(items)} targets")
+        return LinkResolveBatchResponse(items=items)
 
 
 ## Single-file indexing endpoint

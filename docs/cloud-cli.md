@@ -794,6 +794,36 @@ bm cloud check --name research --one-way   # faster, one direction
 
 Compares checksums between local and the default Personal workspace remote. No files are transferred. Use `bm cloud pull --dry-run` / `bm cloud push --dry-run` to preview differences instead.
 
+## Workspace Billing and Usage
+
+```bash
+bm cloud billing                                   # Concise credit summary, default workspace
+bm cloud billing --workspace acme                  # Summary for a named workspace
+bm cloud billing --json                            # Cloud response as JSON
+bm cloud billing usage                             # Adds the per-component breakdown
+bm cloud billing usage --workspace acme
+bm cloud billing usage --workspace 11111111-1111-1111-1111-111111111111
+bm cloud billing usage --json
+```
+
+`bm cloud billing` reads the current billing period for one workspace and prints a concise summary of its credit usage: account kind, plan, period, included credits, credits used, included credits remaining, overage credits, and the timestamps the count is good through. `bm cloud billing usage` prints the same figures plus the per-component credit breakdown. Both only read: they change no plan, spending limit, or billing setting, and they show no project-level numbers because the Cloud does not expose them.
+
+**Picking the workspace.** `--workspace` accepts a workspace slug, display name, or tenant ID, on the summary and on `usage`. Without it, the command uses the workspace set with `bm cloud workspace set-default`. If neither exists, the command stops and says so instead of guessing, and it never falls back to another workspace when the chosen one cannot be resolved. Because of how the CLI parses option groups, put `--workspace`/`--json` after the subcommand name when you use one (`bm cloud billing usage --workspace acme`); before it, the command stops and points at that form rather than silently reading the default workspace.
+
+**What it prints.** The Cloud answers in one of three shapes, and the command prints each as it is:
+
+| `kind` | Meaning |
+|---|---|
+| `usage_plan` | The period's credits are counted: included credits, credits used, overage credits, the date the count is good through, and (with `usage`) a per-component breakdown. |
+| `usage_pending` | The workspace is on a usage plan but this period has not been counted yet. Included credits are shown; no usage numbers exist. |
+| `not_on_usage_plan` | The workspace is not metered by a usage plan. The Cloud's reason is printed and nothing is estimated. |
+
+**Credits are not money.** Every figure is in credits, the unit the Cloud meters. The command never converts credits to dollars, never treats them as a prepaid wallet balance, and never presents *included credits remaining* as a balance: it is `included_credits - credits_used`, floored at zero. Overage credits are reported on their own line and are never added into credits used.
+
+**Access.** Reading usage needs a billing manager role in the target workspace. A `403` prints a clean "access denied" message naming the workspace; a `401` points at `bm cloud login` / `bm cloud api-key save`. Neither response body nor any credential is echoed.
+
+**JSON.** `--json` prints the Cloud response as JSON with its `kind` preserved; the summary and `usage` print the same payload, so the flag only changes the human rendering. Credit fields stay decimals, which Pydantic v2 serialises as JSON strings (for example `"12.5"`), so precision survives the round trip; parse them as decimal strings rather than floats. One command is one read of `GET /billing/workspaces/{tenant_id}/usage`.
+
 ## Security
 
 - **Authentication**: OAuth 2.1 with PKCE flow
@@ -867,6 +897,17 @@ bm project ls --name <project>          # Default target: local
 bm project ls --name <project> --local
 bm project ls --name <project> --cloud
 bm project ls --name <project> --cloud --path <subpath>
+```
+
+### Workspace Billing
+
+```bash
+bm cloud billing                        # Concise credit summary for the default workspace
+bm cloud billing --workspace <slug|name|tenant_id>
+bm cloud billing --json                 # Cloud response as JSON (credits as decimal strings)
+bm cloud billing usage                  # Adds the per-component credit breakdown
+bm cloud billing usage --workspace <slug|name|tenant_id>
+bm cloud billing usage --json           # Same Cloud payload as the summary's --json
 ```
 
 ### Legacy (Personal only)

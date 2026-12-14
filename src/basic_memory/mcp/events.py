@@ -46,7 +46,10 @@ from pydantic import BaseModel, Field
 from basic_memory.config import BasicMemoryConfig
 from basic_memory.mcp.project_context import get_project_client
 from basic_memory.runtime.note_change_feed import NoteChangeBatch, open_note_change_feed
-from basic_memory.runtime.project_partition import RuntimeAcceptedProjectNoteChange
+from basic_memory.runtime.project_partition import (
+    RuntimeAcceptedProjectNoteChange,
+    note_change_actor_labels,
+)
 from basic_memory.schemas.v2.project_changes import ProjectChangeOperation
 
 NOTE_CHANGED = "note.changed"
@@ -93,6 +96,10 @@ class NoteChanged(BaseModel):
     version: int | None
     source: str
     actor: NoteChangedActor | None
+    # The trusted display label of the signed-in person behind the write, the same
+    # label the note's `updated_by` frontmatter carries; null, never omitted, when
+    # there is none. See ProjectChange.author.
+    author: str | None
     # The signed-in person behind the write, as a stable id; null, never omitted,
     # when there is none. See ProjectChange.user_id.
     user_id: str | None
@@ -151,10 +158,11 @@ def _in_folder(file_path: str, folder: str) -> bool:
 
 def note_changed_payload(change: RuntimeAcceptedProjectNoteChange) -> NoteChanged:
     """One committed journal row as a note.changed payload."""
+    actor_kind, actor_name = note_change_actor_labels(change)
     actor = (
         None
-        if change.actor_kind is None and change.actor_name is None
-        else NoteChangedActor(kind=change.actor_kind, name=change.actor_name)
+        if actor_kind is None and actor_name is None
+        else NoteChangedActor(kind=actor_kind, name=actor_name)
     )
     return NoteChanged(
         operation=change.operation.value,
@@ -170,6 +178,7 @@ def note_changed_payload(change: RuntimeAcceptedProjectNoteChange) -> NoteChange
         version=change.db_version,
         source=change.source,
         actor=actor,
+        author=change.author,
         user_id=(
             None if change.actor_user_profile_id is None else str(change.actor_user_profile_id)
         ),

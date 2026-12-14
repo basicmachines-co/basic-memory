@@ -5,6 +5,7 @@ journal. note.changed events carry that position; a client that sees a jump, or 
 truncated event stream, reads what it missed here and continues from `next_after`.
 """
 
+import json
 from typing import Annotated
 
 from fastmcp import Context
@@ -33,7 +34,8 @@ MAX_CHANGES_PAGE = 1000
         "whole journal, or the last position you saw (from a note.changed event or an "
         "earlier call) to catch up; continue from next_after while has_more is true. Each "
         "change carries position, operation, file_path, previous_file_path (a move), "
-        "db_checksum, source and user_id; the page carries head, the position every change "
+        "db_checksum, source, author (the signed-in person's display label) and user_id; "
+        "the page carries head, the position every change "
         "is committed up to, next_after, has_more, and after."
     ),
     tags={"navigation", "notes"},
@@ -106,9 +108,16 @@ def _format_text(changes: list[ProjectChange], *, head: int, next_after: int, mo
             f" (from {change.previous_file_path})" if change.previous_file_path is not None else ""
         )
         user = f" user={change.user_id}" if change.user_id is not None else ""
+        # A label can hold spaces, so it is quoted to stay one value on the line. Names
+        # stay Unicode: only quoting is escaped, never the text itself.
+        author = (
+            f" author={json.dumps(change.author, ensure_ascii=False)}"
+            if change.author is not None
+            else ""
+        )
         lines.append(
             f"{change.position} {change.operation} {change.file_path}{moved} "
-            f"checksum={change.db_checksum} source={change.source}{user}"
+            f"checksum={change.db_checksum} source={change.source}{author}{user}"
         )
     if not changes:
         lines.append("No changes after this position.")

@@ -82,39 +82,72 @@ class CsvExtractor:
     limits: CsvLimits = field(default_factory=CsvLimits)
 
     async def extract(self, content: bytes, *, file_name: str) -> ExtractedDocument:
-        if len(content) > self.limits.max_source_bytes:
-            raise CsvSourceTooLargeError("CSV source exceeds the configured extraction byte limit")
-        started = time.perf_counter()
-        preview = await asyncio.to_thread(
-            render_csv_preview,
+        return await extract_table_document(
             content,
-            max_rows=self.limits.max_rows,
-            max_field_bytes=self.limits.max_field_bytes,
-            max_output_bytes=self.limits.max_output_bytes,
-        )
-        if len(preview.markdown.encode("utf-8")) > self.limits.max_output_bytes:
-            raise CsvExtractionError("CSV preview exceeds the configured output byte limit")
-        extraction = DocumentExtractionV1(
+            limits=self.limits,
+            delimiter=",",
+            format_name="CSV",
             engine=CSV_ENGINE,
-            engine_version=basic_memory_version,
             profile=CSV_EXTRACTION_PROFILE,
-            options_hash=extraction_options_checksum(self.limits),
-            classification="csv",
-            status=DocumentExtractionStatus.complete,
-            extracted_at=datetime.now(tz=UTC),
-            duration_ms=int((time.perf_counter() - started) * 1000),
-            page_count=0,
-            extracted_page_count=0,
-            requires_ocr=False,
-            ocr_page_count=0,
-            has_tables=preview.shown_rows > 0,
-        )
-        return ExtractedDocument(
-            extraction=extraction,
-            markdown=preview.markdown,
             kind="csv",
             pipeline_version=CSV_RAW_PIPELINE_VERSION,
         )
+
+
+async def extract_table_document(
+    content: bytes,
+    *,
+    limits: CsvLimits,
+    delimiter: str,
+    format_name: str,
+    engine: str,
+    profile: str,
+    kind: str,
+    pipeline_version: str,
+) -> ExtractedDocument:
+    """Run one delimited-text extraction under the shared bounds and contract.
+
+    CSV and TSV differ only in their delimiter and their provenance values, so the
+    bounded parse, the output check, and the neutral extraction record live here
+    once: two copies of this flow would drift on the next limit change.
+    """
+    if len(content) > limits.max_source_bytes:
+        raise CsvSourceTooLargeError(
+            f"{format_name} source exceeds the configured extraction byte limit"
+        )
+    started = time.perf_counter()
+    preview = await asyncio.to_thread(
+        render_csv_preview,
+        content,
+        max_rows=limits.max_rows,
+        max_field_bytes=limits.max_field_bytes,
+        max_output_bytes=limits.max_output_bytes,
+        delimiter=delimiter,
+        format_name=format_name,
+    )
+    if len(preview.markdown.encode("utf-8")) > limits.max_output_bytes:
+        raise CsvExtractionError(f"{format_name} preview exceeds the configured output byte limit")
+    extraction = DocumentExtractionV1(
+        engine=engine,
+        engine_version=basic_memory_version,
+        profile=profile,
+        options_hash=extraction_options_checksum(limits),
+        classification=kind,
+        status=DocumentExtractionStatus.complete,
+        extracted_at=datetime.now(tz=UTC),
+        duration_ms=int((time.perf_counter() - started) * 1000),
+        page_count=0,
+        extracted_page_count=0,
+        requires_ocr=False,
+        ocr_page_count=0,
+        has_tables=preview.shown_rows > 0,
+    )
+    return ExtractedDocument(
+        extraction=extraction,
+        markdown=preview.markdown,
+        kind=kind,
+        pipeline_version=pipeline_version,
+    )
 
 
 def render_csv_preview(
@@ -123,12 +156,14 @@ def render_csv_preview(
     max_rows: int,
     max_field_bytes: int = _DEFAULT_LIMITS.max_field_bytes,
     max_output_bytes: int = _DEFAULT_LIMITS.max_output_bytes,
+    delimiter: str = ",",
+    format_name: str = "CSV",
 ) -> CsvPreview:
     """Render the header, the first ``max_rows`` rows, and the total row count."""
     try:
         text = content.decode("utf-8-sig")
     except UnicodeDecodeError as error:
-        raise CsvDecodeError("CSV source is not UTF-8 encoded") from error
+        raise CsvDecodeError(f"{format_name} source is not UTF-8 encoded") from error
 
     # ``csv.field_size_limit`` is process-wide and has no per-reader form. Only
     # ever raise it: a higher ceiling cannot break another caller, and a source
@@ -136,15 +171,18 @@ def render_csv_preview(
     if csv.field_size_limit() < max_field_bytes:
         csv.field_size_limit(max_field_bytes)
 
-    reader = csv.reader(io.StringIO(text, newline=""))
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter)
     shown: list[Sequence[str]] = []
     row_count = 0
     try:
         header = next((row for row in reader if row), None)
         if header is None:
-            if len("_Empty CSV file._\n") > max_output_bytes:
-                raise CsvExtractionError("CSV preview exceeds the configured output byte limit")
-            return CsvPreview(markdown="_Empty CSV file._\n", row_count=0, shown_rows=0)
+            empty_preview = f"_Empty {format_name} file._\n"
+            if len(empty_preview) > max_output_bytes:
+                raise CsvExtractionError(
+                    f"{format_name} preview exceeds the configured output byte limit"
+                )
+            return CsvPreview(markdown=empty_preview, row_count=0, shown_rows=0)
         require_csv_field_bound(header, max_field_bytes)
         for row in reader:
             require_csv_field_bound(row, max_field_bytes)
@@ -152,7 +190,7 @@ def render_csv_preview(
             if len(shown) < max_rows:
                 shown.append(row)
     except csv.Error as error:
-        raise CsvExtractionError(f"CSV source could not be parsed: {error}") from error
+        raise CsvExtractionError(f"{format_name} source could not be parsed: {error}") from error
 
     width = len(header)
     summary = (
@@ -171,7 +209,7 @@ def render_csv_preview(
         for cell in row[:width]
     )
     if projected_bytes > max_output_bytes:
-        raise CsvExtractionError("CSV preview exceeds the configured output byte limit")
+        raise CsvExtractionError(f"{format_name} preview exceeds the configured output byte limit")
     lines = [
         _table_row(header, width),
         "| " + " | ".join("---" for _ in range(width)) + " |",

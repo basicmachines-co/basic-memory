@@ -944,6 +944,7 @@ class SemanticSearch:
         vector_keys: Collection[SearchIndexKey],
         position_bound: int | None = None,
         lexical_snippet_limit: int | None = SNIPPET_READ_LIMIT,
+        display_limit: int | None = None,
     ) -> list[SearchIndexRow]:
         """Attach note text to the rows a search returns (#1746).
 
@@ -958,11 +959,20 @@ class SemanticSearch:
         limit (``_rerank_snippet_limit``), since their note text is their rerank document.
         Vector-matched rows are reranked on their matched chunks, so they always read at
         the cap. The public ``content`` is cut at its display limit either way.
+
+        ``display_limit`` hydrates only the leading that many rows; the rest come back as
+        ranking rows with no note text. A paged caller reads one row past its page to
+        answer ``has_more`` and drops it, and hydrating that probe row would read its
+        snippet and its excerpt for nothing. ``None`` hydrates every row.
         """
         if not rows:
             return []
+        preview_rows = rows if display_limit is None else rows[:display_limit]
+        trailing_rows = list(rows[len(preview_rows) :])
+        if not preview_rows:
+            return trailing_rows
         with logfire.span("search.materialize") as span:
-            keys = [row_key(row) for row in rows]
+            keys = [row_key(row) for row in preview_rows]
             texts = await self._fetch_row_texts([key for key in keys if key in vector_keys])
             lexical_keys = [key for key in keys if key not in vector_keys]
             texts.update(await self._fetch_row_texts(lexical_keys, lexical_snippet_limit))
@@ -974,7 +984,7 @@ class SemanticSearch:
                 )
                 if row_key(row) in texts
                 else row
-                for row in rows
+                for row in preview_rows
             ]
             # Small notes quote themselves whole, so the answer is always present.
             excerpt_rows = [
@@ -1009,9 +1019,10 @@ class SemanticSearch:
                     "excerpt_rows": len(excerpt_keys),
                     "snippet_chars": sum(len(row.content_snippet or "") for row in materialized),
                     "excerpt_chars": sum(len(text) for text in chunk_texts.values()),
+                    "ranking_only_rows": len(trailing_rows),
                 }
             )
-            return materialized
+            return materialized + trailing_rows
 
     async def _materialize_unread(
         self,
@@ -1020,12 +1031,26 @@ class SemanticSearch:
         window: CandidateWindow,
         *,
         vector_keys: Collection[SearchIndexKey],
+        display_limit: int | None = None,
     ) -> list[SearchIndexRow]:
-        """Materialize the rows not in ``read_keys`` (a reranked prefix already is)."""
+        """Materialize the rows not in ``read_keys`` (a reranked prefix already is).
+
+        The prefix rows on the page are already hydrated, so they spend part of
+        ``display_limit``: the unread rows get only what is left of it. Passing the
+        limit through unchanged would hydrate that many unread rows on top of the
+        prefix and read the pagination probe row after all.
+        """
+        unread_rows = [row for row in rows if row_key(row) not in read_keys]
+        remaining = (
+            None
+            if display_limit is None
+            else max(display_limit - (len(rows) - len(unread_rows)), 0)
+        )
         unread = await self._materialize(
-            [row for row in rows if row_key(row) not in read_keys],
+            unread_rows,
             window,
             vector_keys=vector_keys,
+            display_limit=remaining,
         )
         by_key = {row_key(row): row for row in unread}
         return [by_key.get(row_key(row), row) for row in rows]
@@ -1200,6 +1225,7 @@ class SemanticSearch:
         *,
         limit: int,
         offset: int,
+        display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
     ) -> list[SearchIndexRow]:
         """Run vector-only search returning chunk-level results.
@@ -1207,6 +1233,9 @@ class SemanticSearch:
         Returns individual search_index rows (entities, observations, relations)
         ranked by vector similarity. Each observation or relation is a first-class
         result, not collapsed into its parent entity.
+
+        ``display_limit`` hydrates preview text for at most that many leading rows of
+        the returned page; later rows come back as ranking rows (see ``_materialize``).
         """
         # An empty scope admits no rows; embedding the query would buy nothing.
         if self.scope.is_empty:
@@ -1222,7 +1251,10 @@ class SemanticSearch:
         vector_keys = window.rows.keys()
         if rerank is None:
             output = await self._materialize(
-                ranked_rows[offset : offset + limit], window, vector_keys=vector_keys
+                ranked_rows[offset : offset + limit],
+                window,
+                vector_keys=vector_keys,
+                display_limit=display_limit,
             )
         else:
             # One window feeds both halves: the fixed prefix is read from it at the
@@ -1241,7 +1273,7 @@ class SemanticSearch:
                 rerank, query_text, prefix, tail, offset=offset, limit=limit, trace=trace
             )
             output = await self._materialize_unread(
-                output, prefix_keys, window, vector_keys=vector_keys
+                output, prefix_keys, window, vector_keys=vector_keys, display_limit=display_limit
             )
 
         # Vector latency owns the optional rerank stage too. Logging before the
@@ -1526,9 +1558,14 @@ class SemanticSearch:
         *,
         limit: int,
         offset: int,
+        display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
     ) -> list[SearchIndexRow]:
-        """Fuse FTS and vector results using score-based fusion (see ``fuse``)."""
+        """Fuse FTS and vector results using score-based fusion (see ``fuse``).
+
+        ``display_limit`` hydrates preview text for at most that many leading rows of
+        the returned page; later rows come back as ranking rows (see ``_materialize``).
+        """
         if self.scope.is_empty:
             return []
         query_text = (query.search_text or "").strip()
@@ -1646,6 +1683,7 @@ class SemanticSearch:
                 fusion.rows(fusion.ranked[offset : offset + limit]),
                 window,
                 vector_keys=fusion.vector_scores.keys(),
+                display_limit=display_limit,
             )
         else:
             # --- Fixed reranked prefix, read from this one retrieval (#1557) ---
@@ -1689,7 +1727,11 @@ class SemanticSearch:
                 trace=trace,
             )
             output = await self._materialize_unread(
-                output, prefix_keys, window, vector_keys=fusion.vector_scores.keys()
+                output,
+                prefix_keys,
+                window,
+                vector_keys=fusion.vector_scores.keys(),
+                display_limit=display_limit,
             )
         total_ms = (time.perf_counter() - query_start) * 1000
         if total_ms > 2500:
@@ -1745,6 +1787,7 @@ class SearchReader:
         allow_relaxed: bool = False,
         session: AsyncSession | None = None,
         candidate_keys: Sequence[SearchIndexKey] | None = None,
+        display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
     ) -> list[SearchIndexRow]:
         """Search the scope in the query's retrieval mode.
@@ -1758,6 +1801,13 @@ class SearchReader:
         ``allow_relaxed=True`` retries a zero-result strict multi-word query with
         OR-joined content terms. Only the hybrid path opts in: its FTS branch otherwise
         contributes nothing for question-form queries.
+
+        ``display_limit`` hydrates preview text for at most that many leading rows of
+        the returned page; later rows come back as ranking rows without note text, which
+        is all a pagination probe reads of a row it discards. It reaches vector and
+        hybrid retrieval, which fetch text after ranking. Full-text retrieval reads a
+        page's text in its ranking statement, so it ignores this and returns every row's
+        text as before.
         """
         match query.retrieval_mode:
             case SearchRetrievalMode.FTS:
@@ -1778,7 +1828,11 @@ class SearchReader:
                         "title/permalink-only searches."
                     )
                 return await self._semantic().vector_only(
-                    query, limit=limit, offset=offset, trace=trace
+                    query,
+                    limit=limit,
+                    offset=offset,
+                    display_limit=display_limit,
+                    trace=trace,
                 )
             case SearchRetrievalMode.HYBRID:
                 if not vector_eligible(query):
@@ -1786,6 +1840,12 @@ class SearchReader:
                         "Hybrid retrieval requires a non-empty text query and does not support "
                         "title/permalink-only searches."
                     )
-                return await self._semantic().hybrid(query, limit=limit, offset=offset, trace=trace)
+                return await self._semantic().hybrid(
+                    query,
+                    limit=limit,
+                    offset=offset,
+                    display_limit=display_limit,
+                    trace=trace,
+                )
             case _:  # pragma: no cover
                 assert_never(query.retrieval_mode)

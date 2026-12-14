@@ -5,7 +5,7 @@ source snapshot plus a bounded extractor's output into Core's document contract
 (a ``type: extracted_text`` sidecar note and its ``document_ingestion_run`` note) and
 orchestrates the read / extract / revalidate / write sequence behind narrow
 protocols. Extractors are chosen by the source entity's media type; PDF,
-Office, and CSV each map into the same parser-neutral :class:`ExtractedDocument`.
+Office, CSV, and TSV each map into the same parser-neutral :class:`ExtractedDocument`.
 
 Storage reads and accepted-note writes are runtime-specific (Tigris and PGQueuer
 in Cloud, the project directory locally) and are supplied by the caller. The
@@ -101,7 +101,7 @@ class ExtractedDocument:
     """Parser-neutral result of one bounded extraction.
 
     ``kind`` names the source format for ``DocumentMetadataV1.kind`` and the note
-    tag (``pdf``, ``docx``, ``pptx``, ``csv``). ``pipeline_version`` names the raw
+    tag (``pdf``, ``docx``, ``pptx``, ``csv``, ``tsv``). ``pipeline_version`` names the raw
     pipeline that produced the Markdown and is part of the run identity.
     """
 

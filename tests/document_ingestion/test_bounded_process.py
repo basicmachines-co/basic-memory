@@ -2,7 +2,7 @@
 
 import asyncio
 import sys
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from threading import Event
 
@@ -80,10 +80,11 @@ async def test_cancelling_on_a_loop_without_subprocess_support_keeps_the_caller_
 
     async def spawn_on_worker(
         argv: Sequence[str],
+        env_defaults: Mapping[str, str] | None = None,
     ) -> tuple[asyncio.subprocess.Process, asyncio.SubprocessTransport]:
         if asyncio.get_running_loop() is caller:
             raise NotImplementedError
-        process, transport = await spawn(argv)
+        process, transport = await spawn(argv, env_defaults)
         caller.call_soon_threadsafe(started.set_result, process)
         return process, transport
 
@@ -149,3 +150,61 @@ async def test_repeated_cancellation_waits_for_portal_startup_and_shutdown(
             await task
 
     assert closed.is_set()
+
+
+# A child reports back one knob so the test can see exactly what its environment
+# holds once the process launches.
+_READ_WORKER_KNOB = (
+    "import os, sys; sys.stdin.buffer.read(); "
+    "sys.stdout.write(os.environ.get('BM_TEST_WORKER_KNOB', ''))"
+)
+
+
+@pytest.mark.asyncio
+async def test_child_env_defaults_fill_a_variable_the_parent_leaves_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("BM_TEST_WORKER_KNOB", raising=False)
+
+    stdout = await run_bounded_process(
+        [sys.executable, "-c", _READ_WORKER_KNOB],
+        b"",
+        timeout_seconds=20,
+        max_output_bytes=1024,
+        env_defaults={"BM_TEST_WORKER_KNOB": "default"},
+    )
+
+    assert stdout == b"default"
+
+
+@pytest.mark.asyncio
+async def test_child_env_defaults_keep_an_operator_set_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BM_TEST_WORKER_KNOB", "operator")
+
+    stdout = await run_bounded_process(
+        [sys.executable, "-c", _READ_WORKER_KNOB],
+        b"",
+        timeout_seconds=20,
+        max_output_bytes=1024,
+        env_defaults={"BM_TEST_WORKER_KNOB": "default"},
+    )
+
+    assert stdout == b"operator"
+
+
+@pytest.mark.asyncio
+async def test_a_child_without_env_defaults_inherits_the_parent_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("BM_TEST_WORKER_KNOB", "inherited")
+
+    stdout = await run_bounded_process(
+        [sys.executable, "-c", _READ_WORKER_KNOB],
+        b"",
+        timeout_seconds=20,
+        max_output_bytes=1024,
+    )
+
+    assert stdout == b"inherited"

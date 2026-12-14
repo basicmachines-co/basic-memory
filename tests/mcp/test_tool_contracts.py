@@ -10,6 +10,7 @@ import pytest
 from fastmcp import Client
 
 from basic_memory.mcp import tools
+from basic_memory.mcp.observation_categories import NON_ASSERTION_CATEGORIES
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.tools import bm_write
 from basic_memory.schemas.v2.project_changes import ProjectChangesResponse
@@ -324,6 +325,23 @@ async def test_project_and_path_descriptions_state_the_relative_path_rule():
         assert "A leading folder is always a folder" in project_text, name
         for text in (description, project_text):
             assert "must agree" not in text, name
+
+
+@pytest.mark.asyncio
+async def test_search_and_context_descriptions_flag_non_assertion_observations():
+    """The tools that return observations say which categories are unconfirmed.
+
+    Clients that hide server instructions still show tool descriptions, so both
+    surfaces carry the guidance. The category names come from the shared list, so
+    this test cannot drift from the text it checks.
+    """
+    tools_by_name = {tool.name: tool for tool in await mcp.list_tools()}
+
+    for name in ("bm_search", "bm_context"):
+        description = tools_by_name[name].description or ""
+        assert "unconfirmed" in description, name
+        for category in NON_ASSERTION_CATEGORIES:
+            assert category in description, (name, category)
 
 
 # --- Model-facing schema prose ---

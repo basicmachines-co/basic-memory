@@ -17,6 +17,22 @@ from basic_memory.index.local_project import LocalProjectIndexScan
 import basic_memory.index.local_wiki_projection as local_wiki_projection
 from basic_memory.models import AcceptedProjectNoteChange, Project
 
+# A folder name the Wiki refuses yet every platform can store. The Wiki rejects any
+# path with boundary whitespace, and this spelling puts the space at the *front*:
+# Win32 keeps leading spaces in a name and trims trailing ones, so the historical
+# `Claude Ideas ` folder cannot be created here without the name silently becoming
+# `Claude Ideas` and the skip never being exercised. The seeding helper below fails
+# loudly if a filesystem ever renames this name too.
+UNPORTABLE_FOLDER = " Claude Ideas"
+
+
+def _seed_unportable_folder(root):
+    """Create the unportable folder, proving the filesystem kept its name."""
+    folder = root / UNPORTABLE_FOLDER
+    folder.mkdir()
+    assert folder.name in {path.name for path in root.iterdir()}
+    return folder
+
 
 @pytest.mark.asyncio
 async def test_local_wiki_rebuild_is_idempotent(config_home, session_maker, test_project):
@@ -494,11 +510,12 @@ async def test_local_wiki_skips_unportable_paths_instead_of_failing(
     session_maker,
     test_project,
 ):
-    # A folder name with a trailing space is legal on macOS and Linux but cannot be
-    # written on Windows, so neither the note in it nor the old move that mentions it
-    # may stop the rest of the project from projecting.
-    unportable = config_home / "Claude Ideas "
-    unportable.mkdir()
+    # A folder name with boundary whitespace cannot be written on Windows, so neither
+    # the note in it nor the old move that mentions it may stop the rest of the
+    # project from projecting. The space leads the name so every platform can store it;
+    # the moved note's recorded `previous_file_path` keeps the historical trailing
+    # space, which is the spelling indexed state from before the rule really holds.
+    unportable = _seed_unportable_folder(config_home)
     (unportable / "wishlist.md").write_text("# Wishlist\n", encoding="utf-8")
     kept = config_home / "archive" / "claude-ideas"
     kept.mkdir(parents=True)
@@ -529,11 +546,12 @@ async def test_local_wiki_skips_unportable_paths_instead_of_failing(
 
     written = {write.path for write in inspection.plan.writes}
     assert "archive/claude-ideas/index.md" in written
-    assert not any(path.startswith("Claude Ideas ") for path in written)
+    assert not any(path.startswith(UNPORTABLE_FOLDER) for path in written)
     assert inspection.plan.result.source_watermark == 1
+    unportable_note = f"{UNPORTABLE_FOLDER}/wishlist.md"
     assert inspection.plan.result.warnings == (
-        "Wiki skipped Claude Ideas /wishlist.md: "
-        "Wiki path must not contain boundary whitespace: Claude Ideas ",
+        f"Wiki skipped {unportable_note}: "
+        f"Wiki path must not contain boundary whitespace: {unportable_note}",
         "Wiki skipped archive/claude-ideas/priorities.md: "
         "Wiki path must not contain boundary whitespace: archive/Claude Ideas ",
     )
@@ -549,9 +567,9 @@ async def test_local_wiki_refuses_skipped_note_permalink_changed_after_planning(
 ):
     # A skipped note still reserves its permalink. If it changes to `log` between
     # planning and writing, the stale plan could let log.md take that identity.
+    # The folder's space leads the name so every platform can store it.
     (config_home / "note.md").write_text("# Note\n", encoding="utf-8")
-    unportable = config_home / "Claude Ideas "
-    unportable.mkdir()
+    unportable = _seed_unportable_folder(config_home)
     hub = unportable / "hub.md"
     hub.write_text("---\ntitle: Hub\npermalink: ideas/hub\n---\n\n# Hub\n", encoding="utf-8")
     inspection = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
@@ -570,10 +588,10 @@ async def test_local_wiki_keeps_user_reserved_name_note_identity_when_skipped(
     test_project,
 ):
     # A user-written index.md in an unportable folder is still the user's note: its
-    # permalink `log` must block the generated root log.md, not be dropped.
+    # permalink `log` must block the generated root log.md, not be dropped. The
+    # folder's space leads the name so every platform can store it.
     (config_home / "note.md").write_text("# Note\n", encoding="utf-8")
-    unportable = config_home / "Claude Ideas "
-    unportable.mkdir()
+    unportable = _seed_unportable_folder(config_home)
     (unportable / "index.md").write_text(
         "---\ntitle: My Index\npermalink: log\n---\n\n# Mine\n", encoding="utf-8"
     )

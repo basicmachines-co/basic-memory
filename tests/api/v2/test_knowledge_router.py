@@ -234,6 +234,198 @@ async def test_resolve_link_with_source_path_no_fuzzy_match(client: AsyncClient,
     assert "Link target not found" in response.json()["detail"]
 
 
+async def _create_other_project(session_maker, tmp_path, name: str = "other-project"):
+    """Create a second project so a qualified reference names a real project."""
+    async with db.scoped_session(session_maker) as session:
+        return await ProjectRepository().create(
+            session,
+            {
+                "name": name,
+                "description": "Secondary project",
+                "path": str(tmp_path / name),
+                "is_active": True,
+                "is_default": False,
+            },
+        )
+
+
+@pytest.mark.asyncio
+async def test_resolution_returns_identity_without_hydration(
+    client: AsyncClient, session_maker, tmp_path, v2_project_url
+):
+    """Every spelling resolve accepts answers with the note's identity, on both endpoints.
+
+    The rows cover the lookup paths the router and resolver take: external id, permalink,
+    title, file path, a source-relative path target, ``literal_path``, and the qualified
+    project reference that the entity endpoint refuses. Each 200 must carry the same
+    identity whichever spelling found it, so handing resolution a lightweight row cannot
+    silently blank one of its columns.
+    """
+    created = await client.post(
+        f"{v2_project_url}/knowledge/entities",
+        json={"title": "Alpha", "directory": "notes", "content": "Alpha body"},
+    )
+    assert created.status_code == 202
+    alpha = EntityResponseV2.model_validate(created.json())
+    sibling = await client.post(
+        f"{v2_project_url}/knowledge/entities",
+        json={"title": "Beta", "directory": "notes", "content": "Beta body"},
+    )
+    assert sibling.status_code == 202
+    await _create_other_project(session_maker, tmp_path)
+
+    # The endpoint, the request body, the expected status and resolution method.
+    cases = [
+        ("resolve", {"identifier": alpha.external_id, "strict": True}, 200, "external_id"),
+        ("resolve", {"identifier": alpha.permalink, "strict": True}, 200, "permalink"),
+        ("resolve", {"identifier": "Alpha", "strict": True}, 200, "title"),
+        ("resolve", {"identifier": alpha.file_path, "strict": True}, 200, "path"),
+        (
+            "resolve",
+            {"identifier": "./Alpha.md", "source_path": "notes/Beta.md", "strict": True},
+            200,
+            "search",
+        ),
+        ("resolve", {"identifier": alpha.file_path, "literal_path": True}, 200, "path"),
+        ("resolve", {"identifier": "other-project::Missing", "strict": True}, 400, None),
+        ("resolve", {"identifier": "missing-note", "strict": True}, 404, None),
+        ("links/resolve", {"identifier": alpha.external_id, "strict": True}, 200, "search"),
+        ("links/resolve", {"identifier": alpha.permalink, "strict": True}, 200, "permalink"),
+        ("links/resolve", {"identifier": "Alpha", "strict": True}, 200, "title"),
+        ("links/resolve", {"identifier": alpha.file_path, "strict": True}, 200, "path"),
+        (
+            "links/resolve",
+            {"identifier": "./Alpha.md", "source_path": "notes/Beta.md", "strict": True},
+            200,
+            "search",
+        ),
+        ("links/resolve", {"identifier": "missing-note", "strict": True}, 404, None),
+    ]
+
+    for endpoint, payload, expected_status, expected_method in cases:
+        response = await client.request(
+            "QUERY", f"{v2_project_url}/knowledge/{endpoint}", json=payload
+        )
+        assert response.status_code == expected_status, (endpoint, payload, response.text)
+        if expected_status != 200:
+            continue
+        resolved = response.json()
+        assert resolved["external_id"] == alpha.external_id, (endpoint, payload)
+        assert resolved["entity_id"] == alpha.id, (endpoint, payload)
+        assert resolved["permalink"] == alpha.permalink, (endpoint, payload)
+        assert resolved["file_path"] == alpha.file_path, (endpoint, payload)
+        assert resolved["title"] == alpha.title, (endpoint, payload)
+        assert resolved["resolution_method"] == expected_method, (endpoint, payload)
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_title_returns_identity_without_hydration(
+    client: AsyncClient, session_maker, test_project: Project, tmp_path, v2_project_url
+):
+    """The strict 409 and the qualified ambiguity retry both carry full identity.
+
+    The retry lookup runs only when a qualified reference is ambiguous locally and the
+    caller is not strict, so it is the second place resolve reads a note.
+    """
+    now = datetime.now(timezone.utc)
+    async with db.scoped_session(session_maker) as session:
+        await ProjectRepository().create(
+            session,
+            {
+                "name": "other-project",
+                "description": "Secondary project",
+                "path": str(tmp_path / "other-project"),
+                "is_active": True,
+                "is_default": False,
+            },
+        )
+        repository = EntityRepository(project_id=test_project.id)
+        for folder in ("reports", "archive"):
+            await repository.add(
+                session,
+                EntityModel(
+                    title="other-project::Duplicate",
+                    note_type="note",
+                    content_type="text/markdown",
+                    file_path=f"{folder}/duplicate.md",
+                    permalink=f"{folder}/duplicate",
+                    created_at=now,
+                    updated_at=now,
+                    project_id=test_project.id,
+                ),
+            )
+
+    strict = await client.request(
+        "QUERY",
+        f"{v2_project_url}/knowledge/resolve",
+        json={"identifier": "other-project::Duplicate", "strict": True},
+    )
+    assert strict.status_code == 409
+
+    retried = await client.request(
+        "QUERY",
+        f"{v2_project_url}/knowledge/resolve",
+        json={"identifier": "other-project::Duplicate"},
+    )
+    assert retried.status_code == 200, retried.text
+    resolved = EntityResolveResponse.model_validate(retried.json())
+    assert resolved.title == "other-project::Duplicate"
+    assert resolved.permalink in {"reports/duplicate", "archive/duplicate"}
+    assert resolved.file_path in {"reports/duplicate.md", "archive/duplicate.md"}
+
+
+@pytest.mark.asyncio
+async def test_a_folder_named_like_another_project_resolves_literally(
+    client: AsyncClient, session_maker, tmp_path, v2_project_url
+):
+    """A folder that spells another project's name is still a folder (#2293).
+
+    Resolve must not consult the project prefix for a literal path, so both spellings of
+    the file path name the local note even though a project of that name exists. A
+    qualified reference that misses locally is still the 400 that points the caller at
+    source-aware link resolution.
+    """
+    await _create_other_project(session_maker, tmp_path, name="archive")
+    created = await client.post(
+        f"{v2_project_url}/knowledge/entities",
+        json={"title": "Note", "directory": "archive", "content": "Local note"},
+    )
+    assert created.status_code == 202
+    local_note = EntityResponseV2.model_validate(created.json())
+
+    for payload in (
+        {"identifier": local_note.file_path, "strict": True},
+        {"identifier": local_note.file_path, "literal_path": True},
+    ):
+        response = await client.request(
+            "QUERY", f"{v2_project_url}/knowledge/resolve", json=payload
+        )
+        assert response.status_code == 200, response.text
+        resolved = EntityResolveResponse.model_validate(response.json())
+        assert resolved.external_id == local_note.external_id
+        assert resolved.resolution_method == "path"
+
+    # The local folder claim wins over the project name: the namespace form names the
+    # local note, and a qualified reference that misses locally is still the 400 that
+    # sends the caller to source-aware link resolution.
+    namespaced = await client.request(
+        "QUERY",
+        f"{v2_project_url}/knowledge/resolve",
+        json={"identifier": "archive::Note", "strict": True},
+    )
+    assert namespaced.status_code == 200, namespaced.text
+    assert EntityResolveResponse.model_validate(namespaced.json()).external_id == (
+        local_note.external_id
+    )
+    qualified = await client.request(
+        "QUERY",
+        f"{v2_project_url}/knowledge/resolve",
+        json={"identifier": "archive::Only In The Other Project", "strict": True},
+    )
+    assert qualified.status_code == 400
+    assert "/knowledge/links/resolve" in qualified.json()["detail"]
+
+
 @pytest.mark.asyncio
 async def test_get_entity_by_id(client: AsyncClient, v2_project_url, entity_repository):
     """Test getting an entity by its external_id (UUID)."""
@@ -1107,7 +1299,7 @@ def _lose_the_compare_and_set(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     accept_write = NoteContentRepository.accept_write
 
-    async def advance_then_accept(self, session, write):
+    async def advance_then_accept(self, session, write, **kwargs):
         await session.execute(
             update(NoteContent)
             .where(NoteContent.entity_id == write.entity_id)
@@ -1115,7 +1307,7 @@ def _lose_the_compare_and_set(monkeypatch: pytest.MonkeyPatch) -> None:
             .execution_options(synchronize_session=False)
         )
         monkeypatch.setattr(NoteContentRepository, "accept_write", accept_write)
-        return await accept_write(self, session, write)
+        return await accept_write(self, session, write, **kwargs)
 
     monkeypatch.setattr(NoteContentRepository, "accept_write", advance_then_accept)
 

@@ -52,7 +52,7 @@ Don't rewrite or summarize the source content. Preserve it verbatim in the note 
 Give dated observations a qualifier with the date the source gives (see **memory-notes**):
 `@occurred:` for what happened in the meeting, `@due:` for action items.
 
-**A file instead of pasted text.** For a PDF, Word, PowerPoint, or CSV file in the project,
+**A file instead of pasted text.** For a PDF, Word, PowerPoint, CSV, or TSV file in the project,
 and if the `bm` CLI is available, run `bm import document <path>`. It writes an
 extracted-text sidecar (`<file>.<ext>.md`) linked to the source by `derived_from`. Write
 your structured note separately and link it to the sidecar; don't edit the sidecar.

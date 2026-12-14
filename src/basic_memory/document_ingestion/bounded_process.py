@@ -13,8 +13,9 @@ its output contract, and the error types its callers see.
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import partial
 
 from anyio import CancelScope
@@ -56,14 +57,26 @@ async def run_bounded_process(
     *,
     timeout_seconds: float,
     max_output_bytes: int,
+    env_defaults: Mapping[str, str] | None = None,
 ) -> bytes:
     """Run ``argv`` with ``stdin_bytes`` on stdin and return its capped stdout.
+
+    ``env_defaults`` supplies child environment values a parser needs to stay
+    inside its own rlimits. A variable the parent already sets wins, so an
+    operator's explicit tuning is never silently replaced.
 
     The caller bounds concurrency; this function bounds one run. It raises a
     :class:`BoundedProcessError` subclass for every failure mode so the caller
     can name the failure in its own domain terms.
     """
-    run = partial(_run_on_current_loop, argv, stdin_bytes, timeout_seconds, max_output_bytes)
+    run = partial(
+        _run_on_current_loop,
+        argv,
+        stdin_bytes,
+        timeout_seconds,
+        max_output_bytes,
+        env_defaults,
+    )
     try:
         return await run()
     except BoundedProcessSpawnError:
@@ -104,25 +117,36 @@ async def run_bounded_process(
 
 async def _spawn_worker(
     argv: Sequence[str],
+    env_defaults: Mapping[str, str] | None = None,
 ) -> tuple[asyncio.subprocess.Process, asyncio.SubprocessTransport]:
     # Keep the transport so cancellation can close our pipes independently of
     # any writers that inherited the child's handles.
     loop = asyncio.get_running_loop()
+    # Trigger: the caller supplies environment defaults.
+    # Why: an inherited parent value is an operator's explicit choice for this
+    # host, so it outranks a default meant only to fill a gap.
+    # Outcome: the child sees the union, or inherits the parent env unchanged.
+    env = {**env_defaults, **os.environ} if env_defaults else None
     transport, protocol = await loop.subprocess_exec(
         partial(asyncio.subprocess.SubprocessStreamProtocol, limit=_PIPE_CHUNK_BYTES, loop=loop),
         *argv,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        env=env,
     )
     return asyncio.subprocess.Process(transport, protocol, loop), transport
 
 
 async def _run_on_current_loop(
-    argv: Sequence[str], stdin_bytes: bytes, timeout_seconds: float, max_output_bytes: int
+    argv: Sequence[str],
+    stdin_bytes: bytes,
+    timeout_seconds: float,
+    max_output_bytes: int,
+    env_defaults: Mapping[str, str] | None = None,
 ) -> bytes:
     try:
-        process, transport = await _spawn_worker(argv)
+        process, transport = await _spawn_worker(argv, env_defaults)
     except NotImplementedError as error:
         raise BoundedProcessSpawnError(
             "child process needs an event loop with subprocess support"

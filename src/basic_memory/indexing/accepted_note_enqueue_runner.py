@@ -19,7 +19,11 @@ from basic_memory.runtime.note_content import (
     plan_note_materialization_job_request,
     runtime_note_content_payload_as_dict,
 )
-from basic_memory.runtime.storage import ProjectId, RuntimeEntityId
+from basic_memory.runtime.storage import (
+    ProjectId,
+    RuntimeEntityId,
+    RuntimeNoteContentVersion,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,11 +55,31 @@ class AcceptedNoteMaterializationFailureMarker(Protocol):
     ) -> None: ...
 
 
+class VersionBoundAcceptedNoteMaterializationFailureMarker(Protocol):
+    """Failure marker that records the accepted version whose enqueue failed.
+
+    Optional, because a marker written against the unversioned protocol above (Cloud's
+    ``CloudNoteMaterializationFailureMarker`` accepts only the three keywords) must keep
+    working unchanged.
+    """
+
+    async def mark_note_materialization_failed(
+        self,
+        *,
+        project_id: ProjectId,
+        entity_id: RuntimeEntityId,
+        error_message: str,
+        expected_db_version: RuntimeNoteContentVersion,
+    ) -> None: ...
+
+
 async def enqueue_accepted_note_materialization(
     accepted: RuntimeAcceptedNoteChange[RuntimeNoteContentResponsePayload],
     *,
     materialization_enqueuer: AcceptedNoteMaterializationEnqueuer,
     failure_marker: AcceptedNoteMaterializationFailureMarker,
+    version_bound_failure_marker: VersionBoundAcceptedNoteMaterializationFailureMarker
+    | None = None,
 ) -> AcceptedNoteEnqueueResult:
     """Queue materialization for an already-committed accepted note write."""
     materialization = require_accepted_note_materialization(accepted)
@@ -73,6 +97,7 @@ async def enqueue_accepted_note_materialization(
             failure_marker,
             materialization=materialization,
             error=exc,
+            version_bound_failure_marker=version_bound_failure_marker,
         )
         return AcceptedNoteEnqueueResult(
             status_code=accepted.status_code,
@@ -89,12 +114,15 @@ async def enqueue_accepted_note_write_jobs(
     materialization_enqueuer: AcceptedNoteMaterializationEnqueuer,
     failure_marker: AcceptedNoteMaterializationFailureMarker,
     file_delete_enqueuer: RuntimeNoteFileDeleteEnqueuer,
+    version_bound_failure_marker: VersionBoundAcceptedNoteMaterializationFailureMarker
+    | None = None,
 ) -> AcceptedNoteEnqueueResult:
     """Queue writeback and any separate delete cleanup for an accepted note write."""
     result = await enqueue_accepted_note_materialization(
         accepted,
         materialization_enqueuer=materialization_enqueuer,
         failure_marker=failure_marker,
+        version_bound_failure_marker=version_bound_failure_marker,
     )
     if accepted.file_delete is None:
         return result
@@ -146,14 +174,30 @@ async def mark_failed_materialization_enqueue(
     *,
     materialization: RuntimePendingNoteMaterialization,
     error: Exception,
+    version_bound_failure_marker: VersionBoundAcceptedNoteMaterializationFailureMarker
+    | None = None,
 ) -> None:
     """Record enqueue failure while preserving both exceptions if bookkeeping fails."""
     try:
-        await failure_marker.mark_note_materialization_failed(
-            project_id=materialization.project_id,
-            entity_id=materialization.entity_id,
-            error_message=str(error),
-        )
+        # Trigger: the caller supplied a marker that can bind the failure to a version.
+        # Why: an unversioned failure for version N is written over whatever the row
+        #   holds now, which may be the newer accepted version N+1 (a pre-read cannot
+        #   close that window either; only the version-guarded write can).
+        # Outcome: the version-bound marker records the failure only while the row is
+        #   still at the failed version. The plain marker keeps its exact old call.
+        if version_bound_failure_marker is not None:
+            await version_bound_failure_marker.mark_note_materialization_failed(
+                project_id=materialization.project_id,
+                entity_id=materialization.entity_id,
+                error_message=str(error),
+                expected_db_version=materialization.db_version,
+            )
+        else:
+            await failure_marker.mark_note_materialization_failed(
+                project_id=materialization.project_id,
+                entity_id=materialization.entity_id,
+                error_message=str(error),
+            )
     except Exception as mark_exc:
         raise ExceptionGroup(
             "Failed to enqueue note materialization and mark the note as failed",

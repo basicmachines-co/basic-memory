@@ -151,11 +151,20 @@ jobs:
           tests/cli/test_wiki_command.py
           tests/indexing/test_note_content_promotion_guard.py
           tests/indexing/test_storage_change_journal.py
+          tests/services/test_file_service.py::test_update_frontmatter_keeps_body_bytes
+          tests/index/test_local_move_content_updates.py::test_plan_moved_file_content_plans_without_writing_then_write_persists
+          tests/mcp/test_tool_bm_move_across_projects.py::test_a_permalink_only_frontmatter_keeps_its_fences
           tests/mcp/test_hook_brief_search.py
           tests/mcp/test_tool_bm_delete.py
           tests/mcp/test_tool_bm_project.py
           tests/mcp/test_tool_bm_project_cloud.py
           test-int/mcp/test_bm_project_integration.py
+          tests/ci/test_github_collect.py::test_an_actions_event_is_enriched_through_the_api
+          tests/index/test_local_wiki_projection.py::test_local_wiki_skips_unportable_paths_instead_of_failing
+          tests/index/test_local_wiki_projection.py::test_local_wiki_refuses_skipped_note_permalink_changed_after_planning
+          tests/index/test_local_wiki_projection.py::test_local_wiki_keeps_user_reserved_name_note_identity_when_skipped
+          tests/services/test_note_target_writability.py::test_read_only_file_is_refused_on_windows
+          tests/test_update_versions.py::test_scope_core_dry_run_writes_nothing
           -q --no-cov --junitxml=windows-platform.xml
       - name: Upload test results
         if: always()
