@@ -34,6 +34,10 @@ class WriteReceipt(Base):
     operation: Mapped[str] = mapped_column(String(16), nullable=False)
     # SHA-256 of the canonical request, so a different payload under the same key is refused.
     payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    # The acquisition's identity, minted per claim and rewritten by a takeover: a claim can
+    # only complete or abandon the row while it still carries the token it was granted, so a
+    # stale owner cannot touch the call that took the key over.
+    claim_token: Mapped[str] = mapped_column(String(32), nullable=False)
     # "pending" while the mutation runs, "done" once it committed.
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     # The fields needed to rebuild the tool result (kind, external_id, db_checksum), never

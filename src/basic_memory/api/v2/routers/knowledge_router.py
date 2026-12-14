@@ -26,13 +26,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import logfire
 from basic_memory import db
 from basic_memory.file_utils import has_frontmatter
+from basic_memory.indexing.accepted_note_mutation_runner import AcceptedNoteMutationChange
 from basic_memory.models import Project
 from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.services.exceptions import AmbiguousIdentifierError
 from basic_memory.services.link_resolver import LinkResolver, normalize_link_text
 from basic_memory.services import directory_moves
 from basic_memory.services.directory_deletes import DirectoryDeleteServiceError
-from basic_memory.services.note_content_writes import NoteContentMutationServiceError
+from basic_memory.services.note_content_writes import (
+    NoteContentMutationKind,
+    NoteContentMutationServiceError,
+)
 from basic_memory.services.write_receipts import (
     ReceiptClaim,
     ReceiptInProgress,
@@ -93,9 +97,11 @@ from basic_memory.runtime.note_content import (
 )
 from basic_memory.api.v2.write_receipt_http import (
     IDEMPOTENCY_KEY_REUSED,
+    RECORDED_WRITE_KIND,
     WRITE_IN_PROGRESS,
     idempotency_conflict,
     replayed_note_entity,
+    write_receipt_response,
 )
 from basic_memory.schemas import DeleteEntitiesResponse
 from basic_memory.schemas.base import Entity
@@ -1487,7 +1493,24 @@ async def edit_entity_by_id(
 
         # A refused or failed edit leaves no receipt, so a corrected retry with the same key
         # runs instead of answering with an outcome that is no longer true.
-        applied = False
+        recorded = False
+
+        async def complete_receipt(
+            session: AsyncSession,
+            mutation_kind: NoteContentMutationKind,
+            change: AcceptedNoteMutationChange,
+        ) -> None:
+            nonlocal recorded
+            assert claim is not None and receipts is not None
+            await receipts.complete_in_session(
+                session,
+                claim=claim,
+                response=write_receipt_response(
+                    kind=RECORDED_WRITE_KIND[mutation_kind], payload=change.payload
+                ),
+            )
+            recorded = True
+
         try:
             try:
                 accepted = await note_content_mutation_service.edit_note(
@@ -1497,12 +1520,11 @@ async def edit_entity_by_id(
                     user_profile_id=None,
                     source="api",
                     base_checksum=base_checksum,
+                    accept_completion=complete_receipt if claim is not None else None,
                 )
             except NoteContentMutationServiceError as error:
                 raise HTTPException(status_code=error.status_code, detail=error.detail) from error
 
-            # The mutation committed; from here a retry must not apply it a second time.
-            applied = True
             accepted = await note_content_materialization_provider.materialize_write_change(
                 accepted
             )
@@ -1512,18 +1534,8 @@ async def edit_entity_by_id(
                 project_id=project_id,
             )
         finally:
-            if receipts is not None and claim is not None and not applied:
+            if receipts is not None and claim is not None and not recorded:
                 await receipts.abandon(claim=claim)
-
-        if claim is not None and receipts is not None:
-            await receipts.finish(
-                claim=claim,
-                response={
-                    "kind": "edited",
-                    "external_id": result.external_id,
-                    "db_checksum": result.db_checksum,
-                },
-            )
 
         logger.debug(
             f"API v2 response: external_id={entity_id}, operation='{data.operation}', status_code=202"

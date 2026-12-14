@@ -15,6 +15,7 @@ RECEIPT_COLUMNS = {
     "idempotency_key",
     "operation",
     "payload_hash",
+    "claim_token",
     "status",
     "response",
     "created_at",
@@ -39,7 +40,7 @@ def test_write_receipt_migration_upgrades_and_downgrades(receipt_migration_datab
     # Why: a retry after a failed build stamps back and re-runs the revisions above it, and a
     # bare create_table would fail with DuplicateTable instead of finishing the retry.
     # Outcome: the upgrade is a no-op instead of an error.
-    command.stamp(config, "0048")
+    command.stamp(config, "0049")
     command.upgrade(config, "head")
     assert "write_receipt" in set(inspect(engine).get_table_names())
     columns = {column["name"] for column in inspect(engine).get_columns("write_receipt")}
@@ -57,7 +58,7 @@ def test_write_receipt_migration_upgrades_and_downgrades(receipt_migration_datab
         for foreign_key in inspect(engine).get_foreign_keys("write_receipt")
     ] == ["project"]
 
-    command.downgrade(config, "0048")
+    command.downgrade(config, "0049")
     assert "write_receipt" not in set(inspect(engine).get_table_names())
 
     # Downgrading must leave a database the previous revision can upgrade again.

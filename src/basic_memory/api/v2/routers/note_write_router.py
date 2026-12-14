@@ -5,6 +5,7 @@ from typing import Annotated, Any, Mapping, assert_never
 
 import logfire
 from fastapi import APIRouter, HTTPException, Path
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from basic_memory.deps import (
     AppConfigDep,
@@ -17,6 +18,7 @@ from basic_memory.deps import (
     RelationResolutionSchedulerDep,
     SessionMakerDep,
 )
+from basic_memory.indexing.accepted_note_mutation_runner import AcceptedNoteMutationChange
 from basic_memory.runtime.note_content import runtime_note_content_payload_as_dict
 from basic_memory.schemas.v2.entity import EntityResponseV2
 from basic_memory.schemas.v2.note_write import (
@@ -31,6 +33,7 @@ from basic_memory.schemas.v2.note_write import (
     WriteNoteResponse,
 )
 from basic_memory.services.note_content_writes import (
+    NoteContentMutationKind,
     NoteContentMutationServiceError,
     note_content_mutation_error_from_rejection,
 )
@@ -54,9 +57,11 @@ from basic_memory.services.write_receipts import (
 )
 from basic_memory.api.v2.write_receipt_http import (
     IDEMPOTENCY_KEY_REUSED,
+    RECORDED_WRITE_KIND,
     WRITE_IN_PROGRESS,
     idempotency_conflict,
     replayed_note_entity,
+    write_receipt_response,
 )
 from basic_memory.services.note_content_reads import NoteContentQueryService
 from basic_memory.utils import build_permalink_resolution_candidates
@@ -174,12 +179,32 @@ async def write_note(
                         ),
                     )
 
+        # Trigger: the write's mutation is accepted inside the service's transaction.
+        # Why: a receipt recorded after the commit leaves a window where the note changed and
+        # its key stayed pending, so a retry after the takeover window writes again.
+        # Outcome: the receipt commits with the note, or both roll back.
+        recorded = False
+
+        async def complete_receipt(
+            session: AsyncSession,
+            mutation_kind: NoteContentMutationKind,
+            change: AcceptedNoteMutationChange,
+        ) -> None:
+            nonlocal recorded
+            assert claim is not None
+            await receipts.complete_in_session(
+                session,
+                claim=claim,
+                response=write_receipt_response(
+                    kind=RECORDED_WRITE_KIND[mutation_kind], payload=change.payload
+                ),
+            )
+            recorded = True
+
         # Trigger: the write raised or refused after the key was claimed.
         # Why: a receipt that is never released turns the caller's corrected retry into a
         # 409 until the takeover window passes, which is the opposite of what a key is for.
         # Outcome: the claim is dropped, so a corrected retry runs as a first call.
-        applied = False
-        receipt_response: dict[str, Any] | None = None
         try:
             try:
                 outcome = await note_content_mutation_service.write_note(
@@ -192,15 +217,13 @@ async def write_note(
                     source="api",
                     expected_checksum=data.expected_checksum,
                     replace_frontmatter=data.replace_frontmatter,
+                    accept_completion=complete_receipt if claim is not None else None,
                 )
             except NoteContentMutationServiceError as error:
                 raise HTTPException(status_code=error.status_code, detail=error.detail) from error
 
             match outcome:
                 case Created(change=change) | Updated(change=change):
-                    # The mutation committed; from here a retry must not write again, so the
-                    # claim survives a failure in the steps below.
-                    applied = True
                     accepted = await note_content_materialization_provider.materialize_write_change(
                         change
                     )
@@ -217,24 +240,20 @@ async def write_note(
                             response: WriteNoteResponse = NoteCreated(entity=entity)
                         case _:
                             response = NoteUpdated(entity=entity)
-                    receipt_response = {
-                        "kind": response.kind,
-                        "external_id": entity.external_id,
-                        "db_checksum": entity.db_checksum,
-                    }
                 case Unchanged(payload=payload):
                     # Nothing was written, so nothing is materialized or resolved: the
-                    # stored note already is what this write asked for.
-                    applied = True
+                    # stored note already is what this write asked for. There is no mutation
+                    # to commit a receipt with, so it is recorded on its own.
                     entity = EntityResponseV2.model_validate(
                         runtime_note_content_payload_as_dict(payload)
                     )
                     response = NoteUnchanged(entity=entity)
-                    receipt_response = {
-                        "kind": response.kind,
-                        "external_id": entity.external_id,
-                        "db_checksum": entity.db_checksum,
-                    }
+                    if claim is not None:
+                        await receipts.finish(
+                            claim=claim,
+                            response=write_receipt_response(kind="unchanged", payload=payload),
+                        )
+                        recorded = True
                 case AlreadyExists(file_path=file_path, note=existing):
                     # existing is None only when no note can be named at the path.
                     response = NoteAlreadyExists(
@@ -259,11 +278,9 @@ async def write_note(
                 case _:
                     assert_never(outcome)
         finally:
-            if claim is not None and not applied:
+            # A refusal, a raised write or a lost claim leaves no receipt: the caller's
+            # corrected retry must run instead of replaying an outcome that never happened.
+            if claim is not None and not recorded:
                 await receipts.abandon(claim=claim)
 
-        # Only a landed write records a receipt: a refusal that finished one would make the
-        # caller's next attempt replay an outcome that changed nothing.
-        if claim is not None and receipt_response is not None:
-            await receipts.finish(claim=claim, response=receipt_response)
         return response

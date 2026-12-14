@@ -934,3 +934,60 @@ async def test_repeating_an_identical_empty_write_reports_unchanged(client, test
 
     assert second["action"] == "unchanged"
     assert second["checksum"] == first["checksum"]
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_only_changes_the_permalink_is_still_refused(client, test_project):
+    content = "---\npermalink: first-permalink\n---\n\nBody\n"
+    await write_json(identifier="notes/keyed.md", content=content, project=test_project.name)
+
+    # The body is identical, but the content names another permalink, so this write would
+    # change the note. Reporting it unchanged would leave the old permalink in place.
+    with pytest.raises(ToolError, match="ALREADY_EXISTS"):
+        await bm_write(
+            identifier="notes/keyed.md",
+            content="---\npermalink: second-permalink\n---\n\nBody\n",
+            project=test_project.name,
+        )
+
+    text = await bm_read("notes/keyed.md", project=test_project.name)
+    assert isinstance(text, str)
+    assert "first-permalink" in text
+    assert "second-permalink" not in text
+
+    # The same permalink and body is still a write that changes nothing.
+    again = await write_json(
+        identifier="notes/keyed.md", content=content, project=test_project.name
+    )
+    assert again["action"] == "unchanged"
+
+
+@pytest.mark.asyncio
+async def test_a_replay_answers_with_the_revision_it_reads(client, test_project):
+    first = await write_json(
+        identifier="notes/coherent.md",
+        content="# One\n",
+        idempotency_key="coherent-replay",
+        project=test_project.name,
+    )
+
+    # Another writer moves the note on after the keyed call answered.
+    moved_on = await write_json(
+        identifier="notes/coherent.md",
+        content="# Two\n",
+        overwrite=True,
+        project=test_project.name,
+    )
+
+    replayed = await write_json(
+        identifier="notes/coherent.md",
+        content="# One\n",
+        idempotency_key="coherent-replay",
+        project=test_project.name,
+    )
+
+    # The receipt holds no note content, so the replay reads the note as it is. The checksum
+    # it answers with is the revision that content belongs to, never the older one.
+    assert replayed["replayed"] is True
+    assert replayed["checksum"] == moved_on["checksum"]
+    assert replayed["checksum"] != first["checksum"]

@@ -18,6 +18,7 @@ from basic_memory.mcp.clients import KnowledgeClient
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.tools import bm_edit, bm_read, bm_write
 from basic_memory.mcp.tools.edit import SECTION_COMMANDS
+from basic_memory.services.write_receipts import WriteReceiptService
 from basic_memory.workspace_context import workspace_permalink_context
 
 NOTE = (
@@ -818,3 +819,43 @@ async def test_reusing_an_edit_key_against_another_note_is_refused(client, test_
         )
 
     assert "same tail" not in (await bm_read("notes/other.md", project=project_name))
+
+
+@pytest.mark.asyncio
+async def test_a_failure_recording_the_receipt_leaves_no_append(client, test_project, monkeypatch):
+    project_name = test_project.name
+    await _seed(project_name)
+
+    completions: list[str] = []
+    complete = WriteReceiptService.complete_in_session
+
+    async def fail_to_complete(self, session, *, claim, response):
+        completions.append(claim.idempotency_key)
+        raise RuntimeError("the receipt could not be written")
+
+    # Trigger: the receipt cannot be written after the append was accepted.
+    # Why: a receipt recorded outside the mutation's transaction leaves the text applied
+    # with its key still pending, so the retry past the takeover window appends it again.
+    # Outcome: the append rolls back with the receipt, so the retry applies it exactly once.
+    monkeypatch.setattr(WriteReceiptService, "complete_in_session", fail_to_complete)
+    with pytest.raises((ToolError, RuntimeError)):
+        await bm_edit(
+            identifier="notes/plan.md",
+            command="append",
+            content="one line",
+            idempotency_key="append-after-acceptance",
+            project=project_name,
+        )
+    assert completions == ["append-after-acceptance"]
+
+    monkeypatch.setattr(WriteReceiptService, "complete_in_session", complete)
+    retried = await edit_json(
+        identifier="notes/plan.md",
+        command="append",
+        content="one line",
+        idempotency_key="append-after-acceptance",
+        project=project_name,
+    )
+
+    assert retried["replayed"] is False
+    assert (await body(project_name)).count("one line") == 1

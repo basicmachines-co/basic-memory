@@ -141,6 +141,14 @@ class NoteContentMutationFreshener(Protocol):
 
 type NoteContentMutationKind = Literal["create", "update", "edit", "move", "delete"]
 
+# A durable record a caller must write with the accepted mutation rather than after it, such
+# as the receipt that makes a retried write land once. Running it inside the accept
+# transaction is the point: a row written after the commit leaves a window where the change
+# landed and its record did not, and a retry of that call applies the change a second time.
+type AcceptCompletion = Callable[
+    [AsyncSession, NoteContentMutationKind, AcceptedNoteMutationChange], Awaitable[None]
+]
+
 
 @dataclass(frozen=True, slots=True)
 class NoteContentMutationActorContext:
@@ -290,7 +298,12 @@ def _canonical_frontmatter_value(value: Any) -> Any:
             return str(value)
 
 
-def note_write_would_change_nothing(data: EntitySchema, stored_markdown: str) -> bool:
+def note_write_would_change_nothing(
+    data: EntitySchema,
+    stored_markdown: str,
+    *,
+    stored_permalink: str | None,
+) -> bool:
     """Whether writing ``data`` over ``stored_markdown`` would leave the note as it is.
 
     An agent whose write succeeded but whose response was lost retries with the same
@@ -299,6 +312,10 @@ def note_write_would_change_nothing(data: EntitySchema, stored_markdown: str) ->
     the body is byte-identical and every frontmatter key the request supplies -- from the
     content, ``title``, ``note_type``, ``tags`` and ``metadata`` -- already has that value
     in the stored note.
+
+    A content-supplied ``permalink`` is compared too, against the note's stored permalink: a
+    write that renames the note is a change even when the body is identical, so it must keep
+    the refusal that makes the caller overwrite.
 
     A key this cannot compare counts as a difference, so the caller still gets the refusal
     it would get without this check.
@@ -332,8 +349,9 @@ def note_write_would_change_nothing(data: EntitySchema, stored_markdown: str) ->
         "title": data.title,
         "type": content_frontmatter.get("type", data.note_type),
     }
-    # The content's title, type and permalink are not frontmatter keys of the write (the
-    # permalink comes from the resolved path), so they are not compared here.
+    # The content's title is not a frontmatter key of the write (title and type are
+    # compared separately), and its permalink is compared against the stored permalink
+    # below rather than against a stored key of the same name.
     supplied.update(
         {
             key: value
@@ -342,6 +360,15 @@ def note_write_would_change_nothing(data: EntitySchema, stored_markdown: str) ->
         }
     )
     supplied.update(data.entity_metadata or {})
+
+    # Trigger: the content supplies a permalink of its own.
+    # Why: preparation resolves that permalink as the note's identity, so a write that names
+    # another permalink would store a different value; reporting it unchanged would leave the
+    # old permalink in place.
+    # Outcome: a different permalink is a change, and the caller gets the usual refusal.
+    content_permalink = content_frontmatter.get("permalink")
+    if content_permalink is not None and content_permalink != stored_permalink:
+        return False
 
     stored_frontmatter = parse_frontmatter(stored_markdown)
     return all(
@@ -759,6 +786,7 @@ class NoteContentMutationService:
         source: str,
         expected_checksum: str | None = None,
         replace_frontmatter: bool = False,
+        accept_completion: AcceptCompletion | None = None,
     ) -> WriteOutcome:
         """Create at a path or replace its current owner, without search resolution.
 
@@ -774,6 +802,11 @@ class NoteContentMutationService:
         ``replace_frontmatter`` applies to a replacement only: the written
         frontmatter is exactly what ``data`` supplies instead of a merge with the
         current note's keys (#2242).
+
+        ``accept_completion`` records a durable outcome inside the transaction
+        that accepts the write, so a record and the note it describes land
+        together or not at all. It runs for a create or a replacement; a write
+        that changes nothing has no mutation to record it with.
         """
         target: NoteLocation | None = None
         try:
@@ -854,6 +887,7 @@ class NoteContentMutationService:
                         data=data,
                         user_profile_id=user_profile_id,
                         source=source,
+                        accept_completion=accept_completion,
                     )
                     return Created(change)
                 case NoteLocation(external_id=entity_id, file_path=target_path):
@@ -868,6 +902,7 @@ class NoteContentMutationService:
                         base_checksum=expected_checksum,
                         base_file_path=target_path if expected_checksum is not None else None,
                         replace_frontmatter=replace_frontmatter,
+                        accept_completion=accept_completion,
                     )
                     return Updated(change)
                 case _:
@@ -945,7 +980,9 @@ class NoteContentMutationService:
         )
         if stored is None:
             return None
-        if not note_write_would_change_nothing(data, stored.markdown_content):
+        if not note_write_would_change_nothing(
+            data, stored.markdown_content, stored_permalink=entity.permalink
+        ):
             return None
         payload = note_content_response_payload_from_read_view(
             NoteContentReadView(entity=entity, note_content=stored)
@@ -966,6 +1003,7 @@ class NoteContentMutationService:
         source: str,
         actor_kind: str | None = None,
         actor_name: str | None = None,
+        accept_completion: AcceptCompletion | None = None,
     ) -> AcceptedNoteChange:
         """POST a new markdown note into accepted DB state."""
         try:
@@ -975,7 +1013,8 @@ class NoteContentMutationService:
                     data=data,
                     actor=AcceptedNoteMutationActor(user_profile_id, actor_kind, actor_name),
                     source=source,
-                )
+                ),
+                accept_completion=accept_completion,
             )
         except AcceptedNoteMutationRejected as error:
             raise note_content_mutation_error_from_rejection(error.rejection) from error
@@ -993,6 +1032,7 @@ class NoteContentMutationService:
         actor_name: str | None = None,
         base_file_path: str | None = None,
         replace_frontmatter: bool = False,
+        accept_completion: AcceptCompletion | None = None,
     ) -> AcceptedNoteChange:
         """PUT a markdown note by creating or replacing accepted DB state.
 
@@ -1022,7 +1062,8 @@ class NoteContentMutationService:
                     base_checksum=base_checksum,
                     base_file_path=base_file_path,
                     replace_frontmatter=replace_frontmatter,
-                )
+                ),
+                accept_completion=accept_completion,
             )
         except AcceptedNoteMutationRejected as error:
             raise note_content_mutation_error_from_rejection(error.rejection) from error
@@ -1030,6 +1071,8 @@ class NoteContentMutationService:
     async def _accept_write(
         self,
         request: AcceptedNoteCreateMutation | AcceptedNoteUpdateMutation,
+        *,
+        accept_completion: AcceptCompletion | None = None,
     ) -> AcceptedNoteChange:
         """Share actor resolution, transaction ownership and publication for full writes."""
         kind: NoteContentMutationKind
@@ -1041,12 +1084,16 @@ class NoteContentMutationService:
             case _:
                 assert_never(request)
         with logfire.span("note write accepts {mutation_kind}", mutation_kind=kind):
-            return await self._accept_write_steps(request, kind)
+            return await self._accept_write_steps(
+                request, kind, accept_completion=accept_completion
+            )
 
     async def _accept_write_steps(
         self,
         request: AcceptedNoteCreateMutation | AcceptedNoteUpdateMutation,
         kind: NoteContentMutationKind,
+        *,
+        accept_completion: AcceptCompletion | None = None,
     ) -> AcceptedNoteChange:
         """The steps `_accept_write` times, each in its own span."""
         actor = self._resolve_actor(
@@ -1105,6 +1152,10 @@ class NoteContentMutationService:
                                 mutation_kind=kind,
                                 source=actor.source,
                             )
+                            # Same transaction, after the hook: a completion that cannot be
+                            # written rolls the accepted mutation back with it.
+                            if accept_completion is not None:
+                                await accept_completion(session, kind, result.change)
                 return await self._finish_mutation(result, cache_change)
 
     async def edit_note(
@@ -1118,6 +1169,7 @@ class NoteContentMutationService:
         base_checksum: str | None = None,
         actor_kind: str | None = None,
         actor_name: str | None = None,
+        accept_completion: AcceptCompletion | None = None,
     ) -> AcceptedNoteChange:
         """PATCH a markdown note using the latest accepted DB content as the base.
 
@@ -1143,6 +1195,7 @@ class NoteContentMutationService:
                 base_checksum=base_checksum,
                 actor_kind=actor_kind,
                 actor_name=actor_name,
+                accept_completion=accept_completion,
             )
 
     async def _edit_note_steps(
@@ -1156,6 +1209,7 @@ class NoteContentMutationService:
         base_checksum: str | None,
         actor_kind: str | None,
         actor_name: str | None,
+        accept_completion: AcceptCompletion | None = None,
     ) -> AcceptedNoteChange:
         """The steps `edit_note` times, each in its own span."""
         actor_context = self._resolve_actor(
@@ -1203,6 +1257,8 @@ class NoteContentMutationService:
                                     mutation_kind="edit",
                                     source=actor_context.source,
                                 )
+                                if accept_completion is not None:
+                                    await accept_completion(session, "edit", result.change)
                     accepted = await self._finish_mutation(result, cache_change)
         except AcceptedNoteMutationRejected as error:
             raise note_content_mutation_error_from_rejection(error.rejection) from error
