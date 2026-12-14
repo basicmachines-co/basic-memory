@@ -52,7 +52,7 @@ class ConfiguredVectorIdentity:
 class CurrentSourceHashes:
     """Current chunk and entity hashes derived from the search rows."""
 
-    by_chunk_key: Mapping[str, str]
+    by_chunk_key: Mapping[str, tuple[str, int, int]]
     entity_fingerprint: str
 
 
@@ -200,10 +200,10 @@ def classify_chunk_status(
     ):
         return "orphaned"
 
-    current_source_hash = current_source_hashes.by_chunk_key.get(stored_row.chunk_key)
-    if (
-        current_source_hash != stored_row.source_hash
-        or stored_row.entity_fingerprint != current_source_hashes.entity_fingerprint
+    if current_source_hashes.by_chunk_key.get(stored_row.chunk_key) != (
+        stored_row.source_hash,
+        stored_row.source_row_id,
+        stored_row.chunk_index,
     ):
         return "stale"
 
@@ -398,7 +398,14 @@ async def inspect_entity_chunks(
 
     current_records = build_vector_chunk_records(list(search_rows_by_key.values())).records
     current_source_hashes = CurrentSourceHashes(
-        by_chunk_key={record["chunk_key"]: record["source_hash"] for record in current_records},
+        by_chunk_key={
+            record["chunk_key"]: (
+                record["source_hash"],
+                record["source_row_id"],
+                record["chunk_index"],
+            )
+            for record in current_records
+        },
         entity_fingerprint=build_entity_fingerprint(current_records),
     )
     semantic_enabled = await repository.semantic_effectively_enabled()
@@ -431,25 +438,28 @@ async def inspect_entity_chunks(
         inspected_chunks.append(inspected_chunk)
         chunks_by_search_row.setdefault(row_key, []).append(inspected_chunk)
 
-    indexed_fingerprints = tuple(sorted({row.entity_fingerprint for row in stored_rows}))
-    if not indexed_fingerprints:
-        indexed_fingerprint: str | tuple[str, ...] | None = None
-    elif len(indexed_fingerprints) == 1:
-        indexed_fingerprint = indexed_fingerprints[0]
-    else:
-        indexed_fingerprint = indexed_fingerprints
-
-    fingerprint_mismatch = any(
-        fingerprint != current_source_hashes.entity_fingerprint
-        for fingerprint in indexed_fingerprints
+    # Each row records the fingerprint at its last write. Reconstruct the indexed
+    # projection from actual persisted locations and hashes across all generations.
+    indexed_fingerprint = (
+        build_entity_fingerprint(
+            {
+                "chunk_key": row.chunk_key,
+                "chunk_text": row.chunk_text,
+                "source_type": row.source_type,
+                "source_hash": row.source_hash,
+                "source_row_id": row.source_row_id,
+                "chunk_index": row.chunk_index,
+            }
+            for row in stored_rows
+        )
+        if stored_rows
+        else None
     )
     # Trigger: any stored chunk is not currently retrievable under the active identity.
     # Why: semantic hydration admits only ready manifest rows; pending, stale, and
     # orphaned rows all leave the index behind the current retrieval projection.
     # Outcome: note-level freshness cannot contradict the readiness breakdown.
-    index_behind_rows = fingerprint_mismatch or any(
-        chunk.status != "ready" for chunk in inspected_chunks
-    )
+    index_behind_rows = any(chunk.status != "ready" for chunk in inspected_chunks)
     # A current chunk with no manifest row never enters the stored-row loop above, so
     # count the uncovered remainder explicitly (e.g. shards beyond the scheduling limit).
     # With semantic indexing off — by config, by the runtime keyword-only fallback, or
