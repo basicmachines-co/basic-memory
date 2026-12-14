@@ -381,13 +381,15 @@ class SearchRepositoryBase(ABC):
         session: AsyncSession | None = None,
         *,
         candidate_keys: Sequence[SearchIndexKey] | None = None,
+        display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
     ) -> List[SearchIndexRow]:
         """Search this repository's project.
 
         The reader owns retrieval. This method owns what only the repository knows:
         whether its semantic stack is enabled and its vector tables exist. See
-        ``SearchReader.search`` for ``candidate_keys`` and ``allow_relaxed``.
+        ``SearchReader.search`` for ``candidate_keys``, ``display_limit`` and
+        ``allow_relaxed``.
         """
         query = PreparedSearchQuery(
             search_text=search_text,
@@ -412,6 +414,7 @@ class SearchRepositoryBase(ABC):
             allow_relaxed=allow_relaxed,
             session=session,
             candidate_keys=candidate_keys,
+            display_limit=display_limit,
             trace=trace,
         )
 

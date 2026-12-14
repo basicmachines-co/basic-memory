@@ -21,7 +21,7 @@ async def test_search_router_wraps_request_in_manual_operation(monkeypatch) -> N
     operations: list[tuple[str, dict[str, Any]]] = []
 
     class FakeSearchService:
-        async def search(self, query, *, limit, offset):
+        async def search(self, query, *, limit, offset, display_limit=None):
             return []
 
     @contextmanager

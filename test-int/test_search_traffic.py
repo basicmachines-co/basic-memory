@@ -24,7 +24,13 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from basic_memory import db
 from basic_memory.mcp.clients.search import SearchClient
 from basic_memory.models.project import Project
-from basic_memory.schemas.search import SearchItemType, SearchQuery, SearchRetrievalMode
+from basic_memory.repository.search_reader import TOP_CHUNKS_PER_RESULT
+from basic_memory.schemas.search import (
+    SearchItemType,
+    SearchQuery,
+    SearchResponse,
+    SearchRetrievalMode,
+)
 from basic_memory.services.search_service import SearchService
 from statement_traffic import TrafficLog, record_traffic
 
@@ -93,6 +99,8 @@ async def seed_notes(search_service: SearchService, count: int) -> None:
 class SearchTraffic:
     case: str
     results: int
+    has_more: bool
+    permalinks: tuple[str, ...]
     elapsed_ms: float
     log: TrafficLog
 
@@ -105,6 +113,8 @@ async def measure_search(
     text: str,
     *,
     filtered: bool = True,
+    page: int = 1,
+    page_size: int = PAGE_SIZE,
 ) -> SearchTraffic:
     """Run one search through the HTTP route and record every statement it ran."""
     # The MCP tool sends entity_types=["entity"] when the caller names no types, which
@@ -120,14 +130,26 @@ async def measure_search(
     started = time.perf_counter()
     with record_traffic(engine) as log:
         response = await SearchClient(client, project.external_id).search(
-            query.model_dump(mode="json", exclude_none=True), page=1, page_size=PAGE_SIZE
+            query.model_dump(mode="json", exclude_none=True), page=page, page_size=page_size
         )
+    case = f"{mode.value} p{page}/n{page_size}"
     return SearchTraffic(
-        case=mode.value if filtered else f"{mode.value}-unfiltered",
+        case=case if filtered else f"{case} unfiltered",
         results=len(response.results),
+        has_more=response.has_more,
+        permalinks=_permalinks(response),
         elapsed_ms=(time.perf_counter() - started) * 1000,
         log=log,
     )
+
+
+def _permalinks(response: SearchResponse) -> tuple[str, ...]:
+    """Each result's permalink, in ranked order; the route always sets one."""
+    permalinks: list[str] = []
+    for result in response.results:
+        assert result.permalink is not None, f"{result.type} result has no permalink"
+        permalinks.append(result.permalink)
+    return tuple(permalinks)
 
 
 def report(traffic: list[SearchTraffic], note_count: int, backend: str) -> None:
@@ -201,6 +223,84 @@ async def test_search_reads_bounded_text_per_page(
             if "embedding MATCH" in statement.sql or "<=>" in statement.sql
         ]
         assert len(vector_reads) <= 2, (run.case, [s.label for s in vector_reads])
+
+
+@pytest.mark.asyncio
+# Each note is cut into over a hundred chunks; Postgres takes seconds to seed one.
+@pytest.mark.timeout(600)
+async def test_a_page_reads_text_for_its_rows_and_not_its_probe_row(
+    engine_factory, client: AsyncClient, test_project: Project, search_service, app_config
+):
+    """A page ranks one row past itself but hydrates only the rows it returns (#1746).
+
+    has_more costs a probe row: retrieval reads limit = page_size + 1. Before the
+    display limit, the route also hydrated that row -- a capped snippet plus up to
+    TOP_CHUNKS_PER_RESULT chunk texts, read and then sliced away. The page and its
+    counts are unchanged; only the discarded row's text reads are gone.
+    """
+    # Two more notes than a page, so every page is full and has a probe row behind it.
+    note_count = PAGE_SIZE + 2
+    await seed_notes(search_service, note_count)
+    engine, _ = engine_factory
+
+    runs: list[tuple[SearchRetrievalMode, int, int, SearchTraffic]] = []
+    for mode in (SearchRetrievalMode.VECTOR, SearchRetrievalMode.HYBRID):
+        for page_size in (1, PAGE_SIZE):
+            for page in (1, 2) if page_size == 1 else (1,):
+                runs.append(
+                    (
+                        mode,
+                        page_size,
+                        page,
+                        await measure_search(
+                            engine,
+                            client,
+                            test_project,
+                            mode,
+                            QUERIES[0],
+                            page=page,
+                            page_size=page_size,
+                        ),
+                    )
+                )
+    report([run for *_, run in runs], note_count, app_config.database_backend.value)
+
+    for mode, page_size, page, run in runs:
+        assert len(run.permalinks) == page_size, (run.case, run.permalinks)
+        # Twelve notes match, so every page here has more behind it.
+        assert run.has_more is True, run.case
+        # One snippet per returned row: the page, never the probe row behind it.
+        snippet_reads = [
+            statement
+            for statement in run.log.statements
+            if "substr(" in statement.sql and "id IN (" in statement.sql
+        ]
+        assert sum(statement.rows for statement in snippet_reads) == page_size, (
+            run.case,
+            [statement.label for statement in snippet_reads],
+        )
+        # At most one excerpt per returned row, and none for the probe row.
+        chunk_reads = [
+            statement
+            for statement in run.log.statements
+            if "chunk_text FROM search_vector_chunks" in statement.sql
+        ]
+        assert sum(statement.rows for statement in chunk_reads) <= (
+            page_size * TOP_CHUNKS_PER_RESULT
+        ), (run.case, [statement.label for statement in chunk_reads])
+
+    # Page 1 plus page 2 at page size 1 are the leading rows of a page of ten: the
+    # display limit changed what a row carries, never which rows rank where.
+    for mode in (SearchRetrievalMode.VECTOR, SearchRetrievalMode.HYBRID):
+        singles = [
+            run for run_mode, page_size, _, run in runs if run_mode is mode and page_size == 1
+        ]
+        [wide] = [
+            run
+            for run_mode, page_size, _, run in runs
+            if run_mode is mode and page_size == PAGE_SIZE
+        ]
+        assert singles[0].permalinks + singles[1].permalinks == wide.permalinks[:2], mode
 
 
 @pytest.mark.asyncio

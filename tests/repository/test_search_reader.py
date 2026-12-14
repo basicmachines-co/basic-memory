@@ -1,12 +1,14 @@
 """SearchReader dispatch, and the SemanticSearch edges the pipeline tests do not reach."""
 
+from collections.abc import Sequence
 from dataclasses import replace
 from itertools import count
-from typing import Any, cast
+from typing import Any, cast, override
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from basic_memory.repository.search_index_row import SearchIndexKey
 from basic_memory.repository.search_query import PreparedSearchQuery
 from basic_memory.repository.search_reader import (
     Reranking,
@@ -120,14 +122,16 @@ async def test_semantic_modes_route_to_the_pipeline():
     ) as vector_only:
         rows = await reader.search(vector_query, limit=3, offset=1)
     assert [row.id for row in rows] == [1]
-    vector_only.assert_awaited_once_with(vector_query, limit=3, offset=1, trace=None)
+    vector_only.assert_awaited_once_with(
+        vector_query, limit=3, offset=1, display_limit=None, trace=None
+    )
 
     with patch.object(
         semantic, "hybrid", new_callable=AsyncMock, return_value=[FakeRow(id=2)]
     ) as hybrid:
         rows = await reader.search(HYBRID_QUERY, limit=3, offset=1)
     assert [row.id for row in rows] == [2]
-    hybrid.assert_awaited_once_with(HYBRID_QUERY, limit=3, offset=1, trace=None)
+    hybrid.assert_awaited_once_with(HYBRID_QUERY, limit=3, offset=1, display_limit=None, trace=None)
 
 
 # --- SemanticSearch edges ---
@@ -361,3 +365,206 @@ async def test_empty_scope_answers_nothing_without_embedding_or_lexical_work() -
     assert await semantic.vector_only(vector_query, limit=10, offset=0) == []
     assert await semantic.hybrid(HYBRID_QUERY, limit=10, offset=0) == []
     assert fts.queries == []
+
+
+# --- Preview text for a paged search (#1746) ---
+
+VECTOR_QUERY = PreparedSearchQuery(search_text="auth", retrieval_mode=SearchRetrievalMode.VECTOR)
+
+
+class RecordingSemanticSearch(OfflineSemanticSearch):
+    """Records which rows a page asked for text, and labels what it hands back.
+
+    ``_fetch_row_texts`` answers every requested key, so a hydrated row shows its
+    snippet and a row left as a ranking row keeps the window's (empty) text.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.row_text_calls: list[list[SearchIndexKey]] = []
+        self.excerpt_calls: list[list[SearchIndexKey]] = []
+
+    @override
+    async def _fetch_row_texts(self, keys, snippet_limit=None):
+        self.row_text_calls.append(list(keys))
+        return {key: (f"snippet for {key}", 5_000) for key in keys}
+
+    @override
+    async def _excerpt_chunk_keys(self, rows, window, position_bound):
+        self.excerpt_calls.append([(row.type, row.id) for row in rows])
+        return await super()._excerpt_chunk_keys(rows, window, position_bound)
+
+
+def _rows(*ids: int) -> list[FakeRow]:
+    """Rows in similarity order, best first."""
+    return [FakeRow(id=row_id, score=1.0 - row_id / 10) for row_id in ids]
+
+
+def _recording(rows: Sequence[FakeRow], *, rerank: Reranking | None = None):
+    return RecordingSemanticSearch(
+        cast(Any, None), SCOPE, FakeFts(), fake_vector_retrieval(), rerank
+    )
+
+
+def _read_keys(semantic: RecordingSemanticSearch) -> list[SearchIndexKey]:
+    return [key for keys in semantic.row_text_calls for key in keys]
+
+
+@pytest.mark.asyncio
+async def test_a_display_limit_skips_the_pagination_probe_row():
+    """A page of two hydrates the row it returns and leaves the probe row textless."""
+    rows = _rows(1, 2, 3)
+    semantic = _recording(rows)
+
+    with patch.object(semantic, "_vector_window", vector_leg(rows)):
+        page = await semantic.vector_only(VECTOR_QUERY, limit=2, offset=0, display_limit=1)
+
+    # Both rows still come back: the probe row ranks, it just carries no text.
+    assert [row.id for row in page] == [1, 2]
+    assert page[0].content_snippet == "snippet for ('entity', 1)"
+    assert page[0].matched_chunk_text is not None
+    assert page[1].content_snippet is None
+    assert page[1].matched_chunk_text is None
+    assert _read_keys(semantic) == [("entity", 1)]
+    assert semantic.excerpt_calls == [[("entity", 1)]]
+
+
+@pytest.mark.asyncio
+async def test_the_hybrid_page_hydrates_only_its_display_rows():
+    """Hybrid's fused page obeys the same limit: the probe row is never read."""
+    fts = FakeFts([FakeRow(id=1, score=5.0), FakeRow(id=2, score=4.0)])
+    semantic = RecordingSemanticSearch(cast(Any, None), SCOPE, fts, fake_vector_retrieval())
+
+    with patch.object(semantic, "_vector_window", vector_leg([])):
+        page = await semantic.hybrid(HYBRID_QUERY, limit=2, offset=0, display_limit=1)
+
+    assert [row.id for row in page] == [1, 2]
+    assert page[0].content_snippet == "snippet for ('entity', 1)"
+    assert page[1].content_snippet is None
+    assert _read_keys(semantic) == [("entity", 1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("display_limit", "hydrated"),
+    [
+        # No limit: every returned row keeps its text, as direct callers expect.
+        (None, [1, 2]),
+        # A limit at or past the page has nothing to strip.
+        (2, [1, 2]),
+        (5, [1, 2]),
+        # A limit of zero reads nothing at all.
+        (0, []),
+    ],
+)
+async def test_a_display_limit_of_none_or_past_the_page_reads_every_row(
+    display_limit: int | None, hydrated: list[int]
+):
+    rows = _rows(1, 2, 3)
+    semantic = _recording(rows)
+
+    with patch.object(semantic, "_vector_window", vector_leg(rows)):
+        page = await semantic.vector_only(
+            VECTOR_QUERY, limit=2, offset=0, display_limit=display_limit
+        )
+
+    assert [row.id for row in page] == [1, 2]
+    assert [row.id for row in page if row.content_snippet is not None] == hydrated
+    assert _read_keys(semantic) == [("entity", row_id) for row_id in hydrated]
+
+
+@pytest.mark.asyncio
+async def test_an_empty_page_reads_no_text_at_all():
+    rows = _rows(1, 2, 3)
+    semantic = _recording(rows)
+
+    with patch.object(semantic, "_vector_window", vector_leg(rows)):
+        page = await semantic.vector_only(VECTOR_QUERY, limit=2, offset=10, display_limit=1)
+
+    assert page == []
+    assert semantic.row_text_calls == []
+    assert semantic.excerpt_calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_display_limit_keeps_colliding_row_types_apart():
+    """An entity and an observation sharing id 3 stay two rows, and the probe is one."""
+    rows = [
+        FakeRow(id=3, type="entity", score=0.9),
+        FakeRow(id=3, type="observation", score=0.8),
+        FakeRow(id=4, type="entity", score=0.7),
+    ]
+    semantic = _recording(rows)
+
+    with patch.object(semantic, "_vector_window", vector_leg(rows)):
+        page = await semantic.vector_only(VECTOR_QUERY, limit=2, offset=0, display_limit=1)
+
+    assert [(row.type, row.id) for row in page] == [("entity", 3), ("observation", 3)]
+    assert page[0].content_snippet == "snippet for ('entity', 3)"
+    assert page[1].content_snippet is None
+    assert _read_keys(semantic) == [("entity", 3)]
+
+
+class _RecordingReranker:
+    """Scores documents by position, so reranked order follows the retrieval order."""
+
+    model_name = "recording"
+
+    def __init__(self) -> None:
+        self.documents: list[list[str]] = []
+
+    async def rerank(self, query: str, documents: list[str]) -> list[float]:
+        self.documents.append(list(documents))
+        return [1.0 - index * 0.1 for index in range(len(documents))]
+
+    def runtime_log_attrs(self) -> dict[str, Any]:
+        return {}
+
+
+@pytest.mark.asyncio
+async def test_a_reranked_page_keeps_its_prefix_inputs_and_skips_its_probe_row():
+    """The reranker reads the same prefix, and only the tail's returned rows get text."""
+    rows = [
+        FakeRow(id=row_id, score=1.0 - row_id / 10, matched_chunk_text=f"passage-{row_id}")
+        for row_id in range(1, 7)
+    ]
+    # Two runs over the same rows: the page with a display limit, and the page without.
+    limited_reranker = _RecordingReranker()
+    unlimited_reranker = _RecordingReranker()
+    limited = _recording(
+        rows, rerank=Reranking(provider=limited_reranker, candidates=2, max_document_chars=0)
+    )
+    unlimited = _recording(
+        rows, rerank=Reranking(provider=unlimited_reranker, candidates=2, max_document_chars=0)
+    )
+
+    with patch.object(limited, "_vector_window", vector_leg(rows)):
+        page = await limited.vector_only(VECTOR_QUERY, limit=3, offset=2, display_limit=2)
+    with patch.object(unlimited, "_vector_window", vector_leg(rows)):
+        baseline = await unlimited.vector_only(VECTOR_QUERY, limit=3, offset=2)
+
+    # Reranker inputs are byte-identical either way: the limit never reaches them.
+    assert limited_reranker.documents == unlimited_reranker.documents
+    [documents] = limited_reranker.documents
+    assert len(documents) == 2
+    assert "passage-1" in documents[0] and "passage-2" in documents[1]
+    # The page keeps reranked order and ids, and the page rows are the same rows.
+    assert [row.id for row in page] == [3, 4, 5]
+    assert [(row.type, row.id) for row in page] == [(row.type, row.id) for row in baseline]
+    # Two display rows of the page get text; the probe row comes back untouched.
+    assert page[0].content_snippet == "snippet for ('entity', 3)"
+    assert page[1].content_snippet == "snippet for ('entity', 4)"
+    assert page[2].content_snippet is None
+    assert _read_keys(limited) == [
+        ("entity", 1),
+        ("entity", 2),
+        ("entity", 3),
+        ("entity", 4),
+    ]
+    assert _read_keys(unlimited) == [
+        ("entity", 1),
+        ("entity", 2),
+        ("entity", 3),
+        ("entity", 4),
+        ("entity", 5),
+    ]
