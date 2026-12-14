@@ -522,6 +522,35 @@ class _RecordingReranker:
 
 
 @pytest.mark.asyncio
+async def test_a_reranked_page_counts_its_prefix_rows_against_the_display_limit():
+    """Prefix rows are hydrated already, so they spend part of the page's text budget.
+
+    The page holds one reranked prefix row and two demoted tail rows. A display limit
+    of two covers the prefix row plus one tail row, so the third row -- the probe the
+    route discards -- is never asked for text.
+    """
+    rows = [
+        FakeRow(id=row_id, score=1.0 - row_id / 10, matched_chunk_text=f"passage-{row_id}")
+        for row_id in range(1, 7)
+    ]
+    reranker = _RecordingReranker()
+    semantic = _recording(
+        rows, rerank=Reranking(provider=reranker, candidates=1, max_document_chars=0)
+    )
+
+    with patch.object(semantic, "_vector_window", vector_leg(rows)):
+        page = await semantic.vector_only(VECTOR_QUERY, limit=3, offset=0, display_limit=2)
+
+    assert [row.id for row in page] == [1, 2, 3]
+    assert page[0].content_snippet == "snippet for ('entity', 1)"
+    assert page[1].content_snippet == "snippet for ('entity', 2)"
+    # Both the prefix row and the first tail row are hydrated; the probe row is not.
+    assert page[2].content_snippet is None
+    assert ("entity", 3) not in _read_keys(semantic)
+    assert _read_keys(semantic) == [("entity", 1), ("entity", 2)]
+
+
+@pytest.mark.asyncio
 async def test_a_reranked_page_keeps_its_prefix_inputs_and_skips_its_probe_row():
     """The reranker reads the same prefix, and only the tail's returned rows get text."""
     rows = [

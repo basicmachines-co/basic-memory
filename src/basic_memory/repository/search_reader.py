@@ -1033,12 +1033,24 @@ class SemanticSearch:
         vector_keys: Collection[SearchIndexKey],
         display_limit: int | None = None,
     ) -> list[SearchIndexRow]:
-        """Materialize the rows not in ``read_keys`` (a reranked prefix already is)."""
+        """Materialize the rows not in ``read_keys`` (a reranked prefix already is).
+
+        The prefix rows on the page are already hydrated, so they spend part of
+        ``display_limit``: the unread rows get only what is left of it. Passing the
+        limit through unchanged would hydrate that many unread rows on top of the
+        prefix and read the pagination probe row after all.
+        """
+        unread_rows = [row for row in rows if row_key(row) not in read_keys]
+        remaining = (
+            None
+            if display_limit is None
+            else max(display_limit - (len(rows) - len(unread_rows)), 0)
+        )
         unread = await self._materialize(
-            [row for row in rows if row_key(row) not in read_keys],
+            unread_rows,
             window,
             vector_keys=vector_keys,
-            display_limit=display_limit,
+            display_limit=remaining,
         )
         by_key = {row_key(row): row for row in unread}
         return [by_key.get(row_key(row), row) for row in rows]
