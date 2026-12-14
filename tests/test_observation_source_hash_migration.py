@@ -34,5 +34,10 @@ def test_observation_hash_upgrade_leaves_existing_rows_unhashed(
             None,
         )
 
+    command.upgrade(config, "0051")
+    with engine.connect() as connection:
+        assert connection.execute(
+            text("SELECT created_at, created_at_inferred FROM observation")
+        ).one() == (None, None)
     command.downgrade(config, "0049")
     assert "source_hash" not in {c["name"] for c in inspect(engine).get_columns("observation")}

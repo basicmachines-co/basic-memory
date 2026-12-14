@@ -4,16 +4,22 @@ import hashlib
 import json
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import batched
 from typing import override, Dict, List, Sequence
 
-from sqlalchemy import select
+from sqlalchemy import select, func, text, tuple_, cast
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import contains_eager
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.interfaces import LoaderOption
 
 from basic_memory import db
-from basic_memory.models import Observation
+from basic_memory.models import Observation, Entity
+from basic_memory.schemas.observations import ObservationQuery
+from basic_memory.repository.search_scope import ProjectScope
+from basic_memory.repository.temporal_filters import build_temporal_predicate
 from basic_memory.models.knowledge import OBSERVATION_DEFAULT_CATEGORY, observation_permalink_tail
 from basic_memory.repository.relation_repository import current_relation_generation_statement
 from basic_memory.repository.repository import Repository
@@ -45,7 +51,8 @@ class AcceptedObservationWrite:
 
     def source_hash(self) -> str:
         """Hash the persisted fact. Its position and valid time are published separately."""
-        fields = (self.stored_category, self.content, self.context, self.tags)
+        # Legacy rows can store empty metadata where the Markdown parser returns None.
+        fields = (self.stored_category, self.content, self.context or None, self.tags or None)
         return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -157,16 +164,35 @@ class ObservationRepository(Repository[Observation]):
             return ObservationGenerationWriteResult(generation_is_current=False)
 
         # The hash finds candidates. A repair must still restore damaged fields
-        # even if their cached hash survived. Legacy NULL hashes never match.
+        # even if their cached hash survived. Recover legacy identities without redating them.
         query = (
             self.select()
             .where(Observation.entity_id == entity_id)
             .execution_options(populate_existing=True)
             .order_by(Observation.duplicate_index, Observation.id)
         )
-        existing: dict[str | None, deque[Observation]] = defaultdict(deque)
-        for row in await session.scalars(query):
+        existing: dict[str, deque[Observation]] = defaultdict(deque)
+        stored = (await session.scalars(query)).all()
+        # Snapshot inferred dates once. A later correction to the note's creation
+        # date should not move already published observations on the timeline.
+        initial = generation == 1
+        seed = None
+        if (initial and observations) or any(row.created_at is None for row in stored):
+            seed = await session.scalar(
+                select(Entity.created_at).where(
+                    Entity.project_id == self.project_id, Entity.id == entity_id
+                )
+            )
+        for row in stored:
+            if row.created_at is None:
+                row.created_at = seed
+                row.created_at_inferred = True
+            if row.source_hash is None:
+                row.source_hash = AcceptedObservationWrite(
+                    row.content, row.category, row.context, row.tags
+                ).source_hash()
             existing[row.source_hash].append(row)
+        recorded_at = seed if initial else datetime.now().astimezone()
 
         # Two facts can share a permalink tail but differ in context or tags.
         # Match by the full fact, then assign its address in the new document.
@@ -181,7 +207,11 @@ class ObservationRepository(Repository[Observation]):
                 row = matches.popleft()
             else:
                 row = Observation(
-                    project_id=self.project_id, entity_id=entity_id, source_hash=source_hash
+                    project_id=self.project_id,
+                    entity_id=entity_id,
+                    source_hash=source_hash,
+                    created_at=recorded_at,
+                    created_at_inferred=initial,
                 )
                 session.add(row)
             # SQLAlchemy flushes only the fields that differ from the loaded values.
@@ -200,3 +230,56 @@ class ObservationRepository(Repository[Observation]):
             generation_is_current=True,
             observation_ids=tuple(row.id for row in rows),
         )
+
+    async def timeline(
+        self, session: AsyncSession, query: ObservationQuery
+    ) -> Sequence[Observation]:
+        """Page by fact time, with one stable tie breaker for a batch of facts."""
+        recorded = func.coalesce(Observation.created_at, Entity.created_at)
+        stmt = (
+            select(Observation)
+            .join(Observation.entity)
+            .options(contains_eager(Observation.entity))
+            .where(Observation.project_id == self.project_id, Entity.project_id == self.project_id)
+        )
+        if query.identifier is not None:
+            stmt = stmt.where(Entity.external_id == query.identifier)
+        if query.path and query.path.strip("/"):
+            stmt = stmt.where(
+                Entity.file_path.startswith(query.path.strip("/") + "/", autoescape=True)
+            )
+        if query.categories:
+            stmt = stmt.where(Observation.category.in_(query.categories))
+        if query.query:
+            stmt = stmt.where(Observation.content.icontains(query.query, autoescape=True))
+        if query.tags:
+            # Tags are stored as JSON on both backends. Each requested tag must match.
+            if session.get_bind().dialect.name == "postgresql":
+                # JSON null is valid for an untagged observation.
+                stmt = stmt.where(cast(Observation.tags, JSONB).contains(query.tags))
+            else:
+                values = func.json_each(Observation.tags).table_valued("value")
+                for tag in query.tags:
+                    stmt = stmt.where(
+                        select(1).select_from(values).where(values.c.value == tag).exists()
+                    )
+        # SQLite stores local wall times. PostgreSQL compares aware instants.
+        if query.since:
+            stmt = stmt.where(recorded >= query.since.astimezone())
+        if query.until:
+            stmt = stmt.where(recorded < query.until.astimezone())
+        if boundary := query.boundary:
+            stmt = stmt.where(
+                tuple_(recorded, Observation.id) < (boundary[0].astimezone(), boundary[1])
+            )
+        if temporal := query.temporal:
+            params = {}
+            predicate = build_temporal_predicate(
+                temporal, params, scope=ProjectScope.single(self.project_id), observations=True
+            )
+            stmt = stmt.where(text(predicate).bindparams(**params))
+        return (
+            await session.scalars(
+                stmt.order_by(recorded.desc(), Observation.id.desc()).limit(query.limit + 1)
+            )
+        ).all()

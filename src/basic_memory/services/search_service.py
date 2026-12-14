@@ -1198,8 +1198,8 @@ class SearchService:
                     metadata={
                         "tags": obs.tags,
                     },
-                    created_at=entity.created_at,
-                    updated_at=entity.updated_at,
+                    created_at=obs.created_at or entity.created_at,
+                    updated_at=obs.created_at or entity.created_at,
                     project_id=entity.project_id,
                 )
             )

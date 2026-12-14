@@ -86,7 +86,11 @@ def _not_window_ends_before_source(window: TemporalRange) -> str | None:
 
 
 def build_temporal_predicate(
-    temporal: TemporalFilter, params: dict[str, Any], *, scope: ProjectScope
+    temporal: TemporalFilter,
+    params: dict[str, Any],
+    *,
+    scope: ProjectScope,
+    observations: bool = False,
 ) -> str:
     """Build the WHERE-clause fragment restricting search rows by authored valid time.
 
@@ -141,8 +145,13 @@ def build_temporal_predicate(
     where_clause = "\n     AND ".join(conditions)
     # (project_id, type, id) is the search row's own identity and the address this
     # projection stores, so the triple joins the two without a correlated reference.
+    source = (
+        "(observation.project_id, 'observation', observation.id)"
+        if observations
+        else "(search_index.project_id, search_index.type, search_index.id)"
+    )
     return (
-        "(search_index.project_id, search_index.type, search_index.id) IN (\n"
+        f"{source} IN (\n"
         f"  SELECT {TEMPORAL_INDEX_TABLE}.project_id, "
         f"{TEMPORAL_INDEX_TABLE}.source_type, {TEMPORAL_INDEX_TABLE}.source_id\n"
         f"    FROM {TEMPORAL_INDEX_TABLE}\n"

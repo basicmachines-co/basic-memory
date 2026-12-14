@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.exc import IntegrityError
 
 from basic_memory import db
+from basic_memory.utils import ensure_timezone_aware
 from basic_memory.models import Entity, NoteContent, Observation, Project
 from basic_memory.repository.observation_repository import (
     AcceptedObservationWrite,
@@ -840,23 +841,39 @@ async def test_reconcile_observations_returns_surviving_ids_in_document_order(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("tags", "context"), [([], None), (None, "")])
 async def test_legacy_observation_acquires_hash_on_publication(
     observation_repository: ObservationRepository,
     sample_entity: Entity,
-    sample_observation: Observation,
     session_maker: async_sessionmaker[AsyncSession],
-):
-    assert sample_observation.source_hash is None
-    await _add_note_content_generation(session_maker, sample_entity, generation=1)
-    fact = AcceptedObservationWrite(
-        sample_observation.content, sample_observation.category, sample_observation.context, []
-    )
+    tags: list[str] | None,
+    context: str | None,
+) -> None:
+    """An edit after upgrade must not make an unchanged fact look newly recorded."""
+    await _add_note_content_generation(session_maker, sample_entity, generation=2)
+    async with db.scoped_session(session_maker) as session:
+        legacy = Observation(
+            project_id=sample_entity.project_id,
+            entity_id=sample_entity.id,
+            content="Keep a backup",
+            category="decision",
+            tags=tags,
+            context=context,
+        )
+        session.add(legacy)
+        await session.flush()
+        legacy_id = legacy.id
+
+    fact = AcceptedObservationWrite("Keep a backup", "decision", None, None)
     async with db.scoped_session(session_maker) as session:
         result = await observation_repository.replace_observations_for_generation(
-            session, entity_id=sample_entity.id, generation=1, observations=[fact]
+            session, entity_id=sample_entity.id, generation=2, observations=[fact]
         )
+    assert result.observation_ids == (legacy_id,)
     async with db.scoped_session(session_maker) as session:
         [stored] = await observation_repository.find_by_entity(session, sample_entity.id)
-        assert stored.source_hash and len(stored.source_hash) == 64
-        assert stored.content == fact.content
-        assert result.observation_ids == (stored.id,)
+        assert stored.id == legacy_id
+        assert stored.created_at_inferred is True
+        assert stored.created_at is not None
+        assert ensure_timezone_aware(stored.created_at) == sample_entity.created_at
+        assert stored.source_hash == fact.source_hash()
