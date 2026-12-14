@@ -1,15 +1,20 @@
 """Repository for managing Observation objects."""
 
+import hashlib
+import json
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
+from itertools import batched
 from typing import override, Dict, List, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 from sqlalchemy.orm.interfaces import LoaderOption
 
+from basic_memory import db
 from basic_memory.models import Observation
-from basic_memory.models.knowledge import observation_permalink_tail
+from basic_memory.models.knowledge import OBSERVATION_DEFAULT_CATEGORY, observation_permalink_tail
 from basic_memory.repository.relation_repository import current_relation_generation_statement
 from basic_memory.repository.repository import Repository
 from basic_memory.temporal import TemporalAssertion
@@ -34,14 +39,23 @@ class AcceptedObservationWrite:
     tags: list[str] | None
     temporal: tuple[TemporalAssertion, ...] = ()
 
+    def source_hash(self) -> str:
+        """Hash the persisted fact. Its position and valid time are published separately."""
+        fields = (
+            self.category if self.category is not None else OBSERVATION_DEFAULT_CATEGORY,
+            self.content,
+            self.context,
+            self.tags,
+        )
+        return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
+
 
 @dataclass(frozen=True, slots=True)
 class ObservationGenerationWriteResult:
     """Whether a guarded observation replacement still owned its source generation.
 
-    ``observation_ids`` are the freshly minted row ids in document order, aligned
-    with the sequence that was written. The temporal projection addresses those
-    rows, and they only exist once the insert has flushed.
+    ``observation_ids`` pairs retained and new rows with temporal assertions in
+    document order, independent of database insertion order.
     """
 
     generation_is_current: bool
@@ -128,6 +142,7 @@ class ObservationRepository(Repository[Observation]):
         observations: Sequence[AcceptedObservationWrite],
     ) -> ObservationGenerationWriteResult:
         """Replace observations only while the accepted content generation is current."""
+        await db.begin_sqlite_projection_write(session)
         # This helper is a shared note_content fence despite its historical relation name.
         current_generation = await session.scalar(
             current_relation_generation_statement(
@@ -142,25 +157,33 @@ class ObservationRepository(Repository[Observation]):
         if current_generation is None:
             return ObservationGenerationWriteResult(generation_is_current=False)
 
-        await self.delete_by_fields(session, entity_id=entity_id)
-        # A note may say the same thing twice and mean two different things -- most
-        # sharply when a temporal qualifier or a (context) is what separates them, since
-        # both are peeled off before the content reaches this row. The permalink is built
-        # from what survives that peel, so those twins would address one row, and the
-        # permalink-keyed search index would keep only the first (SPEC-82).
-        #
-        # This is the one place that sees a note's whole observation set in document
-        # order, so it is where the ordinal that separates them can be counted at all.
-        # `observation_permalink_tail` is shared with `Observation.permalink` so the
-        # count is taken over exactly the identity the address is built from.
-        duplicates_seen: dict[str, int] = {}
-        rows = []
+        # Read only the cached identities. NULL hashes from before the migration
+        # never match, so those rows are replaced once on the next publication.
+        query = (
+            self.select()
+            .where(Observation.entity_id == entity_id)
+            .options(load_only(Observation.source_hash, Observation.duplicate_index))
+            .order_by(Observation.duplicate_index, Observation.id)
+        )
+        existing: dict[str | None, deque[Observation]] = defaultdict(deque)
+        for row in await session.scalars(query):
+            existing[row.source_hash].append(row)
+
+        # Two facts can share a permalink tail but differ in context or tags.
+        # Match by the full fact, then assign its address in the new document.
+        duplicates_seen: Counter[str] = Counter()
+        rows: list[Observation] = []
         for obs in observations:
             identity = observation_permalink_tail(obs.category, obs.content)
-            duplicate_index = duplicates_seen.get(identity, 0)
-            duplicates_seen[identity] = duplicate_index + 1
-            rows.append(
-                Observation(
+            duplicate_index = duplicates_seen[identity]
+            duplicates_seen[identity] += 1
+            source_hash = obs.source_hash()
+            if matches := existing.get(source_hash):
+                row = matches.popleft()
+                if row.duplicate_index != duplicate_index:
+                    row.duplicate_index = duplicate_index
+            else:
+                row = Observation(
                     project_id=self.project_id,
                     entity_id=entity_id,
                     content=obs.content,
@@ -168,12 +191,15 @@ class ObservationRepository(Repository[Observation]):
                     context=obs.context,
                     tags=obs.tags,
                     duplicate_index=duplicate_index,
+                    source_hash=source_hash,
                 )
-            )
-        await self.add_all_no_return(session, rows)
-        # add_all_no_return flushes, so every row now carries its database id.
-        # Reading them here, inside the same transaction, is what lets the temporal
-        # projection address these exact rows.
+                session.add(row)
+            rows.append(row)
+
+        removed = (row.id for group in existing.values() for row in group)
+        for ids in batched(removed, 500):
+            await self.delete_by_ids(session, list(ids))
+        await session.flush()
         return ObservationGenerationWriteResult(
             generation_is_current=True,
             observation_ids=tuple(row.id for row in rows),

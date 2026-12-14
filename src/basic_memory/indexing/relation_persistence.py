@@ -301,19 +301,10 @@ class RelationGenerationPublisher:
     ) -> bool:
         """Replace observations and their authored valid time under one fence.
 
-        Observations fit one statement batch, so their fenced replacement owns one
-        short transaction. An empty desired set must still execute, for both writes,
-        to wipe the prior projections.
-
-        Constraint: the temporal projection addresses observations by row id, and
-        those ids are minted by the insert here. Unlike sections and observations,
-        which key on the stable entity_id, this write cannot be deferred to a
-        transaction of its own: a same-generation republish landing between two
-        commits would wipe and re-mint the observation rows, leaving temporal rows
-        addressing ids that no longer exist and that no later pass repairs. One
-        transaction under one held fence keeps a row and its valid time atomic. That
-        is a narrow exception earned by the id dependency, not a licence to widen the
-        other statements.
+        Publish observations and their temporal assertions in the same transaction.
+        A retained fact can gain or lose valid time even when its row does not
+        change. Pair assertions with the returned ids in document order before
+        another publication can remove or reorder those rows.
         """
         accepted_observations = tuple(
             AcceptedObservationWrite(
