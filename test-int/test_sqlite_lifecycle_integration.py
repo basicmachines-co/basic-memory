@@ -26,6 +26,11 @@ ROUNDS = 40
 # coming anywhere near the budget.
 HELD_LOCK_SECONDS = 0.5
 BUSY_TIMEOUT_SECONDS = 10
+# The waiter lets the holder take the write lock first, so the clock it starts at its
+# own INSERT cannot include its start-up latency; the handshake is bounded so a
+# missing lock fails instead of hanging until the outer timeout.
+WAITER_START_DELAY_SECONDS = 0.15
+HANDSHAKE_TIMEOUT_SECONDS = 10
 
 
 @pytest.mark.asyncio
@@ -60,6 +65,7 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
     peak_pool_waiters = 0
     slowest_burst = 0.0
     waited_for_lock = 0.0
+    checkouts = 0
 
     started = time.monotonic()
     try:
@@ -79,14 +85,26 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
             note_id: int,
             burst_starts: list[asyncio.Event],
             burst_remaining: list[int],
-            burst: int,
         ) -> None:
-            nonlocal in_flight, peak_in_flight, pool_waiters, peak_pool_waiters, slowest_burst
+            nonlocal checkouts, in_flight, peak_in_flight, pool_waiters, peak_pool_waiters
+            nonlocal slowest_burst
             # Queueing here, before the checkout, is what waits on the bounded pool.
             pool_waiters += 1
             peak_pool_waiters = max(peak_pool_waiters, pool_waiters)
             async with engine.begin() as connection:
                 pool_waiters -= 1
+                # Trigger: this writer just took a connection from the pool.
+                # Why: a burst must be assigned in the order connections are actually
+                #   handed out, never from the writer's creation index. A writer-indexed
+                #   burst lets a later group hold every pooled connection while it waits
+                #   on an earlier group that still needs one, which wedges: with one
+                #   round, delaying note 0 by 100 ms before its checkout was a watchdog
+                #   timeout (#7943). Both lines stay synchronous, with no await between
+                #   the checkout and the assignment, so no other task can slip in.
+                # Outcome: checkouts rise monotonically, so burst k only exists once
+                #   bursts 0..k-1 have been handed their connections.
+                burst = checkouts // pool_width
+                checkouts += 1
                 # A burst opens only after the previous one has committed, so the only
                 # writers that can take the lock while this one waits are its peers.
                 await burst_starts[burst].wait()
@@ -124,10 +142,13 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
         # Outcome: writers still race for the same single write lock, pool_width at a
         #   time, but bursts are sealed: the next burst opens only once the current one
         #   has committed, so a waiter's peers are the only writers that can take the
-        #   lock from it and its wait is bounded by pool_width - 1 transactions. The
-        #   native busy budget keeps its own sized probe below.
+        #   lock from it and its wait is bounded by pool_width - 1 transactions. Burst
+        #   membership follows checkout order, not creation order, so a delayed writer
+        #   cannot make a later burst hold the pool while an earlier one still waits
+        #   (#7943). The native busy budget keeps its own sized probe below.
         async with asyncio.timeout(90):
             for index in range(ROUNDS):
+                checkouts = 0
                 burst_starts = [asyncio.Event() for _ in range(bursts)]
                 burst_starts[0].set()
                 burst_remaining = [
@@ -137,13 +158,11 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
                 async with asyncio.TaskGroup() as writers:
                     for writer in range(WRITERS_PER_ROUND):
                         writers.create_task(
-                            write_note(
-                                writer * ROUNDS + index,
-                                burst_starts,
-                                burst_remaining,
-                                writer // pool_width,
-                            )
+                            write_note(writer * ROUNDS + index, burst_starts, burst_remaining)
                         )
+                assert checkouts == WRITERS_PER_ROUND, (
+                    f"every writer must check out once per round, saw {checkouts}"
+                )
 
         # Trigger: the probe is worthless if its writers stop contending.
         # Why: 2560 serialized single-connection writes still commit every row, so the
@@ -180,24 +199,38 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
         #   the hold has to fail here rather than pass silently.
         # Outcome: the writer waits out the hold and commits, and its measured wait must
         #   cover the hold and stay inside the budget, so shrinking busy_timeout below
-        #   HELD_LOCK_SECONDS turns this red.
+        #   HELD_LOCK_SECONDS turns this red. The hold starts only after the waiter says
+        #   it is at its INSERT, and the waiter sleeps before it starts its clock, so the
+        #   measurement is the lock wait and not either side's start-up latency.
 
-        async def insert_after_wait(note_id: int) -> None:
+        async def insert_after_wait(note_id: int, waiter_ready: asyncio.Event) -> None:
             nonlocal waited_for_lock
+            await asyncio.sleep(WAITER_START_DELAY_SECONDS)
             async with engine.begin() as connection:
                 # Timed from here, so the measurement covers the wait for the write lock
                 # alone: a holder that never takes it leaves this near zero.
                 lock_wait_started = time.monotonic()
+                waiter_ready.set()
                 await connection.execute(insert_note, {"id": note_id, "body": "searchable note"})
                 waited_for_lock = time.monotonic() - lock_wait_started
 
-        async with engine.connect() as holder:
-            await holder.exec_driver_sql("BEGIN IMMEDIATE")
-            await holder.execute(insert_note, {"id": 10_000, "body": "searchable note"})
-            blocked = asyncio.create_task(insert_after_wait(10_001))
-            await asyncio.sleep(HELD_LOCK_SECONDS)
-            await holder.commit()
-            await blocked
+        async def hold_write_lock(waiter_ready: asyncio.Event) -> None:
+            async with engine.connect() as holder:
+                await holder.exec_driver_sql("BEGIN IMMEDIATE")
+                await holder.execute(insert_note, {"id": 10_000, "body": "searchable note"})
+                await asyncio.wait_for(waiter_ready.wait(), HANDSHAKE_TIMEOUT_SECONDS)
+                await asyncio.sleep(HELD_LOCK_SECONDS)
+                await holder.commit()
+
+        # Trigger: either side of the probe fails.
+        # Why: the pair only means something together, so a missing lock or a busy
+        #   failure must fail the test instead of hanging or leaving a task behind.
+        # Outcome: TaskGroup re-raises the real exception and cancels and rolls back the
+        #   sibling, so the failure is the writer's own "database is locked".
+        waiter_ready = asyncio.Event()
+        async with asyncio.TaskGroup() as probe:
+            probe.create_task(hold_write_lock(waiter_ready))
+            probe.create_task(insert_after_wait(10_001, waiter_ready))
         assert waited_for_lock >= HELD_LOCK_SECONDS, (
             f"the writer never waited for the write lock, only {waited_for_lock:.2f}s"
         )
