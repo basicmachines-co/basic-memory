@@ -42,7 +42,12 @@ from basic_memory.runtime.note_file_guards import (
     read_runtime_file_checksum,
 )
 from basic_memory.runtime.project_partition import RuntimeAcceptedProjectNoteChange
-from basic_memory.runtime.storage import ProjectId, RuntimeEntityId, RuntimeFilePath
+from basic_memory.runtime.storage import (
+    ProjectId,
+    RuntimeEntityId,
+    RuntimeFilePath,
+    RuntimeNoteContentVersion,
+)
 
 type NoteContentUpdatePlan = (
     NoteContentFileSynced
@@ -283,17 +288,37 @@ class RepositoryNoteMaterializationFailureMarker:
         project_id: ProjectId,
         entity_id: RuntimeEntityId,
         error_message: str,
+        expected_db_version: RuntimeNoteContentVersion | None = None,
     ) -> None:
-        """Mark accepted note content as failed when queue submission cannot start."""
+        """Mark accepted note content as failed when queue submission cannot start.
+
+        With ``expected_db_version`` the marker is a compare-and-set on the accepted
+        version whose enqueue failed, so a failure that arrives after a newer accepted
+        write landed is dropped instead of relabeling that newer version.
+        """
         async with self.session_maker() as session:
             async with session.begin():
-                await self.note_content_store(project_id).update_state_fields(
+                updated = await self.note_content_store(project_id).update_state_fields(
                     session,
                     entity_id,
+                    expected_db_version=expected_db_version,
                     file_write_status="failed",
                     last_materialization_error=error_message,
                     last_materialization_attempt_at=datetime.now(tz=UTC),
                 )
+
+        # Trigger: the caller bound the marker to a version and the row has moved on.
+        # Why: the newer accepted write is already pending (or synced) and will
+        #   materialize on its own; recording a stale enqueue failure would relabel it
+        #   and hide the real state.
+        # Outcome: this failure is dropped, not retried. No lock, no second write.
+        if expected_db_version is not None and updated is None:
+            logger.debug(
+                "Skipped stale note materialization failure marker for entity {}: "
+                "accepted db_version {} is no longer current",
+                entity_id,
+                expected_db_version,
+            )
 
 
 def note_content_write_status(value: str) -> NoteContentWriteStatus:
