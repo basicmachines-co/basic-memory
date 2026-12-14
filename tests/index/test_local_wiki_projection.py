@@ -600,3 +600,98 @@ async def test_local_wiki_keeps_user_reserved_name_note_identity_when_skipped(
 
     assert [conflict.path for conflict in inspection.plan.result.identity_collisions] == ["log.md"]
     assert "log.md" not in {write.path for write in inspection.plan.writes}
+
+
+async def _journal_storage_delete(session_maker, test_project, *, position: int, path: str):
+    """Journal a person's file delete the way local indexing records it."""
+    async with db.scoped_session(session_maker) as session:
+        project = await session.get(Project, test_project.id)
+        assert project is not None
+        project.partition_position = position
+        session.add(
+            AcceptedProjectNoteChange(
+                project_id=test_project.id,
+                project_external_id=test_project.external_id,
+                partition_position=position,
+                entity_id=position,
+                note_external_id=f"page-{position}",
+                permalink=path.removesuffix(".md"),
+                title="Projects",
+                operation="deleted",
+                file_path=path,
+                accepted_at=datetime.now(UTC),
+                materialized_at=datetime.now(UTC),
+                source="storage",
+            )
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deleted", "leftover"),
+    [("index.md", "log.md"), ("log.md", "index.md")],
+)
+async def test_local_wiki_removes_a_folder_when_one_generated_page_is_deleted(
+    config_home,
+    session_maker,
+    test_project,
+    deleted,
+    leftover,
+):
+    """Deleting a page of an emptied folder removes the folder, not rewrites the page (#2345)."""
+    (config_home / "overview.md").write_text("# Overview\n", encoding="utf-8")
+    folder = config_home / "projects"
+    folder.mkdir()
+    (folder / "plan.md").write_text("# Plan\n", encoding="utf-8")
+    initial = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+    await apply_local_wiki_projection(initial, session_maker=session_maker)
+    (folder / "plan.md").rename(config_home / "plan.md")
+    emptied = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+    await apply_local_wiki_projection(emptied, session_maker=session_maker)
+    assert "[[projects/index|Projects]]" in (config_home / "index.md").read_text()
+
+    (folder / deleted).unlink()
+    await _journal_storage_delete(
+        session_maker, test_project, position=1, path=f"projects/{deleted}"
+    )
+    inspection = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+
+    assert inspection.state is LocalWikiState.outdated
+    assert [delete.path for delete in inspection.plan.deletes] == [f"projects/{leftover}"]
+    assert not any(write.path.startswith("projects/") for write in inspection.plan.writes)
+    applied = await apply_local_wiki_projection(inspection, session_maker=session_maker)
+
+    assert applied.deleted_paths == (f"projects/{leftover}",)
+    assert not folder.exists()
+    assert "[[projects/index|Projects]]" not in (config_home / "index.md").read_text()
+    replay = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+    assert replay.state is LocalWikiState.current
+    assert replay.plan.writes == ()
+    assert replay.plan.deletes == ()
+
+
+@pytest.mark.asyncio
+async def test_local_wiki_refuses_a_delete_whose_page_changed_after_planning(
+    config_home,
+    session_maker,
+    test_project,
+):
+    (config_home / "overview.md").write_text("# Overview\n", encoding="utf-8")
+    folder = config_home / "projects"
+    folder.mkdir()
+    (folder / "plan.md").write_text("# Plan\n", encoding="utf-8")
+    initial = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+    await apply_local_wiki_projection(initial, session_maker=session_maker)
+    (folder / "plan.md").rename(config_home / "plan.md")
+    (folder / "index.md").unlink()
+    await _journal_storage_delete(session_maker, test_project, position=1, path="projects/index.md")
+    inspection = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+    assert [delete.path for delete in inspection.plan.deletes] == ["projects/log.md"]
+    original_root = (config_home / "index.md").read_bytes()
+
+    (folder / "log.md").write_text("# Now my own log\n", encoding="utf-8")
+
+    with pytest.raises(LocalWikiWriteConflict, match="projection inputs changed"):
+        await apply_local_wiki_projection(inspection, session_maker=session_maker)
+    assert (folder / "log.md").read_text(encoding="utf-8") == "# Now my own log\n"
+    assert (config_home / "index.md").read_bytes() == original_root
