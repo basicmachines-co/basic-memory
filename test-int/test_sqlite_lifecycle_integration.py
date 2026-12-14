@@ -249,7 +249,8 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
             f"pool={type(engine.pool).__name__} connections={connections} "
             f"pool_width={pool_width} writers={WRITERS_PER_ROUND} rounds={ROUNDS} "
             f"peak_in_flight={peak_in_flight} peak_pool_waiters={peak_pool_waiters} "
-            f"slowest_burst={slowest_burst:.2f}s waited_for_lock={waited_for_lock:.2f}s "
+            f"checkouts={checkouts} slowest_burst={slowest_burst:.2f}s "
+            f"waited_for_lock={waited_for_lock:.2f}s "
             f"elapsed={time.monotonic() - started:.2f}s"
         )
 
