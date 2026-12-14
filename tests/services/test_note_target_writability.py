@@ -24,6 +24,15 @@ requires_unprivileged_user = pytest.mark.skipif(
     reason="root can write a directory whatever its mode",
 )
 
+# The simulated-Windows case belongs on Windows most of all: there os.access reports
+# the real FILE_ATTRIBUTE_READONLY, and `os.geteuid` does not exist, so
+# `requires_unprivileged_user` would skip exactly the platform it covers. Skip it only
+# where the simulation runs under a POSIX root, which reads every file as writable.
+requires_unprivileged_posix = pytest.mark.skipif(
+    sys.platform != "win32" and (not hasattr(os, "geteuid") or os.geteuid() == 0),
+    reason="root can write a file whatever its mode",
+)
+
 
 def test_writable_directory_allows_its_note(tmp_path: Path) -> None:
     (tmp_path / "notes").mkdir()
@@ -41,13 +50,16 @@ def test_missing_project_folder_is_allowed(tmp_path: Path) -> None:
     assert note_target_unwritable_reason(tmp_path / "absent", "notes/note.md") is None
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="Windows cannot replace a read-only file; "
-    "test_read_only_file_is_refused_on_windows pins that refusal",
-)
-def test_existing_note_is_allowed_while_its_directory_is_writable(tmp_path: Path) -> None:
-    """POSIX replaces a read-only file through a temp file plus rename."""
+def test_existing_note_is_allowed_while_its_directory_is_writable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POSIX replaces a read-only file through a temp file plus rename.
+
+    The platform is faked, as in the Windows case below: the rule pinned here is
+    which filesystem replaces a read-only file, not which one the test machine runs,
+    so this also covers the POSIX branch on Windows instead of skipping it.
+    """
+    monkeypatch.setattr(note_target_writability.sys, "platform", "linux")
     (tmp_path / "notes").mkdir()
     note = tmp_path / "notes" / "note.md"
     note.write_text("# note\n")
@@ -55,6 +67,7 @@ def test_existing_note_is_allowed_while_its_directory_is_writable(tmp_path: Path
     try:
         assert note_target_unwritable_reason(tmp_path, "notes/note.md") is None
     finally:
+        # tmp_path cleanup deletes this file, and Windows cannot delete a read-only one.
         note.chmod(0o644)
 
 
@@ -85,7 +98,7 @@ def test_read_only_directory_refuses_a_note_in_a_new_nested_folder(tmp_path: Pat
     assert str(locked) in reason
 
 
-@requires_unprivileged_user
+@requires_unprivileged_posix
 def test_read_only_file_is_refused_on_windows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
