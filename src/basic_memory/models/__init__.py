@@ -13,7 +13,6 @@ from basic_memory.models.knowledge import (
 )
 from basic_memory.models.project import AcceptedProjectNoteChange, Project
 from basic_memory.models.relation_search_refresh import RelationSearchRefresh
-from basic_memory.models.write_receipt import WriteReceipt
 
 __all__ = [
     "Base",
@@ -26,7 +25,6 @@ __all__ = [
     "Observation",
     "Relation",
     "RelationSearchRefresh",
-    "WriteReceipt",
     "Project",
     "basic_memory",
 ]

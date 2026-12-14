@@ -50,7 +50,6 @@ from basic_memory.runtime.note_content_reads import (
 from basic_memory.runtime.note_content_responses import (
     NOTE_CONTENT_BASE_CHECKSUM_HEADER,
     NOTE_CONTENT_EXTERNAL_CHANGE_SYNC_ERROR,
-    NOTE_CONTENT_IDEMPOTENCY_REPLAYED_HEADER,
     RuntimeAcceptedNoteEntitySource,
     RuntimeAcceptedNoteResponse,
     RuntimeAcceptedNoteWriteEntitySource,
@@ -89,7 +88,6 @@ from basic_memory.runtime.note_materialization_planning import (
 __all__ = [
     "NOTE_CONTENT_BASE_CHECKSUM_HEADER",
     "NOTE_CONTENT_EXTERNAL_CHANGE_SYNC_ERROR",
-    "NOTE_CONTENT_IDEMPOTENCY_REPLAYED_HEADER",
     "RuntimeAcceptedNoteChange",
     "RuntimeAcceptedNoteContentWritePlan",
     "RuntimeAcceptedNoteContentWriteSource",

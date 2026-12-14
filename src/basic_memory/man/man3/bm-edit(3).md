@@ -20,8 +20,7 @@ verified: 0.24.1 mcp
 ```
 bm_edit(identifier, command, project, content=None, section=None,
         find_text=None, expected_replacements=1, replace_subsections=True,
-        metadata=None, expected_checksum=None, idempotency_key=None,
-        output_format="text")
+        metadata=None, expected_checksum=None, output_format="text")
 ```
 
 ## DESCRIPTION
@@ -43,6 +42,10 @@ Pass `expected_checksum` (from bm_read) to edit only the revision you read; a
 changed note is a `REVISION_CONFLICT` error carrying the current checksum. A
 missing note is an error; create notes with bm_write.
 
+After a timeout or conflict, read the note again. Check whether the edit
+already landed before applying it with a fresh checksum. Repeating an append
+or prepend can duplicate text.
+
 ## PARAMETERS
 
 - **identifier** (string, required) — The note or file: a file path ('notes/plan.md'), permalink, memory:// URL, exact title, or external id.
@@ -55,7 +58,6 @@ missing note is an error; create notes with bm_write.
 - **replace_subsections** (boolean, optional, default: True) — For replace_section: true replaces the section's subsections too; false stops at the first subsection heading.
 - **metadata** (object | null, optional, default: None) — Frontmatter fields to set; other fields are kept.
 - **expected_checksum** (string | null, optional, default: None) — Edit only while the note is still this revision (from bm_read).
-- **idempotency_key** (string | null, optional, default: None) — Makes a retried edit land once. Send the same key on a retry of an edit whose response never arrived: the retry answers with the first call's result instead of applying the change again.
 - **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES

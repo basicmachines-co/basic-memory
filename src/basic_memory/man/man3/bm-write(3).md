@@ -21,7 +21,7 @@ verified: 0.24.1 mcp
 bm_write(content, project, identifier=None, title=None, directory=None,
          note_type="note", tags=None, metadata=None, overwrite=None,
          expected_checksum=None, replace_frontmatter=False,
-         idempotency_key=None, output_format="text")
+         output_format="text")
 ```
 
 ## DESCRIPTION
@@ -38,7 +38,8 @@ prefix, especially in writes.
 The title comes from the content's frontmatter `title:`, then the `title`
 argument, then the file name. A `# Heading` in the content does not set it.
 
-Writing over an existing note is an `ALREADY_EXISTS` error unless
+Without overwrite, an exact match returns `unchanged` and the existing checksum.
+Different Markdown at the same path raises `ALREADY_EXISTS` unless
 `overwrite=true`. Pass `expected_checksum` (from bm_read) to replace a note only
 if it is still the revision you read. To change part of a note, use bm_edit.
 
@@ -71,7 +72,6 @@ observations and relations with bm_context.
 - **overwrite** (boolean | null, optional, default: None) — Replace the body of a note that already exists, keeping frontmatter keys the new content does not set. Default: the write_note_overwrite_default setting (false unless changed).
 - **expected_checksum** (string | null, optional, default: None) — Replace the note only while it is still this revision (the checksum from bm_read). Implies overwrite=true.
 - **replace_frontmatter** (boolean, optional, default: False) — On overwrite, write exactly the frontmatter that `content`, `tags`, `note_type` and `metadata` supply, dropping keys the note already has. Title, type and permalink are always written. Default false: merge.
-- **idempotency_key** (string | null, optional, default: None) — Makes a retried write land once. Send the same key on a retry of a write whose response never arrived: the retry answers with the first call's result instead of writing again.
 - **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
@@ -92,8 +92,8 @@ bm_write(title="Release Checklist", directory="plans",
 
 bm_write(identifier="plans/launch-plan.md", content="# again", project="demo")
 # → error: ALREADY_EXISTS: A note already exists at 'plans/launch-plan.md'. Nothing was written.
-#   Try instead: bm_edit(identifier='plans/launch-plan.md', command='append', content='...', project='demo')
-#   to add to it, or bm_write(..., project='demo', overwrite=true) to replace it
+#   Try instead: bm_read(identifier='plans/launch-plan.md', project='demo') to check
+#   what was saved before editing or replacing it with expected_checksum
 ```
 
 ## GOTCHAS
@@ -104,7 +104,7 @@ bm_write(identifier="plans/launch-plan.md", content="# again", project="demo")
   (`Release Checklist.md`); its permalink is the slug (`release-checklist`).
 - A folder name the model would rewrite (unsupported characters) is refused
   rather than silently changed.
-- `replace_frontmatter` does not imply `overwrite`. Without it, an existing note
+- `replace_frontmatter` does not imply `overwrite`. Without it, a differing note
   is still an `ALREADY_EXISTS` error; on a new note the flag changes nothing.
 
 ## SEE ALSO

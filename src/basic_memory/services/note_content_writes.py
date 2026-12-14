@@ -7,7 +7,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from types import TracebackType
-from typing import Any, Literal, Protocol, assert_never
+from typing import Literal, Protocol, assert_never
 from uuid import UUID
 
 import logfire
@@ -17,12 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.config_models import note_write_lock_timeout_seconds_from_environment
-from basic_memory.file_utils import (
-    ParseError,
-    has_frontmatter,
-    parse_frontmatter,
-    remove_frontmatter,
-)
+from basic_memory.file_utils import ParseError, has_frontmatter, parse_frontmatter
 
 from basic_memory.indexing.accepted_note_mutation_runner import (
     ACCEPTED_NOTE_DELETE_SOURCE,
@@ -76,18 +71,19 @@ from basic_memory.services.note_write_lock_timeout import (
 )
 from basic_memory.schemas.base import Entity as EntitySchema
 from basic_memory.schemas.request import EditEntityRequest
+from basic_memory.repository.entity_repository import EntityRepository
 from basic_memory.indexing.note_content_read_repair_runner import (
     NoteContentReadView,
     note_content_response_payload_from_read_view,
 )
 from basic_memory.models import Entity
-from basic_memory.repository.entity_repository import EntityRepository
 from basic_memory.repository.note_content_repository import NoteContentRepository
+from basic_memory.services.note_preparation import matches_note_create
 from basic_memory.services.note_write_outcomes import (
+    Unchanged,
     AlreadyExists,
     Created,
     Updated,
-    Unchanged,
     TargetMoved,
     Locked,
     Rejected,
@@ -140,14 +136,6 @@ class NoteContentMutationFreshener(Protocol):
 
 
 type NoteContentMutationKind = Literal["create", "update", "edit", "move", "delete"]
-
-# A durable record a caller must write with the accepted mutation rather than after it, such
-# as the receipt that makes a retried write land once. Running it inside the accept
-# transaction is the point: a row written after the commit leaves a window where the change
-# landed and its record did not, and a retry of that call applies the change a second time.
-type AcceptCompletion = Callable[
-    [AsyncSession, NoteContentMutationKind, AcceptedNoteMutationChange], Awaitable[None]
-]
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +245,22 @@ class _TimedCommit[T]:
             return await self._transaction.__aexit__(None, None, None)
 
 
+async def _existing_create_outcome(
+    session: AsyncSession, entity: Entity, location: NoteLocation, data: EntitySchema
+) -> AlreadyExists | Unchanged:
+    """Only an exact match against accepted Markdown can acknowledge a create retry."""
+    conflict = AlreadyExists(data.file_path, location)
+    stored = await NoteContentRepository(project_id=entity.project_id).get_by_entity_id(
+        session, entity.id
+    )
+    if stored is None or not matches_note_create(data, stored.markdown_content, entity.permalink):
+        return conflict
+    payload = note_content_response_payload_from_read_view(
+        NoteContentReadView(entity=entity, note_content=stored)
+    )
+    return Unchanged(payload) if payload is not None else conflict
+
+
 @asynccontextmanager
 async def accepted_note_transaction(
     session_maker: async_sessionmaker[AsyncSession],
@@ -278,105 +282,6 @@ async def accepted_note_transaction(
         async with _TimedCommit(session.begin()):
             await set_note_write_lock_timeout(session, lock_timeout_seconds)
             yield session
-
-
-def _canonical_frontmatter_value(value: Any) -> Any:
-    """Reduce a frontmatter value to a form both sides of a comparison agree on.
-
-    A stored note round-trips its frontmatter through YAML, which turns dates, numbers and
-    nested maps into Python objects, while a request carries the JSON a tool received.
-    Comparing canonical forms keeps a date or an integer from reading as a change.
-    """
-    match value:
-        case None | bool() | str():
-            return value
-        case Mapping() as mapping:
-            return {str(key): _canonical_frontmatter_value(item) for key, item in mapping.items()}
-        case list() | tuple() as items:
-            return [_canonical_frontmatter_value(item) for item in items]
-        case _:
-            return str(value)
-
-
-def note_write_would_change_nothing(
-    data: EntitySchema,
-    stored_markdown: str,
-    *,
-    stored_permalink: str | None,
-) -> bool:
-    """Whether writing ``data`` over ``stored_markdown`` would leave the note as it is.
-
-    An agent whose write succeeded but whose response was lost retries with the same
-    content. The refusal a path that already holds a note used to get reads as "the note is
-    not there", so the agent appends what it already wrote. The write changes nothing when
-    the body is byte-identical and every frontmatter key the request supplies -- from the
-    content, ``title``, ``note_type``, ``tags`` and ``metadata`` -- already has that value
-    in the stored note.
-
-    A content-supplied ``permalink`` is compared too, against the note's stored permalink: a
-    write that renames the note is a change even when the body is identical, so it must keep
-    the refusal that makes the caller overwrite.
-
-    A key this cannot compare counts as a difference, so the caller still gets the refusal
-    it would get without this check.
-    """
-    if not has_frontmatter(stored_markdown):
-        return False
-
-    request_markdown = data.content or ""
-    has_request_frontmatter = has_frontmatter(request_markdown)
-    request_body = (
-        remove_frontmatter(request_markdown, strip=False)
-        if has_request_frontmatter
-        else request_markdown
-    )
-    # The written document puts the body after the closing fence separated by a blank line
-    # when the content carries no frontmatter of its own, and directly after it when it does
-    # (`schema_to_markdown`'s body separator). An empty body has no separator at all
-    # (`dump_frontmatter` omits it), so compare the body the way the write renders it.
-    written_body = (
-        "" if not request_body else request_body if has_request_frontmatter else f"\n{request_body}"
-    )
-    if written_body != remove_frontmatter(stored_markdown, strip=False):
-        return False
-
-    content_frontmatter = parse_frontmatter(request_markdown) if has_request_frontmatter else {}
-
-    # The written frontmatter is title and the note type, then the content's own keys, then
-    # ``metadata``. A content-supplied ``type:`` is what the write stores -- preparation lets
-    # it win over the argument -- so the effective type is compared, not the argument alone.
-    supplied: dict[str, Any] = {
-        "title": data.title,
-        "type": content_frontmatter.get("type", data.note_type),
-    }
-    # The content's title is not a frontmatter key of the write (title and type are
-    # compared separately), and its permalink is compared against the stored permalink
-    # below rather than against a stored key of the same name.
-    supplied.update(
-        {
-            key: value
-            for key, value in content_frontmatter.items()
-            if key not in ("title", "type", "permalink")
-        }
-    )
-    supplied.update(data.entity_metadata or {})
-
-    # Trigger: the content supplies a permalink of its own.
-    # Why: preparation resolves that permalink as the note's identity, so a write that names
-    # another permalink would store a different value; reporting it unchanged would leave the
-    # old permalink in place.
-    # Outcome: a different permalink is a change, and the caller gets the usual refusal.
-    content_permalink = content_frontmatter.get("permalink")
-    if content_permalink is not None and content_permalink != stored_permalink:
-        return False
-
-    stored_frontmatter = parse_frontmatter(stored_markdown)
-    return all(
-        key in stored_frontmatter
-        and _canonical_frontmatter_value(stored_frontmatter[key])
-        == _canonical_frontmatter_value(value)
-        for key, value in supplied.items()
-    )
 
 
 class NoteContentMutationService:
@@ -786,7 +691,6 @@ class NoteContentMutationService:
         source: str,
         expected_checksum: str | None = None,
         replace_frontmatter: bool = False,
-        accept_completion: AcceptCompletion | None = None,
     ) -> WriteOutcome:
         """Create at a path or replace its current owner, without search resolution.
 
@@ -802,11 +706,6 @@ class NoteContentMutationService:
         ``replace_frontmatter`` applies to a replacement only: the written
         frontmatter is exactly what ``data`` supplies instead of a merge with the
         current note's keys (#2242).
-
-        ``accept_completion`` records a durable outcome inside the transaction
-        that accepts the write, so a record and the note it describes land
-        together or not at all. It runs for a create or a replacement; a write
-        that changes nothing has no mutation to record it with.
         """
         target: NoteLocation | None = None
         try:
@@ -840,15 +739,9 @@ class NoteContentMutationService:
                     # the request can belong to a different note, such as one moved
                     # away from this path that kept its permalink (#1634).
                     if not overwrite:
-                        unchanged = await self._unchanged_write_payload(
-                            session,
-                            project_id=project.id,
-                            entity=existing,
-                            data=data,
+                        return await _existing_create_outcome(
+                            session, existing, existing_note, data
                         )
-                        if unchanged is not None:
-                            return Unchanged(unchanged)
-                        return AlreadyExists(data.file_path, existing_note)
                     target = existing_note
                 elif overwrite:
                     # A supplied frontmatter permalink is the identity preparation
@@ -887,7 +780,6 @@ class NoteContentMutationService:
                         data=data,
                         user_profile_id=user_profile_id,
                         source=source,
-                        accept_completion=accept_completion,
                     )
                     return Created(change)
                 case NoteLocation(external_id=entity_id, file_path=target_path):
@@ -902,7 +794,6 @@ class NoteContentMutationService:
                         base_checksum=expected_checksum,
                         base_file_path=target_path if expected_checksum is not None else None,
                         replace_frontmatter=replace_frontmatter,
-                        accept_completion=accept_completion,
                     )
                     return Updated(change)
                 case _:
@@ -966,34 +857,6 @@ class NoteContentMutationService:
                 case _:
                     raise
 
-    async def _unchanged_write_payload(
-        self,
-        session: AsyncSession,
-        *,
-        project_id: int,
-        entity: Entity,
-        data: EntitySchema,
-    ) -> RuntimeNoteContentResponsePayload | None:
-        """The stored note's payload when this write would change nothing, else None."""
-        stored = await NoteContentRepository(project_id=project_id).get_by_entity_id(
-            session, entity.id
-        )
-        if stored is None:
-            return None
-        if not note_write_would_change_nothing(
-            data, stored.markdown_content, stored_permalink=entity.permalink
-        ):
-            return None
-        payload = note_content_response_payload_from_read_view(
-            NoteContentReadView(entity=entity, note_content=stored)
-        )
-        # Trigger: the note has no accepted markdown payload to answer with.
-        # Why: only a projected note can be reported as already written.
-        # Outcome: the write refuses as it did before this outcome existed.
-        if payload is None:  # pragma: no cover - stored markdown implies a note payload
-            return None
-        return payload
-
     async def create_note(
         self,
         *,
@@ -1003,7 +866,6 @@ class NoteContentMutationService:
         source: str,
         actor_kind: str | None = None,
         actor_name: str | None = None,
-        accept_completion: AcceptCompletion | None = None,
     ) -> AcceptedNoteChange:
         """POST a new markdown note into accepted DB state."""
         try:
@@ -1013,8 +875,7 @@ class NoteContentMutationService:
                     data=data,
                     actor=AcceptedNoteMutationActor(user_profile_id, actor_kind, actor_name),
                     source=source,
-                ),
-                accept_completion=accept_completion,
+                )
             )
         except AcceptedNoteMutationRejected as error:
             raise note_content_mutation_error_from_rejection(error.rejection) from error
@@ -1032,7 +893,6 @@ class NoteContentMutationService:
         actor_name: str | None = None,
         base_file_path: str | None = None,
         replace_frontmatter: bool = False,
-        accept_completion: AcceptCompletion | None = None,
     ) -> AcceptedNoteChange:
         """PUT a markdown note by creating or replacing accepted DB state.
 
@@ -1062,8 +922,7 @@ class NoteContentMutationService:
                     base_checksum=base_checksum,
                     base_file_path=base_file_path,
                     replace_frontmatter=replace_frontmatter,
-                ),
-                accept_completion=accept_completion,
+                )
             )
         except AcceptedNoteMutationRejected as error:
             raise note_content_mutation_error_from_rejection(error.rejection) from error
@@ -1071,8 +930,6 @@ class NoteContentMutationService:
     async def _accept_write(
         self,
         request: AcceptedNoteCreateMutation | AcceptedNoteUpdateMutation,
-        *,
-        accept_completion: AcceptCompletion | None = None,
     ) -> AcceptedNoteChange:
         """Share actor resolution, transaction ownership and publication for full writes."""
         kind: NoteContentMutationKind
@@ -1084,16 +941,12 @@ class NoteContentMutationService:
             case _:
                 assert_never(request)
         with logfire.span("note write accepts {mutation_kind}", mutation_kind=kind):
-            return await self._accept_write_steps(
-                request, kind, accept_completion=accept_completion
-            )
+            return await self._accept_write_steps(request, kind)
 
     async def _accept_write_steps(
         self,
         request: AcceptedNoteCreateMutation | AcceptedNoteUpdateMutation,
         kind: NoteContentMutationKind,
-        *,
-        accept_completion: AcceptCompletion | None = None,
     ) -> AcceptedNoteChange:
         """The steps `_accept_write` times, each in its own span."""
         actor = self._resolve_actor(
@@ -1152,10 +1005,6 @@ class NoteContentMutationService:
                                 mutation_kind=kind,
                                 source=actor.source,
                             )
-                            # Same transaction, after the hook: a completion that cannot be
-                            # written rolls the accepted mutation back with it.
-                            if accept_completion is not None:
-                                await accept_completion(session, kind, result.change)
                 return await self._finish_mutation(result, cache_change)
 
     async def edit_note(
@@ -1169,7 +1018,6 @@ class NoteContentMutationService:
         base_checksum: str | None = None,
         actor_kind: str | None = None,
         actor_name: str | None = None,
-        accept_completion: AcceptCompletion | None = None,
     ) -> AcceptedNoteChange:
         """PATCH a markdown note using the latest accepted DB content as the base.
 
@@ -1195,7 +1043,6 @@ class NoteContentMutationService:
                 base_checksum=base_checksum,
                 actor_kind=actor_kind,
                 actor_name=actor_name,
-                accept_completion=accept_completion,
             )
 
     async def _edit_note_steps(
@@ -1209,7 +1056,6 @@ class NoteContentMutationService:
         base_checksum: str | None,
         actor_kind: str | None,
         actor_name: str | None,
-        accept_completion: AcceptCompletion | None = None,
     ) -> AcceptedNoteChange:
         """The steps `edit_note` times, each in its own span."""
         actor_context = self._resolve_actor(
@@ -1257,8 +1103,6 @@ class NoteContentMutationService:
                                     mutation_kind="edit",
                                     source=actor_context.source,
                                 )
-                                if accept_completion is not None:
-                                    await accept_completion(session, "edit", result.change)
                     accepted = await self._finish_mutation(result, cache_change)
         except AcceptedNoteMutationRejected as error:
             raise note_content_mutation_error_from_rejection(error.rejection) from error

@@ -4,7 +4,6 @@ Encapsulates all /v2/projects/{project_id}/knowledge/* endpoints.
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from itertools import batched
 from typing import Any
 
@@ -15,10 +14,7 @@ from basic_memory.telemetry import debug_span
 # call_* helpers live in basic_memory.mcp.api_calls; importing that at module
 # level loads fastmcp.exceptions and the mcp SDK during CLI startup,
 # so each method defers the import to call time instead (#886).
-from basic_memory.runtime.note_content_responses import (
-    NOTE_CONTENT_BASE_CHECKSUM_HEADER,
-    NOTE_CONTENT_IDEMPOTENCY_REPLAYED_HEADER,
-)
+from basic_memory.runtime.note_content_responses import NOTE_CONTENT_BASE_CHECKSUM_HEADER
 from basic_memory.schemas.response import (
     EntityResponse,
     DeleteEntitiesResponse,
@@ -41,14 +37,6 @@ from basic_memory.schemas.v2.note_write import (
     WriteNoteResponse,
     write_note_response_adapter,
 )
-
-
-@dataclass(frozen=True, slots=True)
-class EditedNote:
-    """An edit's entity, and whether it answered from an idempotency key's receipt."""
-
-    entity: EntityResponseV2
-    replayed: bool
 
 
 class KnowledgeClient:
@@ -85,7 +73,6 @@ class KnowledgeClient:
         overwrite: bool,
         expected_checksum: str | None = None,
         replace_frontmatter: bool = False,
-        idempotency_key: str | None = None,
     ) -> WriteNoteResponse:
         """Write at an exact path and preserve the service's expected outcomes."""
         from basic_memory.mcp.api_calls import call_post
@@ -103,7 +90,6 @@ class KnowledgeClient:
                     overwrite=overwrite,
                     expected_checksum=expected_checksum,
                     replace_frontmatter=replace_frontmatter,
-                    idempotency_key=idempotency_key,
                 ).model_dump(mode="json"),
                 client_name="knowledge",
                 operation="write_note",
@@ -272,8 +258,7 @@ class KnowledgeClient:
         patch_data: dict[str, Any],
         *,
         base_checksum: str | None = None,
-        idempotency_key: str | None = None,
-    ) -> EditedNote:
+    ) -> EntityResponseV2:
         """Partially update an entity.
 
         Args:
@@ -281,23 +266,16 @@ class KnowledgeClient:
             patch_data: Partial entity data to update
             base_checksum: Optional accepted-revision checksum; when it no longer
                 matches, the server refuses the edit with a structured 409
-            idempotency_key: Optional key that makes a retried edit land once
 
         Returns:
-            The updated entity, and whether this answered from the key's receipt
-            instead of editing. See create_entity for why the entity must be
-            EntityResponseV2, not EntityResponse (#1586).
+            EntityResponseV2 with updated entity details. See create_entity
+            for why this must be EntityResponseV2, not EntityResponse (#1586).
 
         Raises:
             ToolError: If the request fails
         """
         from basic_memory.mcp.api_calls import call_patch
 
-        body = (
-            patch_data
-            if idempotency_key is None
-            else {**patch_data, "idempotency_key": idempotency_key}
-        )
         with debug_span(
             "mcp.client.knowledge.patch_entity",
             client_name="knowledge",
@@ -306,16 +284,13 @@ class KnowledgeClient:
             response = await call_patch(
                 self.http_client,
                 f"{self._base_path}/entities/{entity_id}",
-                json=body,
+                json=patch_data,
                 headers=_base_checksum_headers(base_checksum),
                 client_name="knowledge",
                 operation="patch_entity",
                 path_template="/v2/projects/{project_id}/knowledge/entities/{entity_id}",
             )
-        return EditedNote(
-            entity=EntityResponseV2.model_validate(response.json()),
-            replayed=response.headers.get(NOTE_CONTENT_IDEMPOTENCY_REPLAYED_HEADER) == "true",
-        )
+        return EntityResponseV2.model_validate(response.json())
 
     async def delete_entity(
         self, entity_id: str, *, base_checksum: str | None = None

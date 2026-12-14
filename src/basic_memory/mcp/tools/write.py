@@ -46,8 +46,8 @@ from basic_memory.schemas.v2.note_write import (
     NoteLocked,
     NoteRevisionConflict,
     NoteTargetMoved,
-    NoteUnchanged,
     NoteUpdated,
+    NoteUnchanged,
 )
 from basic_memory.utils import coerce_dict, nfc_path, parse_tags, validate_project_path
 
@@ -70,7 +70,8 @@ class NotePlacement:
         "Create or replace a Basic Memory note. Give a file path as `identifier` "
         "('notes/plan.md'), or `title` plus `directory`. With a path the file lands exactly "
         "there and the title comes from the content's frontmatter, then `title`, then the "
-        "file name. An existing note is an error unless `overwrite=true`; pass "
+        "file name. Without overwrite, identical Markdown returns unchanged. Other existing notes "
+        "require `overwrite=true`. After a timeout, read back before retrying. Pass "
         "`expected_checksum` (from bm_read) to replace only the revision you read. Overwrite "
         "replaces the body; frontmatter keys the note already has are kept unless the new "
         "content or arguments set them, or `replace_frontmatter=true` drops them. To change "
@@ -173,18 +174,6 @@ async def bm_write(
             )
         ),
     ] = False,
-    idempotency_key: Annotated[
-        str | None,
-        Field(
-            min_length=1,
-            max_length=200,
-            description=(
-                "Makes a retried write land once. Send the same key on a retry of a write "
-                "whose response never arrived: the retry answers with the first call's "
-                "result instead of writing again."
-            ),
-        ),
-    ] = None,
     output_format: OutputFormat = "text",
     *,
     project: ProjectParam,
@@ -271,7 +260,6 @@ async def bm_write(
                 overwrite=effective_overwrite,
                 expected_checksum=expected_checksum,
                 replace_frontmatter=replace_frontmatter,
-                idempotency_key=idempotency_key,
             )
         except ToolError as error:
             raise note_change_failure(
@@ -284,13 +272,12 @@ async def bm_write(
             ) from error
 
         # --- Outcomes ---
-        replayed = False
         match outcome:
-            case NoteCreated(entity=written, replayed=replayed):
+            case NoteCreated(entity=written):
                 action = "created"
-            case NoteUpdated(entity=written, replayed=replayed):
+            case NoteUpdated(entity=written):
                 action = "updated"
-            case NoteUnchanged(entity=written, replayed=replayed):
+            case NoteUnchanged(entity=written):
                 action = "unchanged"
             case NoteAlreadyExists(file_path=file_path):
                 shown = target.paths.path(file_path)
@@ -298,9 +285,8 @@ async def bm_write(
                     "ALREADY_EXISTS",
                     f"A note already exists at '{shown}'. Nothing was written.",
                     try_instead=(
-                        f"bm_edit(identifier={shown!r}, command='append', content='...', "
-                        f"project={project!r}) to add to it, or "
-                        f"bm_write(..., project={project!r}, overwrite=true) to replace it"
+                        f"bm_read(identifier={shown!r}, project={project!r}) to check what was "
+                        "saved before editing or replacing it with expected_checksum"
                     ),
                     output_format=output_format,
                 )
@@ -348,7 +334,6 @@ async def bm_write(
         action=action,
         paths=target.paths,
         requested_file_path=_requested_path(placement),
-        replayed=replayed,
     )
     if output_format == "json":
         return {

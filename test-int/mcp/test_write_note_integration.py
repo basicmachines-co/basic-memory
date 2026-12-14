@@ -514,7 +514,7 @@ async def test_write_note_rejects_equivalent_legacy_markdown_filename(
         assert rejected.is_error
         rejected_text = rejected.content[0].text  # pyright: ignore [reportAttributeAccessIssue]
         assert "ALREADY_EXISTS" in rejected_text
-        assert "bm_edit" in rejected_text
+        assert "bm_read" in rejected_text
 
     note_paths = sorted(
         path.relative_to(test_project.path).as_posix()
@@ -669,7 +669,7 @@ async def test_write_note_overwrite_guard_via_mcp_client(mcp_server, app, test_p
         assert result2.is_error
         response_text = result2.content[0].text  # pyright: ignore [reportAttributeAccessIssue]
         assert "ALREADY_EXISTS" in response_text
-        assert "bm_edit" in response_text
+        assert "bm_read" in response_text
 
         # Overwrite with explicit flag should succeed
         result3 = await client.call_tool(

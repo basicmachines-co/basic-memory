@@ -6,21 +6,17 @@ These run the real ASGI stack through the shared `client` fixture.
 from pathlib import Path
 from typing import Any
 
-import asyncio
 import frontmatter
 import httpx
 import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
-from sqlalchemy import select
 
-from basic_memory import db
 from basic_memory.mcp.clients import KnowledgeClient
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.similar_notes import SimilarNote, similar_notes_query
 from basic_memory.mcp.tools import bm_edit, bm_read, bm_write
 from basic_memory.mcp.tools import write as write_module
-from basic_memory.models.write_receipt import WriteReceipt
 from basic_memory.schemas.search import SimilarityFloor
 from basic_memory.schemas.v2.note_write import NoteLocked, NoteTargetMoved
 
@@ -201,7 +197,7 @@ async def test_the_returned_path_feeds_back(client, test_project):
 async def test_existing_note_is_refused_without_overwrite(client, test_project):
     await bm_write(identifier="notes/a.md", content="One", project=test_project.name)
 
-    with pytest.raises(ToolError, match="^ALREADY_EXISTS:.*\nTry instead: bm_edit"):
+    with pytest.raises(ToolError, match="^ALREADY_EXISTS:.*\nTry instead: bm_read"):
         await bm_write(
             identifier="notes/a.md", content="Two", overwrite=False, project=test_project.name
         )
@@ -626,7 +622,7 @@ async def test_existing_note_hint_names_the_qualified_path(client, test_project)
     prefix = test_project.permalink
     await bm_write(identifier=f"{prefix}/notes/a.md", content="One", project=test_project.name)
 
-    with pytest.raises(ToolError, match=f"bm_edit\\(identifier='{prefix}/notes/a.md'"):
+    with pytest.raises(ToolError, match=f"bm_read\\(identifier='{prefix}/notes/a.md'"):
         await bm_write(
             identifier=f"{prefix}/notes/a.md",
             content="Two",
@@ -664,330 +660,37 @@ async def test_note_type_is_validated_as_an_argument(client, test_project, note_
         await bm_read(identifier="notes/typed.md", project=test_project.name)
 
 
-# --- Retried writes ---
-
-
 @pytest.mark.asyncio
-async def test_repeating_an_identical_write_reports_unchanged(client, test_project):
-    first = await write_json(
-        identifier="notes/plan.md", content="# Plan\n\n- ship it\n", project=test_project.name
-    )
-
-    second = await write_json(
-        identifier="notes/plan.md", content="# Plan\n\n- ship it\n", project=test_project.name
-    )
-
-    assert second["action"] == "unchanged"
-    assert second["file_path"] == first["file_path"]
-    # The checksum is the note that is already there, so the caller can go on from it.
-    assert second["checksum"] == first["checksum"]
-    assert second["replayed"] is False
-
-
-@pytest.mark.asyncio
-async def test_an_unchanged_write_says_the_content_was_already_saved(client, test_project):
-    content = "# Plan\n"
-
-    await write_text(identifier="notes/plan.md", content=content, project=test_project.name)
-    repeated = await write_text(
-        identifier="notes/plan.md", content=content, project=test_project.name
-    )
-
-    assert repeated.startswith(
-        "Already written: notes/plan.md. This content was already saved; nothing changed."
-    )
-
-
-@pytest.mark.asyncio
-async def test_repeating_an_identical_write_with_frontmatter_reports_unchanged(
-    client, test_project
-):
-    content = "---\ntitle: Plan\nstatus: draft\ntags:\n  - plan\n---\n\n# Plan\n\n- ship it\n"
-
-    first = await write_json(identifier="notes/plan.md", content=content, project=test_project.name)
-    second = await write_json(
-        identifier="notes/plan.md", content=content, project=test_project.name
-    )
+@pytest.mark.parametrize("content", ["", "Body\n", "---\ntype: plan\nstatus: draft\n---\n\nBody\n"])
+async def test_identical_create_returns_the_saved_revision(client, test_project, content):
+    args = dict(identifier="notes/plan.md", project=test_project.name, content=content)
+    first = await write_json(**args)
+    second = await write_json(**args)
 
     assert second["action"] == "unchanged"
     assert second["checksum"] == first["checksum"]
+    assert (await write_text(**args)).startswith("Already written: notes/plan.md")
 
 
 @pytest.mark.asyncio
-async def test_a_write_that_differs_is_still_refused(client, test_project):
-    await bm_write(identifier="notes/a.md", content="One", project=test_project.name)
-
-    with pytest.raises(ToolError, match="^ALREADY_EXISTS:.*\nTry instead: bm_edit"):
-        await bm_write(identifier="notes/a.md", content="One plus more", project=test_project.name)
-
-
-@pytest.mark.asyncio
-async def test_a_keyed_write_replays_the_first_result(client, test_project):
-    first = await write_json(
-        identifier="notes/keyed.md",
-        content="# Keyed\n",
-        idempotency_key="write-once",
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"content": "Body "},
+        {"content": "---\npermalink: other\n---\n\nBody"},
+        {"tags": ["different"]},
+        {"metadata": {"priority": "1"}},
+        {"note_type": "plan"},
+    ],
+)
+async def test_create_requires_an_exact_match(client, test_project, changed):
+    args = dict(
+        identifier="notes/plan.md",
         project=test_project.name,
+        content="Body",
+        metadata={"priority": 1},
     )
-
-    second = await write_json(
-        identifier="notes/keyed.md",
-        content="# Keyed\n",
-        idempotency_key="write-once",
-        project=test_project.name,
-    )
-
-    assert first["replayed"] is False
-    assert second["action"] == "created"
-    assert second["replayed"] is True
-    assert second["checksum"] == first["checksum"]
-
-
-@pytest.mark.asyncio
-async def test_a_keyed_write_replay_names_itself_in_text(client, test_project):
-    await write_text(
-        identifier="notes/keyed.md",
-        content="# Keyed\n",
-        idempotency_key="write-once",
-        project=test_project.name,
-    )
-
-    repeated = await write_text(
-        identifier="notes/keyed.md",
-        content="# Keyed\n",
-        idempotency_key="write-once",
-        project=test_project.name,
-    )
-
-    assert repeated.startswith("Created notes/keyed.md")
-    assert "already applied (same idempotency_key)" in repeated
-
-
-@pytest.mark.asyncio
-async def test_reusing_a_write_key_for_another_payload_is_refused(client, test_project):
-    await write_json(
-        identifier="notes/keyed.md",
-        content="# Keyed\n",
-        idempotency_key="write-once",
-        project=test_project.name,
-    )
-
-    with pytest.raises(ToolError, match="IDEMPOTENCY_KEY_REUSED"):
-        await bm_write(
-            identifier="notes/keyed.md",
-            content="# Different\n",
-            idempotency_key="write-once",
-            project=test_project.name,
-        )
-
-    assert "Different" not in (await bm_read("notes/keyed.md", project=test_project.name))
-
-
-@pytest.mark.asyncio
-async def test_a_raised_keyed_write_releases_its_receipt(client, test_project):
-    project_name = test_project.name
-
-    # Unparsable frontmatter fails inside the write transaction, after the key is claimed.
-    with pytest.raises(ToolError):
-        await bm_write(
-            identifier="notes/x.md",
-            content="---\ntitle: [unclosed\n---\n\nbody\n",
-            idempotency_key="raise-then-retry",
-            project=project_name,
-        )
-
-    # The claim was released, so the corrected retry runs as a first call instead of
-    # answering IN_PROGRESS for the takeover window or reusing a refusal.
-    retried = await write_json(
-        identifier="notes/x.md",
-        content="# X\n",
-        idempotency_key="raise-then-retry",
-        project=project_name,
-    )
-
-    assert retried["action"] == "created"
-    assert retried["replayed"] is False
-
-
-@pytest.mark.asyncio
-async def test_reusing_a_write_key_against_another_target_is_refused(client, test_project):
-    project_name = test_project.name
-
-    await write_json(
-        identifier="notes/one.md",
-        content="# Same\n",
-        idempotency_key="one-at-a-time",
-        project=project_name,
-    )
-
-    # Same key and same content, but another file path: a different request.
-    with pytest.raises(ToolError, match="IDEMPOTENCY_KEY_REUSED"):
-        await bm_write(
-            identifier="notes/two.md",
-            content="# Same\n",
-            idempotency_key="one-at-a-time",
-            project=project_name,
-        )
-
-    # Refused means refused: the other path was not written.
-    with pytest.raises(ToolError):
-        await bm_read("notes/two.md", project=project_name)
-
-
-@pytest.mark.asyncio
-async def test_concurrent_identical_keyed_writes_answer_once(client, test_project):
-    project_name = test_project.name
-
-    async def attempt() -> dict[str, Any]:
-        return await write_json(
-            identifier="notes/race.md",
-            content="# Race\n",
-            idempotency_key="race-the-write",
-            project=project_name,
-        )
-
-    results = await asyncio.gather(attempt(), attempt(), return_exceptions=True)
-
-    written = [result for result in results if isinstance(result, dict)]
-    refused = [result for result in results if isinstance(result, ToolError)]
-    assert len(written) + len(refused) == 2
-    # The loser either replays the winner's outcome or is told the key is in flight.
-    assert all("IN_PROGRESS" in str(error) for error in refused)
-    assert written
-    if len(written) == 2:
-        assert sorted(result["replayed"] for result in written) == [False, True]
-    assert str(await bm_read("notes/race.md", project=project_name)).count("# Race") == 1
-
-
-@pytest.mark.asyncio
-async def test_a_refused_keyed_write_records_no_receipt(client, test_project, session_maker):
-    project_name = test_project.name
-    await write_json(identifier="notes/refused.md", content="# First\n", project=project_name)
-
-    # Different content, no overwrite, so the write refuses after claiming the key.
-    with pytest.raises(ToolError, match="ALREADY_EXISTS"):
-        await write_json(
-            identifier="notes/refused.md",
-            content="# Second\n",
-            idempotency_key="refused-then-retried",
-            project=project_name,
-        )
-
-    # A refusal records nothing, so the next caller of the key is never handed an empty
-    # outcome to replay.
-    async with db.scoped_session(session_maker) as session:
-        receipts = await session.execute(
-            select(WriteReceipt).where(WriteReceipt.idempotency_key == "refused-then-retried")
-        )
-        assert receipts.scalars().all() == []
-
-    # The corrected retry runs instead of replaying a refusal.
-    retried = await write_json(
-        identifier="notes/refused.md",
-        content="# Second\n",
-        overwrite=True,
-        idempotency_key="refused-then-retried",
-        project=project_name,
-    )
-
-    assert retried["action"] == "updated"
-    assert retried["replayed"] is False
-
-    # The retry did record its own receipt, which shows the query above read the same
-    # database the app writes to.
-    async with db.scoped_session(session_maker) as session:
-        recorded = (
-            (
-                await session.execute(
-                    select(WriteReceipt).where(
-                        WriteReceipt.idempotency_key == "refused-then-retried"
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-    assert [(row.status, row.operation) for row in recorded] == [("done", "write")]
-
-
-@pytest.mark.asyncio
-async def test_repeating_a_write_with_a_content_type_reports_unchanged(client, test_project):
-    # The content's own `type:` is what the note is stored with, so the retry must compare
-    # against it and not against the argument's default.
-    content = "---\ntype: plan\n---\n\n- [goal] ship\n"
-
-    first = await write_json(
-        identifier="plans/launch.md", content=content, project=test_project.name
-    )
-    second = await write_json(
-        identifier="plans/launch.md", content=content, project=test_project.name
-    )
-
-    assert second["action"] == "unchanged"
-    assert second["checksum"] == first["checksum"]
-
-
-@pytest.mark.asyncio
-async def test_repeating_an_identical_empty_write_reports_unchanged(client, test_project):
-    first = await write_json(identifier="notes/e.md", content="", project=test_project.name)
-    second = await write_json(identifier="notes/e.md", content="", project=test_project.name)
-
-    assert second["action"] == "unchanged"
-    assert second["checksum"] == first["checksum"]
-
-
-@pytest.mark.asyncio
-async def test_a_write_that_only_changes_the_permalink_is_still_refused(client, test_project):
-    content = "---\npermalink: first-permalink\n---\n\nBody\n"
-    await write_json(identifier="notes/keyed.md", content=content, project=test_project.name)
-
-    # The body is identical, but the content names another permalink, so this write would
-    # change the note. Reporting it unchanged would leave the old permalink in place.
-    with pytest.raises(ToolError, match="ALREADY_EXISTS"):
-        await bm_write(
-            identifier="notes/keyed.md",
-            content="---\npermalink: second-permalink\n---\n\nBody\n",
-            project=test_project.name,
-        )
-
-    text = await bm_read("notes/keyed.md", project=test_project.name)
-    assert isinstance(text, str)
-    assert "first-permalink" in text
-    assert "second-permalink" not in text
-
-    # The same permalink and body is still a write that changes nothing.
-    again = await write_json(
-        identifier="notes/keyed.md", content=content, project=test_project.name
-    )
-    assert again["action"] == "unchanged"
-
-
-@pytest.mark.asyncio
-async def test_a_replay_answers_with_the_revision_it_reads(client, test_project):
-    first = await write_json(
-        identifier="notes/coherent.md",
-        content="# One\n",
-        idempotency_key="coherent-replay",
-        project=test_project.name,
-    )
-
-    # Another writer moves the note on after the keyed call answered.
-    moved_on = await write_json(
-        identifier="notes/coherent.md",
-        content="# Two\n",
-        overwrite=True,
-        project=test_project.name,
-    )
-
-    replayed = await write_json(
-        identifier="notes/coherent.md",
-        content="# One\n",
-        idempotency_key="coherent-replay",
-        project=test_project.name,
-    )
-
-    # The receipt holds no note content, so the replay reads the note as it is. The checksum
-    # it answers with is the revision that content belongs to, never the older one.
-    assert replayed["replayed"] is True
-    assert replayed["checksum"] == moved_on["checksum"]
-    assert replayed["checksum"] != first["checksum"]
+    first = await write_json(**args)
+    with pytest.raises(ToolError, match="^ALREADY_EXISTS:"):
+        await write_text(**(args | changed))
+    assert (await write_json(**args))["checksum"] == first["checksum"]

@@ -192,10 +192,6 @@ async def test_edit_entity_emits_only_root_span(monkeypatch) -> None:
         note_content_mutation_service=cast(Any, FakeNoteContentMutationService()),
         note_content_materialization_provider=cast(Any, FakeNoteContentMaterializationProvider()),
         relation_resolution_scheduler=FakeRelationResolutionScheduler(),
-        project_repository=cast(Any, None),
-        session_maker=cast(Any, None),
-        note_content_query_service=cast(Any, None),
-        response=Response(),
         entity_id=entity.external_id,
     )
 

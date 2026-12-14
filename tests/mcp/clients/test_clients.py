@@ -120,9 +120,8 @@ class TestKnowledgeClient:
         mock_http = MagicMock()
         client = KnowledgeClient(mock_http, "proj-123")
         result = await client.patch_entity("entity-123", {"operation": "append"})
-        assert result.entity.title == "Test"
-        assert result.entity.db_checksum == "d" * 64
-        assert result.replayed is False
+        assert result.title == "Test"
+        assert result.db_checksum == "d" * 64
 
     @pytest.mark.asyncio
     async def test_resolve_entity(self, monkeypatch):

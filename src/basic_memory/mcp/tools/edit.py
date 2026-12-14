@@ -46,7 +46,8 @@ SECTION_COMMANDS: frozenset[EditCommand] = frozenset(
         "'Decisions[1]', as bm_read takes it); set_metadata to merge `metadata` into the "
         "frontmatter without touching the body. `metadata` also merges with any other "
         "command. Pass `expected_checksum` (from bm_read) to edit only the revision you "
-        "read. A missing note is an error; create notes with bm_write. "
+        "read. After a timeout or conflict, read again and check whether the edit landed. "
+        "Never blindly retry an append or prepend with a fresh checksum. A missing note is an error; create notes with bm_write. "
         "`output_format='json'` returns command, action, title, permalink, file_path and "
         "checksum (plus requested_file_path when the note landed in another spelling)."
     ),
@@ -130,18 +131,6 @@ async def bm_edit(
             description="Edit only while the note is still this revision (from bm_read).",
         ),
     ] = None,
-    idempotency_key: Annotated[
-        str | None,
-        Field(
-            min_length=1,
-            max_length=200,
-            description=(
-                "Makes a retried edit land once. Send the same key on a retry of an edit "
-                "whose response never arrived: the retry answers with the first call's "
-                "result instead of applying the change again."
-            ),
-        ),
-    ] = None,
     output_format: OutputFormat = "text",
     *,
     project: ProjectParam,
@@ -191,20 +180,9 @@ async def bm_edit(
                 output_format=output_format,
             )
         try:
-            editor = KnowledgeClient(target.client, target.project.external_id)
-            # Send the key only when there is one, so the request body stays as it was for
-            # every caller that does not use one.
-            if idempotency_key is None:
-                edited = await editor.patch_entity(
-                    note.external_id, edit, base_checksum=expected_checksum
-                )
-            else:
-                edited = await editor.patch_entity(
-                    note.external_id,
-                    edit,
-                    base_checksum=expected_checksum,
-                    idempotency_key=idempotency_key,
-                )
+            edited = await KnowledgeClient(target.client, target.project.external_id).patch_entity(
+                note.external_id, edit, base_checksum=expected_checksum
+            )
         except ToolError as error:
             raise note_change_failure(
                 error,
@@ -215,9 +193,7 @@ async def bm_edit(
                 project=project,
             ) from error
 
-    change = NoteChange.of(
-        edited.entity, action="edited", paths=target.paths, replayed=edited.replayed
-    )
+    change = NoteChange.of(edited, action="edited", paths=target.paths)
     if output_format == "json":
         return {**change.as_json(), "command": command}
     return "\n".join(change.text_lines(detail=command))

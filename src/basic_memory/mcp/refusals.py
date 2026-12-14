@@ -32,10 +32,6 @@ type RefusalCode = Literal[
     "FORBIDDEN",
     # Some items of a multi-file change succeeded and some did not.
     "PARTIAL_FAILURE",
-    # The request's idempotency_key already carried a different request.
-    "IDEMPOTENCY_KEY_REUSED",
-    # Another call holds the idempotency_key and has not finished yet.
-    "IN_PROGRESS",
     # Not a refusal: the write left and no answer said whether it landed.
     "OUTCOME_UNKNOWN",
     # Not a refusal: the service that would answer did not.
@@ -107,13 +103,6 @@ _STATUS_REFUSALS: dict[int, RefusalCode] = {
     423: "LOCKED",
 }
 
-# A 409 whose detail names one of these codes is about the request's idempotency_key, not
-# about a note that changed under the caller. Everything else on 409 is a revision conflict.
-_DETAIL_REFUSALS: dict[str, RefusalCode] = {
-    "IDEMPOTENCY_KEY_REUSED": "IDEMPOTENCY_KEY_REUSED",
-    "IN_PROGRESS": "IN_PROGRESS",
-}
-
 
 @dataclass(frozen=True, slots=True)
 class ApiRefusal:
@@ -153,9 +142,8 @@ def api_refusal(error: ToolError) -> ApiRefusal | None:
             message = text
         case _:
             message = str(error)
-    detail_code = detail.get("code") if isinstance(detail, dict) else None
     return ApiRefusal(
-        code=_DETAIL_REFUSALS.get(detail_code, code) if isinstance(detail_code, str) else code,
+        code=code,
         message=message,
         revision_conflict=isinstance(detail, dict) and "db_checksum" in detail,
         current_checksum=detail.get("db_checksum") if isinstance(detail, dict) else None,

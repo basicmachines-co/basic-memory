@@ -87,10 +87,6 @@ class EditEntityRequest(BaseModel):
     # semantics: provided keys overwrite existing values, unrelated keys and the body are
     # untouched. title/permalink are ignored — they have their own resolution paths.
     metadata: Optional[dict[str, Any]] = None
-    # Makes a retried edit land once: a second call with the same key and request answers
-    # with the first call's outcome instead of applying the edit again. Carried in the body
-    # rather than a header so a gateway passes it through unchanged.
-    idempotency_key: Optional[Annotated[str, MinLen(1), MaxLen(200)]] = None
 
     @field_validator("section")
     @classmethod

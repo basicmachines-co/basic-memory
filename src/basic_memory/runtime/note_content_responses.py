@@ -30,10 +30,6 @@ NOTE_CONTENT_EXTERNAL_CHANGE_SYNC_ERROR = (
 # write. The "cloud" segment is part of the existing wire contract.
 NOTE_CONTENT_BASE_CHECKSUM_HEADER = "x-bm-cloud-note-base-checksum"
 
-# Set on a note edit that answered from its idempotency key's receipt instead of editing
-# again: the body is the first call's outcome, so a client can tell a replay from a write.
-NOTE_CONTENT_IDEMPOTENCY_REPLAYED_HEADER = "x-bm-idempotency-replayed"
-
 
 class RuntimeAcceptedNoteEntitySource(Protocol):
     """Minimal accepted-note entity shape needed for response payloads."""

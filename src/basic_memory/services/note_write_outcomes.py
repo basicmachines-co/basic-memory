@@ -29,12 +29,6 @@ class Updated:
 
 @dataclass(frozen=True, slots=True)
 class Unchanged:
-    """The path already holds exactly what this write asked for, so nothing was written.
-
-    ``payload`` is the stored note's accepted payload: the same thing a create or an
-    update returns, so a repeated write answers with the note that is already there.
-    """
-
     payload: RuntimeNoteContentResponsePayload
 
 

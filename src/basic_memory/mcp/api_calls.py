@@ -150,11 +150,6 @@ def get_error_message(
         return f"HTTP error {status_code}: {method} request to '{path}' failed"
 
 
-# Methods that change state. A write that produced no response may still have been applied,
-# so its failure message warns before a blind retry; a GET can simply be repeated.
-_WRITE_METHODS = frozenset({"POST", "PUT", "PATCH"})
-
-
 def _transport_error_message(exc: TransportError, url: URL | str, method: str) -> str:
     """Build an actionable message for transport failures that produced no response.
 
@@ -172,15 +167,6 @@ def _transport_error_message(exc: TransportError, url: URL | str, method: str) -
             f"Request timed out ({described}): the server did not respond to "
             f"{method} '{path}' in time."
         )
-        # Trigger: a write timed out.
-        # Why: the server may have applied it before the response was lost, and a retried
-        #   append applies the same text a second time.
-        # Outcome: the message names the read and the key that make a retry safe.
-        if method in _WRITE_METHODS:
-            return (
-                f"{timed_out} The {method} may already have been applied. Read the note "
-                f"(bm_read) before retrying, or retry with the same idempotency_key."
-            )
         # Trigger: a DELETE timed out.
         # Why: deleting a large project can outlast the read timeout and still finish
         #   server-side, so retrying blindly may act on a project that is already gone.
@@ -193,12 +179,6 @@ def _transport_error_message(exc: TransportError, url: URL | str, method: str) -
                 f"project deletes) before retrying."
             )
         return f"{timed_out} Check that the server is reachable, then retry."
-    if method in _WRITE_METHODS:
-        return (
-            f"Connection failed ({described}): the {method} request to '{path}' did not "
-            f"complete. It may already have been applied. Read the note (bm_read) before "
-            f"retrying, or retry with the same idempotency_key."
-        )
     return (
         f"Connection failed ({described}): the {method} request to '{path}' did not "
         f"complete. Check that the server is reachable, then retry."

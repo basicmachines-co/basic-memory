@@ -48,12 +48,6 @@ ExpectedChecksumOption = Annotated[
     Optional[str],
     typer.Option(help="Act only while the note still has this checksum"),
 ]
-IdempotencyKeyOption = Annotated[
-    Optional[str],
-    typer.Option(
-        help="Key that makes a retried write land once: reuse it on a retry of the same request"
-    ),
-]
 
 
 # --- Running a tool ---
@@ -218,7 +212,6 @@ def write(
         ),
     ] = False,
     expected_checksum: ExpectedChecksumOption = None,
-    idempotency_key: IdempotencyKeyOption = None,
     project: ProjectOption = None,
     json_output: JsonOption = False,
     local: LocalOption = False,
@@ -231,7 +224,6 @@ def write(
     bm tool write --identifier notes/plan.md --content "# Plan"
     bm tool write --title "Q4 Plan" --directory plans --note-type plan < plan.md
     bm tool write --identifier notes/plan.md --overwrite --expected-checksum <checksum> < plan.md
-    bm tool write --identifier notes/plan.md --idempotency-key retry-1 < plan.md
     """
     from basic_memory.mcp.tools import bm_write
 
@@ -256,7 +248,6 @@ def write(
         overwrite=overwrite,
         replace_frontmatter=replace_frontmatter,
         expected_checksum=expected_checksum,
-        idempotency_key=idempotency_key,
         project=project,
         json_output=json_output,
         local=local,
@@ -287,7 +278,6 @@ def edit(
         Optional[str], typer.Option(help="Frontmatter changes as a JSON object")
     ] = None,
     expected_checksum: ExpectedChecksumOption = None,
-    idempotency_key: IdempotencyKeyOption = None,
     project: ProjectOption = None,
     json_output: JsonOption = False,
     local: LocalOption = False,
@@ -300,7 +290,6 @@ def edit(
     bm tool edit notes/plan.md --command append --content "- [next] ship it"
     bm tool edit notes/plan.md --command find_replace --find-text draft --content final
     bm tool edit notes/plan.md --command replace_section --section Status --content "Done."
-    bm tool edit notes/plan.md --command append --content "- [x] done" --idempotency-key retry-1
     """
     from basic_memory.mcp.tools import bm_edit
 
@@ -315,7 +304,6 @@ def edit(
         replace_subsections=replace_subsections,
         metadata=metadata,
         expected_checksum=expected_checksum,
-        idempotency_key=idempotency_key,
         project=project,
         json_output=json_output,
         local=local,

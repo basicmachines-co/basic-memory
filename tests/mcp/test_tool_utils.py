@@ -271,22 +271,13 @@ async def test_transport_timeout_wrapped_in_tool_error(call_fn, method):
     assert "Request timed out" in message
     assert "ReadTimeout" in message
     assert f"{method} 'project-uuid'" in message
+    # Only a delete can still be finishing server-side; other timeouts say to retry (#1810).
     if method == "DELETE":
-        # Only a delete can still be finishing server-side (#1810).
         assert "may still be completing server-side" in message
         assert "bm project list" in message
-        assert "idempotency_key" not in message
-    elif method in ("POST", "PUT", "PATCH"):
-        # A write that timed out may have been applied, so a blind retry could apply it
-        # twice; the message names the read and the key that make a retry safe.
-        assert "may still be completing server-side" not in message
-        assert "may already have been applied" in message
-        assert "bm_read" in message
-        assert "idempotency_key" in message
     else:
         assert "may still be completing server-side" not in message
         assert "Check that the server is reachable, then retry." in message
-        assert "idempotency_key" not in message
 
 
 @pytest.mark.asyncio
@@ -322,15 +313,6 @@ async def test_transport_connect_error_wrapped_in_tool_error(call_fn, method):
     assert "Connection failed" in message
     assert "ConnectError: connection refused" in message
     assert f"{method} request to 'project-uuid'" in message
-    # A write that lost its connection may have been applied (#1810 keeps DELETE its own
-    # message; a read can be retried as it is).
-    if method in ("POST", "PUT", "PATCH"):
-        assert "may already have been applied" in message
-        assert "bm_read" in message
-        assert "idempotency_key" in message
-    else:
-        assert "may already have been applied" not in message
-        assert "Check that the server is reachable, then retry." in message
 
 
 @pytest.mark.asyncio
