@@ -127,7 +127,15 @@ async def search(
                 page=page,
                 page_size=page_size,
             ):
-                results = await search_service.search(query, limit=page_size + 1, offset=offset)
+                # Trigger: every paged search reads one row past its page.
+                # Why: the probe row only proves has_more; the route slices it away
+                #   before shaping results, so its snippet and excerpts would be read
+                #   and then discarded -- the largest per-row cost after ranking (#1746).
+                # Outcome: retrieval reads limit=page_size + 1 rows as before, and
+                #   hydrates preview text for the page_size rows that are returned.
+                results = await search_service.search(
+                    query, limit=page_size + 1, offset=offset, display_limit=page_size
+                )
 
         with logfire.span(
             "api.search.search.paginate_results",
