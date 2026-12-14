@@ -26,10 +26,10 @@ ROUNDS = 40
 # coming anywhere near the budget.
 HELD_LOCK_SECONDS = 0.5
 BUSY_TIMEOUT_SECONDS = 10
-# The waiter lets the holder take the write lock first, so the clock it starts at its
-# own INSERT cannot include its start-up latency; the handshake is bounded so a
-# missing lock fails instead of hanging until the outer timeout.
-WAITER_START_DELAY_SECONDS = 0.15
+# The two sides meet before the wait starts: the holder takes the write lock and inserts,
+# then says so; the waiter starts its clock and says it is at its INSERT; only then does
+# the holder begin its hold. Both waits are bounded, so a missing lock or a wedged side
+# fails the probe instead of hanging until the outer timeout.
 HANDSHAKE_TIMEOUT_SECONDS = 10
 
 
@@ -199,13 +199,24 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
         #   the hold has to fail here rather than pass silently.
         # Outcome: the writer waits out the hold and commits, and its measured wait must
         #   cover the hold and stay inside the budget, so shrinking busy_timeout below
-        #   HELD_LOCK_SECONDS turns this red. The hold starts only after the waiter says
-        #   it is at its INSERT, and the waiter sleeps before it starts its clock, so the
-        #   measurement is the lock wait and not either side's start-up latency.
+        #   HELD_LOCK_SECONDS turns this red. Ordering is a two-way handshake, never a
+        #   sleep: the holder signals after it has taken the lock and inserted, the waiter
+        #   starts its clock and signals at its own INSERT, and the hold starts only after
+        #   that second signal, so the measurement is the lock wait and not either side's
+        #   start-up latency. Measured race this replaces: with a single signal and a
+        #   0.15 s waiter start-up sleep, delaying the holder 350 ms before BEGIN IMMEDIATE
+        #   let it commit in 0.00025 s after the waiter's clock had already started, so the
+        #   wait measured 0.00 s and failed the lower bound without spending any budget.
 
-        async def insert_after_wait(note_id: int, waiter_ready: asyncio.Event) -> None:
+        async def insert_after_hold(
+            note_id: int, holder_ready: asyncio.Event, waiter_ready: asyncio.Event
+        ) -> None:
             nonlocal waited_for_lock
-            await asyncio.sleep(WAITER_START_DELAY_SECONDS)
+            # Trigger: the holder has the write lock and its INSERT is in.
+            # Why: starting the clock before that lets a slow holder be measured as a
+            #   zero-length wait, which is the race this handshake removes.
+            # Outcome: the clock below can only start once there is a lock to wait for.
+            await asyncio.wait_for(holder_ready.wait(), HANDSHAKE_TIMEOUT_SECONDS)
             async with engine.begin() as connection:
                 # Timed from here, so the measurement covers the wait for the write lock
                 # alone: a holder that never takes it leaves this near zero.
@@ -220,10 +231,13 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
                     # failure still prints the wait it spent instead of 0.00s.
                     waited_for_lock = time.monotonic() - lock_wait_started
 
-        async def hold_write_lock(waiter_ready: asyncio.Event) -> None:
+        async def hold_write_lock(holder_ready: asyncio.Event, waiter_ready: asyncio.Event) -> None:
             async with engine.connect() as holder:
                 await holder.exec_driver_sql("BEGIN IMMEDIATE")
                 await holder.execute(insert_note, {"id": 10_000, "body": "searchable note"})
+                holder_ready.set()
+                # The hold is timed from the waiter's own signal, so the interval the
+                # writer waits cannot start before the waiter is at its INSERT.
                 await asyncio.wait_for(waiter_ready.wait(), HANDSHAKE_TIMEOUT_SECONDS)
                 await asyncio.sleep(HELD_LOCK_SECONDS)
                 await holder.commit()
@@ -233,10 +247,11 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
         #   failure must fail the test instead of hanging or leaving a task behind.
         # Outcome: TaskGroup re-raises the real exception and cancels and rolls back the
         #   sibling, so the failure is the writer's own "database is locked".
+        holder_ready = asyncio.Event()
         waiter_ready = asyncio.Event()
         async with asyncio.TaskGroup() as probe:
-            probe.create_task(hold_write_lock(waiter_ready))
-            probe.create_task(insert_after_wait(10_001, waiter_ready))
+            probe.create_task(hold_write_lock(holder_ready, waiter_ready))
+            probe.create_task(insert_after_hold(10_001, holder_ready, waiter_ready))
         assert waited_for_lock >= HELD_LOCK_SECONDS, (
             f"the writer never waited for the write lock, only {waited_for_lock:.2f}s"
         )
