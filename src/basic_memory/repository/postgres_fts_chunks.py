@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from basic_memory.repository.script_ngrams import build_script_ngrams
 
 POSTGRES_FTS_CHUNK_SIZE = 8_000
 # PostgreSQL ignores lexemes at 2 KiB and above. A 2,048-character overlap is
@@ -67,3 +74,127 @@ def slice_postgres_fts_chunk_json_batches(
         batches.append("[" + ", ".join(current_encoded) + "]")
 
     return batches
+
+
+# The conflict target fixes permalink, type and project. Compare the remaining
+# source fields, including recency, without comparing generated tsvectors.
+SEARCH_ROW_CHANGED = """
+    (search_index.id, search_index.title, search_index.content_stems, search_index.content_snippet,
+     search_index.script_ngrams, search_index.file_path, search_index.metadata,
+     search_index.from_id, search_index.to_id, search_index.relation_type, search_index.entity_id,
+     search_index.category, search_index.created_at, search_index.updated_at)
+    IS DISTINCT FROM
+    (EXCLUDED.id, EXCLUDED.title, EXCLUDED.content_stems, EXCLUDED.content_snippet,
+     EXCLUDED.script_ngrams, EXCLUDED.file_path, EXCLUDED.metadata,
+     EXCLUDED.from_id, EXCLUDED.to_id, EXCLUDED.relation_type, EXCLUDED.entity_id,
+     EXCLUDED.category, EXCLUDED.created_at, EXCLUDED.updated_at)
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class SearchDocument:
+    id: int
+    type: str
+    permalink: str | None
+    content: str | None
+
+
+async def prune_search_rows(
+    session: AsyncSession, project_id: int, entity_id: int, documents: Sequence[SearchDocument]
+) -> None:
+    """Keep only parents that the permalink upsert will match at the same primary key.
+
+    A rename, swap or NULL permalink must release the old key before insertion.
+    Deleting a parent also removes its chunks. Accepted writes supply only the
+    entity, so old observation and relation hits disappear until publication.
+    """
+    await session.execute(
+        text("""
+        DELETE FROM search_index AS old
+        WHERE old.project_id = :project_id
+          AND (old.entity_id = :entity_id OR (old.type = 'entity' AND old.id = :entity_id)
+               OR (old.type = 'relation' AND old.from_id = :entity_id))
+          AND NOT EXISTS (
+              SELECT 1 FROM unnest(CAST(:ids AS INTEGER[]), CAST(:types AS VARCHAR[]),
+                                    CAST(:permalinks AS VARCHAR[])) AS incoming(id, type, permalink)
+              WHERE (old.id, old.type, old.permalink) =
+                    (incoming.id, incoming.type, incoming.permalink)
+          )
+    """),
+        dict(
+            project_id=project_id,
+            entity_id=entity_id,
+            ids=[d.id for d in documents],
+            types=[d.type for d in documents],
+            permalinks=[d.permalink for d in documents],
+        ),
+    )
+
+
+def _chunk_batches(documents: Sequence[SearchDocument]) -> tuple[list[int], list[str]]:
+    counts = []
+    chunks = []
+    for doc in documents:
+        parts = split_postgres_fts_chunks(doc.content)
+        counts.append(len(parts))
+        for index, content in parts:
+            content = content.replace("\x00", "")
+            chunks.append(
+                {
+                    "search_index_id": doc.id,
+                    "search_index_type": doc.type,
+                    "chunk_index": index,
+                    "chunk_text": content,
+                    "script_ngrams": build_script_ngrams(content),
+                }
+            )
+    return counts, slice_postgres_fts_chunk_json_batches(chunks)
+
+
+async def reconcile_fts_chunks(
+    session: AsyncSession, project_id: int, documents: Sequence[SearchDocument]
+) -> None:
+    """Remove obsolete tails, then filter out equal chunks before generating tsvectors."""
+    if not documents:
+        return
+    counts, batches = await asyncio.to_thread(_chunk_batches, documents)
+    await session.execute(
+        text("""
+        DELETE FROM search_index_fts_chunks AS old
+        USING unnest(CAST(:ids AS INTEGER[]), CAST(:types AS VARCHAR[]),
+                     CAST(:counts AS INTEGER[])) AS incoming(id, type, n)
+        WHERE old.project_id = :project_id
+          AND old.search_index_id = incoming.id AND old.search_index_type = incoming.type
+          AND (old.chunk_index < 0 OR old.chunk_index >= incoming.n)
+    """),
+        dict(
+            project_id=project_id,
+            ids=[d.id for d in documents],
+            types=[d.type for d in documents],
+            counts=counts,
+        ),
+    )
+    for batch in batches:
+        await session.execute(
+            text("""
+            INSERT INTO search_index_fts_chunks (
+                project_id, search_index_id, search_index_type, chunk_index, chunk_text, script_ngrams
+            )
+            SELECT :project_id, c.search_index_id, c.search_index_type, c.chunk_index,
+                   c.chunk_text, c.script_ngrams
+            FROM jsonb_to_recordset(CAST(:chunks AS JSONB)) AS c(
+                search_index_id INTEGER, search_index_type VARCHAR, chunk_index INTEGER,
+                chunk_text TEXT, script_ngrams TEXT
+            )
+            WHERE NOT EXISTS (
+                SELECT 1 FROM search_index_fts_chunks old
+                WHERE old.project_id = :project_id
+                  AND old.search_index_id = c.search_index_id
+                  AND old.search_index_type = c.search_index_type AND old.chunk_index = c.chunk_index
+                  AND old.chunk_text = c.chunk_text AND old.script_ngrams = c.script_ngrams
+            )
+            ON CONFLICT (project_id, search_index_id, search_index_type, chunk_index)
+            DO UPDATE SET chunk_text = EXCLUDED.chunk_text, script_ngrams = EXCLUDED.script_ngrams
+        """),
+            {"project_id": project_id, "chunks": batch},
+        )
