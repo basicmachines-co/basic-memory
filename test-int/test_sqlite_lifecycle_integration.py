@@ -211,8 +211,14 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
                 # alone: a holder that never takes it leaves this near zero.
                 lock_wait_started = time.monotonic()
                 waiter_ready.set()
-                await connection.execute(insert_note, {"id": note_id, "body": "searchable note"})
-                waited_for_lock = time.monotonic() - lock_wait_started
+                try:
+                    await connection.execute(
+                        insert_note, {"id": note_id, "body": "searchable note"}
+                    )
+                finally:
+                    # Recorded even when the budget runs out, so a "database is locked"
+                    # failure still prints the wait it spent instead of 0.00s.
+                    waited_for_lock = time.monotonic() - lock_wait_started
 
         async def hold_write_lock(waiter_ready: asyncio.Event) -> None:
             async with engine.connect() as holder:
