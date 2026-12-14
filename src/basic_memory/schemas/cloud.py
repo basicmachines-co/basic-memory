@@ -1,6 +1,7 @@
 """Schemas for cloud-related API responses."""
 
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -99,6 +100,15 @@ def workspace_matches_exact_identifier(workspace: WorkspaceInfo, identifier: str
     if workspace.slug.casefold() == identifier.casefold():
         return True
     return workspace.name.casefold() == identifier.casefold()
+
+
+def is_workspace_uuid(value: str) -> bool:
+    """Return True when value parses as a UUID in any standard textual form."""
+    try:
+        UUID(value)
+    except ValueError:
+        return False
+    return True
 
 
 def workspace_matches_identifier(workspace: WorkspaceInfo, identifier: str) -> bool:

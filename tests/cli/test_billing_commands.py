@@ -84,7 +84,10 @@ def _invoke(
     requested: list[str] = []
     response = Mock()
     response.status_code = 200
-    response.json.return_value = payload
+    if isinstance(payload, ValueError):
+        response.json.side_effect = payload
+    else:
+        response.json.return_value = payload
 
     async def fake_api_request(method, url, **kwargs):
         captured["method"] = method
@@ -447,6 +450,16 @@ class TestBillingUsageWorkspaceChoice:
         # A failed listing never turns into a billing request for another tenant.
         assert "url" not in captured
 
+    def test_invalid_workspace_list_stops_before_billing(self):
+        result, captured = _invoke(
+            ["usage", "--workspace", "acme"], workspaces=ValueError("private content")
+        )
+
+        assert result.exit_code == 1
+        assert "Invalid workspace list" in result.stdout
+        assert "private content" not in result.output
+        assert "url" not in captured
+
 
 class TestBillingUsageErrors:
     """Cloud failures are explained without echoing bodies or credentials."""
@@ -501,6 +514,13 @@ class TestBillingUsageErrors:
 
 class TestBillingUsageParseErrors:
     """A response this bm cannot read is named, never guessed at."""
+
+    def test_invalid_json_does_not_print_the_response(self):
+        result, _ = _invoke(["usage"], payload=ValueError("private response content"))
+
+        assert result.exit_code == 1
+        assert "Invalid JSON" in result.stdout
+        assert "private response content" not in result.output
 
     def test_unknown_kind_is_named(self):
         result, captured = _invoke(

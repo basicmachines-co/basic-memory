@@ -144,6 +144,25 @@ code may rely on.
 - Every abstraction should reduce the number of concepts or call paths a reader must hold. If a
   helper makes the reader navigate more but understand no less, keep the logic local.
 
+## Reviewing A Change
+
+- Start with a failing example or a caller that needs the change. Trace that call through
+  the existing code before adding a setting, protocol, table, or request field. In the PR,
+  explain what the existing path cannot express and who will use the new one.
+- Keep a validated result typed between functions. For example, pass the existing
+  `InferenceReport` to both display and save. Keep dictionaries for open-ended values
+  such as its user-defined schema. A second dataclass with the same fields adds no value.
+- Let one CLI operation own its event loop and cleanup. Await workspace resolution and
+  the dependent request in that loop. Test the selected workspace and the failure path
+  where no request should follow.
+- Separate revision checks from retry behavior. A checksum protects the version read.
+  An exact create retry can compare the normal renderer's output to accepted Markdown.
+  After an uncertain append, read the note before deciding whether to append again.
+  State which case a change guarantees and test a near miss as well as a match.
+- Verify examples against real tool signatures. Check the guidance users see against
+  independently chosen inputs and expected results. Deriving the expectation from the
+  same production constant can hide a missing category or an incorrect default.
+
 ## Testing And Verification
 
 - Use evidence-first testing, not mechanical TDD. For bugs and risky behavior, add or update a

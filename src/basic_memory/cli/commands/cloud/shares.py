@@ -16,7 +16,6 @@ import asyncio
 from datetime import datetime
 from typing import Any, Optional
 from urllib.parse import urlencode
-from uuid import UUID
 
 import typer
 from rich.console import Console
@@ -29,7 +28,7 @@ from basic_memory.cli.commands.cloud.api_client import (
 )
 from basic_memory.config import ConfigManager
 from basic_memory.mcp.async_client import resolve_configured_workspace
-from basic_memory.schemas.cloud import WorkspaceInfo
+from basic_memory.schemas.cloud import WorkspaceInfo, is_workspace_uuid
 from basic_memory.cli.markup import literal
 
 console = Console()
@@ -41,15 +40,6 @@ share_app = typer.Typer(help="Manage public share links for notes")
 # resolve_workspace in basic-memory-cloud deps.py), so without it a team
 # workspace project would be evaluated against the caller's default tenant.
 WORKSPACE_ID_HEADER = "X-Workspace-ID"
-
-
-def _is_uuid(value: str) -> bool:
-    """Return True when value parses as a UUID in any standard textual form."""
-    try:
-        UUID(value)
-    except ValueError:
-        return False
-    return True
 
 
 def _match_workspace_identifier(
@@ -141,7 +131,7 @@ async def _workspace_headers(
     resolved = resolve_configured_workspace(project_name=project_name, workspace=workspace)
     if resolved is None:
         return {}
-    if _is_uuid(resolved):
+    if is_workspace_uuid(resolved):
         return {WORKSPACE_ID_HEADER: resolved}
     tenant_id = await _resolve_workspace_to_tenant_id(resolved)
     return {WORKSPACE_ID_HEADER: tenant_id}
