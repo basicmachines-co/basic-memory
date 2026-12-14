@@ -179,11 +179,14 @@ def local_promotion_confirmation_reader(
 # How the rollback guard judged one planned promotion:
 # - not_superseded: observed bytes match no accepted version, or the newest one
 # - confirmed_by_storage: superseded bytes, but an authoritative re-read agrees
+# - storage_matches_accepted: superseded bytes, and the authoritative re-read returned
+#   the bytes the row already accepts, so storage and the accepted row agree
 # - no_authoritative_reader: superseded bytes and nothing can confirm them
-# - storage_disagrees: superseded bytes and the authoritative re-read differs
+# - storage_disagrees: superseded bytes and the authoritative re-read is a third value
 type NoteContentRollbackGuardOutcome = Literal[
     "not_superseded",
     "confirmed_by_storage",
+    "storage_matches_accepted",
     "no_authoritative_reader",
     "storage_disagrees",
 ]
@@ -200,6 +203,7 @@ async def guard_note_content_promotion(
     confirmation_reader: RuntimeFileChecksumReader | None,
     file_path: RuntimeFilePath,
     observed_checksum: NoteContentChecksum,
+    accepted_checksum: NoteContentChecksum,
 ) -> NoteContentRollbackGuardOutcome:
     """Decide whether observed bytes that would become a new version are trustworthy.
 
@@ -208,7 +212,9 @@ async def guard_note_content_promotion(
     Why: that is the signature of a stale object-storage read. Promoting it would save
       old bytes as the newest version and silently roll the note back.
     Outcome: promote only when an authoritative storage re-read returns the same
-      bytes; otherwise the caller defers and the DB keeps the newer accepted content.
+      bytes. When that re-read returns the accepted bytes instead, storage and the
+      row agree and the caller keeps the row untouched; otherwise the caller defers
+      and records the split, while the DB keeps the newer accepted content.
 
     Trade-off: a sync user who deliberately restores a file to the exact bytes of an
     older accepted version is deferred too, unless the authoritative re-read confirms
@@ -221,6 +227,10 @@ async def guard_note_content_promotion(
     confirmed_checksum = await read_runtime_file_checksum(confirmation_reader, file_path)
     if confirmed_checksum == observed_checksum:
         return "confirmed_by_storage"
+    # A missing file reads as None, which equals neither checksum, so it stays a
+    # genuine split rather than a healthy confirmation.
+    if confirmed_checksum == accepted_checksum:
+        return "storage_matches_accepted"
     return "storage_disagrees"
 
 
@@ -602,6 +612,7 @@ class NoteContentReconciler:
                     confirmation_reader=self._promotion_confirmation_reader,
                     file_path=note_content.file_path,
                     observed_checksum=observed.checksum,
+                    accepted_checksum=current_state.db_checksum,
                 )
                 promotion_record = NoteContentPromotionRecord(
                     entity_id=entity.id,
@@ -616,6 +627,17 @@ class NoteContentReconciler:
                 )
                 if not rollback_guard_allows_promotion(guard_outcome):
                     log_note_content_promotion(promotion_record)
+                    if guard_outcome == "storage_matches_accepted":
+                        # Trigger: the observed bytes belong to an older accepted version,
+                        #   and the authoritative re-read returned the bytes the row
+                        #   already accepts (current_state.db_checksum).
+                        # Why: storage and the accepted, fully written row agree, so the
+                        #   note is healthy. Relabeling it 'external_change_detected'
+                        #   would invent a conflict; a stale observation must also never
+                        #   heal or relabel a conflict it did not create.
+                        # Outcome: defer without writing, preserving the checksum,
+                        #   timestamps, status, error, versions and journal exactly.
+                        return NoteContentReconciliationResult.deferred()
                     # Trigger: storage holds bytes of an older accepted version that the
                     #   guard would not promote.
                     # Why: leaving the row 'synced' hides the split between storage and
