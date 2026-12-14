@@ -1,9 +1,11 @@
 """Tests for file operations service."""
 
+import hashlib
 import os
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
+import aiofiles
 import pytest
 
 from basic_memory import file_utils
@@ -442,3 +444,44 @@ async def test_update_frontmatter_keeps_body_bytes(
 
     assert test_path.read_bytes() == expected
     assert result.content.encode("utf-8") == expected
+
+
+@pytest.mark.asyncio
+async def test_frontmatter_reads_original_and_persisted_bytes_once_each(
+    tmp_path: Path, file_service: FileService, monkeypatch
+):
+    note = tmp_path / "plan.md"
+    note.write_bytes(b"Body\r\n")
+    open_file = aiofiles.open
+    reads = 0
+
+    def count_reads(path, mode="r", **kwargs):
+        nonlocal reads
+        if Path(path) == note and "r" in mode:
+            reads += 1
+        return open_file(path, mode=mode, **kwargs)
+
+    monkeypatch.setattr(aiofiles, "open", count_reads)
+    result = await file_service.update_frontmatter_with_result(note, {"title": "Plan"})
+
+    stored = note.read_bytes()
+    assert result.content.encode() == stored
+    assert result.checksum == hashlib.sha256(stored).hexdigest()
+    assert reads == 2
+
+
+@pytest.mark.asyncio
+async def test_missing_file_during_checksum_is_a_write_failure(
+    tmp_path: Path, file_service: FileService, monkeypatch
+):
+    """Another process can remove the file after replacement and before hashing."""
+    note = tmp_path / "gone.md"
+    write = file_utils.write_file_atomic_bytes
+
+    async def write_then_remove(path: Path, content: bytes) -> None:
+        await write(path, content)
+        path.unlink()
+
+    monkeypatch.setattr(file_utils, "write_file_atomic_bytes", write_then_remove)
+    with pytest.raises(FileOperationError, match="Failed to compute checksum"):
+        await file_service.write_file_bytes(note, b"Body")
