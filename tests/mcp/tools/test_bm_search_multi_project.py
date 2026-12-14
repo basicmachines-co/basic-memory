@@ -575,6 +575,46 @@ def test_project_names_match_by_permalink_like_routing():
         search_module._select_project_refs([ALPHA, BETA], ["gamma (local)"])
 
 
+def test_labelled_token_matching_two_workspaces_is_refused():
+    """A pasted 'Docs (cloud)' names two tenants; refuse instead of reading both.
+
+    Two workspaces may each hold a project 'Docs', so bm_project_list shows
+    'Docs (cloud)' in both. The label is display metadata, not a workspace, so a
+    label-stripped match spanning tenants cannot say which one the caller meant
+    (#8892).
+    """
+    docs_a = SearchProjectRef(
+        name="docs-a/Docs",
+        external_id="55555555-1111-1111-1111-111111111111",
+        id=55,
+        workspace_tenant_id="tenant-docs-a",
+        path="/docs-a/Docs",
+    )
+    docs_b = SearchProjectRef(
+        name="docs-b/Docs",
+        external_id="66666666-1111-1111-1111-111111111111",
+        id=66,
+        workspace_tenant_id="tenant-docs-b",
+        path="/docs-b/Docs",
+    )
+
+    with pytest.raises(ValueError, match="ambiguous") as raised:
+        search_module._select_project_refs([docs_a, docs_b], ["Docs (cloud)"])
+
+    # The qualified choices name every match so the caller can pick one.
+    assert "docs-a/Docs" in str(raised.value)
+    assert "docs-b/Docs" in str(raised.value)
+
+    # A labelled token that matches one project still resolves, labelled or
+    # workspace-qualified.
+    assert search_module._select_project_refs([docs_a, ALPHA], ["Docs (cloud)"]) == [docs_a]
+    assert search_module._select_project_refs([docs_a, docs_b], ["docs-a/Docs (cloud)"]) == [docs_a]
+
+    # A bare token keeps selecting every match: the caller named the project
+    # itself, which is what an all-projects search means.
+    assert search_module._select_project_refs([docs_a, docs_b], ["Docs"]) == [docs_a, docs_b]
+
+
 # --- Valid-time filters reach every database (SPEC-82) ---
 
 

@@ -375,6 +375,21 @@ def _select_project_refs(
                 for ref in refs
                 if _names_project(token, ref.name, ref.bare_name, ref.external_id)
             ]
+            # Trigger: the unlabelled spelling names a project in more than one
+            #   workspace ('Docs (cloud)' where two workspaces each hold 'Docs').
+            # Why: the label is display metadata, so the retry cannot say which
+            #   workspace the caller copied; selecting every match ran one search
+            #   against tenants the caller never named (#8892).
+            # Outcome: refuse and list the qualified choices; a labelled token
+            #   that matches exactly one project, and a bare 'Docs', behave as
+            #   before.
+            if len(matches) > 1:
+                choices = ", ".join(sorted(ref.name for ref in matches))
+                raise ValueError(
+                    f"Project '{raw_token}' is ambiguous after removing its provenance "
+                    f"label: {choices}. Use a workspace-qualified project "
+                    "(workspace/project) to choose one."
+                )
         if not matches:
             unknown.append(raw_token)
             continue
