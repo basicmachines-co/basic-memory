@@ -1,11 +1,14 @@
 """Repository for managing NoteSection rows."""
 
 import hashlib
+from collections import defaultdict, deque
 from dataclasses import dataclass
+from itertools import batched
 from typing import Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from basic_memory import db
 from basic_memory.models import NoteSection
 from basic_memory.repository.relation_repository import current_relation_generation_statement
 from basic_memory.repository.repository import Repository
@@ -86,6 +89,7 @@ class NoteSectionRepository(Repository[NoteSection]):
         sections: Sequence[AcceptedSectionWrite],
     ) -> SectionGenerationWriteResult:
         """Replace sections only while the accepted content generation is current."""
+        await db.begin_sqlite_projection_write(session)
         # This helper is a shared note_content fence despite its historical relation name.
         current_generation = await session.scalar(
             current_relation_generation_statement(
@@ -100,22 +104,59 @@ class NoteSectionRepository(Repository[NoteSection]):
         if current_generation is None:
             return SectionGenerationWriteResult(generation_is_current=False)
 
-        await self.delete_by_fields(session, entity_id=entity_id)
-        rows = [
-            NoteSection(
-                project_id=self.project_id,
-                entity_id=entity_id,
-                heading=section.heading,
-                level=section.level,
-                heading_path=section.heading_path,
-                heading_path_digest=heading_path_digest(section.heading_path),
-                duplicate_index=section.duplicate_index,
-                start_line=section.start_line,
-                end_line=section.end_line,
-                start_offset=section.start_offset,
-                end_offset=section.end_offset,
+        # A literal slash and nested headings can produce the same joined path.
+        # Keep all candidates in document order, including legacy duplicate rows.
+        existing: dict[tuple[str, str, int, int], deque[NoteSection]] = defaultdict(deque)
+        query = (
+            self.select()
+            .where(NoteSection.entity_id == entity_id)
+            .execution_options(populate_existing=True)
+            .order_by(NoteSection.start_line)
+        )
+        for row in await session.scalars(query):
+            existing[row.heading_path_digest, row.heading, row.level, row.duplicate_index].append(
+                row
             )
-            for section in sections
-        ]
-        await self.add_all_no_return(session, rows)
+
+        for section in sections:
+            digest = heading_path_digest(section.heading_path)
+            key = (digest, section.heading, section.level, section.duplicate_index)
+            if matches := existing.get(key):
+                # A damaged path can still have the expected cached digest.
+                # Restore it even if none of the coordinates moved.
+                row = matches.popleft()
+                if row.heading_path != section.heading_path:
+                    row.heading_path = section.heading_path
+                if (row.start_line, row.end_line, row.start_offset, row.end_offset) == (
+                    section.start_line,
+                    section.end_line,
+                    section.start_offset,
+                    section.end_offset,
+                ):
+                    continue
+                row.start_line = section.start_line
+                row.end_line = section.end_line
+                row.start_offset = section.start_offset
+                row.end_offset = section.end_offset
+            else:
+                session.add(
+                    NoteSection(
+                        project_id=self.project_id,
+                        entity_id=entity_id,
+                        heading=section.heading,
+                        level=section.level,
+                        heading_path=section.heading_path,
+                        heading_path_digest=digest,
+                        duplicate_index=section.duplicate_index,
+                        start_line=section.start_line,
+                        end_line=section.end_line,
+                        start_offset=section.start_offset,
+                        end_offset=section.end_offset,
+                    )
+                )
+
+        removed = (row.id for rows in existing.values() for row in rows)
+        for ids in batched(removed, 500):
+            await self.delete_by_ids(session, list(ids))
+        await session.flush()
         return SectionGenerationWriteResult(generation_is_current=True)
