@@ -93,6 +93,7 @@ from basic_memory.mcp.workspace_project_index import (
     get_cached_default_project as _get_cached_default_project,
     match_workspace_identifier as _match_workspace_identifier_impl,
     resolve_workspace_project_from_index as _resolve_workspace_project_from_index,
+    resolve_workspace_project_literal as _resolve_workspace_project_literal,
     set_cached_active_project as _set_cached_active_project,
     set_cached_active_workspace as _set_cached_active_workspace,
     strip_project_source_label,
@@ -793,19 +794,31 @@ async def resolve_workspace_project_identifier(
             context=context, workspace_scope=workspace_identifier
         )
     try:
-        return await _resolve_workspace_project_from_index(index, project, context)
+        return await _resolve_workspace_project_literal(index, project, context)
     except WorkspaceProjectLookupMiss:
-        # Trigger: the lookup missed the session-cached index.
+        # Trigger: the literal spelling missed the session-cached index.
         # Why: a miss is exactly the signal the cache may be stale — projects
         #   created out-of-band (CLI, a teammate in a shared workspace) post-date
-        #   the index built at session start (#956).
-        # Outcome: rebuild the index once and retry; a second miss is authoritative
-        #   and its error (with the refreshed project list) propagates.
+        #   the index built at session start (#956). The literal spelling must be
+        #   retried here rather than stripped first: with 'Notes' cached and a
+        #   'Notes (local)' created since, stripping answered 'Notes' from the
+        #   stale snapshot and skipped the refresh entirely (#8791).
+        # Outcome: rebuild the index once and retry the same spelling; a second
+        #   miss is authoritative and only then falls back to the unlabelled
+        #   reading, whose own error propagates.
         logger.info(
             f"Workspace project lookup missed for '{project}'; refreshing index and retrying"
         )
         refreshed = await _ensure_workspace_project_index(context=context, force_refresh=True)
-        return await _resolve_workspace_project_from_index(refreshed, project, context)
+        try:
+            return await _resolve_workspace_project_literal(refreshed, project, context)
+        except WorkspaceProjectLookupMiss:
+            # Last tier only: bm_project_list's provenance label is display
+            # metadata, not part of the name, so a caller who pasted it still
+            # resolves once the exact spelling has missed twice. That helper
+            # re-raises when stripping changes nothing, and an ambiguity
+            # ValueError is never retried, so neither is hidden here.
+            return await _resolve_workspace_project_from_index(refreshed, project, context)
 
 
 async def _default_workspace_project_entry(
@@ -2064,14 +2077,6 @@ async def get_project_client(
     resolved_project = await resolve_project_parameter(project_identifier, context=context)
     config = ConfigManager().config
 
-    # Trigger: a caller pasted a bm_project_list line as the project ('main (local)').
-    # Why: local config is keyed by name, and an unknown name routes CLOUD by default,
-    #   so the label turned a decidable local lookup into a wrong-backend failure.
-    # Outcome: resolve the unlabelled spelling; a name registered in config with that
-    #   shape is still taken exactly as written (checked above).
-    if resolved_project and not project_id and resolved_project not in config.projects:
-        resolved_project = strip_project_source_label(resolved_project)
-
     factory_mode = is_factory_mode()
     explicit_cloud_routing = _explicit_routing() and not _force_local_mode()
     cloud_default_entry: WorkspaceProjectEntry | None = None
@@ -2100,6 +2105,19 @@ async def get_project_client(
                 f"Available projects: {project_names}"
             )
 
+    # Trigger: a caller pasted a bm_project_list line as the project ('main (local)').
+    # Why: local config is keyed by name, and an unknown name routes CLOUD by default,
+    #   so the label turned a decidable local lookup into a wrong-backend failure.
+    #   Only readings keyed by local config may use the stripped spelling: cloud
+    #   discovery can legitimately hold a project literally named 'Notes (local)'
+    #   beside a 'Notes', and stripping before that lookup chose the wrong one (#8791).
+    # Outcome: local reads use the unlabelled spelling unless config registers the
+    #   labelled name itself; cloud discovery sees the spelling as written and
+    #   decides with its own exact-first lookup.
+    local_project = resolved_project
+    if not project_id and resolved_project not in config.projects:
+        local_project = strip_project_source_label(resolved_project)
+
     # Step 2: Check explicit routing BEFORE workspace resolution
     # Trigger: CLI passed --local or --cloud
     # Why: explicit flags must be deterministic — skip workspace entirely for --local
@@ -2109,18 +2127,18 @@ async def get_project_client(
         await _clear_cached_active_workspace_for_local_route(context)
         with debug_span(
             "routing.client_session",
-            project_name=resolved_project,
+            project_name=local_project,
             route_mode=route_mode,
         ):
             logger.debug("Explicit local routing selected for project client")
-            async with get_client(project_name=resolved_project) as client:
-                active_project = await get_active_project(client, resolved_project, context)
+            async with get_client(project_name=local_project) as client:
+                active_project = await get_active_project(client, local_project, context)
                 yield client, active_project
         return
 
     # Step 3: Determine if cloud routing is needed
-    project_entry = config.project_entry(resolved_project)
-    project_mode = config.get_project_mode(resolved_project)
+    project_entry = config.project_entry(local_project)
+    project_mode = config.get_project_mode(local_project)
 
     # Trigger: identifier is a UUID (project_id) but local config keys by name only
     # Why: get_project_mode defaults to CLOUD for unknown identifiers; a UUID is
@@ -2196,7 +2214,7 @@ async def get_project_client(
             # identifier came out of config.projects, so it is the project name
             # verbatim — splitting a workspace off it would mangle a name that
             # legitimately contains '/'.
-            project_for_api = resolved_project
+            project_for_api = local_project
             workspace_id = project_entry.workspace_id
             active_ws = await _workspace_metadata_by_tenant_id(workspace_id, context=context)
         else:
@@ -2279,7 +2297,7 @@ async def get_project_client(
     await _clear_cached_active_workspace_for_local_route(context)
     with debug_span(
         "routing.client_session",
-        project_name=resolved_project,
+        project_name=local_project,
         route_mode=route_mode,
     ):
         logger.debug("Using default local ASGI routing for project client")
@@ -2288,7 +2306,7 @@ async def get_project_client(
         #   default to CLOUD for unknown identifiers, breaking pure-local routing.
         # Outcome: skip per-project routing for UUIDs — local mode routes every
         #   project through the same ASGI client; the API resolves the UUID below.
-        client_kwargs = {} if project_id else {"project_name": resolved_project}
+        client_kwargs = {} if project_id else {"project_name": local_project}
         async with get_client(**client_kwargs) as client:
-            active_project = await get_active_project(client, resolved_project, context)
+            active_project = await get_active_project(client, local_project, context)
             yield client, active_project

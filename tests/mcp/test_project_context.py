@@ -851,6 +851,101 @@ def _patch_index(monkeypatch, workspaces, entries):
     monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
 
 
+def _patch_refreshable_index(monkeypatch, stale, fresh):
+    """Install a stale cached index plus the index one force_refresh build returns.
+
+    Returns the recorded force_refresh values, so a test can tell a lookup that
+    refreshed from one that answered the stale snapshot.
+    """
+    import basic_memory.mcp.project_context as project_context
+
+    builds: list[bool] = []
+
+    async def fake_index(context=None, force_refresh=False, workspace_scope=None):
+        builds.append(force_refresh)
+        return fresh if force_refresh else stale
+
+    monkeypatch.setattr(project_context, "_ensure_workspace_project_index", fake_index)
+    return builds
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identifier", ["Notes (local)", "personal/Notes (local)"])
+async def test_a_newly_created_labelled_project_refreshes_before_stripping(monkeypatch, identifier):
+    """A labelled project created after the session started resolves as itself.
+
+    The stale snapshot only knows 'Notes', so stripping ' (local)' answers that
+    sibling and never refreshes (#8791). The literal spelling has to be tried
+    again against the refreshed index first.
+    """
+    from basic_memory.mcp.project_context import (
+        WorkspaceProjectEntry,
+        _build_workspace_project_index,
+        resolve_workspace_project_identifier,
+    )
+
+    personal = _workspace(
+        tenant_id="personal-tenant",
+        workspace_type="personal",
+        slug="personal",
+        name="Personal",
+        role="owner",
+        is_default=True,
+    )
+    notes = _project("Notes", id=1, external_id="bbbbbbbb-1111-1111-1111-111111111111")
+    labelled = _project("Notes (local)", id=2, external_id="cccccccc-1111-1111-1111-111111111111")
+    stale = _build_workspace_project_index(
+        (personal,), (WorkspaceProjectEntry(workspace=personal, project=notes),)
+    )
+    fresh = _build_workspace_project_index(
+        (personal,),
+        (
+            WorkspaceProjectEntry(workspace=personal, project=notes),
+            WorkspaceProjectEntry(workspace=personal, project=labelled),
+        ),
+    )
+    builds = _patch_refreshable_index(monkeypatch, stale, fresh)
+
+    resolved = await resolve_workspace_project_identifier(identifier)
+
+    assert resolved.project.external_id == "cccccccc-1111-1111-1111-111111111111"
+    assert builds == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_an_exact_labelled_project_does_not_refresh(monkeypatch):
+    """The literal spelling is authoritative: a hit needs no rebuild."""
+    from basic_memory.mcp.project_context import (
+        WorkspaceProjectEntry,
+        _build_workspace_project_index,
+        resolve_workspace_project_identifier,
+    )
+
+    personal = _workspace(
+        tenant_id="personal-tenant",
+        workspace_type="personal",
+        slug="personal",
+        name="Personal",
+        role="owner",
+        is_default=True,
+    )
+    notes = _project("Notes", id=1, external_id="bbbbbbbb-1111-1111-1111-111111111111")
+    labelled = _project("Notes (local)", id=2, external_id="cccccccc-1111-1111-1111-111111111111")
+    index = _build_workspace_project_index(
+        (personal,),
+        (
+            WorkspaceProjectEntry(workspace=personal, project=notes),
+            WorkspaceProjectEntry(workspace=personal, project=labelled),
+        ),
+    )
+    builds = _patch_refreshable_index(monkeypatch, index, index)
+
+    resolved = await resolve_workspace_project_identifier("Notes (local)")
+
+    assert resolved.project.external_id == "cccccccc-1111-1111-1111-111111111111"
+    assert True not in builds
+
+
 @pytest.mark.asyncio
 async def test_resolve_workspace_identifier_by_slug_tenant_id_and_name(monkeypatch):
     """Qualified routes resolve the workspace segment by slug, tenant_id, or display name."""
@@ -1687,6 +1782,77 @@ async def test_get_project_client_routes_duplicate_project_through_workspace_slu
         assert active_project.external_id == "team-main-id"
 
     assert seen == {"project_name": None, "workspace": "team-tenant"}
+
+
+@pytest.mark.asyncio
+async def test_get_project_client_keeps_a_literal_cloud_project_name(config_manager, monkeypatch):
+    """'Notes (local)' reaches cloud discovery verbatim, so it is not read as 'Notes'.
+
+    Two cloud projects may legitimately be named 'Notes' and 'Notes (local)'. Only
+    the workspace index can tell them apart, so stripping the label before the
+    lookup routed the caller to the wrong project (#8791).
+    """
+    from basic_memory.mcp.project_context import (
+        WorkspaceProjectEntry,
+        get_project_client,
+    )
+
+    config = config_manager.load_config()
+    config.projects = {}
+    config.cloud_api_key = "bmc_test123"
+    config_manager.save_config(config)
+
+    personal = _workspace(
+        tenant_id="personal-tenant",
+        workspace_type="personal",
+        slug="personal",
+        name="Personal",
+        role="owner",
+        is_default=True,
+    )
+    notes = _project("Notes", id=1, external_id="bbbbbbbb-1111-1111-1111-111111111111")
+    labelled = _project("Notes (local)", id=2, external_id="cccccccc-1111-1111-1111-111111111111")
+    _patch_index(
+        monkeypatch,
+        (personal,),
+        (
+            WorkspaceProjectEntry(workspace=personal, project=notes),
+            WorkspaceProjectEntry(workspace=personal, project=labelled),
+        ),
+    )
+
+    received: list[str] = []
+    seen: dict[str, object] = {}
+
+    async def fake_resolve_workspace_project_identifier(project_name, context=None):
+        received.append(project_name)
+        return WorkspaceProjectEntry(workspace=personal, project=labelled)
+
+    @asynccontextmanager
+    async def fake_get_client(project_name=None, workspace=None):
+        seen["project_name"] = project_name
+        seen["workspace"] = workspace
+        yield object()
+
+    async def fake_get_active_project(client, project_name, context=None, headers=None):
+        return _project(project_name, id=labelled.id, external_id=labelled.external_id)
+
+    monkeypatch.setattr(
+        "basic_memory.mcp.project_context.resolve_workspace_project_identifier",
+        fake_resolve_workspace_project_identifier,
+    )
+    monkeypatch.setattr("basic_memory.mcp.async_client.get_client", fake_get_client)
+    monkeypatch.setattr("basic_memory.mcp.async_client.is_factory_mode", lambda: True)
+    monkeypatch.setattr(
+        "basic_memory.mcp.project_context.get_active_project",
+        fake_get_active_project,
+    )
+
+    async with get_project_client(project="Notes (local)") as (_client, active_project):
+        assert active_project.external_id == "cccccccc-1111-1111-1111-111111111111"
+
+    assert received == ["Notes (local)"]
+    assert seen == {"project_name": None, "workspace": "personal-tenant"}
 
 
 @pytest.mark.asyncio

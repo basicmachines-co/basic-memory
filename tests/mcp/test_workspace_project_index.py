@@ -201,3 +201,42 @@ def test_exact_slug_still_beats_a_slugified_display_name():
     named = _workspace("tenant-b", "b", "Powered Now")
 
     assert find_workspace_identifier((named, slug_owner), "powered-now") is slug_owner
+
+
+def test_a_slugified_input_matches_a_workspace_slug():
+    """`Powered Now` names the workspace whose *slug* is `powered-now`, renamed display aside."""
+    workspace = _workspace("tenant-powered", "powered-now", "Renamed Org")
+
+    assert find_workspace_identifier((workspace,), "Powered Now") is workspace
+    assert match_workspace_identifier((workspace,), "Powered Now") is workspace
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["A,B", "B,A"])
+def test_a_slug_and_another_name_that_slugify_alike_are_ambiguous(reverse: bool):
+    """A's slug matches; B's display name matches. Neither may win by iteration order."""
+    slug_owner = _workspace("tenant-a", "powered-now", "Renamed Org")
+    name_owner = _workspace("tenant-b", "different-org", "Powered-Now")
+    workspaces = (name_owner, slug_owner) if reverse else (slug_owner, name_owner)
+
+    with pytest.raises(ValueError, match="matched multiple workspaces") as exc_info:
+        match_workspace_identifier(workspaces, "Powered Now")
+
+    message = str(exc_info.value)
+    assert "powered-now" in message
+    assert "different-org" in message
+
+    # find_workspace_identifier raises too: returning None would report "not found"
+    # for a spelling that in fact names two workspaces.
+    with pytest.raises(ValueError, match="matched multiple workspaces"):
+        find_workspace_identifier(workspaces, "Powered Now")
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["A,B", "B,A"])
+def test_exact_slug_and_exact_display_name_keep_priority(reverse: bool):
+    """The new tier is last: A answers its own slug and its own display name."""
+    slug_owner = _workspace("tenant-a", "powered-now", "Renamed Org")
+    name_owner = _workspace("tenant-b", "different-org", "Powered-Now")
+    workspaces = (name_owner, slug_owner) if reverse else (slug_owner, name_owner)
+
+    assert find_workspace_identifier(workspaces, "powered-now") is slug_owner
+    assert find_workspace_identifier(workspaces, "Renamed Org") is slug_owner

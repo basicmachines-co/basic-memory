@@ -297,9 +297,9 @@ def find_workspace_identifier(
 ) -> WorkspaceInfo | None:
     """Resolve a qualified route segment by slug, tenant_id, then display name.
 
-    Display names are also matched by their slugified spelling, last: after exact
-    slug, tenant_id and name, a name whose permalink matches is the same workspace
-    as far as a caller copying it from bm_project_list can tell.
+    A slug or display name whose permalink matches the caller's spelling is also
+    matched, last: after exact slug, tenant_id and name, a workspace whose slug
+    *or* name permalinks to the same string is the one copied from bm_project_list.
 
     Returns None when nothing matches, so a caller probing whether a segment
     *is* a workspace can ask without catching. The precedence lives here only:
@@ -337,24 +337,35 @@ def find_workspace_identifier(
     if name_matches:
         return name_matches[0]
 
-    # Trigger: the caller wrote a workspace's display name with spaces or caps the
-    #   slug does not carry ('Powered Now' beside slug 'powered-now').
+    # Trigger: the caller wrote a workspace's slug or display name with spaces or
+    #   caps the stored spelling does not carry ('Powered Now' beside slug
+    #   'powered-now', or beside display name 'Renamed Org').
     # Why: bm_project_list shows names and slugs, so either gets pasted; exact tiers
-    #   above keep slug, tenant_id and exact-name priority intact.
-    # Outcome: resolve when exactly one workspace's display name slugifies to the
-    #   same permalink; a collision raises the same disambiguation error names do.
+    #   above keep slug, tenant_id and exact-name priority intact, and both sources
+    #   are compared because the slug that matches may belong to a workspace whose
+    #   display name does not. Comparing normalized names alone silently chose the
+    #   workspace with the matching *name* (B: slug 'different-org', name
+    #   'Powered-Now') over the one the caller meant (A: slug 'powered-now'), so the
+    #   answer depended on which workspace the caller was shown.
+    # Outcome: resolve when exactly one workspace's slug or display name slugifies
+    #   to the same permalink, else raise the same disambiguation error names do —
+    #   A beside B is ambiguous in either iteration order, never silently B.
     slugified = generate_permalink(workspace_identifier)
-    slugified_matches = [
-        workspace for workspace in workspaces if generate_permalink(workspace.name) == slugified
-    ]
+    slugified_matches: dict[str, WorkspaceInfo] = {}
+    for workspace in workspaces:
+        if slugified in (
+            generate_permalink(workspace.slug),
+            generate_permalink(workspace.name),
+        ):
+            slugified_matches[workspace.tenant_id] = workspace
     if len(slugified_matches) > 1:
-        candidates = ", ".join(workspace.slug for workspace in slugified_matches)
+        candidates = ", ".join(workspace.slug for workspace in slugified_matches.values())
         raise ValueError(
             f"Workspace '{workspace_identifier}' matched multiple workspaces "
             f"(slugs: {candidates}). Use the workspace slug or tenant_id to disambiguate."
         )
     if slugified_matches:
-        return slugified_matches[0]
+        return next(iter(slugified_matches.values()))
 
     return None
 
@@ -518,6 +529,12 @@ async def resolve_workspace_project_from_index(
     The spelling is tried exactly first, so a project whose own name ends in
     ' (local)' still resolves as itself. Only a miss retries the same spelling
     without bm_project_list's source label, which callers paste verbatim.
+
+    That retry needs a second look at the same snapshot, which is fine for one
+    snapshot. A caller that can rebuild the index should use the literal variant
+    next door, refresh on a miss, and strip only after both literal attempts: a
+    stale snapshot cannot tell 'Notes' from a 'Notes (local)' created since, so
+    stripping first returns the wrong project without ever refreshing (#8791).
     """
     try:
         return await _resolve_project_from_index(index, project, context)
@@ -526,3 +543,20 @@ async def resolve_workspace_project_from_index(
         if unlabelled == project:
             raise
         return await _resolve_project_from_index(index, unlabelled, context)
+
+
+async def resolve_workspace_project_literal(
+    index: WorkspaceProjectIndex,
+    project: str,
+    context: Optional[Context] = None,
+) -> WorkspaceProjectEntry:
+    """Resolve a project by the spelling exactly as written, never stripping labels.
+
+    A project really named 'Notes (local)' resolves as itself even beside a
+    'Notes' sibling, which is what lets a caller with refresh ability keep the
+    literal reading authoritative. The label retry deliberately lives one level
+    up (resolve_workspace_project_from_index for one-snapshot callers,
+    resolve_workspace_project_identifier for routing) because it belongs after
+    the refresh: a stale snapshot cannot tell 'Notes' from 'Notes (local)'.
+    """
+    return await _resolve_project_from_index(index, project, context)
