@@ -197,7 +197,7 @@ async def test_the_returned_path_feeds_back(client, test_project):
 async def test_existing_note_is_refused_without_overwrite(client, test_project):
     await bm_write(identifier="notes/a.md", content="One", project=test_project.name)
 
-    with pytest.raises(ToolError, match="^ALREADY_EXISTS:.*\nTry instead: bm_edit"):
+    with pytest.raises(ToolError, match="^ALREADY_EXISTS:.*\nTry instead: bm_read"):
         await bm_write(
             identifier="notes/a.md", content="Two", overwrite=False, project=test_project.name
         )
@@ -622,7 +622,7 @@ async def test_existing_note_hint_names_the_qualified_path(client, test_project)
     prefix = test_project.permalink
     await bm_write(identifier=f"{prefix}/notes/a.md", content="One", project=test_project.name)
 
-    with pytest.raises(ToolError, match=f"bm_edit\\(identifier='{prefix}/notes/a.md'"):
+    with pytest.raises(ToolError, match=f"bm_read\\(identifier='{prefix}/notes/a.md'"):
         await bm_write(
             identifier=f"{prefix}/notes/a.md",
             content="Two",
@@ -658,3 +658,39 @@ async def test_note_type_is_validated_as_an_argument(client, test_project, note_
     assert "note_type" in result.content[0].text  # pyright: ignore[reportAttributeAccessIssue]
     with pytest.raises(ToolError, match="^NOT_FOUND:"):
         await bm_read(identifier="notes/typed.md", project=test_project.name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ["", "Body\n", "---\ntype: plan\nstatus: draft\n---\n\nBody\n"])
+async def test_identical_create_returns_the_saved_revision(client, test_project, content):
+    args = dict(identifier="notes/plan.md", project=test_project.name, content=content)
+    first = await write_json(**args)
+    second = await write_json(**args)
+
+    assert second["action"] == "unchanged"
+    assert second["checksum"] == first["checksum"]
+    assert (await write_text(**args)).startswith("Already written: notes/plan.md")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"content": "Body "},
+        {"content": "---\npermalink: other\n---\n\nBody"},
+        {"tags": ["different"]},
+        {"metadata": {"priority": "1"}},
+        {"note_type": "plan"},
+    ],
+)
+async def test_create_requires_an_exact_match(client, test_project, changed):
+    args = dict(
+        identifier="notes/plan.md",
+        project=test_project.name,
+        content="Body",
+        metadata={"priority": 1},
+    )
+    first = await write_json(**args)
+    with pytest.raises(ToolError, match="^ALREADY_EXISTS:"):
+        await write_text(**(args | changed))
+    assert (await write_json(**args))["checksum"] == first["checksum"]

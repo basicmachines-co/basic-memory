@@ -72,7 +72,15 @@ from basic_memory.services.note_write_lock_timeout import (
 from basic_memory.schemas.base import Entity as EntitySchema
 from basic_memory.schemas.request import EditEntityRequest
 from basic_memory.repository.entity_repository import EntityRepository
+from basic_memory.indexing.note_content_read_repair_runner import (
+    NoteContentReadView,
+    note_content_response_payload_from_read_view,
+)
+from basic_memory.models import Entity
+from basic_memory.repository.note_content_repository import NoteContentRepository
+from basic_memory.services.note_preparation import matches_note_create
 from basic_memory.services.note_write_outcomes import (
+    Unchanged,
     AlreadyExists,
     Created,
     Updated,
@@ -235,6 +243,22 @@ class _TimedCommit[T]:
             return await self._transaction.__aexit__(exc_type, exc, traceback)
         with logfire.span("note write commits accepted transaction"):
             return await self._transaction.__aexit__(None, None, None)
+
+
+async def _existing_create_outcome(
+    session: AsyncSession, entity: Entity, location: NoteLocation, data: EntitySchema
+) -> AlreadyExists | Unchanged:
+    """Only an exact match against accepted Markdown can acknowledge a create retry."""
+    conflict = AlreadyExists(data.file_path, location)
+    stored = await NoteContentRepository(project_id=entity.project_id).get_by_entity_id(
+        session, entity.id
+    )
+    if stored is None or not matches_note_create(data, stored.markdown_content, entity.permalink):
+        return conflict
+    payload = note_content_response_payload_from_read_view(
+        NoteContentReadView(entity=entity, note_content=stored)
+    )
+    return Unchanged(payload) if payload is not None else conflict
 
 
 @asynccontextmanager
@@ -715,7 +739,9 @@ class NoteContentMutationService:
                     # the request can belong to a different note, such as one moved
                     # away from this path that kept its permalink (#1634).
                     if not overwrite:
-                        return AlreadyExists(data.file_path, existing_note)
+                        return await _existing_create_outcome(
+                            session, existing, existing_note, data
+                        )
                     target = existing_note
                 elif overwrite:
                     # A supplied frontmatter permalink is the identity preparation

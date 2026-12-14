@@ -411,6 +411,15 @@ async def _build_prepared_write(
     )
 
 
+def matches_note_create(schema: EntitySchema, markdown: str, permalink: str | None) -> bool:
+    """Compare the exact create rendering, including any explicit permalink."""
+    candidate = schema.model_copy()
+    overrides = _apply_schema_frontmatter_overrides(candidate)
+    if overrides and overrides.frontmatter.permalink != permalink:
+        return False
+    return schema_to_markdown(candidate, permalink=permalink or "") == markdown
+
+
 async def prepare_create_entity_content(
     dependencies: NotePreparationDependencies,
     schema: EntitySchema,

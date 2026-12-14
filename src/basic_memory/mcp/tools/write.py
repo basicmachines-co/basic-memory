@@ -47,6 +47,7 @@ from basic_memory.schemas.v2.note_write import (
     NoteRevisionConflict,
     NoteTargetMoved,
     NoteUpdated,
+    NoteUnchanged,
 )
 from basic_memory.utils import coerce_dict, nfc_path, parse_tags, validate_project_path
 
@@ -69,11 +70,14 @@ class NotePlacement:
         "Create or replace a Basic Memory note. Give a file path as `identifier` "
         "('notes/plan.md'), or `title` plus `directory`. With a path the file lands exactly "
         "there and the title comes from the content's frontmatter, then `title`, then the "
-        "file name. An existing note is an error unless `overwrite=true`; pass "
+        "file name. Without overwrite, identical Markdown returns unchanged. Other existing notes "
+        "require `overwrite=true`. After a timeout, read back before retrying. Pass "
         "`expected_checksum` (from bm_read) to replace only the revision you read. Overwrite "
         "replaces the body; frontmatter keys the note already has are kept unless the new "
         "content or arguments set them, or `replace_frontmatter=true` drops them. To change "
-        "part of a note use bm_edit. Content may "
+        "part of a note after reading it, use bm_edit(identifier='notes/plan.md', "
+        "command='find_replace', find_text='Draft', content='Ready', "
+        "expected_checksum=checksum, project='main'). Content may "
         "hold frontmatter, observations "
         "('- [category] fact #tag') and relations ('- relation_type [[Other Note]]'). "
         "`output_format='json'` returns action, title, permalink, file_path and checksum, "
@@ -275,15 +279,16 @@ async def bm_write(
                 action = "created"
             case NoteUpdated(entity=written):
                 action = "updated"
+            case NoteUnchanged(entity=written):
+                action = "unchanged"
             case NoteAlreadyExists(file_path=file_path):
                 shown = target.paths.path(file_path)
                 raise refusal(
                     "ALREADY_EXISTS",
                     f"A note already exists at '{shown}'. Nothing was written.",
                     try_instead=(
-                        f"bm_edit(identifier={shown!r}, command='append', content='...', "
-                        f"project={project!r}) to add to it, or "
-                        f"bm_write(..., project={project!r}, overwrite=true) to replace it"
+                        f"bm_read(identifier={shown!r}, project={project!r}) to check what was "
+                        "saved before editing or replacing it with expected_checksum"
                     ),
                     output_format=output_format,
                 )

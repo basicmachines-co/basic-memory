@@ -38,7 +38,8 @@ prefix, especially in writes.
 The title comes from the content's frontmatter `title:`, then the `title`
 argument, then the file name. A `# Heading` in the content does not set it.
 
-Writing over an existing note is an `ALREADY_EXISTS` error unless
+Without overwrite, an exact match returns `unchanged` and the existing checksum.
+Different Markdown at the same path raises `ALREADY_EXISTS` unless
 `overwrite=true`. Pass `expected_checksum` (from bm_read) to replace a note only
 if it is still the revision you read. To change part of a note, use bm_edit.
 
@@ -91,8 +92,8 @@ bm_write(title="Release Checklist", directory="plans",
 
 bm_write(identifier="plans/launch-plan.md", content="# again", project="demo")
 # → error: ALREADY_EXISTS: A note already exists at 'plans/launch-plan.md'. Nothing was written.
-#   Try instead: bm_edit(identifier='plans/launch-plan.md', command='append', content='...', project='demo')
-#   to add to it, or bm_write(..., project='demo', overwrite=true) to replace it
+#   Try instead: bm_read(identifier='plans/launch-plan.md', project='demo') to check
+#   what was saved before editing or replacing it with expected_checksum
 ```
 
 ## GOTCHAS
@@ -103,7 +104,7 @@ bm_write(identifier="plans/launch-plan.md", content="# again", project="demo")
   (`Release Checklist.md`); its permalink is the slug (`release-checklist`).
 - A folder name the model would rewrite (unsupported characters) is refused
   rather than silently changed.
-- `replace_frontmatter` does not imply `overwrite`. Without it, an existing note
+- `replace_frontmatter` does not imply `overwrite`. Without it, a differing note
   is still an `ALREADY_EXISTS` error; on a new note the flag changes nothing.
 
 ## SEE ALSO

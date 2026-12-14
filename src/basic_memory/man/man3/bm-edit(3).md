@@ -42,6 +42,10 @@ Pass `expected_checksum` (from bm_read) to edit only the revision you read; a
 changed note is a `REVISION_CONFLICT` error carrying the current checksum. A
 missing note is an error; create notes with bm_write.
 
+After a timeout or conflict, read the note again. Check whether the edit
+already landed before applying it with a fresh checksum. Repeating an append
+or prepend can duplicate text.
+
 ## PARAMETERS
 
 - **identifier** (string, required) — The note or file: a file path ('notes/plan.md'), permalink, memory:// URL, exact title, or external id.

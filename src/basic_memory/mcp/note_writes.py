@@ -10,7 +10,7 @@ from typing import Any, Literal
 from basic_memory.mcp.note_targets import PathQualifier
 from basic_memory.schemas.v2.entity import EntityResponseV2
 
-type NoteChangeAction = Literal["created", "updated", "edited", "moved"]
+type NoteChangeAction = Literal["created", "updated", "edited", "moved", "unchanged"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +71,8 @@ class NoteChange:
     def text_lines(self, *, detail: str | None = None) -> list[str]:
         """Report the accepted revision, whose derived graph may not be indexed yet."""
         match self.action:
+            case "unchanged":
+                headline = f"Already written: {self.file_path}. Nothing changed."
             case "moved":
                 headline = f"Moved {self.previous_file_path} to {self.file_path}"
             case "created" | "updated" | "edited":
