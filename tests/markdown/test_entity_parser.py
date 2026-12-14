@@ -488,3 +488,34 @@ async def test_malformed_qualifier_logs_diagnostic_with_file_path(entity_parser)
 #     assert entity.frontmatter.title == "invalid_yaml.md"
 #     assert entity.frontmatter.type == "note"
 #     assert entity.content.strip() == "# Invalid YAML Frontmatter"
+
+
+def test_only_list_items_start_observations():
+    content = dedent("""
+        ### #3261 · reviewer
+
+        Waiting on #2317 and [[Core]].
+
+        [decision] This is ordinary prose.
+
+        - [decision] Ship #2317
+          - Follow up #later
+
+          A second paragraph mentions #2318.
+
+        - ### Heading inside a list #2319
+
+        > - [note] Quoted example #2320
+
+        1. [note] Ordered item
+    """)
+
+    entity = parse(content)
+
+    assert [obs.content for obs in entity.observations] == [
+        "Ship #2317",
+        "Follow up #later",
+        "Ordered item",
+    ]
+    assert entity.observations[0].tags == ["2317"]
+    assert [relation.target for relation in entity.relations] == ["Core"]
