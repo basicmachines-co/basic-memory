@@ -16,8 +16,10 @@ from basic_memory.repository.accepted_note_vector_cleanup import (
     delete_project_index_vector_rows,
 )
 from basic_memory.repository.postgres_fts_chunks import (
-    slice_postgres_fts_chunk_json_batches,
-    split_postgres_fts_chunks,
+    SEARCH_ROW_CHANGED,
+    SearchDocument,
+    prune_search_rows,
+    reconcile_fts_chunks,
 )
 from basic_memory.repository.script_ngrams import build_script_ngrams, script_ngram_inputs
 
@@ -84,42 +86,7 @@ UPSERT_ACCEPTED_NOTE_SEARCH_SQL = text(
         category = EXCLUDED.category,
         created_at = EXCLUDED.created_at,
         updated_at = EXCLUDED.updated_at
-    """
-)
-
-INSERT_ACCEPTED_NOTE_FTS_CHUNKS_SQL = text(
-    """
-    INSERT INTO search_index_fts_chunks (
-        project_id,
-        search_index_id,
-        search_index_type,
-        chunk_index,
-        chunk_text,
-        script_ngrams
-    )
-    SELECT
-        :project_id,
-        chunk.search_index_id,
-        chunk.search_index_type,
-        chunk.chunk_index,
-        chunk.chunk_text,
-        chunk.script_ngrams
-    FROM jsonb_to_recordset(CAST(:chunks AS JSONB)) AS chunk(
-        search_index_id INTEGER,
-        search_index_type VARCHAR,
-        chunk_index INTEGER,
-        chunk_text TEXT,
-        script_ngrams TEXT
-    )
-    """
-)
-
-DELETE_ACCEPTED_NOTE_FTS_CHUNKS_SQL = text(
-    """
-    DELETE FROM search_index_fts_chunks
-    WHERE project_id = :project_id
-      AND search_index_id = :search_index_id
-      AND search_index_type = :search_index_type
+    WHERE {SEARCH_ROW_CHANGED}
     """
 )
 
@@ -159,20 +126,6 @@ def accepted_note_search_insert_params(
     }
 
 
-def accepted_note_fts_chunk_params(row: AcceptedNoteSearchRow) -> list[SearchIndexSqlParams]:
-    """Build bounded full-content FTS chunk rows for one accepted-note search row."""
-    return [
-        {
-            "search_index_id": row.id,
-            "search_index_type": row.item_type,
-            "chunk_index": chunk_index,
-            "chunk_text": chunk_text,
-            "script_ngrams": build_script_ngrams(chunk_text),
-        }
-        for chunk_index, chunk_text in split_postgres_fts_chunks(row.content_snippet)
-    ]
-
-
 class AcceptedNoteSearchRepository:
     """Explicit-session repository for accepted-note hot search refreshes."""
 
@@ -197,11 +150,12 @@ class AcceptedNoteSearchRepository:
                 f"does not match repository project_id {self.project_id}"
             )
 
-        await session.execute(
-            DELETE_ACCEPTED_NOTE_SEARCH_SQL,
-            {"entity_id": row.entity_id, "project_id": row.project_id},
-        )
         is_sqlite = session.get_bind().dialect.name == "sqlite"
+        documents = [SearchDocument(row.id, row.item_type, row.permalink, row.content_snippet)]
+        if is_sqlite:
+            await self.delete_entity(session, row.entity_id)
+        else:
+            await prune_search_rows(session, self.project_id, row.entity_id, documents)
         # Script n-grams scale with note size and are pure CPU work. Building them in a
         # worker thread keeps one large edit from stalling every other request on the loop.
         insert_params = await asyncio.to_thread(
@@ -210,27 +164,8 @@ class AcceptedNoteSearchRepository:
             include_full_content_grams=is_sqlite,
         )
         await session.execute(accepted_note_search_insert_statement(session), insert_params)
-        if is_sqlite:
-            return
-
-        # An upsert can move an older permalink owner's chunks through ON UPDATE CASCADE.
-        # Clear the final parent key before installing this accepted note's replacements.
-        await session.execute(
-            DELETE_ACCEPTED_NOTE_FTS_CHUNKS_SQL,
-            {
-                "project_id": row.project_id,
-                "search_index_id": row.id,
-                "search_index_type": row.item_type,
-            },
-        )
-        chunk_batches = await asyncio.to_thread(
-            lambda: slice_postgres_fts_chunk_json_batches(accepted_note_fts_chunk_params(row))
-        )
-        for chunks_json in chunk_batches:
-            await session.execute(
-                INSERT_ACCEPTED_NOTE_FTS_CHUNKS_SQL,
-                {"project_id": row.project_id, "chunks": chunks_json},
-            )
+        if not is_sqlite:
+            await reconcile_fts_chunks(session, self.project_id, documents)
 
     async def delete_entity(
         self,

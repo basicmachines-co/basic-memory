@@ -195,3 +195,47 @@ async def test_any_other_database_failure_still_raises(
         await search_service.index_entity_data(entity, content="replacement body")
 
     assert await _projection(search_service, entity) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres
+async def test_postgres_refresh_preserves_equal_chunks_and_repairs_gaps(
+    db_backend, search_service, full_entity, entity_repository, session_maker
+):
+    if db_backend != "postgres":
+        pytest.skip("PostgreSQL stores full-text chunks separately")
+    entity = await _reload(session_maker, entity_repository, full_entity)
+
+    async def versions():
+        async with db.scoped_session(session_maker) as session:
+            result = await session.execute(
+                text("""
+                SELECT chunk_index, xmin::text, chunk_text FROM search_index_fts_chunks
+                WHERE search_index_id = :id AND search_index_type = 'entity' AND project_id = :project
+            """),
+                {"id": entity.id, "project": entity.project_id},
+            )
+            return {index: (version, content) for index, version, content in result}
+
+    body = "prefix " * 2000
+    await search_service.index_entity_data(entity, content=body)
+    before = await versions()
+    assert len(before) == 3
+    async with db.scoped_session(session_maker) as session:
+        await session.execute(
+            text("""
+            DELETE FROM search_index_fts_chunks WHERE search_index_id = :id
+            AND search_index_type = 'entity' AND project_id = :project AND chunk_index = 1
+        """),
+            {"id": entity.id, "project": entity.project_id},
+        )
+
+    await search_service.index_entity_data(entity, content=body + "newtail")
+    after = await versions()
+    assert after[0] == before[0]
+    assert after[1][1] == before[1][1]
+    assert after[2][1].endswith("newtail")
+    await search_service.index_entity_data(entity, content="short")
+    remaining = await versions()
+    assert list(remaining) == [0]
+    assert remaining[0][1] == "short"

@@ -129,6 +129,12 @@ class SearchRepository(Protocol):
         """Index a single item, inside ``session``'s transaction when one is given."""
         ...
 
+    async def replace_entity_rows(
+        self, entity_id: int, rows: list[SearchIndexRow], session: AsyncSession
+    ) -> None:
+        """Publish the full search projection in the caller's transaction."""
+        ...
+
     async def bulk_index_items(
         self, search_index_rows: List[SearchIndexRow], session: AsyncSession | None = None
     ) -> None:
