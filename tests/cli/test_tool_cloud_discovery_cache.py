@@ -25,6 +25,8 @@ from basic_memory.mcp.tools import bm_read
 from basic_memory.schemas.cloud import WorkspaceInfo, WorkspaceListResponse
 from basic_memory.schemas.project_info import ProjectItem, ProjectList
 
+_NOTE_EXTERNAL_ID = "33333333-3333-3333-3333-333333333333"
+
 
 class _Cloud:
     """Two workspaces, plus the requests the mocked cloud received."""
@@ -32,6 +34,7 @@ class _Cloud:
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.paths: list[str] = []
         self.project_listings: list[str | None] = []
+        self.entity_calls: list[tuple[str, bool]] = []
         self.workspaces = (
             WorkspaceInfo(
                 tenant_id="ws-tenant",
@@ -118,12 +121,14 @@ class _Cloud:
         return httpx.Response(404, json={"detail": f"unexpected path {path}"})
 
 
-def _read_without_the_note_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+def _read_without_the_note_fetch(
+    monkeypatch: pytest.MonkeyPatch, entity_calls: list[tuple[str, bool]]
+) -> None:
     """Answer the note itself, so the test measures discovery only."""
 
     async def fake_resolve_note(*args, **kwargs):
         return SimpleNamespace(
-            external_id="33333333-3333-3333-3333-333333333333",
+            external_id=_NOTE_EXTERNAL_ID,
             file_path="todo.md",
             title="todo",
         )
@@ -132,7 +137,10 @@ def _read_without_the_note_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
         def __init__(self, client, project_external_id) -> None:
             self.__dict__["client"] = client
 
-        async def get_entity(self, external_id: str) -> SimpleNamespace:
+        async def get_entity(
+            self, external_id: str, *, include_content: bool = True
+        ) -> SimpleNamespace:
+            entity_calls.append((external_id, include_content))
             return SimpleNamespace(
                 external_id=external_id,
                 title="todo",
@@ -161,8 +169,9 @@ def _read(project: str) -> str:
 
 @pytest.fixture
 def cloud(isolated_home, monkeypatch):
-    _read_without_the_note_fetch(monkeypatch)
-    return _Cloud(monkeypatch)
+    cloud = _Cloud(monkeypatch)
+    _read_without_the_note_fetch(monkeypatch, cloud.entity_calls)
+    return cloud
 
 
 def test_two_cloud_tool_runs_share_one_discovery(cloud) -> None:
@@ -172,11 +181,14 @@ def test_two_cloud_tool_runs_share_one_discovery(cloud) -> None:
 
     first = _read("ws/main")
     assert "todo" in first
+    # Metadata only: one entity read per run, never the note body.
+    assert cloud.entity_calls == [(_NOTE_EXTERNAL_ID, False)]
     assert cloud.paths.count("/workspaces/") == 1
     assert cloud.project_listings == ["ws-tenant"]
 
     second = _read("ws/main")
     assert "todo" in second
+    assert cloud.entity_calls == [(_NOTE_EXTERNAL_ID, False)] * 2
     # No workspace listing, no project listing: both came off the disk cache.
     assert cloud.paths.count("/workspaces/") == 1
     assert cloud.project_listings == ["ws-tenant"]
