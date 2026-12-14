@@ -50,6 +50,8 @@ from basic_memory.indexing.models import (
     IndexedRelation,
     IndexingBatchResult,
 )
+from basic_memory.indexing.models import RelationTargetRequest
+from basic_memory.indexing.note_content_reconciler import NoteContentReconciler
 from basic_memory.indexing.project_index_coordinator import (
     ProjectIndexChangeDetector,
     ProjectIndexObservedFileSource,
@@ -59,7 +61,6 @@ from basic_memory.indexing.project_index_maintenance import (
     ProjectIndexMoveRun,
     StoreProjectIndexMaintenanceRunner,
 )
-from basic_memory.indexing.models import RelationTargetRequest
 from basic_memory.indexing.relation_resolution import (
     RepositoryRelationResolutionRuntime,
     ResolvedRelationTarget,
@@ -77,6 +78,7 @@ from basic_memory.repository.note_content_repository import (
     AcceptedNoteContentWrite,
     NoteContentRepository,
 )
+from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.repository.relation_repository import (
     PendingRelationSearchRefresh,
     ResolvedRelationWrite,
@@ -1476,6 +1478,155 @@ async def test_local_project_index_move_updates_permalink_when_configured(
     assert len(results) == 1
     assert results[0].permalink == expected_permalink
     assert results[0].file_path == "archive/renamed-note.md"
+
+
+async def test_local_project_index_move_versions_a_permalink_rewrite(
+    test_project: Project,
+    project_config,
+    entity_repository,
+    session_maker: async_sessionmaker[AsyncSession],
+    app_config,
+    config_manager,
+    monkeypatch,
+) -> None:
+    """A move that rewrites the note's bytes journals them as a new accepted revision.
+
+    Two different byte payloads must never share one db_version: the promotion guard
+    reads the accepted history by `MAX(db_version)`, so a rewrite recorded at the
+    pre-move version leaves the pre-move bytes looking current and restoring them
+    would silently roll the note back.
+    """
+    del monkeypatch
+    app_config.update_permalinks_on_move = True
+    config_manager.save_config(app_config)
+
+    original_path = project_config.home / "notes" / "stale-me.md"
+    moved_path = project_config.home / "archive" / "stale-me.md"
+    original_path.parent.mkdir(parents=True, exist_ok=True)
+    moved_path.parent.mkdir(parents=True, exist_ok=True)
+    original_path.write_text("# Stale Me\n\nThis note moves and rewrites.\n", encoding="utf-8")
+
+    first = await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+        force_full=True,
+    )
+    assert first.batch_results[0].file_results[0].status == IndexFileJobStatus.processed
+
+    async with db.scoped_session(session_maker) as session:
+        original_entity = await entity_repository.get_by_file_path(session, "notes/stale-me.md")
+        assert original_entity is not None
+        original_note_content = await NoteContentRepository(test_project.id).get_by_entity_id(
+            session,
+            original_entity.id,
+        )
+    assert original_note_content is not None
+    entity_id = original_entity.id
+    pre_move_bytes = original_path.read_bytes()
+    pre_move_checksum = original_note_content.db_checksum
+    assert (original_note_content.db_version, original_note_content.file_version) == (1, 1)
+
+    original_path.rename(moved_path)
+    second = await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+    )
+    assert second.moved_files == 1
+
+    async with db.scoped_session(session_maker) as session:
+        moved_entity = await entity_repository.get_by_file_path(session, "archive/stale-me.md")
+        assert moved_entity is not None
+        moved_note_content = await NoteContentRepository(test_project.id).get_by_entity_id(
+            session,
+            moved_entity.id,
+        )
+    assert moved_note_content is not None
+    moved_permalink = moved_entity.permalink
+    moved_checksum = moved_note_content.db_checksum
+    assert moved_checksum != pre_move_checksum
+    assert sha256(moved_path.read_bytes()).hexdigest() == moved_checksum
+    assert (moved_note_content.db_version, moved_note_content.file_version) == (2, 2)
+
+    async with db.scoped_session(session_maker) as session:
+        journal = list(
+            await ProjectRepository().list_accepted_note_changes(session, test_project.id)
+        )
+    # Each byte payload keeps its own revision: the pre-move checksum stays at v1,
+    # and the rewrite carries v2 rather than overwriting v1 with different bytes.
+    assert [
+        (row.operation, row.db_version, row.db_checksum)
+        for row in journal
+        if row.entity_id == entity_id
+    ] == [
+        ("created", 1, pre_move_checksum),
+        ("moved", 2, moved_checksum),
+    ]
+
+    # Storage falling back to the pre-move bytes names a superseded accepted
+    # version, so the promotion guard refuses it instead of rolling the note back.
+    moved_path.write_bytes(pre_move_bytes)
+    async with db.scoped_session(session_maker) as session:
+        entity = await session.get(Entity, entity_id)
+    assert entity is not None
+    stale_result = await NoteContentReconciler(
+        note_content_repository=NoteContentRepository(project_id=test_project.id),
+        session_maker=session_maker,
+        promotion_confirmation_reader=None,
+    ).reconcile(
+        entity=entity,
+        markdown_content=pre_move_bytes.decode("utf-8"),
+        observed_at=None,
+        source="index",
+    )
+    assert stale_result.status == "deferred"
+
+    async with db.scoped_session(session_maker) as session:
+        refused_note_content = await NoteContentRepository(test_project.id).get_by_entity_id(
+            session,
+            entity_id,
+        )
+        refused_entity = await session.get(Entity, entity_id)
+        refused_journal = list(
+            await ProjectRepository().list_accepted_note_changes(session, test_project.id)
+        )
+    assert refused_note_content is not None
+    assert refused_entity is not None
+    assert (refused_note_content.db_version, refused_note_content.db_checksum) == (
+        2,
+        moved_checksum,
+    )
+    assert refused_note_content.file_write_status == "external_change_detected"
+    assert refused_note_content.last_materialization_error == (
+        "Storage holds an older accepted version (v1); accepted v2 was kept"
+    )
+    assert refused_entity.permalink == moved_permalink
+    assert len(refused_journal) == len(journal)
+
+    # A genuine later edit is still a new accepted version, not a rollback.
+    edited_markdown = "# Stale Me\n\nThis note was edited after the move.\n"
+    moved_path.write_text(edited_markdown, encoding="utf-8")
+    async with db.scoped_session(session_maker) as session:
+        entity = await session.get(Entity, entity_id)
+    assert entity is not None
+    edited_result = await NoteContentReconciler(
+        note_content_repository=NoteContentRepository(project_id=test_project.id),
+        session_maker=session_maker,
+        promotion_confirmation_reader=None,
+    ).reconcile(
+        entity=entity,
+        markdown_content=edited_markdown,
+        observed_at=None,
+        source="index",
+    )
+    assert (edited_result.status, edited_result.generation) == ("current", 3)
+
+    async with db.scoped_session(session_maker) as session:
+        journal = list(
+            await ProjectRepository().list_accepted_note_changes(session, test_project.id)
+        )
+    assert [(row.operation, row.db_version) for row in journal if row.entity_id == entity_id][
+        -1
+    ] == ("updated", 3)
 
 
 async def test_local_project_index_treats_rename_over_existing_path_as_modify_and_delete(
