@@ -25,6 +25,7 @@ from httpx import HTTPStatusError
 from basic_memory.document_ingestion.csv_extractor import CSV_MEDIA_TYPE, CsvExtractor
 from basic_memory.document_ingestion.markitdown_extractor import markitdown_extractors
 from basic_memory.document_ingestion.pdf_inspector import PdfInspector
+from basic_memory.document_ingestion.tsv_extractor import TSV_MEDIA_TYPE, TsvExtractor
 from basic_memory.document_ingestion.raw_document import (
     PDF_MEDIA_TYPE,
     DocumentExtractor,
@@ -88,6 +89,7 @@ def default_document_extractors(
     extractors: dict[str, DocumentExtractor] = {
         PDF_MEDIA_TYPE: PdfDocumentExtractor(PdfInspector(python_executable=python_executable)),
         CSV_MEDIA_TYPE: CsvExtractor(),
+        TSV_MEDIA_TYPE: TsvExtractor(),
     }
     extractors.update(markitdown_extractors(python_executable=python_executable))
     return extractors

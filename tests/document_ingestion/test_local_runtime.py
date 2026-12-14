@@ -33,6 +33,7 @@ from basic_memory.document_ingestion.raw_document import (
     build_raw_document_artifacts_from_extracted,
     build_raw_ingestion_run_markdown,
 )
+from basic_memory.document_ingestion.tsv_extractor import TSV_MEDIA_TYPE
 from basic_memory.schemas.document import (
     DocumentExtractionStatus,
     DocumentExtractionV1,
@@ -563,7 +564,13 @@ async def test_writer_refuses_an_enriched_sidecar(file_service: FileService) -> 
 def test_default_document_extractors_cover_pdf_office_and_csv() -> None:
     extractors = default_document_extractors(python_executable="python-x")
 
-    assert set(extractors) == {PDF_MEDIA_TYPE, CSV_MEDIA_TYPE, DOCX_MEDIA_TYPE, PPTX_MEDIA_TYPE}
+    assert set(extractors) == {
+        PDF_MEDIA_TYPE,
+        CSV_MEDIA_TYPE,
+        TSV_MEDIA_TYPE,
+        DOCX_MEDIA_TYPE,
+        PPTX_MEDIA_TYPE,
+    }
 
 
 @pytest.mark.asyncio

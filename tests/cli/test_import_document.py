@@ -25,6 +25,7 @@ from basic_memory.document_ingestion.local_runtime import (
 )
 from basic_memory.document_ingestion.markitdown_extractor import DOCX_MEDIA_TYPE, PPTX_MEDIA_TYPE
 from basic_memory.document_ingestion.raw_document import PDF_MEDIA_TYPE, RawDocumentWriteResult
+from basic_memory.document_ingestion.tsv_extractor import TSV_MEDIA_TYPE
 
 runner = CliRunner()
 
@@ -51,6 +52,7 @@ def test_import_document_help_explains_the_project_boundary() -> None:
     # wrapped lines. Strip the codes, the borders and the whitespace before matching.
     plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
     help_text = " ".join(plain.replace("│", " ").split())
+    assert "CSV, or TSV" in help_text
     assert "Copy external files into the project first" in help_text
     # #1635: the help has to say which directory a relative path is resolved against.
     assert "resolved against the project root, not the current directory" in help_text
@@ -158,6 +160,7 @@ async def test_import_document_indexes_the_project_then_runs_the_local_runtime(
     assert set(wiring["extractors"]) == {
         PDF_MEDIA_TYPE,
         CSV_MEDIA_TYPE,
+        TSV_MEDIA_TYPE,
         DOCX_MEDIA_TYPE,
         PPTX_MEDIA_TYPE,
     }
