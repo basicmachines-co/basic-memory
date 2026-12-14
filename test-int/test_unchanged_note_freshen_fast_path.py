@@ -700,6 +700,9 @@ async def test_an_mtime_only_change_is_refreshed_by_a_refused_edit(
     stat can carry the new time into the entity and the search row.
     """
     note, file_path = await settled_note(client, test_project, title="Mtime Only")
+    before = await recent_search(client, test_project, "alphaword")
+    assert {row["type"] for row in before} == {"entity", "observation"}
+    [fact] = [row for row in before if row["type"] == "observation"]
     disk_path = Path(test_project.path) / file_path
     bytes_before = disk_path.read_bytes()
 
@@ -719,8 +722,11 @@ async def test_an_mtime_only_change_is_refreshed_by_a_refused_edit(
     assert state.entity_updated_at.timestamp() == pytest.approx(target, abs=1)
     assert state.note_content_file_updated_at is not None
     assert state.note_content_file_updated_at.timestamp() == pytest.approx(target, abs=1)
-    # The user-visible effect: the note is published as it is now on disk, an hour old.
-    assert await recent_search(client, test_project, "alphaword") == []
+    # Only the note now falls outside the window. Its fact was recorded recently.
+    [remaining] = await recent_search(client, test_project, "alphaword")
+    assert remaining["type"] == "observation"
+    assert remaining["content"] == fact["content"]
+    assert remaining["updated_at"] == fact["updated_at"]
 
 
 async def test_an_mtime_only_change_is_republished_by_an_accepted_edit(
