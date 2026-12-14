@@ -11,14 +11,13 @@ from basic_memory.cli.commands.command_utils import run_schema_tool
 from basic_memory.cli.commands.schema import _save_inferred_schema, _schema_note_identifier
 from basic_memory.cli.main import app as cli_app
 from basic_memory.mcp.refusals import Refusal, refusal
+from basic_memory.schemas.schema import InferenceReport
 
 runner = CliRunner()
 
-INFERENCE_REPORT = {
-    "note_type": "person",
-    "notes_analyzed": 2,
-    "suggested_schema": {"name": "string"},
-}
+INFERENCE_REPORT = InferenceReport(
+    note_type="person", notes_analyzed=2, suggested_schema={"name": "string"}
+)
 
 
 @pytest.mark.parametrize(

@@ -8,7 +8,7 @@ renders the result as Rich tables.
 """
 
 import json
-from typing import Any, Annotated, Optional
+from typing import TYPE_CHECKING, Any, Annotated, Optional
 
 import typer
 from loguru import logger
@@ -19,6 +19,9 @@ from basic_memory.cli.app import app
 from basic_memory.cli.commands.command_utils import project_or_default, run_schema_tool
 from basic_memory.cli.commands.routing import force_routing, validate_routing_flags
 from basic_memory.cli.markup import literal
+
+if TYPE_CHECKING:
+    from basic_memory.schemas.schema import InferenceReport
 
 # MCP tool functions are imported inside each command: importing
 # basic_memory.mcp.tools loads the entire tool stack (fastmcp, mcp SDK,
@@ -94,15 +97,9 @@ def _render_validate_table(data: dict[str, Any]) -> None:
     )
 
 
-def _render_infer_table(data: dict[str, Any]) -> None:
-    """Render an inference report dict as a Rich table."""
-    note_type = data.get("note_type", "")
-    notes_analyzed = data.get("notes_analyzed", 0)
-    suggested_required = data.get("suggested_required", [])
-    suggested_optional = data.get("suggested_optional", [])
-
+def _render_infer_table(report: "InferenceReport") -> None:
     console.print(
-        f"\n[bold]Analyzing {notes_analyzed} notes with type: {literal(note_type)}...[/bold]\n"
+        f"\n[bold]Analyzing {report.notes_analyzed} notes with type: {literal(report.note_type)}...[/bold]\n"
     )
 
     table = Table(title="Field Frequencies")
@@ -112,30 +109,27 @@ def _render_infer_table(data: dict[str, Any]) -> None:
     table.add_column("Percentage", justify="right")
     table.add_column("Suggested")
 
-    for freq in data.get("field_frequencies", []):
-        pct = f"{freq.get('percentage', 0):.0%}"
-        name = freq.get("name", "")
-        if name in suggested_required:
+    for field in report.field_frequencies:
+        if field.name in report.suggested_required:
             suggested = "[green]required[/green]"
-        elif name in suggested_optional:
+        elif field.name in report.suggested_optional:
             suggested = "[yellow]optional[/yellow]"
         else:
             suggested = "[dim]excluded[/dim]"
 
         table.add_row(
-            name,
-            freq.get("source", ""),
-            str(freq.get("count", 0)),
-            pct,
+            field.name,
+            field.source,
+            str(field.count),
+            f"{field.percentage:.0%}",
             suggested,
         )
 
     console.print(table)
 
-    suggested_schema = data.get("suggested_schema", {})
-    if suggested_schema:
+    if report.suggested_schema:
         console.print("\n[bold]Suggested schema:[/bold]")
-        console.print(json.dumps(suggested_schema, indent=2))
+        console.print(json.dumps(report.suggested_schema, indent=2))
 
 
 def _render_diff_output(data: dict[str, Any]) -> None:
@@ -176,7 +170,9 @@ def _render_diff_output(data: dict[str, Any]) -> None:
 # --- Saving an inferred schema ---
 
 
-async def _save_inferred_schema(report: dict[str, Any], *, project: str, threshold: float) -> str:
+async def _save_inferred_schema(
+    report: "InferenceReport", *, project: str, threshold: float
+) -> str:
     """Write an inference report as a schema note; return the path actually written.
 
     The note carries the same frontmatter contract the schema resolver and validate
@@ -189,7 +185,7 @@ async def _save_inferred_schema(report: dict[str, Any], *, project: str, thresho
 
     # The report's type is already canonical (normalize_note_type), so `Person` and
     # `person` both save to one file.
-    note_type = report["note_type"]
+    note_type = report.note_type
     identifier = _schema_note_identifier(note_type)
 
     # Trigger: the project already holds a schema note for this type.
@@ -215,14 +211,14 @@ async def _save_inferred_schema(report: dict[str, Any], *, project: str, thresho
         content=(
             f"# {note_type}\n\n"
             f"Inferred schema for `{note_type}` notes, from "
-            f"{report['notes_analyzed']} notes at threshold {threshold:g}.\n"
+            f"{report.notes_analyzed} notes at threshold {threshold:g}.\n"
         ),
         identifier=identifier,
         note_type="schema",
         metadata={
             "entity": note_type,
             "version": 1,
-            "schema": report["suggested_schema"],
+            "schema": report.suggested_schema,
             "settings": {"validation": "warn"},
         },
         # Explicit, so a user's write_note_overwrite_default cannot turn this into a
@@ -360,6 +356,7 @@ def infer(
     """
     # Deferred: loading the MCP tool stack at module import slows CLI startup (#886).
     from basic_memory.mcp.tools import bm_schema_infer
+    from basic_memory.schemas.schema import InferenceReport
 
     try:
         validate_routing_flags(local, cloud)
@@ -389,13 +386,11 @@ def infer(
                 console.print(f"[yellow]{literal(result['error'])}[/yellow]")
             return
 
-        # output_format="json" guarantees a dict return
-        assert isinstance(result, dict)
-
+        report = InferenceReport.model_validate(result)
         if json_output:
             print(json.dumps(result, indent=2, default=str))
         else:
-            _render_infer_table(result)
+            _render_infer_table(report)
 
         if save:
             # Deferred: refusals and the cleanup wrapper load the MCP stack and DB (#886).
@@ -405,7 +400,7 @@ def infer(
             try:
                 with force_routing(local=local, cloud=cloud):
                     saved_path = run_with_cleanup(
-                        _save_inferred_schema(result, project=project_name, threshold=threshold)
+                        _save_inferred_schema(report, project=project_name, threshold=threshold)
                     )
             except Refusal as refused:
                 # The refusal's message alone: its MCP "Try instead" hint is not shell advice.

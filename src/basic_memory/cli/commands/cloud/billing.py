@@ -12,8 +12,6 @@ names the workspace, so the request needs no X-Workspace-ID routing header.
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Optional
-from uuid import UUID
 
 import typer
 from pydantic import TypeAdapter, ValidationError
@@ -35,6 +33,7 @@ from basic_memory.mcp.async_client import resolve_configured_workspace
 from basic_memory.schemas.cloud import (
     format_workspace_choices,
     format_workspace_selection_choices,
+    is_workspace_uuid,
     workspace_matches_identifier,
 )
 
@@ -45,16 +44,7 @@ billing_app = typer.Typer(help="Show workspace billing and usage")
 USAGE_RESPONSE = TypeAdapter(BillingUsageResponse)
 
 
-def _is_uuid(value: str) -> bool:
-    """Return True when value parses as a UUID in any standard textual form."""
-    try:
-        UUID(value)
-    except ValueError:
-        return False
-    return True
-
-
-async def _resolve_tenant_id(workspace: Optional[str]) -> str:
+async def _resolve_tenant_id(workspace: str | None) -> str:
     """Resolve --workspace (or the configured default) to a workspace tenant UUID.
 
     Constraint: the billing route names the workspace by tenant UUID, while users
@@ -74,14 +64,23 @@ async def _resolve_tenant_id(workspace: Optional[str]) -> str:
         )
         raise typer.Exit(1)
 
-    if _is_uuid(resolved):
+    if is_workspace_uuid(resolved):
         return resolved
 
     # Deferred: get_available_workspaces pulls the MCP runtime, which must not
     # load at CLI startup (#886); only a slug/name lookup needs it.
+    from fastmcp.exceptions import ToolError
     from basic_memory.mcp.project_context import get_available_workspaces
 
-    workspaces = await get_available_workspaces()
+    try:
+        workspaces = await get_available_workspaces()
+    except (RuntimeError, ToolError) as error:
+        console.print(f"[red]Error: {literal(error)}[/red]")
+        raise typer.Exit(1) from error
+    except ValueError as error:
+        console.print("[red]Invalid workspace list from Cloud.[/red]")
+        raise typer.Exit(1) from error
+
     matches = [info for info in workspaces if workspace_matches_identifier(info, resolved)]
 
     if not matches:
@@ -102,7 +101,7 @@ async def _resolve_tenant_id(workspace: Optional[str]) -> str:
     return matches[0].tenant_id
 
 
-def _parse_usage(payload: Any) -> BillingUsageResponse:
+def _parse_usage(payload: object) -> BillingUsageResponse:
     """Parse the kind-discriminated usage response, or explain the unknown shape."""
     kind = payload.get("kind") if isinstance(payload, dict) else None
     try:
@@ -138,44 +137,24 @@ def _print_api_error(error: CloudAPIError, tenant_id: str) -> None:
     console.print(f"[red]Failed to read workspace usage (HTTP status: {literal(status)}).[/red]")
 
 
-async def _fetch_usage(tenant_id: str) -> BillingUsageResponse:
-    """Read the Cloud usage route for one tenant and parse it."""
+async def _read_usage(workspace: str | None) -> BillingUsageResponse:
+    """Resolve and read one workspace in the same event loop."""
+    tenant_id = await _resolve_tenant_id(workspace)
     host_url = ConfigManager().config.cloud_host.rstrip("/")
-    response = await make_api_request(
-        method="GET",
-        url=f"{host_url}/billing/workspaces/{tenant_id}/usage",
-    )
-    return _parse_usage(response.json())
-
-
-def _read_usage(workspace: Optional[str]) -> BillingUsageResponse:
-    """Resolve the workspace, then read its usage with exactly one GET."""
     try:
-        tenant_id = run_with_cleanup(_resolve_tenant_id(workspace))
-    except typer.Exit:
-        raise
-    except Exception as error:
-        # Trigger: resolving a slug/name needs the workspace listing, and it failed:
-        # no credential this run can use, the Cloud rejected the API key, or the
-        # host was unreachable. `call_get` raises fastmcp ToolError for
-        # HTTPStatusError and TransportError, so catching RuntimeError alone let a
-        # rejected key escape as a traceback.
-        # Why: falling back to another workspace would show the wrong tenant's
-        # usage, so there is no fallback and no retry.
-        # Outcome: report the reason and stop without touching the billing route.
-        console.print(f"[red]Error: {literal(error)}[/red]")
-        raise typer.Exit(1)
-
-    try:
-        return run_with_cleanup(_fetch_usage(tenant_id))
-    except typer.Exit:
-        raise
+        response = await make_api_request(
+            method="GET",
+            url=f"{host_url}/billing/workspaces/{tenant_id}/usage",
+        )
     except CloudAPIError as error:
         _print_api_error(error, tenant_id)
         raise typer.Exit(1)
-    except Exception as error:  # pragma: no cover
-        console.print(f"[red]Unexpected error: {literal(error)}[/red]")
-        raise typer.Exit(1)
+    try:
+        payload = response.json()
+    except ValueError as error:
+        console.print("[red]Invalid JSON in Cloud billing response.[/red]")
+        raise typer.Exit(1) from error
+    return _parse_usage(payload)
 
 
 def _format_credits(value: Decimal) -> str:
@@ -274,7 +253,7 @@ def _emit(response: BillingUsageResponse, *, json_output: bool, show_components:
 @billing_app.callback(invoke_without_command=True)
 def billing(
     ctx: typer.Context,
-    workspace: Optional[str] = typer.Option(
+    workspace: str | None = typer.Option(
         None,
         "--workspace",
         help="Workspace slug, name, or tenant ID (defaults to the configured default workspace)",
@@ -315,12 +294,12 @@ def billing(
             raise typer.Exit(2)
         return
 
-    _emit(_read_usage(workspace), json_output=json_output, show_components=False)
+    _emit(run_with_cleanup(_read_usage(workspace)), json_output=json_output, show_components=False)
 
 
 @billing_app.command("usage")
 def usage(
-    workspace: Optional[str] = typer.Option(
+    workspace: str | None = typer.Option(
         None,
         "--workspace",
         help="Workspace slug, name, or tenant ID (defaults to the configured default workspace)",
@@ -342,4 +321,4 @@ def usage(
       bm cloud billing usage --workspace 11111111-1111-1111-1111-111111111111
       bm cloud billing usage --json
     """
-    _emit(_read_usage(workspace), json_output=json_output, show_components=True)
+    _emit(run_with_cleanup(_read_usage(workspace)), json_output=json_output, show_components=True)
