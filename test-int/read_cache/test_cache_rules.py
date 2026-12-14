@@ -684,6 +684,32 @@ async def test_a_slice_the_route_would_reject_is_not_answered_from_cache(
     assert _status(missing_section) is None
 
 
+@pytest.mark.asyncio
+async def test_a_metadata_read_never_slices_a_cached_entry(
+    cached_app: CachedApp, client: AsyncClient, project_url: str
+) -> None:
+    """Rule: include_content=false with a slice is the route's 422, cold or warm.
+
+    The cache strips slice params before the route and renders a hit without the
+    route, so the combination has to be refused in the rendered read's check: a hit
+    would otherwise slice a body-less metadata entry and answer 404.
+    """
+    note = await _create(client, project_url, "Metadata Slice", "## Ops\no1")
+    url = f"{project_url}/knowledge/entities/{note['external_id']}"
+    # Warm both keys first, so each refused read is answered with both entries present.
+    assert _status(await client.get(url)) == "MISS"
+    assert _status(await client.get(url, params={"include_content": "false"})) == "MISS"
+
+    for slice_params in ({"section": "Ops"}, {"lines": "1-2"}, {"max_tokens": 1}):
+        response = await client.get(url, params={"include_content": "false", **slice_params})
+        assert response.status_code == 422, slice_params
+        assert "include_content=false" in response.json()["detail"]
+        assert _status(response) is None
+
+    # A refused read stores nothing: the two warm entries are still the only ones.
+    assert len(await _stored_entries(cached_app.cache, "entity")) == 2
+
+
 @dataclass(frozen=True, slots=True)
 class Exported:
     """What Logfire exported while configured at one min_level."""

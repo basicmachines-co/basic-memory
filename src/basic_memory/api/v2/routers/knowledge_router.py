@@ -894,6 +894,16 @@ class NoteSlice:
 
 
 _MAX_TOKENS = TypeAdapter(Annotated[int, Field(ge=1)])
+_INCLUDE_CONTENT = TypeAdapter(bool)
+
+_NO_CONTENT_SLICE_REFUSAL = (
+    "include_content=false cannot be combined with section, lines or max_tokens."
+)
+
+
+def _refuses_no_content_slice(include_content: bool, note_slice: NoteSlice) -> bool:
+    """Whether this read asks for metadata only and a slice at once."""
+    return not include_content and not note_slice.is_whole_note
 
 
 def _apply_note_slice(result: EntityResponseV2, note_slice: NoteSlice) -> EntityResponseV2:
@@ -938,7 +948,21 @@ class NoteSliceRead:
     params: frozenset[str] = frozenset({"section", "lines", "max_tokens"})
 
     def check(self, request: Request) -> None:
-        NoteSlice.from_query(request)
+        note_slice = NoteSlice.from_query(request)
+        raw_include_content = request.query_params.get("include_content")
+        if raw_include_content is None:
+            return
+        # Trigger: a request combines include_content=false with a slice param. Why:
+        #   the read cache strips the slice params before the handler sees them
+        #   (read_cache/routes.py:_fill_rendered), and a hit renders without running
+        #   the handler at all, so the handler's own refusal would never run and a hit
+        #   would answer 404 from the slice renderer against a body-less entry.
+        # Outcome: ValueError keeps the read out of the cache, so the handler answers
+        #   its 422 on a cold and a warm cache alike.
+        if _refuses_no_content_slice(
+            _INCLUDE_CONTENT.validate_python(raw_include_content), note_slice
+        ):
+            raise ValueError(_NO_CONTENT_SLICE_REFUSAL)
 
     def store(self, response: Response) -> bytes:
         return bytes(response.body)
@@ -1031,13 +1055,9 @@ async def get_entity_by_id(
             note_slice = NoteSlice.from_values(section=section, lines=lines, max_tokens=max_tokens)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
-        if not include_content and not note_slice.is_whole_note:
+        if _refuses_no_content_slice(include_content, note_slice):
             # Mirrors bm_read's refusal, and keeps a body-less entry from being sliced.
-            raise HTTPException(
-                status_code=422,
-                detail="include_content=false cannot be combined with section, lines "
-                "or max_tokens.",
-            )
+            raise HTTPException(status_code=422, detail=_NO_CONTENT_SLICE_REFUSAL)
 
         # Trigger: the caller asked for entity metadata only (bm_read
         #   include_content=false). Why: the full read transfers the accepted

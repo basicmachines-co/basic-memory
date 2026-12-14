@@ -278,8 +278,11 @@ class NoteContentQueryService:
         )
         # Trigger: a markdown note has no accepted note_content row, even after a
         # read repair was attempted. Why: the full read answers this case with no
-        # payload (the route then 404s), so a metadata read must not invent one.
-        # Outcome: the caller falls through to the same 404 branch.
+        # payload, and the route then returns its legacy entity response (content
+        # and db_checksum null) from the ORM entity rather than a 404 — bm_read
+        # reports the null checksum from it. Outcome: the metadata read returns
+        # None here too, so it falls through to that same legacy response instead
+        # of inventing either a checksum or a 404.
         if db_checksum is None:
             return None
         return entity_metadata_only_payload(entity, db_checksum=db_checksum)
