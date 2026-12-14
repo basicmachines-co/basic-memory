@@ -2165,7 +2165,7 @@ async def test_strict_pin_refuses_a_qualified_name_that_is_another_project(
 
 
 @pytest.mark.asyncio
-async def test_strict_pin_accepts_a_qualified_spelling_that_is_the_pin(monkeypatch):
+async def test_strict_pin_accepts_a_qualified_spelling_that_is_the_pin(config_manager, monkeypatch):
     """The session lists 'team/docs' as this very project, by carrying its external id."""
 
     async def fake_addressable_projects(*, context=None):
@@ -2190,7 +2190,7 @@ async def test_strict_pin_accepts_a_qualified_spelling_that_is_the_pin(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_strict_pin_refuses_a_qualified_row_with_no_identity(monkeypatch):
+async def test_strict_pin_refuses_a_qualified_row_with_no_identity(config_manager, monkeypatch):
     """A locally routed listing carries no UUIDs, so it cannot prove a qualified spelling."""
 
     async def fake_addressable_projects(*, context=None):
@@ -2321,7 +2321,9 @@ async def test_strict_pin_refuses_a_bare_name_another_project_claims(
 
 
 @pytest.mark.asyncio
-async def test_strict_pin_accepts_the_name_a_permalink_pin_canonicalizes_to(monkeypatch):
+async def test_strict_pin_accepts_the_name_a_permalink_pin_canonicalizes_to(
+    config_manager, monkeypatch
+):
     """A pin written 'my-docs' for the project 'My Docs' answers to that name.
 
     Routing canonicalizes the pin before it calls a client, so the listing's only

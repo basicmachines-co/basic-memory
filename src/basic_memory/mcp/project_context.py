@@ -187,11 +187,20 @@ async def resolve_project_parameter(
         await enforce_project_constraint(project, context=context)
         config = ConfigManager().config
 
+        # Trigger: a project constraint pins every call to one project.
+        # Why: the resolver applies the pin over any candidate, so neither the
+        #   cached project nor the configured default can change the answer — and
+        #   the API default fallback would query with no project at all, outside
+        #   the pin's configured route.
+        # Outcome: no default discovery, so a pinned server's first request is
+        #   the pin's own.
+        pinned = constrained_project() is not None
+
         # Trigger: project already resolved earlier in the same MCP request
         # Why: the active project is request-constant, so re-discovering the
         #   default project via /v2/projects/ just repeats work
         # Outcome: reuse the cached project name as the explicit candidate
-        if project is None:
+        if project is None and not pinned:
             cached_project = await _get_cached_active_project(context)
             if cached_project is not None:
                 project = cached_project.name
@@ -201,7 +210,7 @@ async def resolve_project_parameter(
         #   for explicit requests adds an avoidable /v2/projects/ round-trip
         # Outcome: skip default lookup when the active project is already known
         default_project: Optional[str] = None
-        if project is None:
+        if project is None and not pinned:
             # ConfigManager reads from the local config file, which doesn't exist in cloud mode.
             # When it returns None, fall back to querying the projects API for the is_default flag.
             default_project = config.default_project

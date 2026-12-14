@@ -201,13 +201,15 @@ async def test_case_variant_pin_accepts_its_own_spellings(app, test_project, not
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("default_project", [None, "test-project"])
 async def test_a_configured_cloud_pin_resolves_its_identity_through_its_own_route(
-    config_manager, monkeypatch, tmp_path
+    config_manager, monkeypatch, tmp_path, default_project
 ):
     """The pin's UUID is proven by the pin's cloud route, never by a bare client.
 
     A bare client would ask a local API that has never heard of the cloud
-    project, so the first lookup has to carry the pin's configured workspace.
+    project, so the first lookup has to carry the pin's configured workspace —
+    with or without a local default project to fall back on.
     """
     config = config_manager.load_config()
     config.projects["cloud-pin"] = ProjectEntry(
@@ -215,6 +217,7 @@ async def test_a_configured_cloud_pin_resolves_its_identity_through_its_own_rout
         mode=ProjectMode.CLOUD,
         workspace_id="team-tenant",
     )
+    config.default_project = default_project
     config_manager.save_config(config)
     monkeypatch.setenv(PROJECT_CONSTRAINT_ENV, "cloud-pin")
     monkeypatch.setenv(STRICT_PROJECT_ENV, "true")
@@ -248,6 +251,9 @@ async def test_a_configured_cloud_pin_resolves_its_identity_through_its_own_rout
 
     context = ContextState()
     await project_context.enforce_project_constraint(pinned_id, context=ctx(context))
+    # The first request is the pin's own: no unqualified call may precede it.
+    assert routes[0] == {"project_name": "cloud-pin", "workspace": "team-tenant"}
+    assert all(kwargs for kwargs in routes)
     assert routes == [{"project_name": "cloud-pin", "workspace": "team-tenant"}]
 
     # The identity is resolved once per session: the pin's own id needs no second
