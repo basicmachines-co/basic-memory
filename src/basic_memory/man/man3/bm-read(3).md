@@ -131,10 +131,10 @@ bm_read(identifier="plans/missing.md", project="demo")
   constraint. A supplied project settles the call: the identifier is a path
   inside it, and a leading folder is a folder, even one named like a project.
 - A server started with `bm mcp --project` uses that project even when a call
-  names another one, and an omitted `project` uses it too. Started with
-  `--strict-project`, it refuses the mismatch instead, before reading anything:
-  pass the pinned name or its external id (`bm_project_list` shows both). To
-  read another project, start the server pinned to it, or without `--project`.
+  names another one. Started with `--strict-project`, it refuses the mismatch
+  instead, before reading anything: pass the pinned name or its external id
+  (`bm_project_list(output_format='json')` shows both). To read another
+  project, start the server pinned to it, or without `--project`.
 - A section read returns numbered lines, like `start_line`/`end_line`; a whole
   note comes back without line numbers.
 - The token budget is approximate. The first nonblank line is returned whole

@@ -164,16 +164,17 @@ def claimant_is_the_pin(selector: str, claimant: str, pinned: str) -> bool:
 def _recovery_advice(pinned: str, external_id: Optional[str]) -> str:
     """How to reach the pinned project, and how to reach a different one.
 
-    Two escapes the old copy offered do not work, so neither is mentioned:
-    leaving `project` out still uses the pin, and removing only
-    --strict-project keeps using it too — it just stops saying so. Reaching
-    another project takes a server pinned to that project, or no pin at all.
+    Every tool that can raise this requires `project`, so leaving it out is not
+    offered as a way to reach the pin: that call fails argument validation
+    before it is routed. Passing the pin works, and so does a server pinned to
+    the other project, or no pin at all. Removing only --strict-project keeps
+    using the pin too — it just stops saying so.
     """
     accepted = f"project='{pinned}'"
     if external_id is not None:
         accepted = f"{accepted} or '{external_id}'"
     return (
-        f"Pass {accepted} to use the pinned project; leaving `project` out uses it too. "
+        f"Pass {accepted} to use the pinned project. "
         "To reach another project, start the server pinned to it "
         "(`bm mcp --project <that project>`) or without `--project`. "
         "Removing --strict-project alone keeps using the pin."

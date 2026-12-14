@@ -79,7 +79,8 @@ async def test_read_refuses_another_projects_name(app, pinned, note):
     # The recovery advice tells the caller what actually works: the pin's own
     # name, and a different pin for a different project.
     assert f"Pass project='{pinned.name}' to use the pinned project" in message
-    assert "leaving `project` out uses it too" in message
+    # `project` is required by this tool, so omission is not offered as a way out.
+    assert "leaving `project` out" not in message
     assert "`bm mcp --project <that project>`" in message
     assert "without `--project`" in message
     assert "Removing --strict-project alone keeps using the pin" in message
@@ -333,22 +334,22 @@ def test_constraint_reads_the_environment(monkeypatch):
 def test_messages_name_the_pin_and_the_way_out():
     assert project_constraint_message("main", "other") == (
         "This MCP server is pinned to project 'main', so it cannot address 'other'. "
-        "Pass project='main' to use the pinned project; leaving `project` out uses it too. "
+        "Pass project='main' to use the pinned project. "
         "To reach another project, start the server pinned to it "
         "(`bm mcp --project <that project>`) or without `--project`. "
         "Removing --strict-project alone keeps using the pin."
     )
     assert project_constraint_message("main", "other", external_id="6f1a") == (
         "This MCP server is pinned to project 'main', so it cannot address 'other'. "
-        "Pass project='main' or '6f1a' to use the pinned project; leaving `project` out "
-        "uses it too. To reach another project, start the server pinned to it "
+        "Pass project='main' or '6f1a' to use the pinned project. "
+        "To reach another project, start the server pinned to it "
         "(`bm mcp --project <that project>`) or without `--project`. "
         "Removing --strict-project alone keeps using the pin."
     )
     assert ambiguous_constraint_message("main", "team/docs", ["docs", "team/docs"]) == (
         "'team/docs' names more than one addressable project ('docs', 'team/docs'), so it is "
         "not provably the pinned project 'main'. "
-        "Pass project='main' to use the pinned project; leaving `project` out uses it too. "
+        "Pass project='main' to use the pinned project. "
         "To reach another project, start the server pinned to it "
         "(`bm mcp --project <that project>`) or without `--project`. "
         "Removing --strict-project alone keeps using the pin."

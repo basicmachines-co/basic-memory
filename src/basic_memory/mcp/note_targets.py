@@ -108,8 +108,9 @@ async def open_project_target(
             "INVALID_ARGUMENTS",
             str(error),
             try_instead=(
-                "pass the pinned project's name or external id (bm_project_list shows it); "
-                "to use another project, start the server pinned to it or without --project"
+                "pass the pinned project's name, or its external id from "
+                "bm_project_list(output_format='json'); to use another project, start the "
+                "server pinned to it or without --project"
             ),
             output_format=output_format,
         ) from error

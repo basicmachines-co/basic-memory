@@ -123,6 +123,20 @@ class TestStrictProjectSelection:
     def test_an_omitted_selector_uses_the_pin(self):
         assert self.resolver().resolve(project=None).project == "main"
 
+    def test_a_qualified_pin_defers_its_bare_name_to_the_mcp_layer(self):
+        """A pin written 'team/main' answers to 'main', which only its route can prove.
+
+        The MCP layer resolves the pin's identity and accepts the bare name; this
+        layer compares spelling only, so refusing it here would contradict that
+        proof (review of #2317).
+        """
+        result = ProjectResolver(constrained_project="team/main", strict=True).resolve(
+            project="main"
+        )
+
+        assert result.project == "team/main"
+        assert result.mode == ResolutionMode.ENV_CONSTRAINT
+
     def test_flag_off_keeps_todays_silent_pin(self):
         """Without strict mode a mismatched name is applied to the pin, as before."""
         result = self.resolver(strict=False).resolve(project="other")

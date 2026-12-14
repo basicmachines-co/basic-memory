@@ -106,8 +106,11 @@ class ProjectResolver:
         Only spelling is compared, so this resolves nothing. A UUID is deferred
         to the MCP routing layer, which can prove it against the pinned
         project's external id; a qualified 'workspace/project' spelling needs
-        the session's project list, so it is deferred there too. Deferral
-        leaves the pin applying as it does today — never a guess.
+        the session's project list, so it is deferred there too. So is any bare
+        selector while the pin itself is qualified: only the pin's own route
+        knows the project's bare name, and refusing it here would contradict the
+        MCP layer, which has just proved it. Deferral leaves the pin applying as
+        it does today — never a guess.
 
         A selector spelled like the pin is still refused when another configured
         project claims that spelling: 'My Docs' and 'my-docs' normalize to one
@@ -125,7 +128,12 @@ class ProjectResolver:
             permalinks=project_aliases(pinned),
             external_ids=(),
         ):
-            if project_uuid(project) is not None or "/" in project.strip():
+            # Trigger: the selector's identity needs the MCP layer, or the pin
+            #   is qualified so its bare name is only known to its own route.
+            # Why: this layer compares spelling only, and would refuse a name
+            #   the MCP layer proved is the pin.
+            # Outcome: deferred; the pin applies exactly as it does today.
+            if project_uuid(project) is not None or "/" in project.strip() or "/" in pinned:
                 return
             raise ProjectConstraintError(project_constraint_message(pinned, project))
         # Trigger: the selector is the name routing gives the pin.
