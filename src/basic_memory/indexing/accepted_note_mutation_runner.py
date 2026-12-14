@@ -46,7 +46,11 @@ from basic_memory.repository import NoteContentVersionConflict
 from basic_memory.repository.accepted_note_search_row import AcceptedNoteSearchRow
 from basic_memory.repository.note_file_vacate_repository import NoteFileVacateRepository
 from basic_memory.services.exceptions import EntityAlreadyExistsError
-from basic_memory.services.note_authorship import NoteAuthor, NoteAuthorship
+from basic_memory.services.note_authorship import (
+    NoteAuthor,
+    NoteAuthorship,
+    normalize_note_author,
+)
 from basic_memory.runtime.note_content import (
     RuntimeAcceptedNoteChange,
     RuntimeAcceptedNoteWriteConflictKind,
@@ -441,6 +445,9 @@ async def record_accepted_project_note_change(
         actor_user_profile_id=actor.user_profile_id if actor is not None else None,
         actor_kind=actor.kind if actor is not None else None,
         actor_name=actor.name if actor is not None else None,
+        # The label the note's `updated_by` frontmatter carries. Only the runtime
+        # boundary that authenticated the person sets it; nothing here reads the note.
+        author=normalize_note_author(actor.author) if actor is not None else None,
     )
     await dependencies.project_repository.record_accepted_note_change(session, change)
     return change

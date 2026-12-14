@@ -22,6 +22,11 @@ from tests.test_entity_file_path_conflict_keys_migration import (
 
 # The last revision before the rule; every revision after it must follow it.
 LAST_REVISION_BEFORE_RULE = "0046"
+# The last revision that owns the tested indexes: 0047 builds the alias index and 0048 the two
+# search_index ones. A retry replay stops here because replaying a later revision would rerun its
+# DDL on an already-upgraded schema (0049's ADD COLUMN author raises DuplicateColumnError), and
+# 0049 must stay strict rather than learn to skip its own work.
+LAST_INDEX_REVISION = "0048"
 CONCURRENT_INDEXES = (
     "ix_entity_project_file_path_alias",
     "ix_search_index_entity_id",
@@ -85,7 +90,7 @@ def test_a_retry_rebuilds_an_index_a_failed_concurrent_build_left_invalid(
 ) -> None:
     database_url, engine = migration_database
     config = _alembic_config(database_url)
-    command.upgrade(config, "head")
+    command.upgrade(config, LAST_INDEX_REVISION)
 
     # A cancelled or failed CREATE INDEX CONCURRENTLY leaves exactly this behind: the
     # index exists under its name and Postgres marks it invalid.
@@ -99,8 +104,9 @@ def test_a_retry_rebuilds_an_index_a_failed_concurrent_build_left_invalid(
         )
     assert _invalid_indexes(engine) == set(CONCURRENT_INDEXES)
 
-    # The failed run never recorded these revisions, so the retry runs them again.
+    # The failed run never recorded these revisions, so the retry runs them again. It stops at
+    # LAST_INDEX_REVISION so it replays only the index-owning revisions after the stamp.
     command.stamp(config, LAST_REVISION_BEFORE_RULE)
-    command.upgrade(config, "head")
+    command.upgrade(config, LAST_INDEX_REVISION)
 
     assert _invalid_indexes(engine) == set()

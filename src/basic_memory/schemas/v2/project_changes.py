@@ -75,11 +75,25 @@ class ProjectChange(BaseModel):
     )
     actor_kind: str | None = Field(
         default=None,
-        description="The kind of actor that made the change, such as user, when it was identified.",
+        description=(
+            "The kind of actor that made the change, when it was identified: `user` for "
+            "a signed-in person with no agent or connector origin, otherwise the origin, "
+            "such as agent or mcp_client."
+        ),
     )
     actor_name: str | None = Field(
         default=None,
         description="The display name of the actor that made the change, when it was identified.",
+    )
+    author: str | None = Field(
+        default=None,
+        description=(
+            "The trusted display label of the signed-in person who made the change, the "
+            "same label the note's updated_by frontmatter carries. An API key's label can "
+            "be composite, such as 'Member via Key'. Null when no signed-in person made "
+            "the change: local writes, changes picked up from storage, system writes, and "
+            "changes recorded before the journal kept it. It is never derived from user_id."
+        ),
     )
     user_id: str | None = Field(
         default=None,
