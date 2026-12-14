@@ -9,7 +9,7 @@ from typing import override, Dict, List, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import load_only, selectinload
+from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.interfaces import LoaderOption
 
 from basic_memory import db
@@ -39,14 +39,13 @@ class AcceptedObservationWrite:
     tags: list[str] | None
     temporal: tuple[TemporalAssertion, ...] = ()
 
+    @property
+    def stored_category(self) -> str:
+        return self.category if self.category is not None else OBSERVATION_DEFAULT_CATEGORY
+
     def source_hash(self) -> str:
         """Hash the persisted fact. Its position and valid time are published separately."""
-        fields = (
-            self.category if self.category is not None else OBSERVATION_DEFAULT_CATEGORY,
-            self.content,
-            self.context,
-            self.tags,
-        )
+        fields = (self.stored_category, self.content, self.context, self.tags)
         return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
 
@@ -157,12 +156,12 @@ class ObservationRepository(Repository[Observation]):
         if current_generation is None:
             return ObservationGenerationWriteResult(generation_is_current=False)
 
-        # Read only the cached identities. NULL hashes from before the migration
-        # never match, so those rows are replaced once on the next publication.
+        # The hash finds candidates. A repair must still restore damaged fields
+        # even if their cached hash survived. Legacy NULL hashes never match.
         query = (
             self.select()
             .where(Observation.entity_id == entity_id)
-            .options(load_only(Observation.source_hash, Observation.duplicate_index))
+            .execution_options(populate_existing=True)
             .order_by(Observation.duplicate_index, Observation.id)
         )
         existing: dict[str | None, deque[Observation]] = defaultdict(deque)
@@ -180,20 +179,17 @@ class ObservationRepository(Repository[Observation]):
             source_hash = obs.source_hash()
             if matches := existing.get(source_hash):
                 row = matches.popleft()
-                if row.duplicate_index != duplicate_index:
-                    row.duplicate_index = duplicate_index
             else:
                 row = Observation(
-                    project_id=self.project_id,
-                    entity_id=entity_id,
-                    content=obs.content,
-                    category=obs.category,
-                    context=obs.context,
-                    tags=obs.tags,
-                    duplicate_index=duplicate_index,
-                    source_hash=source_hash,
+                    project_id=self.project_id, entity_id=entity_id, source_hash=source_hash
                 )
                 session.add(row)
+            # SQLAlchemy flushes only the fields that differ from the loaded values.
+            row.content = obs.content
+            row.category = obs.stored_category
+            row.context = obs.context
+            row.tags = obs.tags
+            row.duplicate_index = duplicate_index
             rows.append(row)
 
         removed = (row.id for group in existing.values() for row in group)
