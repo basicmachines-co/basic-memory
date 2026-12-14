@@ -17,7 +17,6 @@ import pytest
 
 from basic_memory.document_ingestion.local_runtime import LocalRawDocumentWriter
 from basic_memory.document_ingestion.raw_document import (
-    PDF_RAW_PIPELINE_VERSION,
     DocumentSourceEntity,
     DocumentSourceSnapshot,
     ExtractedDocument,
@@ -93,7 +92,9 @@ def legacy_artifacts() -> RawDocumentArtifacts:
             extraction=extraction,
             markdown=legacy.body,
             kind="pdf",
-            pipeline_version=PDF_RAW_PIPELINE_VERSION,
+            # The fixture was written by the raw-v1 pipeline; pin that version
+            # so the run identity it recorded stays reproducible across bumps.
+            pipeline_version="pdf-inspector-raw-v1",
         ),
         started_at=NOW,
     )

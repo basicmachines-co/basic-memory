@@ -20,6 +20,7 @@ from basic_memory.document_ingestion.pdf_inspector import (
     PdfInspectorOutput,
     PdfInspectorPdfType,
 )
+from basic_memory.document_ingestion.pdf_heading_levels import normalize_heading_levels
 from basic_memory.schemas.document_page_map import DocumentPageMapV1, DocumentPageRangeV1
 from basic_memory.document_ingestion.worker_limits import apply_cpu_limit, apply_memory_limit
 
@@ -60,13 +61,25 @@ def inspect_pdf_bytes(
     if page_indexes != list(range(result.page_count)):
         raise RuntimeError("pdf-inspector page entries do not cover 0..page_count-1 exactly")
 
+    # pdf-inspector levels headings page by page, against the largest font on
+    # the page, so the same heading can be H1 on one page and H2 on the next,
+    # a short body line can end up a heading, and a bold heading can be glued
+    # to the paragraph above it as inline bold. The positioned text items say
+    # what font every line really is, so levels are re-decided document-wide.
+    positioned_items = pdf_inspector.extract_text_with_positions_bytes(pdf_bytes)
+    normalized_markdowns = normalize_heading_levels(
+        [page.markdown for page in page_result.pages],
+        [page.page + 1 for page in page_result.pages],
+        positioned_items,
+    )
+
     markdown_parts: list[str] = []
-    for page in page_result.pages:
+    for index, page in enumerate(page_result.pages):
         page_number = page.page + 1
         if page.needs_ocr:
             markdown_parts.append(f"<!-- Page {page_number}: OCR required -->")
             continue
-        markdown_parts.append(f"<!-- Page {page_number} -->\n\n{page.markdown.strip()}")
+        markdown_parts.append(f"<!-- Page {page_number} -->\n\n{normalized_markdowns[index].strip()}")
     markdown = "\n\n".join(markdown_parts).strip()
     # Canonical note assembly normalizes line endings and adds one final newline.
     # Record offsets against those stored body characters, not native bytes or

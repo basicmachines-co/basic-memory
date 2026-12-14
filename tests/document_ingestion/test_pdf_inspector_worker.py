@@ -45,8 +45,9 @@ def fake_engine(
     pages_with_tables: tuple[int, ...] = (),
     pages_with_columns: tuple[int, ...] = (),
     title: str = "Doc",
+    text_items: tuple[Any, ...] = (),
 ) -> SimpleNamespace:
-    """Script the three pdf_inspector calls the worker makes."""
+    """Script the four pdf_inspector calls the worker makes."""
     if pages is None:
         pages = (FakePage(0, False, "# Page one\n"), FakePage(1, True, ""))
     return SimpleNamespace(
@@ -66,6 +67,7 @@ def fake_engine(
             pages_with_tables=list(pages_with_tables),
             pages_with_columns=list(pages_with_columns),
         ),
+        extract_text_with_positions_bytes=lambda data: list(text_items),
     )
 
 

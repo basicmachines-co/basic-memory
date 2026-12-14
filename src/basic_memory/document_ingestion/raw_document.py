@@ -57,7 +57,10 @@ from basic_memory.schemas.document import (
 # Actor source recorded on generated notes; see VALID_NOTE_OBJECT_SOURCES.
 DOCUMENT_INGESTION_SOURCE = "document_ingestion"
 PDF_MEDIA_TYPE = "application/pdf"
-PDF_RAW_PIPELINE_VERSION = "pdf-inspector-raw-v1"
+# v2: heading levels and heading splits are re-decided document-wide from the
+# engine's positioned text, so previously extracted Markdown changes without a
+# native pdf-inspector change; the bump gives that output a new run identity.
+PDF_RAW_PIPELINE_VERSION = "pdf-inspector-raw-v2"
 # Page-map provenance changes the accepted envelope; a new profile prevents
 # idempotent writers from reusing a prior run that lacks the map.
 PDF_RAW_EXTRACTION_PROFILE = "pdf-inspector-v2"
