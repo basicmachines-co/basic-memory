@@ -240,8 +240,8 @@ class RelationGenerationPublisher:
         ):
             return False
 
-        # Sections mirror the observation projection: one fenced wipe-and-recreate in
-        # its own short transaction, where an empty desired set still wipes stale rows.
+        # Reconcile sections in their own fenced transaction. An empty scan
+        # still needs publishing so that removing the last heading clears its span.
         accepted_sections = tuple(
             AcceptedSectionWrite(
                 heading=section.heading,
