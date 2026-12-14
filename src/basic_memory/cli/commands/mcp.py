@@ -92,6 +92,10 @@ def mcp(
     Add --strict-project to refuse the mismatch instead, before any read or write:
 
         basic-memory mcp --project main --strict-project
+
+    The pin also decides a call that omits project, so a client reaches another
+    project by restarting the server pinned to it (--project <that project>),
+    or with no --project at all.
     """
     # --- Routing setup ---
     # Trigger: MCP server command invocation.

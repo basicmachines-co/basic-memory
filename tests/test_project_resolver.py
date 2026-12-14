@@ -159,13 +159,25 @@ class TestStrictProjectSelection:
         with pytest.raises(ProjectConstraintError, match="names more than one addressable project"):
             ProjectResolver(constrained_project="My Docs", strict=True).resolve(project="my-docs")
 
-    def test_a_spelling_only_another_project_claims_refuses(self, config_manager, tmp_path_factory):
+    def test_a_permalink_pin_resolves_the_name_it_canonicalizes_to(
+        self, config_manager, tmp_path_factory
+    ):
+        """A pin written 'my-docs' for the project 'My Docs' answers to that name.
+
+        Routing canonicalizes the pin to the configured project's name before it
+        calls a client, so the name it re-supplies is the pin's own; refusing it
+        would refuse the pin's own calls (review of #2317).
+        """
         config = config_manager.load_config()
-        config.projects["my-docs"] = ProjectEntry(path=str(tmp_path_factory.mktemp("res-c")))
+        config.projects["My Docs"] = ProjectEntry(path=str(tmp_path_factory.mktemp("res-c")))
         config_manager.save_config(config)
 
-        with pytest.raises(ProjectConstraintError, match="cannot address 'my-docs'"):
-            ProjectResolver(constrained_project="My Docs", strict=True).resolve(project="my-docs")
+        result = ProjectResolver(constrained_project="my-docs", strict=True).resolve(
+            project="My Docs"
+        )
+
+        assert result.project == "my-docs"
+        assert result.mode == ResolutionMode.ENV_CONSTRAINT
 
     def test_the_pin_name_with_one_claimant_resolves(self, config_manager, tmp_path_factory):
         config = config_manager.load_config()

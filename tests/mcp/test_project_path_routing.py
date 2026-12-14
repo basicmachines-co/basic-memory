@@ -2196,15 +2196,50 @@ async def test_strict_pin_refuses_a_qualified_row_with_no_identity(monkeypatch):
     async def fake_addressable_projects(*, context=None):
         return [AddressableProject(name="team/docs", permalink="team/docs")]
 
-    async def explode(*args, **kwargs):
-        raise AssertionError("an unproven spelling must not be resolved")
+    @asynccontextmanager
+    async def fake_get_client(*args, **kwargs):
+        yield object()
 
+    monkeypatch.setattr(async_client, "get_client", fake_get_client)
     monkeypatch.setattr(project_context, "addressable_projects", fake_addressable_projects)
-    monkeypatch.setattr(project_context, "get_active_project", explode)
+    monkeypatch.setattr(project_context, "get_active_project", _pin_resolver("docs-external-id"))
     _pin(monkeypatch, "docs")
 
     with pytest.raises(ProjectConstraintError, match="cannot address 'team/docs'"):
         await resolve_project_path_route("notes/x.md", project="team/docs", project_id=None)
+
+
+@pytest.mark.asyncio
+async def test_strict_pin_accepts_the_qualified_alias_its_own_route_advertises(
+    cloud_session, monkeypatch
+):
+    """A cloud session lists projects by bare name, so 'team/main' never appears as a row.
+
+    The pin's own route knows the workspace half of the alias, and that is what
+    proves it — never the tail of the spelling.
+    """
+    cloud_session("main", "other")
+    _pin(monkeypatch, "main")
+    monkeypatch.setattr(project_context, "get_active_project", _pin_resolver("main-external-id"))
+    context = ContextState()
+
+    route = await resolve_project_path_route(
+        "notes/x.md", project="team/main", project_id=None, context=ctx(context)
+    )
+
+    assert route == ProjectPathRoute(project="main", path="notes/x.md", stripped=False)
+
+
+@pytest.mark.asyncio
+async def test_strict_qualified_pin_accepts_its_bare_project_name(cloud_session, monkeypatch):
+    """A pin written 'team/main' is also addressed by the project's own name."""
+    cloud_session("main", "other")
+    _pin(monkeypatch, "team/main")
+    monkeypatch.setattr(project_context, "get_active_project", _pin_resolver("main-external-id"))
+
+    route = await resolve_project_path_route("notes/x.md", project="main", project_id=None)
+
+    assert route == ProjectPathRoute(project="team/main", path="notes/x.md", stripped=False)
 
 
 @pytest.mark.asyncio
@@ -2286,14 +2321,19 @@ async def test_strict_pin_refuses_a_bare_name_another_project_claims(
 
 
 @pytest.mark.asyncio
-async def test_strict_pin_refuses_a_spelling_only_another_project_claims(monkeypatch):
-    """A listing that holds only the other project leaves the pin unclaimed."""
+async def test_strict_pin_accepts_the_name_a_permalink_pin_canonicalizes_to(monkeypatch):
+    """A pin written 'my-docs' for the project 'My Docs' answers to that name.
+
+    Routing canonicalizes the pin before it calls a client, so the listing's only
+    project claiming the pin's permalink is the project the pin reaches.
+    """
 
     async def fake_addressable_projects(*, context=None):
-        return [AddressableProject(name="my-docs", permalink="my-docs")]
+        return [AddressableProject(name="My Docs", permalink="my-docs")]
 
     monkeypatch.setattr(project_context, "addressable_projects", fake_addressable_projects)
-    _pin(monkeypatch, "My Docs")
+    _pin(monkeypatch, "my-docs")
 
-    with pytest.raises(ProjectConstraintError, match="cannot address 'my-docs'"):
-        await resolve_project_path_route("notes/x.md", project="my-docs", project_id=None)
+    route = await resolve_project_path_route("notes/x.md", project="My Docs", project_id=None)
+
+    assert route == ProjectPathRoute(project="my-docs", path="notes/x.md", stripped=False)

@@ -52,7 +52,8 @@ bm_project_list()
   output names it as `constrained_project`.
 - `--strict-project` changes what the other tools do, not this one: a call that
   names a project other than the pin is refused instead of being applied
-  silently.
+  silently. Pass the pinned name or the external id this listing shows; to work
+  in another project, start the server pinned to it, or without `--project`.
 
 ## SEE ALSO
 

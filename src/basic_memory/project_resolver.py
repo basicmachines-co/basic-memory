@@ -11,6 +11,8 @@ from basic_memory.project_constraint import (
     PROJECT_CONSTRAINT_ENV,
     ProjectConstraintError,
     ambiguous_constraint_message,
+    canonical_pin_name,
+    claimant_is_the_pin,
     project_aliases,
     project_constraint_message,
     project_uuid,
@@ -107,10 +109,12 @@ class ProjectResolver:
         the session's project list, so it is deferred there too. Deferral
         leaves the pin applying as it does today — never a guess.
 
-        A selector spelled exactly like the pin is still refused when another
-        configured project claims that spelling: 'My Docs' and 'my-docs'
-        normalize to one permalink, and answering for the pin would substitute
-        it for the project the caller named (#2215).
+        A selector spelled like the pin is still refused when another configured
+        project claims that spelling: 'My Docs' and 'my-docs' normalize to one
+        permalink, and answering for the pin would substitute it for the project
+        the caller named (#2215). The name routing gives the pin is the
+        exception — it re-supplies that name itself after applying the pin, so
+        refusing it would refuse the pin's own calls.
         """
         if not self.strict or not project or not self.constrained_project:
             return
@@ -124,10 +128,20 @@ class ProjectResolver:
             if project_uuid(project) is not None or "/" in project.strip():
                 return
             raise ProjectConstraintError(project_constraint_message(pinned, project))
+        # Trigger: the selector is the name routing gives the pin.
+        # Why: routing re-supplies the pin's configured name internally after
+        #   applying it, and a pin written as a permalink ('my-docs' for the
+        #   project 'My Docs') is re-supplied under the project's own name.
+        # Outcome: accepted without a claimant comparison.
+        if project.strip() in {
+            pinned,
+            canonical_pin_name(pinned, local_config_spellings()),
+        }:
+            return
         claimants = spelling_claimants(project, projects=local_config_spellings())
         if len(claimants) > 1:
             raise ProjectConstraintError(ambiguous_constraint_message(pinned, project, claimants))
-        if claimants and claimants[0] != pinned:
+        if claimants and not claimant_is_the_pin(project, claimants[0], pinned):
             raise ProjectConstraintError(project_constraint_message(pinned, project))
 
     def require_project(
