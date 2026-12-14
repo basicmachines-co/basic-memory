@@ -124,15 +124,22 @@ production budget come from two probe runs, which CI should not spend twenty sec
 repeating.
 
 The committed tests assert no elapsed bound at all. The claim and publish tests prove
-contention with a statement barrier instead of a sleep: a `before_cursor_execute` listener
-sets a `threading.Event` when the `UPDATE note_content` statement reaches SQLite while the
-holder still owns the lock, the test asserts the task is not done, and only then releases
-the holder. The exhausted-lock test counts the two real `SQLITE_BUSY` attempts rather than
-timing the two budgets, and the late-release test synchronizes with the failure handler
-instead of racing the holder's wake. Of the PRAGMAs those tests change, only `busy_timeout`
-matters to lock timing; the second engine is also built without the config object, so its
-`mmap_size`/`page_size` differ from the default connection's, which does not affect
-waiting.
+contention where the statement actually executes: a `SQLITE_TRACE_STMT` callback on the
+contending connection records, on aiosqlite's worker thread, whether the holder was still
+alive as the `UPDATE note_content` began, the test asserts the task is not done, and only
+then releases the holder. `SQLITE_TRACE_STMT` fires before the statement requests its write
+lock, so the record is genuine contention rather than a queued statement: a SQLAlchemy
+`before_cursor_execute` listener fires earlier, on the event-loop thread before the call is
+handed to that worker, and a flag set there proves nothing. Both tests also run once with a
+200 ms delay injected on the worker thread between registering the callback and handing the
+statement to SQLite, and `test_claim_barrier_records_no_contention_without_a_holder`, which
+runs no holder at all, records `False`; a signal from anywhere earlier would free the holder
+during the delay and record `False` too. The exhausted-lock test counts the two real
+`SQLITE_BUSY` attempts rather than timing the two budgets, and the late-release test
+synchronizes with the failure handler instead of racing the holder's wake. Of the PRAGMAs
+those tests change, only `busy_timeout` matters to lock timing; the second engine is also
+built without the config object, so its `mmap_size`/`page_size` differ from the default
+connection's, which does not affect waiting.
 
 End to end, a lock that outlives the budget costs **two** budgets, not one. The failing
 write is the publish, and `run_note_materialization`'s failure handler answers it by

@@ -13,9 +13,13 @@ Behavior that motivates the assertions below:
   the planning reads in ``publish_written_file_state`` do not pin a WAL snapshot; the
   write is a fresh deferred transaction and the busy handler applies. (A pinned read
   snapshot would instead fail immediately with SQLITE_BUSY, without invoking the
-  handler.) Contention is proved by a statement barrier: the test sees the UPDATE
-  reach SQLite while the holder still owns the lock, and only then releases it. No
-  test asserts an elapsed-time bound; the only timings left are generous hang guards.
+  handler.) Contention is proved where the UPDATE actually executes in SQLite: a
+  ``SQLITE_TRACE_STMT`` callback on the contending connection records, on aiosqlite's
+  worker thread, whether the holder was still alive as the statement started, and only
+  then does the test release it. An injected 200 ms delay ahead of that execution and a
+  no-holder negative control keep the record falsifiable, so a signal set too early
+  cannot pass. No test asserts an elapsed-time bound; the only timings left are
+  generous hang guards.
 - A holder that outlives the budget costs two budgets end to end, not one:
   ``run_note_materialization``'s failure handler answers the publish SQLITE_BUSY by
   publishing a ``failed`` status, and that second UPDATE waits its own budget while
@@ -52,11 +56,15 @@ they do it. Nothing here changes production behavior.
 import asyncio
 import sqlite3
 import threading
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from typing import Any
 
+import aiosqlite
 import pytest
 from sqlalchemy import event, text
 from sqlalchemy.exc import OperationalError
@@ -193,6 +201,7 @@ async def _hold_note_content_lock(
     *,
     held: asyncio.Event,
     release: asyncio.Event,
+    done: threading.Event | None = None,
 ) -> None:
     """Take SQLite's write lock on the materialization row until `release` is set."""
     async with engine.connect() as holder:
@@ -207,6 +216,10 @@ async def _hold_note_content_lock(
         held.set()
         await release.wait()
         await holder.rollback()
+    # Set only once the lock is gone and the connection returned, so a barrier reading it
+    # never mistakes a holder that is still rolling back for a released one.
+    if done is not None:
+        done.set()
 
 
 def _short_budget_engine(
@@ -251,26 +264,103 @@ def _busy_code(error: BaseException) -> int:
     return error_code & 0xFF
 
 
-def _contention_barrier(engine: AsyncEngine) -> tuple[threading.Event, Callable[[], None]]:
-    """Return a flag set when the contended UPDATE reaches SQLite, plus its cleanup.
+def _holder_alive(done: threading.Event | None) -> Callable[[], bool]:
+    """Whether the lock holder is still holding, read from its own completion event.
 
-    ``before_cursor_execute`` fires on the aiosqlite worker thread, so the flag is a
-    ``threading.Event`` waited on through ``asyncio.to_thread``; an ``asyncio.Event``
-    cannot be set from that thread. The statement is the evidence, not elapsed time: an
-    UPDATE of ``note_content`` can only be issued while the holder's write lock is held,
-    because SQLite blocks it inside the busy handler until the lock is released.
+    Evaluated on aiosqlite's worker thread at the instant SQLite starts the contended
+    statement, so the answer is the holder's state at that instant. ``None`` means the
+    test started no holder at all, and nothing can be holding the lock.
     """
-    started = threading.Event()
+    return lambda: done is not None and not done.is_set()
 
-    def _record_update(_conn, _cursor, statement: str, _parameters, _context, _executemany) -> None:
+
+class _ExecutionBarrier:
+    """Whether the holder was alive when the contended UPDATE started in SQLite.
+
+    ``SQLITE_TRACE_STMT`` fires inside ``sqlite3_step`` on aiosqlite's worker thread,
+    before the statement requests its write lock, so it is the first point at which the
+    statement is genuinely executing. A SQLAlchemy ``before_cursor_execute`` listener
+    fires earlier, on the event-loop thread and before the call is queued to the worker:
+    a flag set there says nothing about contention, and a test that releases the holder on
+    it passes with no contention at all.
+    """
+
+    def __init__(self, *, delegate_delay_s: float, holder_alive: Callable[[], bool]) -> None:
+        self.delegate_delay_s = delegate_delay_s
+        self.holder_alive = holder_alive
+        self.arrived = threading.Event()
+        self.holder_alive_at_execution: list[bool] = []
+        # Keyed by the raw connection: a trace callback belongs to one connection.
+        self.watched: dict[int, tuple[aiosqlite.Connection, sqlite3.Connection]] = {}
+
+    @staticmethod
+    def matches(statement: str) -> bool:
         normalized = " ".join(statement.upper().split())
-        if normalized.startswith("UPDATE") and "NOTE_CONTENT" in normalized:
-            started.set()
+        return normalized.startswith("UPDATE") and "NOTE_CONTENT" in normalized
 
-    event.listen(engine.sync_engine, "before_cursor_execute", _record_update)
-    return started, lambda: event.remove(
-        engine.sync_engine, "before_cursor_execute", _record_update
-    )
+    def trace(self, statement: str) -> None:
+        if self.matches(statement):
+            self.holder_alive_at_execution.append(self.holder_alive())
+            self.arrived.set()
+
+    def watch(self, connection: aiosqlite.Connection, raw: sqlite3.Connection) -> None:
+        if id(raw) in self.watched:
+            return
+        self.watched[id(raw)] = (connection, raw)
+        raw.set_trace_callback(self.trace)
+
+
+@asynccontextmanager
+async def _barrier_at_sqlite_execution(
+    *,
+    delegate_delay_s: float,
+    holder_alive: Callable[[], bool],
+) -> AsyncIterator[_ExecutionBarrier]:
+    """Signal from inside SQLite's execution of the contended statement.
+
+    The wrapper covers ``aiosqlite.Cursor.execute`` for the duration and only for a
+    matching statement: it registers the trace callback on that cursor's connection, waits
+    ``delegate_delay_s`` on the same worker thread, then hands the statement to the real
+    cursor. The delay is the falsifier -- an ``arrived`` set by anything earlier than
+    SQLite would free the holder during it, and ``holder_alive_at_execution`` would record
+    ``False`` instead of ``True``.
+
+    Both the wrapper and every trace callback are dropped in ``finally``, before any
+    caller's engine disposal, so no teardown and no later test inherits them.
+    """
+    barrier = _ExecutionBarrier(delegate_delay_s=delegate_delay_s, holder_alive=holder_alive)
+    original_execute = aiosqlite.Cursor.execute
+
+    async def execute_with_barrier(
+        self: aiosqlite.Cursor,
+        sql: str,
+        parameters: Iterable[Any] | None = None,
+    ) -> aiosqlite.Cursor:
+        if not barrier.matches(sql):
+            return await original_execute(self, sql, parameters)
+        if parameters is None:
+            parameters = []
+
+        def run() -> None:
+            # On the worker thread the connection may legally take a trace callback, and
+            # the callback is registered before the statement can start.
+            barrier.watch(self._conn, self._cursor.connection)
+            time.sleep(barrier.delegate_delay_s)
+            # aiosqlite hands the same value straight to sqlite3; its annotation is the
+            # wider ``Iterable``, the sqlite3 stub the narrower parameter union.
+            self._cursor.execute(sql, parameters)  # ty: ignore[invalid-argument-type]
+
+        await self._execute(run)
+        return self
+
+    setattr(aiosqlite.Cursor, "execute", execute_with_barrier)
+    try:
+        yield barrier
+    finally:
+        setattr(aiosqlite.Cursor, "execute", original_execute)
+        for connection, raw in barrier.watched.values():
+            # sqlite3 refuses a cross-thread callback change, so clear it where it was set.
+            await connection._execute(raw.set_trace_callback, None)
 
 
 class _RecordingPublisher:
@@ -417,12 +507,20 @@ class _LockBarrierVacateClearer:
             await asyncio.wait_for(holder_task, timeout=10)
 
 
+@pytest.mark.parametrize("delegate_delay_s", [0.0, 0.2])
 @pytest.mark.asyncio
 async def test_claim_waits_out_a_transient_writer_under_the_production_busy_timeout(
     engine_factory,
     test_project: Project,
+    delegate_delay_s: float,
 ) -> None:
-    """The claim is a fresh write transaction, so a transient writer only delays it."""
+    """The claim is a fresh write transaction, so a transient writer only delays it.
+
+    Contention is recorded where the claim's UPDATE starts in SQLite, while the holder is
+    still holding. The delayed run injects 200 ms on the worker thread ahead of that
+    execution: a signal from anywhere earlier would free the holder inside the delay and
+    record ``False``, so the passing record is evidence of contention, not of timing.
+    """
     engine, session_maker = engine_factory
     _require_sqlite(engine)
 
@@ -445,37 +543,41 @@ async def test_claim_waits_out_a_transient_writer_under_the_production_busy_time
 
     lock_held = asyncio.Event()
     release_lock = asyncio.Event()
+    holder_done = threading.Event()
     holder_task = asyncio.create_task(
-        _hold_note_content_lock(engine, entity_id, held=lock_held, release=release_lock)
+        _hold_note_content_lock(
+            engine, entity_id, held=lock_held, release=release_lock, done=holder_done
+        )
     )
     claim_task: asyncio.Task[object] | None = None
-    started: threading.Event | None = None
-    remove_barrier: Callable[[], None] | None = None
     try:
         await asyncio.wait_for(lock_held.wait(), timeout=10)
-        # Installed once the holder's own UPDATE has run, so the only matching
-        # statement left is the claim's.
-        started, remove_barrier = _contention_barrier(engine)
-        claim_task = asyncio.create_task(
-            RepositoryNoteMaterializationPreflight(
-                session_maker=session_maker
-            ).prepare_note_materialization(request)
-        )
-        assert started is not None
-        assert await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=10)
-        # The claim's UPDATE reached SQLite and is parked in the busy handler: real
-        # contention, proven by the statement rather than by elapsed time.
-        assert not claim_task.done()
-        release_lock.set()
-        claimed = await asyncio.wait_for(claim_task, timeout=10)
+        # Installed once the holder's own UPDATE has run, so the only matching statement
+        # left is the claim's.
+        async with _barrier_at_sqlite_execution(
+            delegate_delay_s=delegate_delay_s,
+            holder_alive=_holder_alive(holder_done),
+        ) as barrier:
+            claim_task = asyncio.create_task(
+                RepositoryNoteMaterializationPreflight(
+                    session_maker=session_maker
+                ).prepare_note_materialization(request)
+            )
+            assert await asyncio.wait_for(asyncio.to_thread(barrier.arrived.wait), timeout=10)
+            assert not claim_task.done()
+            release_lock.set()
+            claimed = await asyncio.wait_for(claim_task, timeout=10)
+            # Recorded inside SQLite as the claim's UPDATE started, with the holder still
+            # holding: real contention, proven where the statement executes. Asserted after
+            # the statement finished so a record made any earlier would show up here too.
+            assert barrier.holder_alive_at_execution == [True]
     finally:
-        if remove_barrier is not None:
-            remove_barrier()
         release_lock.set()
         if claim_task is not None and not claim_task.done():
             claim_task.cancel()
         await asyncio.wait_for(holder_task, timeout=10)
 
+    assert holder_done.is_set()
     assert claimed.terminal_result is None
     assert claimed.require_prepared_write().file_path == file_path
     assert claimed.require_prepared_write().markdown_content == markdown
@@ -484,10 +586,12 @@ async def test_claim_waits_out_a_transient_writer_under_the_production_busy_time
     assert note_content.last_materialization_error is None
 
 
+@pytest.mark.parametrize("delegate_delay_s", [0.0, 0.2])
 @pytest.mark.asyncio
 async def test_publish_waits_out_a_transient_writer_under_the_production_busy_timeout(
     engine_factory,
     test_project: Project,
+    delegate_delay_s: float,
 ) -> None:
     """A writer that lets go inside the 10 s budget costs a wait, not a failure."""
     engine, session_maker = engine_factory
@@ -519,35 +623,38 @@ async def test_publish_waits_out_a_transient_writer_under_the_production_busy_ti
 
     lock_held = asyncio.Event()
     release_lock = asyncio.Event()
+    holder_done = threading.Event()
     holder_task = asyncio.create_task(
-        _hold_note_content_lock(engine, entity_id, held=lock_held, release=release_lock)
+        _hold_note_content_lock(
+            engine, entity_id, held=lock_held, release=release_lock, done=holder_done
+        )
     )
     publish_task: asyncio.Task[object] | None = None
-    started: threading.Event | None = None
-    remove_barrier: Callable[[], None] | None = None
     try:
         await asyncio.wait_for(lock_held.wait(), timeout=10)
         # Installed after the claim committed and the holder's own UPDATE ran, so the
         # only matching statement left is the publish's.
-        started, remove_barrier = _contention_barrier(engine)
-        publish_task = asyncio.create_task(
-            RepositoryNoteMaterializationPublisher(
-                session_maker=session_maker
-            ).publish_written_file_state(request, prepared, written_file)
-        )
-        assert started is not None
-        assert await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=10)
-        assert not publish_task.done()
-        release_lock.set()
-        result = await asyncio.wait_for(publish_task, timeout=10)
+        async with _barrier_at_sqlite_execution(
+            delegate_delay_s=delegate_delay_s,
+            holder_alive=_holder_alive(holder_done),
+        ) as barrier:
+            publish_task = asyncio.create_task(
+                RepositoryNoteMaterializationPublisher(
+                    session_maker=session_maker
+                ).publish_written_file_state(request, prepared, written_file)
+            )
+            assert await asyncio.wait_for(asyncio.to_thread(barrier.arrived.wait), timeout=10)
+            assert not publish_task.done()
+            release_lock.set()
+            result = await asyncio.wait_for(publish_task, timeout=10)
+            assert barrier.holder_alive_at_execution == [True]
     finally:
-        if remove_barrier is not None:
-            remove_barrier()
         release_lock.set()
         if publish_task is not None and not publish_task.done():
             publish_task.cancel()
         await asyncio.wait_for(holder_task, timeout=10)
 
+    assert holder_done.is_set()
     assert result.status is RuntimeNoteMaterializationStatus.written
     # The busy handler, not a retry, carried this publish across the writer: the
     # UPDATE was held in SQLite until the lock went away and then committed.
@@ -558,6 +665,54 @@ async def test_publish_waits_out_a_transient_writer_under_the_production_busy_ti
     assert note_content.file_checksum == MATERIALIZED_CHECKSUM
     assert note_content.db_version == 1
     assert note_content.last_materialization_error is None
+
+
+@pytest.mark.asyncio
+async def test_claim_barrier_records_no_contention_without_a_holder(
+    engine_factory,
+    test_project: Project,
+) -> None:
+    """The barrier reports the state it finds: with no holder there is no contention.
+
+    The claim runs unopposed and still reaches SQLite inside the barrier, so the record is
+    ``False``. That keeps ``holder_alive_at_execution`` a measurement rather than a flag
+    that is ``True`` by construction in the contended tests.
+    """
+    engine, session_maker = engine_factory
+    _require_sqlite(engine)
+
+    file_path = "notes/unopposed-claim.md"
+    markdown = "# Unopposed claim\n"
+    db_checksum = "unopposed-db-checksum"
+    entity_id = await _seed_materializing_note(
+        session_maker,
+        project_id=test_project.id,
+        file_path=file_path,
+        markdown=markdown,
+        db_checksum=db_checksum,
+    )
+    request, _ = _materialization_inputs(
+        project_id=test_project.id,
+        entity_id=entity_id,
+        file_path=file_path,
+        db_checksum=db_checksum,
+    )
+
+    async with _barrier_at_sqlite_execution(
+        delegate_delay_s=0.2,
+        holder_alive=_holder_alive(None),
+    ) as barrier:
+        claimed = await asyncio.wait_for(
+            RepositoryNoteMaterializationPreflight(
+                session_maker=session_maker
+            ).prepare_note_materialization(request),
+            timeout=10,
+        )
+        assert await asyncio.wait_for(asyncio.to_thread(barrier.arrived.wait), timeout=10)
+
+    assert barrier.holder_alive_at_execution == [False]
+    assert claimed.terminal_result is None
+    assert claimed.require_prepared_write().file_path == file_path
 
 
 @pytest.mark.asyncio
