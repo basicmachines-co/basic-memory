@@ -2137,8 +2137,20 @@ async def get_project_client(
         return
 
     # Step 3: Determine if cloud routing is needed
-    project_entry = config.project_entry(local_project)
-    project_mode = config.get_project_mode(local_project)
+    # Trigger: the spelling as written may be a config key of its own ('Notes
+    #   (local)') while its unlabelled fallback names a different configured
+    #   project ('Notes', CLOUD, workspace_id='b').
+    # Why: a per-project workspace_id routes straight to its tenant and skips
+    #   workspace discovery, so taking it from the stripped spelling sent a
+    #   request for 'Notes (local)' to another workspace's 'Notes' (#8912).
+    # Outcome: only the literal config entry may supply workspace_id; the
+    #   stripped entry still decides local mode and the local project name, and
+    #   cloud discovery sees the spelling as written.
+    literal_project_entry = config.project_entry(resolved_project)
+    project_entry = literal_project_entry
+    if project_entry is None and local_project != resolved_project:
+        project_entry = config.project_entry(local_project)
+    project_mode = project_entry.mode if project_entry is not None else ProjectMode.CLOUD
 
     # Trigger: identifier is a UUID (project_id) but local config keys by name only
     # Why: get_project_mode defaults to CLOUD for unknown identifiers; a UUID is
@@ -2209,13 +2221,17 @@ async def get_project_client(
         resolved_entry: WorkspaceProjectEntry | None = None
         workspace_id: str
 
-        if project_entry and project_entry.workspace_id:
+        if literal_project_entry is not None and literal_project_entry.workspace_id:
             # Per-project config stores the cloud tenant id directly. The
-            # identifier came out of config.projects, so it is the project name
-            # verbatim — splitting a workspace off it would mangle a name that
-            # legitimately contains '/'.
-            project_for_api = local_project
-            workspace_id = project_entry.workspace_id
+            # identifier came out of config.projects under the literal spelling,
+            # so passing that spelling to the API is safe and a stripped fallback
+            # must never be used here: splitting a workspace off it would mangle
+            # a name that legitimately contains '/', and the stripped name may
+            # belong to a different tenant (#8912). When only the stripped entry
+            # exists the discovery branch below runs, which already resolves the
+            # literal spelling first and falls back under its own rules.
+            project_for_api = resolved_project
+            workspace_id = literal_project_entry.workspace_id
             active_ws = await _workspace_metadata_by_tenant_id(workspace_id, context=context)
         else:
             resolved_entry = cloud_default_entry

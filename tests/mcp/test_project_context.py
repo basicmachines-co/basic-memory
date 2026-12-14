@@ -1855,6 +1855,103 @@ async def test_get_project_client_keeps_a_literal_cloud_project_name(config_mana
     assert seen == {"project_name": None, "workspace": "personal-tenant"}
 
 
+async def _assert_labelled_spelling_keeps_its_workspace(config_manager, monkeypatch, *, factory):
+    """'Notes (local)' must not inherit the stripped 'Notes' entry's tenant.
+
+    Local config may register a CLOUD project under the unlabelled spelling with
+    its own ``workspace_id``, while a literal project 'Notes (local)' lives in a
+    different cloud workspace. Reading ``workspace_id`` off the stripped spelling
+    routed straight to that tenant and skipped discovery, so the request for the
+    labelled project landed on another workspace's 'Notes' (#8912).
+    """
+    from basic_memory.config import ProjectEntry, ProjectMode
+    from basic_memory.mcp.project_context import (
+        WorkspaceProjectEntry,
+        get_project_client,
+    )
+
+    config = config_manager.load_config()
+    config.projects = {}
+    config.cloud_api_key = "bmc_test123"
+    # The stripped spelling is what the old code keyed on: a configured CLOUD
+    # project in workspace B.
+    config.projects["Notes"] = ProjectEntry(
+        path=str(config_manager.config_dir.parent / "notes"),
+        mode=ProjectMode.CLOUD,
+        workspace_id="b-tenant",
+    )
+    config_manager.save_config(config)
+
+    alpha = _workspace(
+        tenant_id="a-tenant",
+        workspace_type="organization",
+        slug="a-ws",
+        name="Alpha",
+        role="editor",
+    )
+    beta = _workspace(
+        tenant_id="b-tenant",
+        workspace_type="organization",
+        slug="b-ws",
+        name="Beta",
+        role="editor",
+    )
+    labelled = _project("Notes (local)", id=2, external_id="cccccccc-1111-1111-1111-111111111111")
+    plain = _project("Notes", id=1, external_id="bbbbbbbb-1111-1111-1111-111111111111")
+    alpha_entry = WorkspaceProjectEntry(workspace=alpha, project=labelled)
+    _patch_index(
+        monkeypatch,
+        (alpha, beta),
+        (alpha_entry, WorkspaceProjectEntry(workspace=beta, project=plain)),
+    )
+
+    received: list[str] = []
+    seen: dict[str, object] = {}
+
+    async def fake_resolve_workspace_project_identifier(project_name, context=None):
+        received.append(project_name)
+        return alpha_entry
+
+    @asynccontextmanager
+    async def fake_get_client(project_name=None, workspace=None):
+        seen["project_name"] = project_name
+        seen["workspace"] = workspace
+        yield object()
+
+    monkeypatch.setattr(
+        "basic_memory.mcp.project_context.resolve_workspace_project_identifier",
+        fake_resolve_workspace_project_identifier,
+    )
+    monkeypatch.setattr("basic_memory.mcp.async_client.get_client", fake_get_client)
+    monkeypatch.setattr("basic_memory.mcp.async_client.is_factory_mode", lambda: factory)
+    monkeypatch.setattr("basic_memory.mcp.async_client._explicit_routing", lambda: not factory)
+    monkeypatch.setattr("basic_memory.mcp.async_client._force_local_mode", lambda: False)
+
+    async with get_project_client(project="Notes (local)") as (_client, active_project):
+        assert active_project.external_id == "cccccccc-1111-1111-1111-111111111111"
+
+    # Discovery saw the spelling as written and routed to workspace A, never to
+    # the 'b-tenant' that config holds under the stripped name.
+    assert received == ["Notes (local)"]
+    assert seen == {"project_name": None, "workspace": "a-tenant"}
+
+
+@pytest.mark.asyncio
+async def test_get_project_client_literal_label_beats_a_stripped_config_workspace_id_factory(
+    config_manager, monkeypatch
+):
+    """Factory mode: the literal spelling, not config's stripped key, picks the tenant."""
+    await _assert_labelled_spelling_keeps_its_workspace(config_manager, monkeypatch, factory=True)
+
+
+@pytest.mark.asyncio
+async def test_get_project_client_literal_label_beats_a_stripped_config_workspace_id_explicit_cloud(
+    config_manager, monkeypatch
+):
+    """Explicit cloud routing: config's stripped workspace_id must not win."""
+    await _assert_labelled_spelling_keeps_its_workspace(config_manager, monkeypatch, factory=False)
+
+
 @pytest.mark.asyncio
 async def test_resolve_workspace_project_identifier_uses_active_workspace_for_duplicate(
     monkeypatch,
