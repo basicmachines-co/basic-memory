@@ -21,6 +21,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
+from basic_memory.config_models import DEFAULT_FASTEMBED_RERANK_MODEL
+from basic_memory.embedding_models import is_multilingual_embedding_model
 from basic_memory.repository.embedding_provider import EmbeddingProvider
 from basic_memory.repository.rerank_provider import (
     RerankProvider,
@@ -51,6 +53,7 @@ from basic_memory.repository.search_trace import (
     classify_hydration_drops,
     read_manifest_readiness,
 )
+from basic_memory.repository.script_ngrams import contains_non_latin_text
 from basic_memory.repository.semantic_errors import SemanticSearchDisabledError
 from basic_memory.repository.semantic_vector_index import (
     SemanticVectorIndex,
@@ -120,6 +123,29 @@ def vector_eligible(query: PreparedSearchQuery) -> bool:
         and not query.permalink
         and not query.permalink_match
         and not query.title
+    )
+
+
+def rerank_cannot_read_query(
+    *,
+    reranker_model: str | None,
+    embedding_model: str,
+    query_text: str | None,
+) -> bool:
+    """Whether the reranker is the English-only default and this query is not English.
+
+    The default cross-encoder reads English, and reranking replaces candidate scores
+    wholesale, so on anything else it cancels the multilingual embedding's win rather
+    than refining it. Measured in #8970 §5: an English query for a Russian note scored
+    0.231, and a Chinese query demoted its correct English result from rank 1 to 2.
+
+    Any other reranker model is the operator's explicit choice and always runs: only
+    the shipped default is known to be English-only.
+    """
+    if reranker_model != DEFAULT_FASTEMBED_RERANK_MODEL:
+        return False
+    return is_multilingual_embedding_model(embedding_model) or contains_non_latin_text(
+        query_text or ""
     )
 
 
@@ -411,8 +437,20 @@ class SemanticSearch:
     # --- Candidate window sizing ---
 
     def _active_rerank(self, query_text: str) -> Reranking | None:
-        """The reranker this query runs: one is configured and there is text to score."""
-        return self.rerank if query_text else None
+        """The reranker this query runs: one is configured and can read the query.
+
+        A skipped query falls through to the exact non-rerank path an empty query text
+        already exercises, so candidate and row sizing stay consistent.
+        """
+        if not query_text or self.rerank is None:
+            return None
+        if rerank_cannot_read_query(
+            reranker_model=self.rerank.provider.model_name,
+            embedding_model=self.vector.embedding_provider.model_name,
+            query_text=query_text,
+        ):
+            return None
+        return self.rerank
 
     def _rerank_snippet_limit(self, rerank: Reranking) -> int | None:
         """How much of a prefix row's text the reranker may read: its document limit.

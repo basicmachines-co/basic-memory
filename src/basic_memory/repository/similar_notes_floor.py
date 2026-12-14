@@ -6,18 +6,26 @@ routed to Cloud and Cloud's in-process MCP tools then get the same answer (#1982
 """
 
 from basic_memory.config import BasicMemoryConfig
-from basic_memory.repository.embedding_provider_factory import (
-    configured_embedding_provider_identity,
+from basic_memory.embedding_models import (
+    DEFAULT_FASTEMBED_EMBEDDING_MODEL,
+    SIMILAR_NOTES_MIN_SIMILARITY_BY_MODEL,
+    normalized_embedding_model_name,
 )
+from basic_memory.repository.prefixing_provider import normalize_embedding_prefix
 
 # The advisory asks "might this be the same note?", a stricter question than search's
-# "is this relevant at all?" (semantic_min_similarity, 0.55). Measured on the default
-# bge-small-en-v1.5 model (#1718): rewrites of an existing note scored 0.77-0.93 against
-# it (0.78-0.87 on the Moby Dick vault, #1259), while the nearest neighbor of a note on an
-# unrelated topic topped out at 0.67. Below this floor the list was only noise; near the
-# top, a duplicate and a closely related note still share one band, so ranking decides.
-# The number holds for that model only; see similar_notes_min_similarity.
-SIMILAR_NOTES_MIN_SIMILARITY = 0.70
+# "is this relevant at all?" (semantic_min_similarity, 0.55). This is the bge-small-en-v1.5
+# entry, measured on that model (#1718): rewrites of an existing note scored 0.77-0.93
+# against it (0.78-0.87 on the Moby Dick vault, #1259), while the nearest neighbor of a
+# note on an unrelated topic topped out at 0.67. Below this floor the list was only
+# noise; near the top, a duplicate and a closely related note still share one band, so
+# ranking decides. Other models have their own entry; see similar_notes_min_similarity.
+SIMILAR_NOTES_MIN_SIMILARITY = SIMILAR_NOTES_MIN_SIMILARITY_BY_MODEL[
+    DEFAULT_FASTEMBED_EMBEDDING_MODEL
+]
+
+# A prefixed or resized vector is not the setup any floor was measured on.
+_MEASURED_EMBEDDING_DIMENSIONS = 384
 
 
 def similar_notes_min_similarity(config: BasicMemoryConfig) -> float | None:
@@ -25,21 +33,27 @@ def similar_notes_min_similarity(config: BasicMemoryConfig) -> float | None:
 
     Cosine scores are model-specific: on OpenAI's text-embedding-3-small correct
     paraphrases cluster near 0.37, so the floor measured on the default model would hide
-    real duplicates there. Only the exact embedding setup it was measured on gets the
-    floor; anything else keeps semantic_min_similarity, which users tune for their model.
-    The setup is this server's config, the one that embedded the candidates.
+    real duplicates there. Only a setup with an entry in
+    ``SIMILAR_NOTES_MIN_SIMILARITY_BY_MODEL`` gets a floor of its own; anything else
+    keeps semantic_min_similarity, which users tune for their model. 0.70 would not
+    transfer to a multilingual model either: it sits above that model's whole positive
+    band, which would empty the advisory instead of narrowing it.
     """
-    # Only FastEmbed can be the measured setup; checking it first also keeps the
-    # identity resolution away from provider configs it would reject.
+    # Only FastEmbed can be a measured setup; checking it first also keeps the
+    # lookup away from provider configs whose model ids mean something else.
     if config.semantic_embedding_provider.strip().lower() != "fastembed":
         return None
-    # The persisted embedding identity is what decides whether stored vectors are
-    # reusable, so it is the definition of "the same embeddings": it covers the model,
-    # dimensions, and document/query prefixes. model_construct() yields the field
-    # defaults without reading BASIC_MEMORY_* overrides, which would otherwise make an
-    # env-configured model compare equal to itself.
-    measured = configured_embedding_provider_identity(BasicMemoryConfig.model_construct())
-    if configured_embedding_provider_identity(config) != measured:
+    if config.semantic_embedding_dimensions not in (None, _MEASURED_EMBEDDING_DIMENSIONS):
+        return None
+    if (
+        normalize_embedding_prefix(config.semantic_embedding_document_prefix) is not None
+        or normalize_embedding_prefix(config.semantic_embedding_query_prefix) is not None
+    ):
+        return None
+    floor = SIMILAR_NOTES_MIN_SIMILARITY_BY_MODEL.get(
+        normalized_embedding_model_name(config.semantic_embedding_model)
+    )
+    if floor is None:
         return None
     # A user who raised the search floor above the advisory's keeps the stricter one.
-    return max(config.semantic_min_similarity, SIMILAR_NOTES_MIN_SIMILARITY)
+    return max(config.resolved_semantic_min_similarity(), floor)

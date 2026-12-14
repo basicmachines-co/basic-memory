@@ -82,7 +82,7 @@ class SQLiteSearchRepository(SearchRepositoryBase):
         # instance only when sqlite-vec cannot load (#711), falling back to keywords.
         self._semantic_enabled = True
         self._semantic_vector_k = self._app_config.semantic_vector_k
-        self._semantic_min_similarity = self._app_config.semantic_min_similarity
+        self._semantic_min_similarity = self._app_config.resolved_semantic_min_similarity()
         self._semantic_embedding_sync_batch_size = (
             self._app_config.resolved_embedding_sync_batch_size()
         )

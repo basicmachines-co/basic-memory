@@ -35,6 +35,12 @@ from semantic.multilingual_corpus import MULTILINGUAL_CORPUS, seed_multilingual_
 
 type EngineFactoryResult = tuple[AsyncEngine, async_sessionmaker[AsyncSession]]
 
+# Trigger: the documented benchmark recipe runs this file.
+# Why: test-int's autouse fake-embedding fixture swaps FastEmbed's embed methods for a
+#   hash unless the test opts out, which would silently benchmark the stand-in model.
+# Outcome: these tests load and use the real FastEmbed model the recipe names.
+pytestmark = pytest.mark.real_embedder
+
 
 @pytest.fixture
 def multilingual_engine_factory(

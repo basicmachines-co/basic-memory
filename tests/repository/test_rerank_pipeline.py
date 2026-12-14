@@ -11,7 +11,9 @@ import basic_memory.repository.postgres_search_repository as postgres_search_rep
 import basic_memory.repository.search_repository as search_repository_module
 import basic_memory.repository.sqlite_search_repository as sqlite_search_repository_module
 from basic_memory.config import BasicMemoryConfig, DatabaseBackend
+from basic_memory.config_models import DEFAULT_FASTEMBED_RERANK_MODEL
 from basic_memory.api.v2.utils import to_search_results
+from basic_memory.embedding_models import MULTILINGUAL_MINILM_MODEL
 from basic_memory.repository.postgres_search_repository import PostgresSearchRepository
 from basic_memory.repository.search_index_row import SearchIndexRow, SNIPPET_READ_LIMIT
 from basic_memory.repository.rerank_provider import (
@@ -84,8 +86,9 @@ class _FakeReranker:
 
     model_name = "fake-reranker"
 
-    def __init__(self, score_by_marker: dict[str, float]):
+    def __init__(self, score_by_marker: dict[str, float], model_name: str = "fake-reranker"):
         self.score_by_marker = score_by_marker
+        self.model_name = model_name
         self.calls = 0
         self.document_batches: list[list[str]] = []
 
@@ -216,13 +219,16 @@ def _semantic(
     vector_k: int = 100,
     rerank: Reranking | None = None,
     fts: FtsBackend | None = None,
+    embedding_model_name: str = "stub",
 ) -> SemanticSearch:
     """A pipeline built without a real DB, for the pure rerank helpers."""
+    provider = _StubEmbeddingProvider()
+    provider.model_name = embedding_model_name
     vector = VectorRetrieval(
         index=cast(SemanticVectorIndex, object()),
         index_name="sqlite-vec",
-        embedding_provider=_StubEmbeddingProvider(),
-        embedding_model="stub:4",
+        embedding_provider=provider,
+        embedding_model=f"{embedding_model_name}:4",
         vector_k=vector_k,
         min_similarity=0.0,
     )
@@ -238,6 +244,47 @@ def test_rerank_is_active_only_with_a_provider_and_a_query():
     assert _semantic()._active_rerank("auth") is None
     semantic = _semantic(rerank=_reranking(_FakeReranker({})))
     assert semantic._active_rerank("") is None
+    assert semantic._active_rerank("auth") is semantic.rerank
+
+
+def test_rerank_skips_the_english_default_for_multilingual_embeddings():
+    """The default cross-encoder is English-only; a multilingual index skips it."""
+    reranker = _FakeReranker({}, model_name=DEFAULT_FASTEMBED_RERANK_MODEL)
+    semantic = _semantic(
+        rerank=_reranking(reranker), embedding_model_name=MULTILINGUAL_MINILM_MODEL
+    )
+
+    assert semantic._active_rerank("sourdough recipe") is None
+
+
+def test_rerank_still_runs_for_english_embeddings():
+    """An English query on the default model keeps its reranker."""
+    reranker = _FakeReranker({}, model_name=DEFAULT_FASTEMBED_RERANK_MODEL)
+    semantic = _semantic(rerank=_reranking(reranker), embedding_model_name="bge-small-en-v1.5")
+
+    assert semantic._active_rerank("sourdough recipe") is semantic.rerank
+
+
+def test_rerank_skips_the_english_default_for_non_latin_queries():
+    """An English reranker cannot read a Cyrillic query, whatever the index language."""
+    reranker = _FakeReranker({}, model_name=DEFAULT_FASTEMBED_RERANK_MODEL)
+    semantic = _semantic(rerank=_reranking(reranker), embedding_model_name="bge-small-en-v1.5")
+
+    assert semantic._active_rerank("привет мир") is None
+
+
+def test_explicit_non_default_reranker_always_runs():
+    """Any other reranker is the operator's choice and keeps scoring every script."""
+    reranker = _FakeReranker({}, model_name="cohere/rerank-v3.5")
+    semantic = _semantic(rerank=_reranking(reranker), embedding_model_name="bge-small-en-v1.5")
+
+    assert semantic._active_rerank("привет мир") is semantic.rerank
+
+
+def test_configured_fake_reranker_still_applies():
+    """A non-default reranker name is never filtered by the guard."""
+    semantic = _semantic(rerank=_reranking(_FakeReranker({})))
+
     assert semantic._active_rerank("auth") is semantic.rerank
 
 
@@ -594,6 +641,33 @@ async def test_vector_search_applies_reranker(rerank_search_repository):
     scores = [r.score for r in results if r.score is not None]
     assert scores == sorted(scores, reverse=True)
     assert reranker.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_vector_search_skips_the_english_reranker_for_multilingual_embeddings(
+    session_maker, test_project, app_config
+):
+    """A multilingual index keeps vector order instead of letting the English reranker rescore."""
+    provider = _StubEmbeddingProvider()
+    provider.model_name = MULTILINGUAL_MINILM_MODEL
+    repository = _semantic_search_repository(
+        session_maker, test_project.id, app_config, embedding_provider=provider
+    )
+    await _index_two_auth_notes(repository)
+    reranker = _FakeReranker(
+        {"Alpha": 0.1, "Bravo": 0.9}, model_name=DEFAULT_FASTEMBED_RERANK_MODEL
+    )
+    repository._rerank_provider = reranker
+
+    results = await repository.search(
+        search_text="auth session token",
+        retrieval_mode=SearchRetrievalMode.VECTOR,
+        limit=5,
+    )
+
+    # The reranker would have promoted bravo; skipping it leaves the vector order.
+    assert [r.permalink for r in results[:2]] == ["specs/alpha", "specs/bravo"]
+    assert reranker.calls == 0
 
 
 @pytest.mark.asyncio

@@ -12,11 +12,13 @@ from basic_memory.cli.commands.config import CONFIGURABLE_FIELDS
 from basic_memory.config import (
     BasicMemoryConfig,
     ConfigManager,
+    DatabaseBackend,
     ProjectEntry,
     ProjectMode,
     default_fastembed_cache_dir,
     resolve_data_dir,
 )
+from basic_memory.embedding_models import MULTILINGUAL_MINILM_MODEL
 from basic_memory.temporal import DEFAULT_DATE_ORDER, DateOrder
 from pathlib import Path
 
@@ -1296,6 +1298,85 @@ class TestSemanticSearchConfig:
 
         with pytest.raises(Exception):
             BasicMemoryConfig(semantic_min_similarity=1.1)
+
+    def test_resolved_min_similarity_keeps_the_default_model_floor(self):
+        """The default model keeps the 0.55 floor it was measured with."""
+        config = BasicMemoryConfig()
+
+        assert config.resolved_semantic_min_similarity() == pytest.approx(0.55)
+
+    def test_resolved_min_similarity_uses_the_multilingual_calibration(self):
+        """MiniLM's scores sit lower, so its calibrated floor replaces the default."""
+        config = BasicMemoryConfig(semantic_embedding_model=MULTILINGUAL_MINILM_MODEL)
+
+        assert config.resolved_semantic_min_similarity() == pytest.approx(0.40)
+
+    def test_resolved_min_similarity_survives_a_saved_config_round_trip(self):
+        """config.json keeps every field, so a saved default floor is not an override."""
+        saved = BasicMemoryConfig(semantic_embedding_model=MULTILINGUAL_MINILM_MODEL).model_dump(
+            mode="json"
+        )
+
+        reloaded = BasicMemoryConfig(**saved)
+
+        assert "semantic_min_similarity" in reloaded.model_fields_set
+        assert reloaded.resolved_semantic_min_similarity() == pytest.approx(0.40)
+
+    def test_resolved_min_similarity_honors_an_explicit_floor(self):
+        """A user-supplied floor always wins over a calibrated default."""
+        config = BasicMemoryConfig(
+            semantic_embedding_model=MULTILINGUAL_MINILM_MODEL,
+            semantic_min_similarity=0.62,
+        )
+
+        assert config.resolved_semantic_min_similarity() == pytest.approx(0.62)
+
+    def test_resolved_min_similarity_sees_an_attribute_override(self):
+        """Mutating the attribute after construction is as explicit as passing it in."""
+        config = BasicMemoryConfig(semantic_embedding_model=MULTILINGUAL_MINILM_MODEL)
+        config.semantic_min_similarity = 0.0
+
+        assert config.resolved_semantic_min_similarity() == pytest.approx(0.0)
+
+    def test_resolved_min_similarity_leaves_other_providers_alone(self):
+        """A model id means something else on a remote provider, so no floor applies."""
+        for provider in ("litellm", "openai"):
+            config = BasicMemoryConfig(
+                semantic_embedding_provider=provider,
+                semantic_embedding_model=MULTILINGUAL_MINILM_MODEL,
+            )
+
+            assert config.resolved_semantic_min_similarity() == pytest.approx(0.55)
+
+    def test_for_cloud_tenant_embedding_overrides(self, monkeypatch):
+        """A tenant's embedding settings win over the environment default."""
+        monkeypatch.setenv("BASIC_MEMORY_SEMANTIC_EMBEDDING_MODEL", "bge-small-en-v1.5")
+        monkeypatch.setenv("BASIC_MEMORY_SEMANTIC_EMBEDDING_DIMENSIONS", "512")
+
+        config = BasicMemoryConfig.for_cloud_tenant(
+            "postgresql+asyncpg://user:pass@localhost/db",
+            semantic_embedding_model=MULTILINGUAL_MINILM_MODEL,
+            semantic_embedding_dimensions=384,
+            semantic_embedding_document_prefix="passage: ",
+            semantic_embedding_query_prefix="query: ",
+        )
+
+        assert config.semantic_embedding_model == MULTILINGUAL_MINILM_MODEL
+        assert config.semantic_embedding_dimensions == 384
+        assert config.semantic_embedding_document_prefix == "passage: "
+        assert config.semantic_embedding_query_prefix == "query: "
+        assert config.database_backend is DatabaseBackend.POSTGRES
+        assert config.skip_initialization_sync is True
+
+        # Omitted arguments keep resolving from the environment; the overrides only
+        # changed the config they were passed to.
+        untouched = BasicMemoryConfig.for_cloud_tenant(
+            "postgresql+asyncpg://user:pass@localhost/db"
+        )
+        assert untouched.semantic_embedding_model == "bge-small-en-v1.5"
+        assert untouched.semantic_embedding_dimensions == 512
+        assert untouched.semantic_embedding_document_prefix is None
+        assert untouched.semantic_embedding_query_prefix is None
 
     def test_default_search_type_defaults_to_none(self):
         """default_search_type should be None by default (auto-detect)."""
