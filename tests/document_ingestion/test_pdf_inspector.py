@@ -222,6 +222,20 @@ async def test_pdf_inspector_feeds_the_whole_source_to_the_child(
 
 
 @pytest.mark.asyncio
+async def test_pdf_inspector_gives_the_worker_its_allocator_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """glibc reads the arena cap at interpreter start, so the parent sets it."""
+    process = FakeProcess(returncode=1)
+    install_fake_process(monkeypatch, process)
+
+    with pytest.raises(PdfInspectorProcessError):
+        await PdfInspector().extract(b"%PDF-test")
+
+    assert process.env_defaults == {"MALLOC_ARENA_MAX": "1"}
+
+
+@pytest.mark.asyncio
 async def test_pdf_inspector_rejects_invalid_child_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

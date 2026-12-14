@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from unittest.mock import Mock
 
 import pytest
@@ -63,6 +63,7 @@ class FakeProcess:
         self.killed = False
         self.waited = False
         self.argv: tuple[object, ...] = ()
+        self.env_defaults: Mapping[str, str] | None = None
 
     def kill(self) -> None:
         if self._kill_raises:
@@ -78,8 +79,11 @@ class FakeProcess:
 
 
 def install_fake_process(monkeypatch: pytest.MonkeyPatch, process: FakeProcess) -> None:
-    async def spawn_worker(argv: Sequence[str]) -> tuple[FakeProcess, Mock]:
+    async def spawn_worker(
+        argv: Sequence[str], env_defaults: Mapping[str, str] | None = None
+    ) -> tuple[FakeProcess, Mock]:
         process.argv = tuple(argv)
+        process.env_defaults = env_defaults
         return process, Mock(spec=asyncio.SubprocessTransport)
 
     monkeypatch.setattr(bounded_process, "_spawn_worker", spawn_worker)
