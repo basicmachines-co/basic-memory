@@ -1942,19 +1942,14 @@ async def enforce_project_constraint(
         await _refuse_unless_qualified_pin(name, pinned, context=context)
         return
 
-    # A workspace-qualified pin can only prove its bare name through its own route.
-    if "/" in pinned:
-        identity = await _pinned_project_identity(pinned, context=context)
-        if name == identity.name:
-            return
-        raise ProjectConstraintError(
-            project_constraint_message(pinned, name, external_id=identity.external_id)
-        )
-
-    if not matches_pin(name, pinned):
+    # Compare bare spellings with the name returned by the pin's own route.
+    pin_name = pinned
+    if "/" in pinned or project_uuid(pinned):
+        pin_name = (await _pinned_project_identity(pinned, context=context)).name
+    if not matches_pin(name, pin_name):
         raise ProjectConstraintError(project_constraint_message(pinned, name))
     projects = await addressable_projects(context=context)
-    check_pin_alias(name, pinned, [(p.name, p.permalink) for p in projects])
+    check_pin_alias(name, pin_name, [(p.name, p.permalink) for p in projects])
 
 
 async def _refuse_unless_qualified_pin(
@@ -1985,7 +1980,7 @@ async def _refuse_unless_qualified_pin(
     if matches:
         if matches[0].external_id == identity.external_id:
             return
-    elif selector in identity.qualified:
+    elif selector in identity.qualified or matches_pin(selector, pinned):
         return
     raise ProjectConstraintError(
         project_constraint_message(pinned, selector, external_id=identity.external_id)

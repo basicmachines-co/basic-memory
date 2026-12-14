@@ -2381,3 +2381,20 @@ async def test_local_slash_pin_accepts_its_own_permalink(
         "notes/x.md", project=selector, project_id=None, context=ctx(context)
     )
     assert route == ProjectPathRoute(project=name, path="notes/x.md", stripped=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selector", ["My Docs", "my-docs", "MY DOCS", "team/my-docs"])
+async def test_workspace_pin_accepts_unique_spellings(cloud_session, monkeypatch, selector):
+    cloud_session("My Docs")
+    _pin(monkeypatch, "team/My Docs")
+    route = await resolve_project_path_route("x.md", project=selector, project_id=None)
+    assert route.project == "team/My Docs"
+
+
+@pytest.mark.asyncio
+async def test_workspace_pin_refuses_a_shared_bare_alias(cloud_session, monkeypatch):
+    cloud_session("My Docs", "my-docs")
+    _pin(monkeypatch, "team/My Docs")
+    with pytest.raises(ValueError, match="matched multiple projects"):
+        await resolve_project_path_route("x.md", project="MY-DOCS", project_id=None)

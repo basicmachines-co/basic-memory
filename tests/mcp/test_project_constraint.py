@@ -168,6 +168,7 @@ async def test_uuid_pin_accepts_its_own_id_on_a_cold_session(app, pinned, note, 
 
     async with project_context.get_project_client(None) as (_, active):
         assert active.external_id == pinned.external_id
+    assert "# Pin" in await bm_read(identifier=note, project=pinned.name)
     assert "# Pin" in await bm_read(identifier=note, project=pinned.external_id.upper())
     with pytest.raises(ToolError, match="cannot address"):
         await bm_read(identifier=note, project=str(uuid.uuid4()))
