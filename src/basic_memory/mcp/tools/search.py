@@ -23,6 +23,7 @@ from basic_memory.utils import (
 from basic_memory.mcp.async_client import get_client, routes_off_host
 from basic_memory.mcp.container import get_container
 from basic_memory.mcp.index_readiness import project_index_required
+from basic_memory.mcp.workspace_project_index import strip_project_source_label
 from basic_memory.schemas.project_info import ProjectItem
 from basic_memory.schemas.search import (
     normalize_file_path_prefix,
@@ -358,12 +359,24 @@ def _select_project_refs(
     selected: list[SearchProjectRef] = []
     unknown: list[str] = []
     for requested in projects:
-        token = requested.strip()
+        raw_token = requested.strip()
+        token = raw_token
         matches = [
             ref for ref in refs if _names_project(token, ref.name, ref.bare_name, ref.external_id)
         ]
+        # A token pasted from bm_project_list carries its provenance label
+        # ('alpha (cloud)'), which is not part of any project's name, so retry the
+        # unlabelled spelling once before reporting it unknown.
+        unlabelled = strip_project_source_label(raw_token)
+        if not matches and unlabelled != raw_token:
+            token = unlabelled
+            matches = [
+                ref
+                for ref in refs
+                if _names_project(token, ref.name, ref.bare_name, ref.external_id)
+            ]
         if not matches:
-            unknown.append(token)
+            unknown.append(raw_token)
             continue
         for ref in matches:
             if ref not in selected:

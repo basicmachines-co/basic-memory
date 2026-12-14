@@ -2855,6 +2855,41 @@ class TestGetProjectClientRoutingOrder:
             assert active_project.name == "cloud-proj"
 
     @pytest.mark.asyncio
+    async def test_project_source_label_resolves_to_the_named_project(
+        self, config_manager, monkeypatch
+    ):
+        """A project pasted from bm_project_list ('cloud-proj (local)') still routes to it.
+
+        The label is display metadata, not part of the name, and the config lookup
+        happens before any routing decision.
+        """
+        import httpx
+
+        import basic_memory.mcp.project_context as project_context
+        from basic_memory.mcp.project_context import get_project_client
+        from basic_memory.config import ProjectEntry, ProjectMode
+
+        config = config_manager.load_config()
+        config.projects["cloud-proj"] = ProjectEntry(
+            path=str(config_manager.config_dir.parent / "cloud-proj"),
+            mode=ProjectMode.CLOUD,
+        )
+        config_manager.save_config(config)
+
+        monkeypatch.setenv("BASIC_MEMORY_EXPLICIT_ROUTING", "true")
+        monkeypatch.setenv("BASIC_MEMORY_FORCE_LOCAL", "true")
+        monkeypatch.delenv("BASIC_MEMORY_FORCE_CLOUD", raising=False)
+
+        async def fail_on_workspace_lookup(*args, **kwargs):
+            raise AssertionError("--local must not resolve workspaces")
+
+        monkeypatch.setattr(project_context, "get_available_workspaces", fail_on_workspace_lookup)
+
+        async with get_project_client(project="cloud-proj (local)") as (client, active_project):
+            assert isinstance(client._transport, httpx.ASGITransport)  # pyright: ignore[reportPrivateUsage]
+            assert active_project.name == "cloud-proj"
+
+    @pytest.mark.asyncio
     async def test_local_route_clears_stale_cached_workspace(self, config_manager, monkeypatch):
         """A previous cloud workspace must not decorate later local memory URLs."""
         from contextlib import asynccontextmanager

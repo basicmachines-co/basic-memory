@@ -565,8 +565,14 @@ def test_project_names_match_by_permalink_like_routing():
 
     assert [ref.name for ref in refs] == ["alpha"]
     assert search_module._select_project_refs([ALPHA, BETA], ["BETA"]) == [BETA]
+    # A token pasted from bm_project_list carries a provenance label the project
+    # name does not; it scopes to the same project, and a labelled unknown token
+    # is still reported as the caller wrote it.
+    assert search_module._select_project_refs([ALPHA, BETA], ["alpha (cloud)"]) == [ALPHA]
     with pytest.raises(ValueError, match="Unknown project\\(s\\): gamma"):
         search_module._select_project_refs([ALPHA, BETA], ["gamma"])
+    with pytest.raises(ValueError, match="Unknown project\\(s\\): gamma \\(local\\)"):
+        search_module._select_project_refs([ALPHA, BETA], ["gamma (local)"])
 
 
 # --- Valid-time filters reach every database (SPEC-82) ---

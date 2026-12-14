@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any, TYPE_CHECKING, Optional, Sequence, cast
 from uuid import UUID
@@ -271,11 +272,34 @@ def format_qualified_choices(entries: Sequence[WorkspaceProjectEntry]) -> str:
     return " or ".join(entry.qualified_name for entry in entries)
 
 
+# --- Identifier normalization ---
+
+# bm_project_list prints provenance on every line ('- orion-central (cloud) [uuid]')
+# and callers paste the line. The suffix is display metadata, not part of the name,
+# so lookups must accept it while still trying the literal spelling first.
+_PROJECT_SOURCE_LABEL = re.compile(r"\s*\((?:cloud|local|local\+cloud)\)\s*$", re.IGNORECASE)
+
+
+def strip_project_source_label(identifier: str) -> str:
+    """Return the identifier without bm_project_list's trailing source label.
+
+    'Orion Central (cloud)' -> 'Orion Central'; 'main (local)' -> 'main'.
+    A string that is only a label is returned unchanged: looking up '' would
+    report a miss for a project the caller never named.
+    """
+    stripped = _PROJECT_SOURCE_LABEL.sub("", identifier).strip()
+    return stripped or identifier
+
+
 def find_workspace_identifier(
     workspaces: tuple[WorkspaceInfo, ...],
     workspace_identifier: str,
 ) -> WorkspaceInfo | None:
     """Resolve a qualified route segment by slug, tenant_id, then display name.
+
+    Display names are also matched by their slugified spelling, last: after exact
+    slug, tenant_id and name, a name whose permalink matches is the same workspace
+    as far as a caller copying it from bm_project_list can tell.
 
     Returns None when nothing matches, so a caller probing whether a segment
     *is* a workspace can ask without catching. The precedence lives here only:
@@ -313,6 +337,25 @@ def find_workspace_identifier(
     if name_matches:
         return name_matches[0]
 
+    # Trigger: the caller wrote a workspace's display name with spaces or caps the
+    #   slug does not carry ('Powered Now' beside slug 'powered-now').
+    # Why: bm_project_list shows names and slugs, so either gets pasted; exact tiers
+    #   above keep slug, tenant_id and exact-name priority intact.
+    # Outcome: resolve when exactly one workspace's display name slugifies to the
+    #   same permalink; a collision raises the same disambiguation error names do.
+    slugified = generate_permalink(workspace_identifier)
+    slugified_matches = [
+        workspace for workspace in workspaces if generate_permalink(workspace.name) == slugified
+    ]
+    if len(slugified_matches) > 1:
+        candidates = ", ".join(workspace.slug for workspace in slugified_matches)
+        raise ValueError(
+            f"Workspace '{workspace_identifier}' matched multiple workspaces "
+            f"(slugs: {candidates}). Use the workspace slug or tenant_id to disambiguate."
+        )
+    if slugified_matches:
+        return slugified_matches[0]
+
     return None
 
 
@@ -332,7 +375,7 @@ def match_workspace_identifier(
     )
 
 
-async def resolve_workspace_project_from_index(
+async def _resolve_project_from_index(
     index: WorkspaceProjectIndex,
     project: str,
     context: Optional[Context] = None,
@@ -463,3 +506,23 @@ async def resolve_workspace_project_from_index(
         )
 
     return matches[0]
+
+
+async def resolve_workspace_project_from_index(
+    index: WorkspaceProjectIndex,
+    project: str,
+    context: Optional[Context] = None,
+) -> WorkspaceProjectEntry:
+    """Resolve a project against one concrete workspace-index snapshot.
+
+    The spelling is tried exactly first, so a project whose own name ends in
+    ' (local)' still resolves as itself. Only a miss retries the same spelling
+    without bm_project_list's source label, which callers paste verbatim.
+    """
+    try:
+        return await _resolve_project_from_index(index, project, context)
+    except WorkspaceProjectLookupMiss:
+        unlabelled = strip_project_source_label(project)
+        if unlabelled == project:
+            raise
+        return await _resolve_project_from_index(index, unlabelled, context)

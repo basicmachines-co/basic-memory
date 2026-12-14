@@ -95,6 +95,7 @@ from basic_memory.mcp.workspace_project_index import (
     resolve_workspace_project_from_index as _resolve_workspace_project_from_index,
     set_cached_active_project as _set_cached_active_project,
     set_cached_active_workspace as _set_cached_active_workspace,
+    strip_project_source_label,
     workspace_project_index_from_state as _workspace_project_index_from_state,
     workspace_project_index_to_state as _workspace_project_index_to_state,
     workspace_not_loaded_message,
@@ -2062,6 +2063,15 @@ async def get_project_client(
     # Step 1: Resolve project name from config (no network call)
     resolved_project = await resolve_project_parameter(project_identifier, context=context)
     config = ConfigManager().config
+
+    # Trigger: a caller pasted a bm_project_list line as the project ('main (local)').
+    # Why: local config is keyed by name, and an unknown name routes CLOUD by default,
+    #   so the label turned a decidable local lookup into a wrong-backend failure.
+    # Outcome: resolve the unlabelled spelling; a name registered in config with that
+    #   shape is still taken exactly as written (checked above).
+    if resolved_project and not project_id and resolved_project not in config.projects:
+        resolved_project = strip_project_source_label(resolved_project)
+
     factory_mode = is_factory_mode()
     explicit_cloud_routing = _explicit_routing() and not _force_local_mode()
     cloud_default_entry: WorkspaceProjectEntry | None = None
