@@ -559,12 +559,20 @@ def test_agent_enrichment_preserves_provenance_and_requires_raw_checksum() -> No
     [
         "- [injected] Unstructured observation",
         "A summary with [[Injected relation]].",
-        "A summary with #injected-tag",
+        "- A summary with #injected-tag",
     ],
 )
 def test_agent_body_rejects_unstructured_semantics(body: str) -> None:
     with pytest.raises(ValidationError, match="structured fields"):
         DocumentAgentOutputV1(title="Unsafe output", body=body)
+
+
+def test_agent_body_keeps_hashtags_in_prose_as_text() -> None:
+    body = "### #3261\n\nA summary with #injected-tag"
+    output = DocumentAgentOutputV1(title="Summary", body=body)
+    assert output.body == body
+    assert output.observations == ()
+    assert output.tags == ()
 
 
 @pytest.mark.parametrize("body", ["Summary.\n\n```", "Summary.\n\n<!--"])

@@ -385,12 +385,7 @@ def observation_plugin(md: MarkdownIt) -> None:
         # don't get parsed as observations with category `!info`.
         blockquote_depth = 0
 
-        for idx in range(len(tokens)):
-            token = tokens[idx]
-
-            # Initialize meta for all tokens
-            token.meta = token.meta or {}
-
+        for idx, token in enumerate(tokens):
             if token.type == "blockquote_open":
                 blockquote_depth += 1
                 continue
@@ -403,8 +398,14 @@ def observation_plugin(md: MarkdownIt) -> None:
             if blockquote_depth > 0:
                 continue
 
-            # Parse observations in list items
-            if token.type == "inline" and is_observation(token):
+            # Markdown-it also emits inline tokens for headings and ordinary prose.
+            # Only the opening paragraph of a list item can introduce a fact.
+            if (
+                idx >= 2
+                and tokens[idx - 2].type == "list_item_open"
+                and tokens[idx - 1].type == "paragraph_open"
+                and is_observation(token)
+            ):
                 obs = parse_observation(token)
                 if obs["content"]:  # Only store if we have content
                     token.meta["observation"] = obs

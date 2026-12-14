@@ -90,7 +90,7 @@ compatible through the filesystem fallback. Timestamp aliases are not canonical 
 
 ## Observations
 
-An observation is a categorized fact about the entity. Written as a Markdown list item.
+An observation is a fact about the entity. Write it in the first paragraph of a Markdown list item. Headings and ordinary paragraphs can mention issue numbers like `#2317` without creating observations.
 
 **Syntax:**
 
@@ -100,7 +100,7 @@ An observation is a categorized fact about the entity. Written as a Markdown lis
 
 | Part | Required | Description |
 |------|----------|-------------|
-| `[category]` | Yes | Classification in square brackets. Any text except `[]()` chars. |
+| `[category]` | Unless tagged | Classification in square brackets. Any text except `[]()` chars. |
 | content | Yes | The fact or statement. |
 | `#tags` | No | Inline tags. Space-separated, each starting with `#`. |
 | `(context)` | No | Parenthesized text at end of line. Supporting details or source. |
