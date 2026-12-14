@@ -19,7 +19,8 @@ Behavior that motivates the assertions below:
   then does the test release it. An injected 200 ms delay ahead of that execution and a
   no-holder negative control keep the record falsifiable, so a signal set too early
   cannot pass. No test asserts an elapsed-time bound; the only timings left are
-  generous hang guards.
+  generous hang guards. The barrier's arrival wait carries its own deadline, so a missing
+  signal fails the test instead of stranding an executor thread.
 - A holder that outlives the budget costs two budgets end to end, not one:
   ``run_note_materialization``'s failure handler answers the publish SQLITE_BUSY by
   publishing a ``failed`` status, and that second UPDATE waits its own budget while
@@ -116,6 +117,13 @@ MATERIALIZED_CHECKSUM = "materialized-checksum"
 MATERIALIZED_AT = datetime(2026, 8, 5, 1, 1, tzinfo=UTC)
 # The only PRAGMA these tests change: a budget short enough to expire inside a test.
 SHORT_BUDGET_MS = 200
+# A hang guard, not a timing assertion: this deadline is passed into the blocking
+# ``Event.wait`` itself, because cancelling the awaiting coroutine cannot stop a thread
+# that is already inside it, and that thread would pin the loop's default executor.
+BARRIER_ARRIVAL_TIMEOUT_S = 10.0
+# Strictly longer, so the inner wait returns its own ``False`` before the outer guard
+# could cancel the coroutine and leave the thread waiting.
+BARRIER_ARRIVAL_GRACE_S = 5.0
 
 
 def _require_sqlite(engine: AsyncEngine) -> None:
@@ -308,6 +316,22 @@ class _ExecutionBarrier:
             return
         self.watched[id(raw)] = (connection, raw)
         raw.set_trace_callback(self.trace)
+
+
+async def _await_barrier_arrival(barrier: _ExecutionBarrier) -> None:
+    """Wait until the contended UPDATE starts in SQLite, on a deadline the thread obeys.
+
+    ``asyncio.wait_for`` cancels the coroutine it awaits but cannot stop a thread already
+    inside ``threading.Event.wait``: the thread keeps waiting and keeps its executor slot,
+    so an ``arrived`` that never gets set would hang teardown instead of failing the test.
+    The deadline therefore goes into ``Event.wait`` itself; the outer guard is grace only,
+    long enough for the thread to return its own ``False`` first.
+    """
+    arrived = await asyncio.wait_for(
+        asyncio.to_thread(barrier.arrived.wait, BARRIER_ARRIVAL_TIMEOUT_S),
+        timeout=BARRIER_ARRIVAL_TIMEOUT_S + BARRIER_ARRIVAL_GRACE_S,
+    )
+    assert arrived, "the contended UPDATE never reached SQLite within the hang guard"
 
 
 @asynccontextmanager
@@ -563,7 +587,7 @@ async def test_claim_waits_out_a_transient_writer_under_the_production_busy_time
                     session_maker=session_maker
                 ).prepare_note_materialization(request)
             )
-            assert await asyncio.wait_for(asyncio.to_thread(barrier.arrived.wait), timeout=10)
+            await _await_barrier_arrival(barrier)
             assert not claim_task.done()
             release_lock.set()
             claimed = await asyncio.wait_for(claim_task, timeout=10)
@@ -643,7 +667,7 @@ async def test_publish_waits_out_a_transient_writer_under_the_production_busy_ti
                     session_maker=session_maker
                 ).publish_written_file_state(request, prepared, written_file)
             )
-            assert await asyncio.wait_for(asyncio.to_thread(barrier.arrived.wait), timeout=10)
+            await _await_barrier_arrival(barrier)
             assert not publish_task.done()
             release_lock.set()
             result = await asyncio.wait_for(publish_task, timeout=10)
@@ -708,7 +732,7 @@ async def test_claim_barrier_records_no_contention_without_a_holder(
             ).prepare_note_materialization(request),
             timeout=10,
         )
-        assert await asyncio.wait_for(asyncio.to_thread(barrier.arrived.wait), timeout=10)
+        await _await_barrier_arrival(barrier)
 
     assert barrier.holder_alive_at_execution == [False]
     assert claimed.terminal_result is None
