@@ -151,6 +151,9 @@ jobs:
           tests/cli/test_wiki_command.py
           tests/indexing/test_note_content_promotion_guard.py
           tests/indexing/test_storage_change_journal.py
+          tests/services/test_file_service.py::test_update_frontmatter_keeps_body_bytes
+          tests/index/test_local_move_content_updates.py::test_plan_moved_file_content_plans_without_writing_then_write_persists
+          tests/mcp/test_tool_bm_move_across_projects.py::test_a_permalink_only_frontmatter_keeps_its_fences
           tests/mcp/test_hook_brief_search.py
           tests/mcp/test_tool_bm_delete.py
           tests/mcp/test_tool_bm_project.py
