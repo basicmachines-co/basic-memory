@@ -337,7 +337,14 @@ async def resolve_identifier(
     ) as span:
         logger.debug("API v2 request: resolve_identifier for {!r}", data.identifier)
 
-        entity = await entity_repository.get_by_external_id(session, data.identifier)
+        # Trigger: this endpoint returns identity only -- external_id, ids, permalink, path
+        # and title. Why: the caller follows a resolve with ``get_entity``/``bm_read``,
+        # which hydrates the note graph again, so eager loading observations and relations
+        # here is duplicated work (#7009). Outcome: every lookup below passes
+        # ``load_relations=False``; the resolve ships scalar rows only.
+        entity = await entity_repository.get_by_external_id(
+            session, data.identifier, load_relations=False
+        )
         resolution_method = "external_id" if entity else "search"
         # Only fuzzy search can guess; every other way of finding the note is exact.
         exact = entity is not None
@@ -353,7 +360,11 @@ async def resolve_identifier(
             normalized_identifier = normalize_project_reference(link_identifier).strip("/")
             project_prefix, separator, _ = normalized_identifier.partition("/")
             referenced_project = None
-            if separator:
+            # Trigger: the identifier is a literal path inside the route project.
+            # Why: ``referenced_project`` is read only by ``qualified_other_project``,
+            # which already requires ``not data.literal_path``, so these project lookups
+            # can never change the answer. Outcome: skip three database round trips.
+            if separator and not data.literal_path:
                 referenced_project = await project_repository.get_by_name(session, project_prefix)
                 if referenced_project is None:
                     referenced_project = await project_repository.get_by_name_case_insensitive(
@@ -380,6 +391,7 @@ async def resolve_identifier(
                     source_path=data.source_path,
                     strict=True if qualified_other_project else data.strict,
                     literal_path=data.literal_path,
+                    load_relations=False,
                     session=session,
                 )
             except AmbiguousIdentifierError as exc:
@@ -392,6 +404,7 @@ async def resolve_identifier(
                         source_path=data.source_path,
                         strict=False,
                         literal_path=data.literal_path,
+                        load_relations=False,
                         session=session,
                     )
                 else:
@@ -566,11 +579,17 @@ async def resolve_link(
     ):
         logger.debug(f"API v2 request: resolve_link for '{data.identifier}'")
 
+        # Trigger: this endpoint returns the target's identity, not its note graph.
+        # Why: a resolve is followed by ``get_entity``/``bm_read``, which hydrates
+        # observations and relations for the note it finally returns, so eager loading
+        # them here only duplicates that work (#7009 via #7237/#7239). Outcome: the
+        # lookup runs without the selectin loads and answers from scalar columns.
         try:
             entity = await link_resolver.resolve_link(
                 data.identifier,
                 source_path=data.source_path,
                 strict=data.strict,
+                load_relations=False,
                 session=session,
             )
         except AmbiguousIdentifierError as exc:
