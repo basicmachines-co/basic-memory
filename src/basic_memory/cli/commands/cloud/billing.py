@@ -3,7 +3,7 @@
 First slice of #3038: show what the Cloud already knows about a workspace's
 credit usage, without changing anything.
 
-- GET /api/billing/workspaces/{tenant_id}/usage -> usage
+- GET /billing/workspaces/{tenant_id}/usage -> usage
 
 Auth, config lookup, and error handling reuse the shared `make_api_request()`
 helper, matching the `shares.py` and `snapshot.py` command groups. The path
@@ -138,6 +138,43 @@ def _print_api_error(error: CloudAPIError, tenant_id: str) -> None:
     console.print(f"[red]Failed to read workspace usage (HTTP status: {literal(status)}).[/red]")
 
 
+async def _fetch_usage(tenant_id: str) -> BillingUsageResponse:
+    """Read the Cloud usage route for one tenant and parse it."""
+    host_url = ConfigManager().config.cloud_host.rstrip("/")
+    response = await make_api_request(
+        method="GET",
+        url=f"{host_url}/billing/workspaces/{tenant_id}/usage",
+    )
+    return _parse_usage(response.json())
+
+
+def _read_usage(workspace: Optional[str]) -> BillingUsageResponse:
+    """Resolve the workspace, then read its usage with exactly one GET."""
+    try:
+        tenant_id = run_with_cleanup(_resolve_tenant_id(workspace))
+    except typer.Exit:
+        raise
+    except RuntimeError as error:
+        # Trigger: workspace listing needs credentials the run does not have, or
+        # the listing itself failed.
+        # Why: falling back to another workspace would show the wrong tenant's
+        # usage, so there is no fallback and no retry.
+        # Outcome: report the reason and stop without touching the billing route.
+        console.print(f"[red]Error: {literal(error)}[/red]")
+        raise typer.Exit(1)
+
+    try:
+        return run_with_cleanup(_fetch_usage(tenant_id))
+    except typer.Exit:
+        raise
+    except CloudAPIError as error:
+        _print_api_error(error, tenant_id)
+        raise typer.Exit(1)
+    except Exception as error:  # pragma: no cover
+        console.print(f"[red]Unexpected error: {literal(error)}[/red]")
+        raise typer.Exit(1)
+
+
 def _format_credits(value: Decimal) -> str:
     """Render a credit amount exactly, without scientific notation or thousands separators."""
     return format(value, "f")
@@ -183,8 +220,14 @@ def _print_period(
     console.print(f"Included credits: {response.included_credits}")
 
 
-def _print_usage(response: BillingUsageResponse) -> None:
-    """Print one usage response for a person, in credits only."""
+def _print_usage(response: BillingUsageResponse, *, show_components: bool) -> None:
+    """Print one usage response for a person, in credits only.
+
+    Trigger: `show_components` is set only by the `usage` subcommand.
+    Why: bare `bm cloud billing` is the concise summary; the component table is
+        the detail a caller asks for by naming `usage`.
+    Outcome: the account/period/credit lines always print; the table is optional.
+    """
     if isinstance(response, NotOnUsagePlanResponse):
         console.print("[bold]Workspace billing[/bold]")
         console.print(
@@ -209,7 +252,67 @@ def _print_usage(response: BillingUsageResponse) -> None:
     console.print(f"Counted through: {_format_day(response.counted_through)}")
     console.print(f"Computed at: {_format_moment(response.computed_at)}")
     console.print("[dim]Figures are credits, not currency.[/dim]")
-    _print_component_table(list(response.components))
+
+    if show_components:
+        _print_component_table(list(response.components))
+
+
+def _emit(response: BillingUsageResponse, *, json_output: bool, show_components: bool) -> None:
+    """Print a usage response either as the raw Cloud JSON or for a person."""
+    if json_output:
+        # Echo the parsed model so the Cloud payload shape (and Decimal precision)
+        # survives; do not reshape it for humans here.
+        typer.echo(response.model_dump_json(indent=2))
+        return
+
+    _print_usage(response, show_components=show_components)
+
+
+@billing_app.callback(invoke_without_command=True)
+def billing(
+    ctx: typer.Context,
+    workspace: Optional[str] = typer.Option(
+        None,
+        "--workspace",
+        help="Workspace slug, name, or tenant ID (defaults to the configured default workspace)",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        help="Output the Cloud response as JSON",
+    ),
+) -> None:
+    """Show this period's credit usage summary for one workspace.
+
+    Reads the Cloud's existing usage numbers. It changes no plan, no spending
+    limit, and no billing setting. `bm cloud billing usage` adds the
+    per-component breakdown; `--json` prints the same Cloud payload for both.
+
+    Examples:
+      bm cloud billing
+      bm cloud billing --workspace acme
+      bm cloud billing --json
+      bm cloud billing usage --workspace acme
+    """
+    # Trigger: a subcommand was named (`bm cloud billing usage ...`).
+    # Why: the group callback runs for the subcommand too, and `usage` reads the
+    #      route itself; reading it here would make every call a double GET.
+    # Outcome: the group defers to the subcommand and issues no request of its own.
+    if ctx.invoked_subcommand is not None:
+        if workspace is not None or json_output:
+            # Trigger: --workspace/--json placed before the subcommand name.
+            # Why: Click parses group options before the subcommand and the
+            #      subcommand has its own, so quietly ignoring these would read a
+            #      different workspace than the one the user named.
+            # Outcome: stop and show the form that selects the workspace.
+            console.print(
+                "[red]Put --workspace and --json after the subcommand: "
+                "`bm cloud billing usage --workspace <workspace> --json`.[/red]"
+            )
+            raise typer.Exit(2)
+        return
+
+    _emit(_read_usage(workspace), json_output=json_output, show_components=False)
 
 
 @billing_app.command("usage")
@@ -225,7 +328,7 @@ def usage(
         help="Output the Cloud response as JSON",
     ),
 ) -> None:
-    """Show this period's credit usage for one workspace.
+    """Show this period's credit usage for one workspace, with the component breakdown.
 
     Reads the Cloud's existing usage numbers. It changes no plan, no spending
     limit, and no billing setting.
@@ -236,42 +339,4 @@ def usage(
       bm cloud billing usage --workspace 11111111-1111-1111-1111-111111111111
       bm cloud billing usage --json
     """
-    try:
-        tenant_id = run_with_cleanup(_resolve_tenant_id(workspace))
-    except typer.Exit:
-        raise
-    except RuntimeError as error:
-        # Trigger: workspace listing needs credentials the run does not have, or
-        # the listing itself failed.
-        # Why: falling back to another workspace would show the wrong tenant's
-        # usage, so there is no fallback and no retry.
-        # Outcome: report the reason and stop without touching the billing route.
-        console.print(f"[red]Error: {literal(error)}[/red]")
-        raise typer.Exit(1)
-
-    async def _fetch_usage() -> BillingUsageResponse:
-        host_url = ConfigManager().config.cloud_host.rstrip("/")
-        response = await make_api_request(
-            method="GET",
-            url=f"{host_url}/api/billing/workspaces/{tenant_id}/usage",
-        )
-        return _parse_usage(response.json())
-
-    try:
-        billing_usage = run_with_cleanup(_fetch_usage())
-    except typer.Exit:
-        raise
-    except CloudAPIError as error:
-        _print_api_error(error, tenant_id)
-        raise typer.Exit(1)
-    except Exception as error:  # pragma: no cover
-        console.print(f"[red]Unexpected error: {literal(error)}[/red]")
-        raise typer.Exit(1)
-
-    if json_output:
-        # Echo the parsed model so the Cloud payload shape (and Decimal precision)
-        # survives; do not reshape it for humans here.
-        typer.echo(billing_usage.model_dump_json(indent=2))
-        return
-
-    _print_usage(billing_usage)
+    _emit(_read_usage(workspace), json_output=json_output, show_components=True)

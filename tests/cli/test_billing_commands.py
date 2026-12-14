@@ -5,8 +5,10 @@ listing stubbed: no real account, credential, or network is involved.
 """
 
 import json
+import re
 from unittest.mock import Mock, patch
 
+import pytest
 from typer.testing import CliRunner
 
 from basic_memory.cli.app import app
@@ -78,6 +80,7 @@ def _invoke(
     assert both the printed output and the request (URL, method, absence of one).
     """
     captured: dict[str, object] = {}
+    requested: list[str] = []
     response = Mock()
     response.status_code = 200
     response.json.return_value = payload
@@ -86,6 +89,10 @@ def _invoke(
         captured["method"] = method
         captured["url"] = url
         captured["kwargs"] = kwargs
+        # Every call is recorded, so a command that reads the route twice fails
+        # its assertion instead of hiding behind the last URL it sent.
+        requested.append(url)
+        captured["requests"] = requested
         if api_error is not None:
             raise api_error
         return response
@@ -116,7 +123,17 @@ def _invoke(
 
 
 def _usage_url(tenant_id: str = TENANT_UUID) -> str:
-    return f"{CLOUD_HOST}/api/billing/workspaces/{tenant_id}/usage"
+    """The Cloud route the command must call: /billing, with no /api prefix."""
+    return f"{CLOUD_HOST}/billing/workspaces/{tenant_id}/usage"
+
+
+def _plain(text: str) -> str:
+    """Strip console styling so assertions read against the words alone.
+
+    Rich emits escape sequences for styled output (``[dim]`` survives even
+    NO_COLOR), which would otherwise split the phrases these tests look for.
+    """
+    return " ".join(re.sub(r"\x1b\[[0-9;]*m", "", text).split())
 
 
 class TestBillingUsageOutput:
@@ -128,27 +145,29 @@ class TestBillingUsageOutput:
         assert result.exit_code == 0
         assert captured["method"] == "GET"
         assert captured["url"] == _usage_url()
+        # One command is one read: the group callback must not repeat the call.
+        assert captured["requests"] == [_usage_url()]
         # The path names the workspace, so the request carries no routing header.
         assert captured["kwargs"] == {}
         # Credits are never rendered as currency.
-        assert "$" not in result.stdout
+        assert "$" not in _plain(result.stdout)
 
-        assert "Account kind: team" in result.stdout
-        assert "Plan: team-usage" in result.stdout
-        assert "Period: 2026-12-01 00:00+00:00 to 2027-01-01 00:00+00:00" in result.stdout
-        assert "Included credits: 500" in result.stdout
-        assert "Credits used: 12.5" in result.stdout
-        assert "Included credits remaining: 487.5" in result.stdout
-        assert "Overage credits: 0" in result.stdout
-        assert "Counted through: 2026-12-13" in result.stdout
-        assert "Computed at: 2026-12-13 12:00+00:00" in result.stdout
-        assert "credits, not currency" in result.stdout
+        assert "Account kind: team" in _plain(result.stdout)
+        assert "Plan: team-usage" in _plain(result.stdout)
+        assert "Period: 2026-12-01 00:00+00:00 to 2027-01-01 00:00+00:00" in _plain(result.stdout)
+        assert "Included credits: 500" in _plain(result.stdout)
+        assert "Credits used: 12.5" in _plain(result.stdout)
+        assert "Included credits remaining: 487.5" in _plain(result.stdout)
+        assert "Overage credits: 0" in _plain(result.stdout)
+        assert "Counted through: 2026-12-13" in _plain(result.stdout)
+        assert "Computed at: 2026-12-13 12:00+00:00" in _plain(result.stdout)
+        assert "credits, not currency" in _plain(result.stdout)
 
-        assert "Usage by component" in result.stdout
-        assert "indexing" in result.stdout
-        assert "10" in result.stdout
-        assert "embeddings" in result.stdout
-        assert "2.5" in result.stdout
+        assert "Usage by component" in _plain(result.stdout)
+        assert "indexing" in _plain(result.stdout)
+        assert "10" in _plain(result.stdout)
+        assert "embeddings" in _plain(result.stdout)
+        assert "2.5" in _plain(result.stdout)
 
     def test_usage_plan_zero_usage_and_overage(self):
         """Zero usage renders as 0, overage stays on its own line, no components."""
@@ -170,13 +189,13 @@ class TestBillingUsageOutput:
         )
 
         assert result.exit_code == 0
-        assert "Credits used: 0" in result.stdout
-        assert "Included credits remaining: 100" in result.stdout
-        assert "Overage credits: 3.75" in result.stdout
+        assert "Credits used: 0" in _plain(result.stdout)
+        assert "Included credits remaining: 100" in _plain(result.stdout)
+        assert "Overage credits: 3.75" in _plain(result.stdout)
         # Overage is never added into credits used.
-        assert "Credits used: 3.75" not in result.stdout
-        assert "Counted through: -" in result.stdout
-        assert "No usage recorded in this period" in result.stdout
+        assert "Credits used: 3.75" not in _plain(result.stdout)
+        assert "Counted through: -" in _plain(result.stdout)
+        assert "No usage recorded in this period" in _plain(result.stdout)
 
     def test_usage_plan_remaining_never_goes_negative(self):
         """Used credits beyond the included amount floor remaining at zero."""
@@ -187,8 +206,8 @@ class TestBillingUsageOutput:
         result, _ = _invoke(["usage"], payload=payload)
 
         assert result.exit_code == 0
-        assert "Included credits remaining: 0" in result.stdout
-        assert "Overage credits: 15" in result.stdout
+        assert "Included credits remaining: 0" in _plain(result.stdout)
+        assert "Overage credits: 15" in _plain(result.stdout)
 
     def test_trial_without_plan_prints_dash_not_a_guessed_plan(self):
         """A trial has no plan name; the account kind says so instead."""
@@ -197,9 +216,9 @@ class TestBillingUsageOutput:
         result, _ = _invoke(["usage"], payload=payload)
 
         assert result.exit_code == 0
-        assert "Account kind: trial" in result.stdout
-        assert "Plan: -" in result.stdout
-        assert "Trial" not in result.stdout.replace("trial", "")
+        assert "Account kind: trial" in _plain(result.stdout)
+        assert "Plan: -" in _plain(result.stdout)
+        assert "Trial" not in _plain(result.stdout).replace("trial", "")
 
     def test_usage_pending_prints_included_credits_without_usage(self):
         result, captured = _invoke(
@@ -216,11 +235,11 @@ class TestBillingUsageOutput:
 
         assert result.exit_code == 0
         assert captured["url"] == _usage_url()
-        assert "Included credits: 250" in result.stdout
-        assert "has not been counted yet" in result.stdout
+        assert "Included credits: 250" in _plain(result.stdout)
+        assert "has not been counted yet" in _plain(result.stdout)
         # No usage numbers exist yet, so none are invented.
-        assert "Credits used" not in result.stdout
-        assert "Usage by component" not in result.stdout
+        assert "Credits used" not in _plain(result.stdout)
+        assert "Usage by component" not in _plain(result.stdout)
 
     def test_not_on_usage_plan_prints_the_cloud_reason(self):
         result, _ = _invoke(
@@ -229,9 +248,9 @@ class TestBillingUsageOutput:
         )
 
         assert result.exit_code == 0
-        assert "not on a usage plan" in result.stdout
-        assert "Workspace bills by seats" in result.stdout
-        assert "Included credits" not in result.stdout
+        assert "not on a usage plan" in _plain(result.stdout)
+        assert "Workspace bills by seats" in _plain(result.stdout)
+        assert "Included credits" not in _plain(result.stdout)
 
     def test_not_on_usage_plan_reason_is_escaped_for_rich(self):
         """Server text with markup brackets must not crash or restyle the line."""
@@ -241,7 +260,7 @@ class TestBillingUsageOutput:
         )
 
         assert result.exit_code == 0
-        assert "seats[/bold] at [x]" in result.stdout
+        assert "seats[/bold] at [x]" in _plain(result.stdout)
 
 
 class TestBillingUsageJson:
@@ -262,7 +281,7 @@ class TestBillingUsageJson:
             {"component": "embeddings", "credits": "2.5"},
         ]
         # JSON output is the payload, not the human rendering.
-        assert "credits, not currency" not in result.stdout
+        assert "credits, not currency" not in _plain(result.stdout)
 
     def test_json_usage_pending(self):
         result, _ = _invoke(
@@ -363,8 +382,8 @@ class TestBillingUsageWorkspaceChoice:
         result, captured = _invoke(["usage"], payload=USAGE_PLAN_RESPONSE, default_workspace=None)
 
         assert result.exit_code == 1
-        assert "No workspace selected" in result.stdout
-        assert "bm cloud workspace set-default" in result.stdout
+        assert "No workspace selected" in _plain(result.stdout)
+        assert "bm cloud workspace set-default" in _plain(result.stdout)
         assert "url" not in captured
         assert "lookup" not in captured
 
@@ -376,8 +395,8 @@ class TestBillingUsageWorkspaceChoice:
         )
 
         assert result.exit_code == 1
-        assert "Workspace 'nope' not found" in result.stdout
-        assert "slug=acme" in result.stdout
+        assert "Workspace 'nope' not found" in _plain(result.stdout)
+        assert "slug=acme" in _plain(result.stdout)
         # No workspace is picked and no request is sent.
         assert "url" not in captured
 
@@ -392,9 +411,9 @@ class TestBillingUsageWorkspaceChoice:
         )
 
         assert result.exit_code == 1
-        assert "matches multiple workspaces" in result.stdout
-        assert "workspace: team-alpha" in result.stdout
-        assert "workspace: team-beta" in result.stdout
+        assert "matches multiple workspaces" in _plain(result.stdout)
+        assert "workspace: team-alpha" in _plain(result.stdout)
+        assert "workspace: team-beta" in _plain(result.stdout)
         assert "url" not in captured
 
     def test_workspace_listing_failure_reports_and_never_falls_back(self):
@@ -405,7 +424,7 @@ class TestBillingUsageWorkspaceChoice:
         )
 
         assert result.exit_code == 1
-        assert "Workspace discovery requires OAuth login." in result.stdout
+        assert "Workspace discovery requires OAuth login." in _plain(result.stdout)
         # A failed listing never turns into a billing request for another tenant.
         assert "url" not in captured
 
@@ -420,10 +439,10 @@ class TestBillingUsageErrors:
         )
 
         assert result.exit_code == 1
-        assert "Authentication failed" in result.stdout
-        assert "bm cloud login" in result.stdout
-        assert "bm cloud api-key save" in result.stdout
-        assert API_KEY not in result.stdout
+        assert "Authentication failed" in _plain(result.stdout)
+        assert "bm cloud login" in _plain(result.stdout)
+        assert "bm cloud api-key save" in _plain(result.stdout)
+        assert API_KEY not in _plain(result.stdout)
 
     def test_403_names_the_workspace_without_leaking_the_api_key(self):
         result, _ = _invoke(
@@ -434,12 +453,12 @@ class TestBillingUsageErrors:
         )
 
         assert result.exit_code == 1
-        assert "Access denied" in result.stdout
-        assert "billing manager" in result.stdout
-        assert TENANT_UUID in result.stdout
-        assert API_KEY not in result.stdout
+        assert "Access denied" in _plain(result.stdout)
+        assert "billing manager" in _plain(result.stdout)
+        assert TENANT_UUID in _plain(result.stdout)
+        assert API_KEY not in _plain(result.stdout)
         # The Cloud's own detail is not echoed to the terminal.
-        assert "nope" not in result.stdout
+        assert "nope" not in _plain(result.stdout)
 
     def test_other_statuses_report_only_the_code(self):
         result, _ = _invoke(
@@ -448,8 +467,8 @@ class TestBillingUsageErrors:
         )
 
         assert result.exit_code == 1
-        assert "HTTP status: 500" in result.stdout
-        assert "API request failed" not in result.stdout
+        assert "HTTP status: 500" in _plain(result.stdout)
+        assert "API request failed" not in _plain(result.stdout)
 
     def test_transport_error_without_status(self):
         result, _ = _invoke(
@@ -458,7 +477,7 @@ class TestBillingUsageErrors:
         )
 
         assert result.exit_code == 1
-        assert "HTTP status: none" in result.stdout
+        assert "HTTP status: none" in _plain(result.stdout)
 
 
 class TestBillingUsageParseErrors:
@@ -472,11 +491,11 @@ class TestBillingUsageParseErrors:
 
         assert result.exit_code == 1
         assert captured["url"] == _usage_url()
-        assert "Unrecognised billing response from Cloud" in result.stdout
-        assert "kind=usage_forecast" in result.stdout
-        assert "upgrade bm" in result.stdout
+        assert "Unrecognised billing response from Cloud" in _plain(result.stdout)
+        assert "kind=usage_forecast" in _plain(result.stdout)
+        assert "upgrade bm" in _plain(result.stdout)
         # Nothing is printed as if it were usage.
-        assert "Credits used" not in result.stdout
+        assert "Credits used" not in _plain(result.stdout)
 
     def test_known_kind_with_missing_fields_is_named(self):
         result, _ = _invoke(
@@ -485,8 +504,8 @@ class TestBillingUsageParseErrors:
         )
 
         assert result.exit_code == 1
-        assert "kind=usage_plan" in result.stdout
-        assert "upgrade bm" in result.stdout
+        assert "kind=usage_plan" in _plain(result.stdout)
+        assert "upgrade bm" in _plain(result.stdout)
 
     def test_non_object_payload_is_named_unknown(self):
         result, _ = _invoke(
@@ -495,28 +514,119 @@ class TestBillingUsageParseErrors:
         )
 
         assert result.exit_code == 1
-        assert "kind=unknown" in result.stdout
+        assert "kind=unknown" in _plain(result.stdout)
+
+
+class TestBillingGroupSummary:
+    """Bare `bm cloud billing` prints a concise credit summary, not an error."""
+
+    def test_summary_prints_credits_without_the_component_table(self):
+        result, captured = _invoke([], payload=USAGE_PLAN_RESPONSE)
+
+        assert result.exit_code == 0
+        assert captured["requests"] == [_usage_url()]
+
+        assert "Account kind: team" in _plain(result.stdout)
+        assert "Plan: team-usage" in _plain(result.stdout)
+        assert "Included credits: 500" in _plain(result.stdout)
+        assert "Credits used: 12.5" in _plain(result.stdout)
+        assert "Included credits remaining: 487.5" in _plain(result.stdout)
+        assert "Overage credits: 0" in _plain(result.stdout)
+        assert "Counted through: 2026-12-13" in _plain(result.stdout)
+        # The summary is the headline; `usage` adds the breakdown.
+        assert "Usage by component" not in _plain(result.stdout)
+        assert "indexing" not in _plain(result.stdout)
+
+    def test_summary_json_prints_the_cloud_payload(self):
+        result, captured = _invoke(["--json"], payload=USAGE_PLAN_RESPONSE)
+
+        assert result.exit_code == 0
+        assert captured["requests"] == [_usage_url()]
+        data = json.loads(result.stdout)
+        assert data["kind"] == "usage_plan"
+        assert data["credits_used"] == "12.5"
+        assert data["components"] == [
+            {"component": "indexing", "credits": "10"},
+            {"component": "embeddings", "credits": "2.5"},
+        ]
+        assert "Usage by component" not in _plain(result.stdout)
+
+    def test_summary_json_is_the_same_payload_as_usage_json(self):
+        """`--json` is the Cloud payload either way; only the human output differs."""
+        summary, _ = _invoke(["--json"], payload=USAGE_PLAN_RESPONSE)
+        detail, _ = _invoke(["usage", "--json"], payload=USAGE_PLAN_RESPONSE)
+
+        assert summary.exit_code == detail.exit_code == 0
+        assert json.loads(summary.stdout) == json.loads(detail.stdout)
+
+    def test_workspace_option_resolves_a_slug(self):
+        result, captured = _invoke(
+            ["--workspace", "acme"],
+            payload=USAGE_PLAN_RESPONSE,
+            workspaces=[_workspace("acme", TENANT_UUID, "Acme")],
+        )
+
+        assert result.exit_code == 0
+        assert captured["lookup"] is True
+        assert captured["requests"] == [_usage_url()]
+
+    def test_summary_reports_each_cloud_kind(self):
+        result, _ = _invoke(
+            [],
+            payload={
+                "kind": "usage_pending",
+                "account_kind": "team",
+                "plan": "team-usage",
+                "period_start": "2026-12-01T00:00:00Z",
+                "period_end": "2027-01-01T00:00:00Z",
+                "included_credits": 250,
+            },
+        )
+
+        assert result.exit_code == 0
+        assert "Included credits: 250" in _plain(result.stdout)
+        assert "has not been counted yet" in _plain(result.stdout)
+        assert "Credits used" not in _plain(result.stdout)
+
+    def test_no_default_workspace_stops_before_any_request(self):
+        result, captured = _invoke([], payload=USAGE_PLAN_RESPONSE, default_workspace=None)
+
+        assert result.exit_code == 1
+        assert "No workspace selected" in _plain(result.stdout)
+        assert "url" not in captured
+        assert "lookup" not in captured
+
+    @pytest.mark.parametrize("options", [["--json"], ["--workspace", "acme"]])
+    def test_options_before_a_subcommand_stop_with_the_working_form(self, options):
+        """Click parses group options first; ignoring them would read the wrong workspace."""
+        result, captured = _invoke([*options, "usage"], payload=USAGE_PLAN_RESPONSE)
+
+        assert result.exit_code == 2
+        assert "after the subcommand" in _plain(result.stdout)
+        assert "url" not in captured
 
 
 class TestBillingCommandHelp:
-    """The group and its subcommand are reachable from `bm cloud`."""
+    """The group and its subcommand are reachable from `bm cloud`, even in colour."""
 
-    def test_billing_group_help_lists_usage(self):
-        result = CliRunner().invoke(app, ["cloud", "billing", "--help"])
+    # CI renders help with colour forced on and a wide terminal, so these tests
+    # assert against the stripped text of what that render actually prints.
+    HELP_ENV = {"FORCE_COLOR": "1", "COLUMNS": "240"}
+
+    def test_billing_group_help_lists_the_summary_options(self):
+        result = CliRunner().invoke(app, ["cloud", "billing", "--help"], env=self.HELP_ENV)
+        text = _plain(result.stdout)
 
         assert result.exit_code == 0
-        assert "Show workspace billing and usage" in result.stdout
-        assert "usage" in result.stdout
-
-    def test_bare_group_requests_a_subcommand_instead_of_reading_usage(self):
-        """Bare `bm cloud billing` is an error, like bare `bm cloud share`/`workspace`."""
-        result = CliRunner().invoke(app, ["cloud", "billing"])
-
-        assert result.exit_code == 2
+        assert "Show workspace billing and usage" in text
+        assert "usage" in text
+        assert "--workspace" in text
+        assert "--json" in text
 
     def test_usage_help_lists_the_options(self):
-        result = CliRunner().invoke(app, ["cloud", "billing", "usage", "--help"])
+        result = CliRunner().invoke(app, ["cloud", "billing", "usage", "--help"], env=self.HELP_ENV)
+        text = _plain(result.stdout)
 
         assert result.exit_code == 0
-        assert "--workspace" in result.stdout
-        assert "--json" in result.stdout
+        assert "--workspace" in text
+        assert "--json" in text
