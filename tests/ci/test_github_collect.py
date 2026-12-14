@@ -37,7 +37,7 @@ def test_pull_request_context_from_the_api_matches_the_recorded_context(
         repo=RECORDED_REPO, pr_number=RECORDED_PR, api=_api(recorded_github)
     )
 
-    recorded = json.loads((FIXTURES / "contexts" / "pr-2260.json").read_text())
+    recorded = json.loads((FIXTURES / "contexts" / "pr-2260.json").read_text(encoding="utf-8"))
     assert context == ProjectUpdateContext.model_validate(recorded)
     assert context.eligible is True
     assert context.idempotency_key == f"github:{RECORDED_REPO}:pull_request_merged:2260"
@@ -166,7 +166,7 @@ def test_an_actions_event_is_enriched_through_the_api(
     recorded_github: RecordedServer, tmp_path: Path
 ) -> None:
     """The Actions path reads the event payload, then the same API for files and commits."""
-    pull = json.loads((GITHUB_FIXTURES / "pull.json").read_text())
+    pull = json.loads((GITHUB_FIXTURES / "pull.json").read_text(encoding="utf-8"))
     event = {"action": "closed", "pull_request": pull, "repository": pull["base"]["repo"]}
 
     context = collect_project_update_context(
@@ -176,12 +176,12 @@ def test_an_actions_event_is_enriched_through_the_api(
         api=_api(recorded_github),
     )
 
-    recorded = json.loads((FIXTURES / "contexts" / "pr-2260.json").read_text())
+    recorded = json.loads((FIXTURES / "contexts" / "pr-2260.json").read_text(encoding="utf-8"))
     assert context == ProjectUpdateContext.model_validate(recorded)
 
 
 def test_an_actions_event_that_is_not_a_close_is_skipped(tmp_path: Path) -> None:
-    pull = json.loads((GITHUB_FIXTURES / "pull.json").read_text())
+    pull = json.loads((GITHUB_FIXTURES / "pull.json").read_text(encoding="utf-8"))
 
     context = collect_project_update_context(
         event_name="pull_request",
@@ -194,7 +194,7 @@ def test_an_actions_event_that_is_not_a_close_is_skipped(tmp_path: Path) -> None
 
 
 def test_an_actions_workflow_run_event(tmp_path: Path) -> None:
-    run = json.loads((GITHUB_FIXTURES / "workflow-run.json").read_text())
+    run = json.loads((GITHUB_FIXTURES / "workflow-run.json").read_text(encoding="utf-8"))
 
     context = collect_project_update_context(
         event_name="workflow_run",

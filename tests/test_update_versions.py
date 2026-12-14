@@ -254,7 +254,9 @@ def test_scope_core_dry_run_writes_nothing(
         assert (tmp_path / path).read_text() == text
     output = capsys.readouterr().out
     assert "preview" in output
-    assert "plugins/claude-code/hooks/session_start.py" in output
+    # write_if_changed prints path.relative_to(ROOT), whose separator is the
+    # platform's, so compare through Path rather than a POSIX literal.
+    assert f"update    {Path(update_versions.HOOK_SCRIPTS[0])}" in output
 
 
 def test_scope_core_leaves_packages_untouched(

@@ -159,6 +159,12 @@ jobs:
           tests/mcp/test_tool_bm_project.py
           tests/mcp/test_tool_bm_project_cloud.py
           test-int/mcp/test_bm_project_integration.py
+          tests/ci/test_github_collect.py::test_an_actions_event_is_enriched_through_the_api
+          tests/index/test_local_wiki_projection.py::test_local_wiki_skips_unportable_paths_instead_of_failing
+          tests/index/test_local_wiki_projection.py::test_local_wiki_refuses_skipped_note_permalink_changed_after_planning
+          tests/index/test_local_wiki_projection.py::test_local_wiki_keeps_user_reserved_name_note_identity_when_skipped
+          tests/services/test_note_target_writability.py::test_read_only_file_is_refused_on_windows
+          tests/test_update_versions.py::test_scope_core_dry_run_writes_nothing
           -q --no-cov --junitxml=windows-platform.xml
       - name: Upload test results
         if: always()
