@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 
 import pytest
-from basic_memory.mcp.tools import bm_observations
+from basic_memory.mcp.tools import bm_observations, bm_read
 from basic_memory.schemas import Entity as EntitySchema
 from basic_memory.schemas.observations import ObservationQuery
 
@@ -12,6 +12,25 @@ BODY = """- [decision] @effective[2026-06-10,2026-07-27) Use Redis #storage
 - [decision] Keep a backup
 - [task] @due:2026-07-27 Rotate keys
 """
+
+
+@pytest.mark.asyncio
+async def test_read_source_note_from_observation(client, test_project, entity_service):
+    note, _ = await entity_service.create_or_update_entity(
+        EntitySchema(title="Cache", note_type="note", directory="decisions", content=BODY)
+    )
+    project = test_project.name
+    page = await bm_observations(project=project, query="Redis", output_format="json")
+    assert isinstance(page, dict)
+    [observation] = page["observations"]
+    identifier = observation["entity_external_id"]
+    assert identifier == note.external_id
+
+    text = await bm_observations(project=project, query="Redis")
+    assert isinstance(text, str)
+    assert f"entity_external_id={identifier}" in text
+    context = await bm_read(identifier=identifier, project=project)
+    assert "Keep a backup" in context
 
 
 @pytest.mark.asyncio

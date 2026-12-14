@@ -23,6 +23,7 @@ from basic_memory.schemas.observations import ObservationPage, ObservationQuery
         "Use valid_at='2026-07-27' or valid_overlaps='[2026-06-01,2026-08-01)' with time_kind='effective' "
         "for when a decision applies. Authored time and recorded time filter independently. "
         "Undated observations do not match authored time filters. Inferred dates use the note creation time. "
+        "For context, pass entity_external_id from text or JSON as identifier to bm_read in the same project. "
         "Pass next_cursor as cursor with the same filters for more."
     ),
     annotations={
@@ -118,8 +119,10 @@ async def bm_observations(
     for item in page.observations:
         qualifier = " ".join(t.source_text for t in item.temporal)
         inferred = " (inferred)" if item.inferred else ""
+        content = f"{qualifier} {item.content}" if qualifier else item.content
         lines.append(
-            f"{item.created_at.isoformat()}{inferred} [{item.category}] {qualifier} {item.content} — {item.file_path}"
+            f"{item.created_at.isoformat()}{inferred} [{item.category}] {content} "
+            f"— {item.file_path} entity_external_id={item.entity_external_id}"
         )
     if page.next_cursor:
         lines.append(f"next_cursor: {page.next_cursor}")
