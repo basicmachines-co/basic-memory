@@ -73,18 +73,31 @@ def served_note_events(mcp_server, app_config: BasicMemoryConfig) -> Iterator[No
     itself and puts back the wiring the registration adds. Without the real extension
     the concurrency below would pass because no feed exists, which is the state the
     crash hides in.
+
+    When the process already served note events before this test (an earlier
+    registration through the same singleton), that extension and its marker must
+    both stay: removing only the marker leaves a registered extension behind, and
+    the next `register_default_note_events` call is then refused by FastMCP with
+    "An extension with identifier ... is already registered" (#8426). So this
+    fixture remembers the marker first and undoes only what it installed itself.
     """
+    already_registered = mcp_server in note_events_module._servers_with_note_events
     extensions = dict(mcp_server._extensions)
     extension_methods = dict(mcp_server._extension_methods)
     request_handlers = dict(mcp_server._mcp_server._request_handlers)
-    register_default_note_events(mcp_server, app_config)
     try:
+        register_default_note_events(mcp_server, app_config)
         yield
     finally:
-        mcp_server._extensions = extensions
-        mcp_server._extension_methods = extension_methods
-        mcp_server._mcp_server._request_handlers = request_handlers
-        note_events_module._servers_with_note_events.discard(mcp_server)
+        # Trigger: this fixture installed the registration itself.
+        # Why: the extension and the marker must be put back together, or a later
+        #   registration finds a registered extension with no marker and refuses it.
+        # Outcome: the server is exactly as this test found it.
+        if not already_registered:
+            mcp_server._extensions = extensions
+            mcp_server._extension_methods = extension_methods
+            mcp_server._mcp_server._request_handlers = request_handlers
+            note_events_module._servers_with_note_events.discard(mcp_server)
 
 
 @pytest.mark.asyncio
