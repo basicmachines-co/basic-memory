@@ -166,8 +166,8 @@ class LocalProjectIndexMoveContentUpdater(ProjectIndexMoveContentUpdater):
         moved_file: ProjectIndexMovedFile,
         content_update: ProjectIndexMovedFileContentUpdate,
     ) -> str:
-        return await self.file_service.write_file(
-            moved_file.new_path, content_update.markdown_content
+        return await self.file_service.write_file_bytes(
+            moved_file.new_path, content_update.markdown_content.encode("utf-8")
         )
 
 

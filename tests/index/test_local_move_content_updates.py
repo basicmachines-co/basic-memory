@@ -79,14 +79,36 @@ def test_merged_frontmatter_markdown_updates_existing_frontmatter() -> None:
     assert merged.endswith("---\n\n# Body\n")
 
 
-def test_merged_frontmatter_markdown_keeps_body_bytes() -> None:
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        pytest.param(
+            "---\ntitle: Note\npermalink: old\n---\n    indented code\n\n",
+            b"---\ntitle: Note\npermalink: new\n---\n    indented code\n\n",
+            id="indented-code",
+        ),
+        pytest.param(
+            "---\r\ntitle: Note\r\npermalink: old\r\n---\r\n\r\n# Body\r\n",
+            b"---\ntitle: Note\npermalink: new\n---\n\r\n# Body\r\n",
+            id="crlf",
+        ),
+        pytest.param(
+            "---\ntitle: Note\npermalink: old\n---\n\n# Body\r\nmixed\nText\n",
+            b"---\ntitle: Note\npermalink: new\n---\n\n# Body\r\nmixed\nText\n",
+            id="mixed-ending",
+        ),
+        pytest.param(
+            "---\ntitle: Note\npermalink: old\n---\n\n# No final newline",
+            b"---\ntitle: Note\npermalink: new\n---\n\n# No final newline",
+            id="no-final-newline",
+        ),
+    ],
+)
+def test_merged_frontmatter_markdown_keeps_body_bytes(content: str, expected: bytes) -> None:
     """A move's permalink rewrite touches only the frontmatter block (#2125)."""
-    merged = merged_frontmatter_markdown(
-        "---\ntitle: Note\npermalink: old\n---\n    indented code\n\n",
-        {"permalink": "new"},
-    )
+    merged = merged_frontmatter_markdown(content, {"permalink": "new"})
 
-    assert merged == "---\ntitle: Note\npermalink: new\n---\n    indented code\n\n"
+    assert merged.encode("utf-8") == expected
 
 
 def test_merged_frontmatter_markdown_creates_frontmatter_when_missing() -> None:
@@ -142,15 +164,31 @@ async def test_plan_moved_file_content_skips_non_markdown_and_unchanged_permalin
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "original_bytes",
+    [
+        pytest.param(
+            b"---\ntitle: Renamed\npermalink: main/notes/original\n---\n\n# Renamed\n",
+            id="lf",
+        ),
+        pytest.param(
+            b"---\r\ntitle: Renamed\r\npermalink: main/notes/original\r\n---\r\n\r\n# Renamed\r\n",
+            id="crlf",
+        ),
+        pytest.param(
+            b"---\ntitle: Renamed\npermalink: main/notes/original\n---\n\n# Renamed\r\nmixed\n",
+            id="mixed-ending",
+        ),
+    ],
+)
 async def test_plan_moved_file_content_plans_without_writing_then_write_persists(
-    tmp_path: Path,
+    tmp_path: Path, original_bytes: bytes
 ) -> None:
     """Planning must not mutate the file; the write persists exactly the planned bytes."""
     moved_file = _moved_file()
     file_path = tmp_path / moved_file.new_path
     file_path.parent.mkdir(parents=True, exist_ok=True)
-    original_content = "---\ntitle: Renamed\npermalink: main/notes/original\n---\n\n# Renamed\n"
-    file_path.write_text(original_content, encoding="utf-8")
+    file_path.write_bytes(original_bytes)
 
     updater = _updater(tmp_path, StaticMoveEntityService(app_config=MovePermalinkConfig()))
     content_update = await updater.plan_moved_file_content(_session(), moved_file)
@@ -160,11 +198,11 @@ async def test_plan_moved_file_content_plans_without_writing_then_write_persists
     assert "permalink: main/archive/renamed" in content_update.markdown_content
     assert content_update.checksum == await compute_checksum(content_update.markdown_content)
     # Planning left the file untouched.
-    assert file_path.read_text(encoding="utf-8") == original_content
+    assert file_path.read_bytes() == original_bytes
 
     stored_checksum = await updater.write_moved_file_content(moved_file, content_update)
 
-    assert file_path.read_text(encoding="utf-8") == content_update.markdown_content
-    # The write reports the checksum of the stored bytes. On Windows they carry CRLF
-    # newlines and differ from the plan, so compare against the file itself.
-    assert stored_checksum == await compute_checksum(file_path.read_bytes())
+    assert file_path.read_bytes() == content_update.markdown_content.encode("utf-8")
+    # The move repair stores the planned bytes, so it reports the plan's checksum and the
+    # committed rows stay in step with the file.
+    assert stored_checksum == content_update.checksum

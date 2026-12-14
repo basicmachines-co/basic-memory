@@ -160,9 +160,6 @@ app.include_router(v2_project, prefix="/v2")
 # Database-scoped search: one query over an explicit set of projects.
 app.include_router(v2_scoped_search, prefix="/v2")
 
-# Legacy web app proxy paths (compat with /proxy/projects/projects)
-app.include_router(v2_project, prefix="/proxy/projects")
-
 # V2 routers are the only public API surface
 
 

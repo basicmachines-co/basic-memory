@@ -635,7 +635,12 @@ async def test_repository_project_index_maintenance_store_applies_move_batch(
         results=[
             FakeProjectIndexResult(
                 mapping_rows=[
-                    {"id": 10, "file_path": "notes/a.md", "permalink": "main/notes/a"},
+                    {
+                        "id": 10,
+                        "file_path": "notes/a.md",
+                        "permalink": "main/notes/a",
+                        "checksum": "notes-checksum",
+                    },
                 ]
             )
         ]
@@ -742,7 +747,12 @@ async def test_repository_project_index_maintenance_store_deletes_replaced_move_
         results=[
             FakeProjectIndexResult(
                 mapping_rows=[
-                    {"id": 10, "file_path": "other/doc-1.pdf", "permalink": None},
+                    {
+                        "id": 10,
+                        "file_path": "other/doc-1.pdf",
+                        "permalink": None,
+                        "checksum": "doc-checksum",
+                    },
                 ]
             ),
             FakeProjectIndexResult(
@@ -945,7 +955,12 @@ async def test_repository_project_index_maintenance_store_applies_move_content_u
         results=[
             FakeProjectIndexResult(
                 mapping_rows=[
-                    {"id": 10, "file_path": "notes/a.md", "permalink": "main/notes/a"},
+                    {
+                        "id": 10,
+                        "file_path": "notes/a.md",
+                        "permalink": "main/notes/a",
+                        "checksum": "notes-checksum",
+                    },
                 ]
             )
         ]
@@ -1006,10 +1021,81 @@ async def test_repository_project_index_maintenance_store_applies_move_content_u
     assert "markdown_content" in str(session.statements[4])
     assert "db_checksum" in str(session.statements[4])
     assert "file_checksum" in str(session.statements[4])
+    # The planned bytes differ from the indexed checksum, so the same statement
+    # advances the accepted revision and keeps file_version in step with it.
+    assert "db_version" in str(session.statements[4])
+    assert "file_version" in str(session.statements[4])
     assert "UPDATE search_index" in str(session.statements[5])
     assert "search_index.type" in str(session.statements[6])
     assert "permalink" in str(session.statements[6])
     assert "SELECT entity.id, entity.external_id" in str(session.statements[7])
+
+
+@pytest.mark.asyncio
+async def test_repository_project_index_maintenance_store_keeps_revision_for_identical_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A planned update that names the already-indexed bytes is not a new revision."""
+    session_maker = cast(async_sessionmaker[AsyncSession], object())
+    session = FakeProjectIndexSession(
+        results=[
+            FakeProjectIndexResult(
+                mapping_rows=[
+                    {
+                        "id": 10,
+                        "file_path": "notes/a.md",
+                        "permalink": "main/notes/a",
+                        "checksum": "unchanged-checksum",
+                    },
+                ]
+            )
+        ]
+    )
+    content_updater = RecordingMoveContentUpdater(
+        updates={
+            10: project_index_maintenance_module.ProjectIndexMovedFileContentUpdate(
+                permalink="main/archive/a",
+                checksum="unchanged-checksum",
+                markdown_content="---\npermalink: main/archive/a\n---\n\n# A\n",
+            )
+        }
+    )
+
+    @asynccontextmanager
+    async def fake_scoped_session(
+        scoped_session_maker: async_sessionmaker[AsyncSession],
+    ) -> AsyncIterator[FakeProjectIndexSession]:
+        assert scoped_session_maker is session_maker
+        yield session
+
+    monkeypatch.setattr(
+        project_index_maintenance_module.db,
+        "scoped_session",
+        fake_scoped_session,
+    )
+
+    store = RepositoryProjectIndexMaintenanceStore(
+        session_maker=session_maker,
+        project_id=42,
+        move_content_updater=content_updater,
+    )
+
+    result = await store.apply_project_index_move_batch(
+        ProjectIndexMoveBatch(
+            completed_batches=1,
+            targets=(ProjectIndexMoveTarget("notes/a.md", "archive/a.md"),),
+        )
+    )
+
+    assert result == ProjectIndexMoveBatchResult(
+        updated_files=1,
+        moved_entity_ids=frozenset({10}),
+    )
+    assert len(session.statements) == 8
+    assert "markdown_content" in str(session.statements[4])
+    # Identical planned bytes keep the row's accepted revision.
+    assert "db_version" not in str(session.statements[4])
+    assert "file_version" not in str(session.statements[4])
 
 
 @dataclass(frozen=True, slots=True)
@@ -1225,7 +1311,12 @@ async def test_repository_project_index_maintenance_store_writes_moved_content_a
         results=[
             FakeProjectIndexResult(
                 mapping_rows=[
-                    {"id": 10, "file_path": "notes/a.md", "permalink": "main/notes/a"},
+                    {
+                        "id": 10,
+                        "file_path": "notes/a.md",
+                        "permalink": "main/notes/a",
+                        "checksum": "notes-checksum",
+                    },
                 ]
             )
         ]
@@ -1282,7 +1373,12 @@ async def test_repository_project_index_maintenance_store_logs_failed_post_commi
         results=[
             FakeProjectIndexResult(
                 mapping_rows=[
-                    {"id": 10, "file_path": "notes/a.md", "permalink": "main/notes/a"},
+                    {
+                        "id": 10,
+                        "file_path": "notes/a.md",
+                        "permalink": "main/notes/a",
+                        "checksum": "notes-checksum",
+                    },
                 ]
             )
         ]
@@ -1359,7 +1455,12 @@ async def test_repository_project_index_maintenance_store_failed_move_batch_writ
         results=[
             FakeProjectIndexResult(
                 mapping_rows=[
-                    {"id": 10, "file_path": "notes/a.md", "permalink": "main/notes/a"},
+                    {
+                        "id": 10,
+                        "file_path": "notes/a.md",
+                        "permalink": "main/notes/a",
+                        "checksum": "notes-checksum",
+                    },
                 ]
             )
         ]
@@ -1999,13 +2100,33 @@ async def test_scan_move_settles_a_rewritten_note_row_only_after_its_write(
     assert updater.journal_during_write == [[("archive/a.md", False), ("archive/b.md", True)]]
     rows = await _journal(session_maker, test_project)
     assert [
-        (row.operation, row.entity_id, row.permalink, row.db_checksum, row.materialized_at is None)
+        (
+            row.operation,
+            row.entity_id,
+            row.permalink,
+            row.db_version,
+            row.db_checksum,
+            row.materialized_at is None,
+        )
         for row in rows
     ] == [
-        ("moved", rewritten.id, "archive/a", "rewritten-checksum", False),
-        ("moved", unchanged.id, "notes/b", "file-checksum", False),
+        ("moved", rewritten.id, "archive/a", 4, "rewritten-checksum", False),
+        ("moved", unchanged.id, "notes/b", 1, "file-checksum", False),
     ]
     assert _projector_pending_positions(rows) == ()
+
+    # Only the rewritten note's bytes changed, so only its accepted revision advanced.
+    async with db.scoped_session(session_maker) as session:
+        rewritten_content = await NoteContentRepository(
+            project_id=test_project.id
+        ).get_by_entity_id(session, rewritten.id)
+        unchanged_content = await NoteContentRepository(
+            project_id=test_project.id
+        ).get_by_entity_id(session, unchanged.id)
+    assert rewritten_content is not None
+    assert unchanged_content is not None
+    assert (rewritten_content.db_version, rewritten_content.file_version) == (4, 4)
+    assert (unchanged_content.db_version, unchanged_content.file_version) == (1, 1)
 
 
 @pytest.mark.asyncio
@@ -2031,12 +2152,12 @@ async def test_scan_move_keeps_a_rewritten_note_row_unsettled_when_its_write_fai
         session_maker=session_maker,
     ).reconcile(entity=entity, markdown_content="# Note\n", observed_at=None, source="index")
 
-    assert (result.status, result.generation) == ("current", 4)
+    assert (result.status, result.generation) == ("current", 5)
     rows = await _journal(session_maker, test_project)
     assert [(row.operation, row.entity_id, row.db_version) for row in rows][-1] == (
         "updated",
         rewritten.id,
-        4,
+        5,
     )
     assert all(row.materialized_at is not None for row in rows)
     assert _projector_pending_positions(rows) == ()

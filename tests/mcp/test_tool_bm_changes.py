@@ -22,6 +22,9 @@ SIGNED_IN_USER_ID = UUID("22222222-2222-4222-8222-222222222222")
 class SignedInPerson:
     """Attribute every write to one signed-in person, as a hosted runtime does."""
 
+    def __init__(self, *, author: str | None = None) -> None:
+        self.author = author
+
     def resolve_mutation_actor(
         self,
         *,
@@ -29,17 +32,19 @@ class SignedInPerson:
         requested: NoteContentMutationActorContext,
     ) -> NoteContentMutationActorContext:
         return NoteContentMutationActorContext(
-            user_profile_id=SIGNED_IN_USER_ID, source=requested.source
+            user_profile_id=SIGNED_IN_USER_ID, source=requested.source, author=self.author
         )
 
 
-def sign_in(app: FastAPI) -> None:
+def sign_in(app: FastAPI, person: SignedInPerson | None = None) -> None:
+    """Resolve every mutation through `person`, as a hosted runtime does."""
+
     # FastAPI reads the override's parameters through __wrapped__, so the real
     # dependency's wiring still builds the service this override decorates.
     @functools.wraps(get_note_content_mutation_service)
     async def attributed_service(**dependencies: Any) -> NoteContentMutationService:
         service = await get_note_content_mutation_service(**dependencies)
-        service.actor_resolver = SignedInPerson()
+        service.actor_resolver = person or SignedInPerson()
         return service
 
     app.dependency_overrides[get_note_content_mutation_service] = attributed_service
@@ -87,6 +92,25 @@ async def test_a_signed_in_write_shows_the_persons_user_id(app, client, test_pro
     *_, local, signed = text.splitlines()
     assert local.endswith("source=api")
     assert signed.endswith(f"source=api user={SIGNED_IN_USER_ID}")
+
+
+@pytest.mark.asyncio
+async def test_a_named_signed_in_write_shows_the_author(app, client, test_project):
+    sign_in(app, SignedInPerson(author="José Núñez"))
+    await bm_write(identifier="notes/named.md", content="N", project=test_project.name)
+
+    page = await bm_changes(output_format="json", project=test_project.name)
+    assert isinstance(page, dict)
+    [change] = page["changes"]
+    assert change["author"] == "José Núñez"
+    assert (change["actor_kind"], change["actor_name"]) == ("user", "José Núñez")
+    assert change["user_id"] == str(SIGNED_IN_USER_ID)
+
+    text = await bm_changes(project=test_project.name)
+    assert isinstance(text, str)
+    *_, line = text.splitlines()
+    # The label stays one value, and Unicode names are not escaped away.
+    assert line.endswith(f' source=api author="José Núñez" user={SIGNED_IN_USER_ID}')
 
 
 @pytest.mark.asyncio

@@ -4,6 +4,7 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from httpx import AsyncClient
 
 from basic_memory import db
@@ -651,3 +652,94 @@ async def test_resolve_project_empty_identifier(client: AsyncClient, v2_projects
     response = await client.request("QUERY", f"{v2_projects_url}/resolve", json=resolve_data)
 
     assert response.status_code == 422  # Validation error
+
+
+@pytest.mark.asyncio
+async def test_obsolete_proxy_project_alias_is_gone(
+    client: AsyncClient,
+    test_project: Project,
+):
+    """The obsolete /proxy/projects duplicate registration must not answer requests.
+
+    `app.py` used to include the project router a second time under
+    `/proxy/projects`, which published a parallel set of project endpoints at
+    `/proxy/projects/projects/...`. Only the canonical `/v2/projects` routes remain.
+    """
+    listed = await client.get("/proxy/projects/projects/")
+    created = await client.post(
+        "/proxy/projects/projects/",
+        json={"name": "proxy-project", "path": str(Path(test_project.path) / "proxy-project")},
+    )
+    fetched = await client.get(f"/proxy/projects/projects/{test_project.external_id}")
+
+    assert listed.status_code == 404
+    assert created.status_code == 404
+    assert fetched.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_obsolete_proxy_project_resolve_is_gone(
+    client: AsyncClient,
+    test_project: Project,
+):
+    """The QUERY resolve alias under /proxy/projects is gone too."""
+    response = await client.request(
+        "QUERY",
+        "/proxy/projects/projects/resolve",
+        json={"identifier": test_project.name},
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_canonical_project_routes_still_work(
+    client: AsyncClient,
+    test_project: Project,
+    v2_projects_url,
+):
+    """Removing the alias leaves every canonical project route answering as before."""
+    listed = await client.get(f"{v2_projects_url}/")
+    fetched = await client.get(f"{v2_projects_url}/{test_project.external_id}")
+    resolved = await client.request(
+        "QUERY",
+        f"{v2_projects_url}/resolve",
+        json={"identifier": test_project.name},
+    )
+
+    assert listed.status_code == 200
+    assert fetched.status_code == 200
+    assert ProjectItem.model_validate(fetched.json()).external_id == test_project.external_id
+    assert resolved.status_code == 200
+    assert (
+        ProjectResolveResponse.model_validate(resolved.json()).external_id
+        == test_project.external_id
+    )
+
+
+def test_openapi_exposes_only_canonical_project_routes(app: FastAPI):
+    """The generated schema must publish the project routes once, under /v2/projects."""
+    paths = app.openapi()["paths"]
+    project_paths = {
+        path
+        for path, operations in paths.items()
+        if any(
+            "project_management-v2" in operation.get("tags", [])
+            for operation in operations.values()
+        )
+    }
+
+    assert project_paths == {
+        "/v2/projects/",
+        "/v2/projects/config/sync",
+        "/v2/projects/{project_id}",
+        "/v2/projects/{project_id}/info",
+        "/v2/projects/{project_id}/index",
+        "/v2/projects/{project_id}/doctor",
+        "/v2/projects/{project_id}/status",
+        "/v2/projects/{project_id}/changes",
+        "/v2/projects/{project_id}/default",
+    }
+    assert not [path for path in paths if path.startswith("/proxy")]
+    # QUERY cannot be described by OpenAPI, so resolve stays out of the schema.
+    assert "/v2/projects/resolve" not in paths

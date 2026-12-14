@@ -38,6 +38,16 @@ no signed-in person made the change: local writes, changes picked up from
 storage, and system writes. `note.changed` events carry the same `user_id`.
 In text output it appears as `user=<id>` at the end of the line.
 
+The same person is also named by `author`: the display label their note
+frontmatter carries as `updated_by`, such as `"Ada Lovelace"`. An API key's
+label can be composite, such as `"Member via Key"`; it is shown as is, never
+split. When a person wrote with no agent or connector origin, `actor_kind` is
+`user` and `actor_name` repeats the label; an `agent` or `mcp_client` write
+keeps its kind and name with `author` beside them. `author` is null for local
+writes, storage changes, system writes, and rows recorded before the journal
+kept it, and it is never derived from `user_id`. In text output it appears as
+`author="Ada Lovelace"` after `source=`, before `user=`.
+
 Use it to catch up after missed `note.changed` events. Each event carries its
 `position`. When the next event's position is more than one higher, or the
 event stream reports `truncated`, call bm_changes with `after` set to the last
@@ -57,7 +67,7 @@ bm_changes(project="demo", after=41)
 # → head: 43
 #   next_after: 43
 #   has_more: false
-#   42 updated plans/launch-plan.md checksum=13e0d14c… source=api user=5f0c2a9e-…
+#   42 updated plans/launch-plan.md checksum=13e0d14c… source=api author="Ada Lovelace" user=5f0c2a9e-…
 #   43 moved plans/done/launch-plan.md (from plans/launch-plan.md) checksum=13e0d14c… source=storage
 ```
 

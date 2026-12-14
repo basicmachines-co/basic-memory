@@ -29,6 +29,7 @@ from basic_memory.mcp.note_targets import (
     open_project_target,
     resolve_note,
 )
+from basic_memory.mcp.observation_categories import NON_ASSERTION_SEARCH_CLAUSE
 from basic_memory.mcp.project_context_identifiers import (
     canonical_memory_path_for_active_route,
 )
@@ -104,7 +105,7 @@ DEFAULT_MAX_MATCHES = 10
         "`projects` (a list), or `all_projects=true`. Read full notes with bm_read. "
         "`output_format='json'` returns results with current_page, page_size, total and "
         "has_more, each hit carrying its score, permalink and file_path; `lines` puts "
-        "each hit's matching lines in its row."
+        "each hit's matching lines in its row. " + NON_ASSERTION_SEARCH_CLAUSE
     ),
     tags={"search"},
     annotations={

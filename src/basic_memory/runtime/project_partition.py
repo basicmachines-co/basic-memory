@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from typing import Protocol
 from uuid import UUID
 
 from basic_memory.runtime.storage import (
@@ -58,6 +59,10 @@ class RuntimeAcceptedProjectNoteChange:
     actor_user_profile_id: UUID | None = None
     actor_kind: RuntimeNoteActorKind | None = None
     actor_name: RuntimeNoteActorName | None = None
+    # The trusted display label of the signed-in person, as stamped into the note's
+    # `updated_by` frontmatter. None when nobody signed in, or for a row recorded
+    # before the journal kept it.
+    author: str | None = None
     note_type: str | None = None
 
     def __post_init__(self) -> None:
@@ -87,3 +92,30 @@ class RuntimeAcceptedProjectNoteChange:
             raise ValueError("Accepted project change db_checksum must not be empty")
         if self.operation == RuntimeProjectNoteOperation.moved and not self.previous_file_path:
             raise ValueError("Moved accepted project change requires previous_file_path")
+
+
+class JournalNoteChangeActorFields(Protocol):
+    """The actor columns one journal row carries, as runtime evidence or a stored row."""
+
+    @property
+    def actor_kind(self) -> RuntimeNoteActorKind | None: ...
+
+    @property
+    def actor_name(self) -> RuntimeNoteActorName | None: ...
+
+    @property
+    def author(self) -> str | None: ...
+
+
+def note_change_actor_labels(change: JournalNoteChangeActorFields) -> tuple[str | None, str | None]:
+    """The (kind, name) a published change shows for the row's actor.
+
+    The row's own ``actor_kind``/``actor_name`` stay the origin of the write: storage
+    object metadata and the materialization job payload are built from them, and only
+    the origin vocabulary is allowed there. A signed-in person with no agent or
+    connector origin is therefore named only in the published payload, as the ``user``
+    kind plus the trusted author label.
+    """
+    if change.actor_kind is None and change.author is not None:
+        return "user", change.author
+    return change.actor_kind, change.actor_name

@@ -141,6 +141,7 @@ async def test_changes_hides_internal_columns(
         "db_checksum",
         "actor_kind",
         "actor_name",
+        "author",
         "user_id",
     }
     assert change["note_type"] == "note"
@@ -319,6 +320,7 @@ async def test_changes_lists_a_note_written_straight_to_storage(
     )
     assert change.db_version == 1
     assert change.actor_kind is None
+    assert change.author is None
 
 
 @pytest.mark.asyncio

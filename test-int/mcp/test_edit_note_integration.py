@@ -519,7 +519,7 @@ async def test_edit_note_refused_concurrent_write_is_an_error(
         path = Path(test_project.path) / note["file_path"]
         original = path.read_text(encoding="utf-8")
 
-        async def lose_the_race(self, session, write):
+        async def lose_the_race(self, session, write, **kwargs):
             raise NoteContentVersionConflict(f"db_version advanced for {write.entity_id}")
 
         monkeypatch.setattr(NoteContentRepository, "accept_write", lose_the_race)
