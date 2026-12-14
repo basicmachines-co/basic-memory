@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.config import BasicMemoryConfig
+from basic_memory.markdown.entity_parser import classify_frontmatter
 from basic_memory.file_utils import (
     ParseError,
     dump_frontmatter,
@@ -1054,11 +1055,9 @@ async def prepare_move_entity_content(
     file_path = Path(normalize_note_move_destination_path(destination_path))
     markdown_content = current_content
     permalink = entity.permalink
-    entity_markdown = await dependencies.entity_parser.parse_markdown_content(
-        file_path=file_path,
-        content=markdown_content,
-        ctime=entity.created_at.timestamp() if entity.created_at is not None else None,
-    )
+    # A move needs the YAML classification before resolving its permalink.
+    # Parse the body only after the final frontmatter is known.
+    _, frontmatter_state = classify_frontmatter(file_path, markdown_content)
     update_permalink = should_update_permalink
     if update_permalink is None:
         update_permalinks_on_move = bool(
@@ -1068,22 +1067,22 @@ async def prepare_move_entity_content(
     # A malformed leading fence is canonical body content, not writable metadata.
     # Preserve its established semantic identity across moves; legacy null rows still
     # receive a database permalink so every indexed Markdown note has an identity.
-    if update_permalink and (entity_markdown.frontmatter_state != "malformed" or permalink is None):
+    if update_permalink and (frontmatter_state != "malformed" or permalink is None):
         permalink = await resolve_permalink(
             dependencies, file_path, current_file_path=entity.file_path, session=session
         )
     if permalink is None:  # pragma: no cover - update_permalink repairs legacy null rows
         raise ValueError(f"Markdown note is missing a canonical permalink: {entity.file_path}")
-    if entity_markdown.frontmatter_state != "malformed":
+    if frontmatter_state != "malformed":
         post = loads_post(markdown_content, handler=SimpleYamlHandler())
         if post.metadata.get("permalink") != permalink:
             post.metadata["permalink"] = permalink
             markdown_content = dump_frontmatter(post)
-            entity_markdown = await dependencies.entity_parser.parse_markdown_content(
-                file_path=file_path,
-                content=markdown_content,
-                ctime=entity.created_at.timestamp() if entity.created_at is not None else None,
-            )
+    entity_markdown = await dependencies.entity_parser.parse_markdown_content(
+        file_path=file_path,
+        content=markdown_content,
+        ctime=entity.created_at.timestamp() if entity.created_at is not None else None,
+    )
     return PreparedEntityMove(
         file_path=file_path,
         markdown_content=markdown_content,
