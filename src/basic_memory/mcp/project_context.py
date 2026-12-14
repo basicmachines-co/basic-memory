@@ -1926,11 +1926,14 @@ async def enforce_project_constraint(
     name = selector.strip() if selector else ""
     uuid_selector = project_uuid(name) if name else None
     if project_id is not None or uuid_selector:
-        identity = await _pinned_project_identity(pinned, context=context)
+        # Resolving a UUID pin would re-enter this check before the client has opened.
+        pinned_id = project_uuid(pinned)
+        if pinned_id is None:
+            pinned_id = (await _pinned_project_identity(pinned, context=context)).external_id
         for candidate in (uuid_selector, project_id):
-            if candidate is not None and project_uuid(candidate) != identity.external_id:
+            if candidate is not None and project_uuid(candidate) != pinned_id:
                 raise ProjectConstraintError(
-                    project_constraint_message(pinned, candidate, external_id=identity.external_id)
+                    project_constraint_message(pinned, candidate, external_id=pinned_id)
                 )
 
     if not name or uuid_selector or name == pinned:

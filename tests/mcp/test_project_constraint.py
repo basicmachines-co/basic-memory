@@ -163,6 +163,17 @@ async def test_pinned_external_id_reads_the_note(app, pinned, note):
 
 
 @pytest.mark.asyncio
+async def test_uuid_pin_accepts_its_own_id_on_a_cold_session(app, pinned, note, monkeypatch):
+    monkeypatch.setenv(PROJECT_CONSTRAINT_ENV, pinned.external_id)
+
+    async with project_context.get_project_client(None) as (_, active):
+        assert active.external_id == pinned.external_id
+    assert "# Pin" in await bm_read(identifier=note, project=pinned.external_id.upper())
+    with pytest.raises(ToolError, match="cannot address"):
+        await bm_read(identifier=note, project=str(uuid.uuid4()))
+
+
+@pytest.mark.asyncio
 async def test_an_omitted_selector_makes_no_lookup(pinned, monkeypatch):
     """Leaving `project` out means the pin, and proves it without resolving anything."""
 
