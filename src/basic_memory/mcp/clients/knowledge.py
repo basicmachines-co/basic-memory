@@ -172,6 +172,7 @@ class KnowledgeClient:
         section: str | None = None,
         lines: str | None = None,
         max_tokens: int | None = None,
+        include_content: bool = True,
     ) -> EntityResponseV2:
         """Get an entity by ID, optionally sliced server-side.
 
@@ -181,6 +182,9 @@ class KnowledgeClient:
                 "Heading[1]") returning one section slice
             lines: Optional document-absolute line range ("N-M", "N-", or "N")
             max_tokens: Optional token budget truncating the returned content
+            include_content: False asks for entity metadata only. An older server
+                ignores the undeclared param and answers the full body, which the
+                caller projects to the same fields.
 
         Returns:
             EntityResponseV2 with accepted note content and entity metadata;
@@ -199,6 +203,10 @@ class KnowledgeClient:
             params["lines"] = lines
         if max_tokens is not None:
             params["max_tokens"] = max_tokens
+        # Sent only when opted in, so the default request stays byte-identical for a
+        # server that predates the parameter.
+        if not include_content:
+            params["include_content"] = "false"
 
         with debug_span(
             "mcp.client.knowledge.get_entity",

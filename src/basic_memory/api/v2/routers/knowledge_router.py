@@ -991,6 +991,12 @@ async def get_entity_by_id(
         description="Approximate token budget; longer content is truncated at a "
         "section or paragraph boundary with an explicit marker and a continue line.",
     ),
+    include_content: bool = Query(
+        True,
+        description="Set false to return entity metadata only: content is null and "
+        "observations/relations are empty. Cannot be combined with section, lines or "
+        "max_tokens.",
+    ),
 ) -> EntityResponseV2:
     """Get an entity by its external ID (UUID).
 
@@ -1002,6 +1008,7 @@ async def get_entity_by_id(
         section: Optional heading selector returning one section slice
         lines: Optional document-absolute line range slice
         max_tokens: Optional token-budget truncation of the returned content
+        include_content: False answers metadata only, without the note body or graph
 
     Returns:
         Complete entity with observations and relations; when a slice param is
@@ -1024,13 +1031,37 @@ async def get_entity_by_id(
             note_slice = NoteSlice.from_values(section=section, lines=lines, max_tokens=max_tokens)
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        if not include_content and not note_slice.is_whole_note:
+            # Mirrors bm_read's refusal, and keeps a body-less entry from being sliced.
+            raise HTTPException(
+                status_code=422,
+                detail="include_content=false cannot be combined with section, lines "
+                "or max_tokens.",
+            )
 
-        note_payload = await note_content_query_service.get_note_entity_payload_with_read_repair(
-            project_external_id=project_external_id,
-            entity_external_id=entity_id,
-            session=session,
-            read_cache=read_cache,
-        )
+        # Trigger: the caller asked for entity metadata only (bm_read
+        #   include_content=false). Why: the full read transfers the accepted
+        #   Markdown body and hydrates observations/relations the caller drops
+        #   (#7009). Outcome: two narrow queries (the entity without relations and
+        #   a checksum-only note_content projection) answer the same metadata.
+        if include_content:
+            note_payload = (
+                await note_content_query_service.get_note_entity_payload_with_read_repair(
+                    project_external_id=project_external_id,
+                    entity_external_id=entity_id,
+                    session=session,
+                    read_cache=read_cache,
+                )
+            )
+        else:
+            note_payload = (
+                await note_content_query_service.get_note_entity_metadata_payload_with_read_repair(
+                    project_external_id=project_external_id,
+                    entity_external_id=entity_id,
+                    session=session,
+                    read_cache=read_cache,
+                )
+            )
         if note_payload is not None:
             result = entity_response_from_note_content_payload(note_payload)
         else:

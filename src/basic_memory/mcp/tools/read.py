@@ -165,8 +165,12 @@ async def bm_read(
         knowledge_client = KnowledgeClient(target.client, target.project.external_id)
 
         # --- Metadata only ---
+        # Trigger: the caller asked for metadata only (the default for
+        #   include_content=false). Why: the five projected fields carry no note
+        #   body or graph, so the body must not be transferred (#7009). Outcome:
+        #   one metadata-only entity read.
         if not include_content:
-            entity = await knowledge_client.get_entity(note.external_id)
+            entity = await knowledge_client.get_entity(note.external_id, include_content=False)
             is_note = runtime_file_path_is_markdown_note(entity.file_path)
             metadata = target.paths.note(
                 {

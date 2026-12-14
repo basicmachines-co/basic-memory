@@ -8,7 +8,7 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import delete, update
+from sqlalchemy import delete, event, update
 
 from basic_memory import db
 from basic_memory.api.v2.routers.knowledge_router import _canonical_file_path
@@ -563,6 +563,168 @@ async def test_get_entity_by_id_not_found(client: AsyncClient, v2_project_url):
 
     assert response.status_code == 404
     assert "not found" in response.json()["detail"].lower()
+
+
+async def _record_statements(engine, request) -> list[str]:
+    """Record every SQL statement the request's route issues against this engine."""
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany) -> None:
+        statements.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", record)
+    try:
+        await request()
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", record)
+    return statements
+
+
+async def _create_accepted_note(
+    client: AsyncClient, session_maker, test_project: Project, v2_project_url: str, checksum: str
+) -> EntityResponseV2:
+    """Create a note, then pin it to explicit accepted note_content state."""
+    create_response = await client.post(
+        f"{v2_project_url}/knowledge/entities",
+        json={"title": "MetadataNote", "directory": "test", "content": "Original file content"},
+    )
+    assert create_response.status_code == 202
+    created = EntityResponseV2.model_validate(create_response.json())
+    async with db.scoped_session(session_maker) as session:
+        await NoteContentRepository(project_id=test_project.id).upsert(
+            session,
+            {
+                "entity_id": created.id,
+                "markdown_content": "# MetadataNote\n\nAccepted note_content body.\n",
+                "db_version": 42,
+                "db_checksum": checksum,
+                "file_write_status": "pending",
+                "last_source": "test",
+            },
+        )
+    return created
+
+
+@pytest.mark.asyncio
+async def test_metadata_only_read_matches_the_full_read(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    project_config,
+    session_maker,
+):
+    """include_content=false answers the same metadata as a full read.
+
+    The accepted checksum and updated_at must come from the DB rows, so they survive
+    a divergent disk file: the file is rewritten here and never indexed.
+    """
+    created = await _create_accepted_note(
+        client, session_maker, test_project, v2_project_url, "accepted-db-checksum"
+    )
+    url = f"{v2_project_url}/knowledge/entities/{created.external_id}"
+    fields = ("title", "permalink", "file_path", "updated_at", "db_checksum")
+
+    full = EntityResponseV2.model_validate((await client.get(url)).json())
+    metadata = EntityResponseV2.model_validate(
+        (await client.get(url, params={"include_content": "false"})).json()
+    )
+
+    for field in fields:
+        assert getattr(metadata, field) == getattr(full, field), field
+    assert metadata.content is None
+    assert metadata.observations == []
+    assert metadata.relations == []
+    assert full.content == "# MetadataNote\n\nAccepted note_content body.\n"
+
+    # A stale disk file must not change either read's metadata.
+    (project_config.home / created.file_path).write_text("# Rewritten, not indexed\n")
+    stale_full = (await client.get(url)).json()
+    stale_metadata = (await client.get(url, params={"include_content": "false"})).json()
+    assert stale_metadata["db_checksum"] == stale_full["db_checksum"] == "accepted-db-checksum"
+    assert stale_metadata["updated_at"] == stale_full["updated_at"]
+    assert stale_metadata["file_path"] == stale_full["file_path"]
+
+
+@pytest.mark.asyncio
+async def test_metadata_only_read_projects_columns_without_the_body(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    engine_factory,
+    session_maker,
+):
+    """The metadata read selects the checksum only and never hydrates the note graph."""
+    created = await _create_accepted_note(
+        client, session_maker, test_project, v2_project_url, "accepted-db-checksum"
+    )
+    url = f"{v2_project_url}/knowledge/entities/{created.external_id}"
+    engine = engine_factory[0]
+
+    full_statements = await _record_statements(engine, lambda: client.get(url))
+    metadata_statements = await _record_statements(
+        engine, lambda: client.get(url, params={"include_content": "false"})
+    )
+
+    full_sql = " ".join(full_statements).lower()
+    metadata_sql = " ".join(metadata_statements).lower()
+    # Guards that the comparison below is not vacuous: the full read does transfer the
+    # body and hydrate the graph.
+    assert "markdown_content" in full_sql
+    assert "from observation" in full_sql
+    assert "from relation" in full_sql
+
+    assert "markdown_content" not in metadata_sql
+    assert "from observation" not in metadata_sql
+    assert "from relation" not in metadata_sql
+    assert len(metadata_statements) < len(full_statements)
+
+
+@pytest.mark.asyncio
+async def test_metadata_only_read_keeps_a_file_checksum_for_a_non_note(
+    client: AsyncClient,
+    test_project: Project,
+    project_config,
+    v2_project_url: str,
+    entity_repository,
+    session_maker,
+):
+    """A file that is not a note has no accepted row; its own checksum is the answer."""
+    csv_path = project_config.home / "metadata-only.csv"
+    csv_path.write_text("id,name\n1,alpha\n")
+
+    index_result = await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+    )
+    assert index_result.enqueued_files == 1
+
+    async with db.scoped_session(session_maker) as session:
+        entity = await entity_repository.get_by_file_path(session, "metadata-only.csv")
+    assert entity is not None and entity.checksum is not None
+
+    url = f"{v2_project_url}/knowledge/entities/{entity.external_id}"
+    full = (await client.get(url)).json()
+    metadata = (await client.get(url, params={"include_content": "false"})).json()
+
+    for field in ("title", "permalink", "file_path", "updated_at", "checksum"):
+        assert metadata[field] == full[field], field
+    assert metadata["checksum"] == entity.checksum
+    assert metadata["content"] is None
+    assert metadata["db_checksum"] is None
+
+
+@pytest.mark.parametrize("params", [{"section": "Goals"}, {"lines": "1-2"}, {"max_tokens": 5}])
+@pytest.mark.asyncio
+async def test_metadata_only_read_rejects_a_slice(client: AsyncClient, v2_project_url, params):
+    """include_content=false cannot be sliced: the response carries no body to slice."""
+    fake_uuid = "00000000-0000-0000-0000-000000000000"
+    response = await client.get(
+        f"{v2_project_url}/knowledge/entities/{fake_uuid}",
+        params={"include_content": "false", **params},
+    )
+
+    assert response.status_code == 422
+    assert "include_content=false" in response.json()["detail"]
 
 
 @pytest.mark.asyncio

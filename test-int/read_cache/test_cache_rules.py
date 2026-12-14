@@ -1056,3 +1056,32 @@ async def test_oversized_responses_are_served_but_not_stored(
     assert first.status_code == 200
     assert "x" * 600 in first.json()["content"]
     assert _status(second) != "HIT"
+
+
+@pytest.mark.asyncio
+async def test_a_metadata_read_and_a_full_read_never_share_an_entry(
+    cached_app: CachedApp, client: AsyncClient, project_url: str
+) -> None:
+    """Rule: include_content=false keys its own entry, and never stores a body-less one.
+
+    A metadata entry holds no body, so serving it to a full read (or slicing it) would
+    drop content. It must be a separate key, and the full read must still answer its own
+    entry with the note's content.
+    """
+    note = await _create(client, project_url, "Metadata Entry", "body text")
+    url = f"{project_url}/knowledge/entities/{note['external_id']}"
+
+    full_first = await client.get(url)
+    metadata = await client.get(url, params={"include_content": "false"})
+    full_again = await client.get(url)
+    metadata_again = await client.get(url, params={"include_content": "false"})
+
+    assert [
+        _status(response) for response in (full_first, metadata, full_again, metadata_again)
+    ] == ["MISS", "MISS", "HIT", "HIT"]
+    assert metadata.json()["content"] is None
+    assert metadata.json()["db_checksum"] == full_first.json()["db_checksum"]
+    assert full_again.json() == full_first.json()
+    assert full_again.json()["content"] is not None
+    # Each key keeps one entry per note; the metadata read did not overwrite the full one.
+    assert len(await _stored_entries(cached_app.cache, "entity")) == 2

@@ -125,6 +125,20 @@ class NoteContentRepository(Repository[NoteContent]):
         """Get note content by the owning entity identifier."""
         return await self.find_by_id(session, entity_id)
 
+    async def get_checksum_by_entity_id(
+        self, session: AsyncSession, entity_id: int
+    ) -> Optional[str]:
+        """Read one note's accepted checksum without transferring its Markdown body.
+
+        A metadata-only read (bm_read include_content=false) needs the accepted
+        checksum and nothing else, so this projects the single column instead of
+        loading the row: markdown_content never enters the SELECT list or the
+        result set.
+        """
+        query = select(NoteContent.db_checksum).where(NoteContent.entity_id == entity_id)
+        result = await self.execute_query(session, query, use_query_options=False)
+        return result.scalar_one_or_none()
+
     async def get_by_external_id(
         self, session: AsyncSession, external_id: str
     ) -> Optional[NoteContent]:

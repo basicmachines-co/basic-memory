@@ -20,6 +20,7 @@ from basic_memory.indexing.note_content_read_repair_runner import (
     run_note_content_read_repair_with_default_reconciler,
 )
 from basic_memory.models import Entity, NoteContent, Project
+from basic_memory.repository import EntityRepository, NoteContentRepository, ProjectRepository
 from basic_memory.read_cache import (
     ReadCacheChange,
     ReadCacheChangeRecorder,
@@ -30,6 +31,7 @@ from basic_memory.runtime.note_content import (
     RuntimeNoteContentResource,
     RuntimeNoteContentResponsePayload,
 )
+from basic_memory.runtime.storage import runtime_content_type_is_markdown
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +40,43 @@ class AcceptedNoteContent:
 
     external_id: str
     content: str
+
+
+def entity_metadata_only_payload(
+    entity: Entity, *, db_checksum: str | None
+) -> RuntimeNoteContentResponsePayload:
+    """Build the v2 payload for a metadata-only read from loaded columns.
+
+    The shape mirrors the accepted-note payload (same field names and
+    serialization) with an empty body and graph, so a caller that projects the
+    metadata sees the same values it sees on a full read.
+    """
+    payload: dict[str, object] = {
+        "external_id": entity.external_id,
+        "id": entity.id,
+        "title": entity.title,
+        "note_type": entity.note_type,
+        "content_type": entity.content_type,
+        "permalink": entity.permalink,
+        "file_path": entity.file_path,
+        "content": None,
+        "entity_metadata": (
+            dict(entity.entity_metadata) if entity.entity_metadata is not None else None
+        ),
+        "observations": [],
+        "relations": [],
+        "created_at": entity.created_at.isoformat(),
+        "updated_at": entity.updated_at.isoformat(),
+        "created_by": entity.created_by,
+        "last_updated_by": entity.last_updated_by,
+        "api_version": "v2",
+        "db_checksum": db_checksum,
+    }
+    if not runtime_content_type_is_markdown(entity):
+        # A file that is not a note has no accepted note_content row, so its own
+        # file checksum is the value a caller verifies (EntityResponseV2.checksum).
+        payload["checksum"] = entity.checksum
+    return payload
 
 
 async def load_note_content_query_view(
@@ -157,6 +196,93 @@ class NoteContentQueryService:
             project_external_id=project_external_id,
             entity_external_id=entity_external_id,
         )
+
+    async def get_note_entity_metadata_payload_with_read_repair(
+        self,
+        *,
+        project_external_id: str,
+        entity_external_id: str,
+        session: AsyncSession | None = None,
+        source: str = "read_repair",
+        read_cache: ReadCacheInvalidator | None = None,
+    ) -> RuntimeNoteContentResponsePayload | None:
+        """Return entity metadata only, repairing a missing note_content row.
+
+        This is the metadata-only counterpart of
+        ``get_note_entity_payload_with_read_repair``: no Markdown body and no
+        observation/relation rows are loaded, and a markdown note whose
+        note_content row is missing keeps today's read repair (and falls back to
+        the same missing payload when the repair cannot produce a checksum).
+        """
+        payload = await self._load_note_entity_metadata_payload(
+            project_external_id=project_external_id,
+            entity_external_id=entity_external_id,
+            session=session,
+        )
+        if payload is not None or self.read_repair_file_reader is None:
+            return payload
+
+        repaired = await self.reconcile_note_content_from_file(
+            project_external_id=project_external_id,
+            entity_external_id=entity_external_id,
+            source=source,
+            read_cache=read_cache,
+        )
+        if not repaired:
+            return None
+        # The repair commits through a separate scoped session, so reopen the read to
+        # avoid stale snapshots in caller-owned transactions.
+        return await self._load_note_entity_metadata_payload(
+            project_external_id=project_external_id,
+            entity_external_id=entity_external_id,
+        )
+
+    async def _load_note_entity_metadata_payload(
+        self,
+        *,
+        project_external_id: str,
+        entity_external_id: str,
+        session: AsyncSession | None = None,
+    ) -> RuntimeNoteContentResponsePayload | None:
+        """Load the entity plus its accepted checksum, and nothing else.
+
+        The entity is loaded with ``load_relations=False`` (the /resolve shape,
+        #2327) and the checksum comes from a single-column projection, so the
+        payload is built from columns alone. Validating the ORM entity into
+        EntityResponseV2 would lazy-load observations/relations and raise
+        MissingGreenlet outside the greenlet.
+        """
+        if session is None:
+            async with db.scoped_session(self.session_maker) as active_session:
+                return await self._load_note_entity_metadata_payload(
+                    project_external_id=project_external_id,
+                    entity_external_id=entity_external_id,
+                    session=active_session,
+                )
+
+        project = await ProjectRepository().get_by_external_id(session, project_external_id)
+        if project is None:
+            return None
+        entity = await EntityRepository(project_id=project.id).get_by_external_id(
+            session,
+            entity_external_id,
+            load_relations=False,
+        )
+        if entity is None:
+            return None
+        if not runtime_content_type_is_markdown(entity):
+            return entity_metadata_only_payload(entity, db_checksum=None)
+
+        db_checksum = await NoteContentRepository(project_id=project.id).get_checksum_by_entity_id(
+            session, entity.id
+        )
+        # Trigger: a markdown note has no accepted note_content row, even after a
+        # read repair was attempted. Why: the full read answers this case with no
+        # payload (the route then 404s), so a metadata read must not invent one.
+        # Outcome: the caller falls through to the same 404 branch.
+        if db_checksum is None:
+            return None
+        return entity_metadata_only_payload(entity, db_checksum=db_checksum)
 
     async def get_note_resource(
         self,
