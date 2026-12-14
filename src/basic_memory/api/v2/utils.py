@@ -321,7 +321,7 @@ async def to_graph_context(
         )
 
 
-def _temporal_result_metadata(row: MemoryTimeIndex) -> TemporalResultMetadata:
+def temporal_result_metadata(row: MemoryTimeIndex) -> TemporalResultMetadata:
     """Shape one projected assertion into the value a caller sees.
 
     Rebuilding the domain range from the stored scalars re-runs its invariants, so a
@@ -377,7 +377,7 @@ async def load_temporal_metadata(
 
     by_source: defaultdict[tuple[str, int], list[TemporalResultMetadata]] = defaultdict(list)
     for row in rows:
-        by_source[(row.source_type, row.source_id)].append(_temporal_result_metadata(row))
+        by_source[(row.source_type, row.source_id)].append(temporal_result_metadata(row))
     return dict(by_source)
 
 

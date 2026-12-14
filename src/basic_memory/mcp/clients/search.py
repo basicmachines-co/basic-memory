@@ -14,6 +14,7 @@ from basic_memory.telemetry import debug_span
 # call_* helpers live in basic_memory.mcp.api_calls; importing that at module
 # level loads fastmcp.exceptions and the mcp SDK during CLI startup,
 # so each method defers the import to call time instead (#886).
+from basic_memory.schemas.observations import ObservationQuery, ObservationPage
 from basic_memory.schemas.search import SearchResponse, SearchRetrievalMode
 
 # The valid-time fields SearchQuery carries. Named here so the skew check below stays
@@ -161,3 +162,17 @@ class SearchClient:
 
         _confirm_temporal_filter_applied(query, payload)
         return SearchResponse.model_validate(payload)
+
+    async def observations(self, query: ObservationQuery) -> ObservationPage:
+        """Read current facts without a relevance cutoff."""
+        from basic_memory.mcp.api_calls import call_query
+
+        response = await call_query(
+            self.http_client,
+            f"{self._base_path}/observations",
+            json=query.model_dump(mode="json", exclude_none=True),
+            client_name="search",
+            operation="observations",
+            path_template="/v2/projects/{project_id}/search/observations",
+        )
+        return ObservationPage.model_validate(response.json())

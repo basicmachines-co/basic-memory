@@ -857,6 +857,7 @@ async def test_legacy_observation_acquires_hash_on_publication(
         )
     async with db.scoped_session(session_maker) as session:
         [stored] = await observation_repository.find_by_entity(session, sample_entity.id)
+        assert stored.created_at is not None and stored.created_at_inferred
         assert stored.source_hash and len(stored.source_hash) == 64
         assert stored.content == fact.content
         assert result.observation_ids == (stored.id,)
