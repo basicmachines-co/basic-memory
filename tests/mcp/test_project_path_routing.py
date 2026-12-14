@@ -2091,7 +2091,8 @@ async def test_strict_pin_refuses_a_name_with_no_lookup(multi_project_config, mo
 
 
 @pytest.mark.asyncio
-async def test_strict_pin_refuses_another_projects_id(multi_project_config, monkeypatch):
+@pytest.mark.parametrize("name", [None, "main"])
+async def test_strict_pin_refuses_another_projects_id(multi_project_config, monkeypatch, name):
     _pin(monkeypatch, "main")
     context = ContextState()
     await context.set_state(
@@ -2107,7 +2108,7 @@ async def test_strict_pin_refuses_another_projects_id(multi_project_config, monk
 
     with pytest.raises(ProjectConstraintError, match=f"cannot address '{other_id}'"):
         await resolve_project_path_route(
-            "x.md", project=None, project_id=other_id, context=ctx(context)
+            "x.md", project=name, project_id=other_id, context=ctx(context)
         )
 
 
@@ -2137,7 +2138,6 @@ async def test_strict_pin_proves_an_id_by_resolving_the_pin_only(multi_project_c
     assert resolved == ["main"]
 
 
-@pytest.mark.asyncio
 def _pin_resolver(external_id: str):
     """A get_active_project stand-in that answers for the pin only."""
 
@@ -2167,6 +2167,7 @@ async def test_strict_pin_refuses_a_qualified_name_that_is_another_project(
 @pytest.mark.asyncio
 async def test_strict_pin_accepts_a_qualified_spelling_that_is_the_pin(config_manager, monkeypatch):
     """The session lists 'team/docs' as this very project, by carrying its external id."""
+    config_manager.save_config(config_manager.load_config())
 
     async def fake_addressable_projects(*, context=None):
         return [
@@ -2297,8 +2298,9 @@ async def test_the_pin_without_the_flag_routes_another_project_silently(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("selector", ["my-docs", "MY-DOCS", "My-Docs"])
 async def test_strict_pin_refuses_a_bare_name_another_project_claims(
-    config_manager, tmp_path_factory, monkeypatch
+    config_manager, tmp_path_factory, monkeypatch, selector
 ):
     """The pin's permalink is another project's exact name, so the selector names it.
 
@@ -2313,7 +2315,7 @@ async def test_strict_pin_refuses_a_bare_name_another_project_claims(
     _pin(monkeypatch, "My Docs")
 
     with pytest.raises(ProjectConstraintError, match="names more than one addressable project"):
-        await resolve_project_path_route("notes/x.md", project="my-docs", project_id=None)
+        await resolve_project_path_route("notes/x.md", project=selector, project_id=None)
 
     # The pin's own exact name has one claimant, so it still routes.
     route = await resolve_project_path_route("notes/x.md", project="My Docs", project_id=None)
@@ -2330,6 +2332,8 @@ async def test_strict_pin_accepts_the_name_a_permalink_pin_canonicalizes_to(
     project claiming the pin's permalink is the project the pin reaches.
     """
 
+    config_manager.save_config(config_manager.load_config())
+
     async def fake_addressable_projects(*, context=None):
         return [AddressableProject(name="My Docs", permalink="my-docs")]
 
@@ -2339,3 +2343,19 @@ async def test_strict_pin_accepts_the_name_a_permalink_pin_canonicalizes_to(
     route = await resolve_project_path_route("notes/x.md", project="My Docs", project_id=None)
 
     assert route == ProjectPathRoute(project="my-docs", path="notes/x.md", stripped=False)
+
+
+@pytest.mark.asyncio
+async def test_omitted_project_keeps_the_exact_pin_when_a_permalink_collides(
+    config_manager, tmp_path_factory, monkeypatch
+):
+    config = config_manager.load_config()
+    config.projects["My Docs"] = ProjectEntry(path=str(tmp_path_factory.mktemp("docs-display")))
+    config.projects["my-docs"] = ProjectEntry(path=str(tmp_path_factory.mktemp("docs-slug")))
+    config_manager.save_config(config)
+    _pin(monkeypatch, "my-docs")
+
+    route = await resolve_project_path_route("notes/x.md", project=None, project_id=None)
+    assert await project_context.resolve_project_parameter(route.project) == "my-docs"
+    with pytest.raises(ProjectConstraintError):
+        await project_context.resolve_project_parameter("My Docs")

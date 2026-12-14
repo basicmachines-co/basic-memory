@@ -37,13 +37,11 @@ from basic_memory.project_constraint import (
     PROJECT_CONSTRAINT_ENV,
     ProjectConstraintError,
     ambiguous_constraint_message,
-    claimant_is_the_pin,
     constrained_project,
-    describes_same_project,
     project_aliases,
     project_constraint_message,
     project_uuid,
-    selector_names_bound_project,
+    matches_pin,
     strict_project_selection,
 )
 
@@ -297,26 +295,11 @@ def test_project_aliases_carry_both_permalink_forms():
     assert project_aliases("My Docs.md") == {"My Docs.md", "my-docs", "my-docs.md"}
 
 
-def test_selector_names_bound_project_matches_by_name_permalink_and_id():
-    names = {"My Docs"}
-    permalinks = project_aliases("My Docs")
-    external_ids = {"6f1a"}
-
-    assert selector_names_bound_project(
-        "My Docs", names=names, permalinks=permalinks, external_ids=external_ids
-    )
-    assert selector_names_bound_project(
-        " my-docs ", names=names, permalinks=permalinks, external_ids=external_ids
-    )
-    assert selector_names_bound_project(
-        "6f1a", names=names, permalinks=permalinks, external_ids=external_ids
-    )
-    assert not selector_names_bound_project(
-        "other", names=names, permalinks=permalinks, external_ids=external_ids
-    )
-    assert not selector_names_bound_project(
-        "   ", names=names, permalinks=permalinks, external_ids=external_ids
-    )
+def test_pin_matches_its_name_and_permalink_only():
+    assert matches_pin(" My Docs ", "My Docs")
+    assert matches_pin("MY-DOCS", "My Docs")
+    assert not matches_pin("other", "My Docs")
+    assert not matches_pin("my-docs.txt", "My Docs")
 
 
 def test_constraint_reads_the_environment(monkeypatch):
@@ -360,21 +343,3 @@ def test_messages_name_the_pin_and_the_way_out():
         "(`bm mcp --project <that project>`) or without `--project`. "
         "Removing --strict-project alone keeps using the pin."
     )
-
-
-def test_describes_same_project_folds_case_but_never_permalink():
-    assert describes_same_project("main", "MAIN")
-    assert describes_same_project(" Main ", "main")
-    assert not describes_same_project("my-docs", "My Docs")
-    assert not describes_same_project("other", "main")
-
-
-def test_claimant_is_the_pin_proves_case_and_permalink_spellings():
-    # A case variant of the pin's name is the pin.
-    assert claimant_is_the_pin("MAIN", "main", "MAIN")
-    # A claimant whose own name is not the selector is a permalink answer: the
-    # only project reachable by that permalink, and the pin answers to it too.
-    assert claimant_is_the_pin("my-docs", "My Docs", "my-docs")
-    # A claimant named exactly like the selector is another project's name (#2215).
-    assert not claimant_is_the_pin("my-docs", "my-docs", "My Docs")
-    assert not claimant_is_the_pin("other", "other", "main")

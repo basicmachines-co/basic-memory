@@ -107,11 +107,7 @@ async def open_project_target(
         raise refusal(
             "INVALID_ARGUMENTS",
             str(error),
-            try_instead=(
-                "pass the pinned project's name, or its external id from "
-                "bm_project_list(output_format='json'); to use another project, start the "
-                "server pinned to it or without --project"
-            ),
+            try_instead="bm_project_list(output_format='json') to see the pinned name and ID",
             output_format=output_format,
         ) from error
     except UnqualifiedPathRefusedError as error:

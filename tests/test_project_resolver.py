@@ -163,7 +163,10 @@ class TestStrictProjectSelection:
 
         assert resolver.resolve(project="other").mode == ResolutionMode.EXPLICIT
 
-    def test_a_spelling_another_project_claims_refuses(self, config_manager, tmp_path_factory):
+    @pytest.mark.parametrize("selector", ["my-docs", "MY-DOCS", "My-Docs"])
+    def test_a_spelling_another_project_claims_refuses(
+        self, config_manager, tmp_path_factory, selector
+    ):
         """'my-docs' is the pin's permalink and another project's exact name."""
         config = config_manager.load_config()
         config.projects["My Docs"] = ProjectEntry(path=str(tmp_path_factory.mktemp("res-a")))
@@ -171,7 +174,7 @@ class TestStrictProjectSelection:
         config_manager.save_config(config)
 
         with pytest.raises(ProjectConstraintError, match="names more than one addressable project"):
-            ProjectResolver(constrained_project="My Docs", strict=True).resolve(project="my-docs")
+            ProjectResolver(constrained_project="My Docs", strict=True).resolve(project=selector)
 
     def test_a_permalink_pin_resolves_the_name_it_canonicalizes_to(
         self, config_manager, tmp_path_factory

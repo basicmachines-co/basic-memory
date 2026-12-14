@@ -29,6 +29,10 @@ WARNING_TEXT = "has no authentication"
 @pytest.fixture
 def captured_run(monkeypatch) -> dict[str, Any]:
     """Replace the server run with a recorder so the command returns immediately."""
+    # The CLI writes these directly. Register absent keys too so teardown restores them.
+    for key in ("BASIC_MEMORY_MCP_PROJECT", "BASIC_MEMORY_MCP_PROJECT_STRICT"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
     captured: dict[str, Any] = {}
 
     def record_run(*args: Any, **kwargs: Any) -> None:
@@ -211,10 +215,8 @@ def test_background_update_logs_install_and_failure_and_skips_up_to_date():
 # --- strict project selection (#2215) ---
 
 
-def test_strict_project_requires_a_project(captured_run: dict[str, Any], monkeypatch) -> None:
+def test_strict_project_requires_a_project(captured_run: dict[str, Any]) -> None:
     """The flag alone would start an unpinned server the caller believes is strict."""
-    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT", raising=False)
-    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT_STRICT", raising=False)
 
     result = runner.invoke(cli_app, ["mcp", "--strict-project"])
 
@@ -224,17 +226,10 @@ def test_strict_project_requires_a_project(captured_run: dict[str, Any], monkeyp
 
 
 def test_strict_project_sets_both_environment_variables(
-    captured_run: dict[str, Any], config_manager, monkeypatch
+    captured_run: dict[str, Any], config_manager
 ) -> None:
-    """The tools read their configuration from the env, so the flag has to land there.
-
-    The pin is registered with monkeypatch before the command runs, so teardown
-    removes the variable the command writes: a leaked pin would silently route
-    every later test in the process to this project.
-    """
+    """The CLI exports the pin and strict selection together."""
     project_name = next(iter(config_manager.load_config().projects))
-    monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECT", project_name)
-    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT_STRICT", raising=False)
 
     result = runner.invoke(
         cli_app,
@@ -256,12 +251,10 @@ def test_strict_project_sets_both_environment_variables(
 
 
 def test_project_without_strict_leaves_selection_silent(
-    captured_run: dict[str, Any], config_manager, monkeypatch
+    captured_run: dict[str, Any], config_manager
 ) -> None:
     """The flag is the only thing that sets strict selection, and it is opt-in."""
     project_name = next(iter(config_manager.load_config().projects))
-    monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECT", project_name)
-    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT_STRICT", raising=False)
 
     result = runner.invoke(
         cli_app,

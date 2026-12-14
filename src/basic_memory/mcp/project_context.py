@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import asynccontextmanager, nullcontext
-from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
@@ -39,14 +38,12 @@ from basic_memory.config import BasicMemoryConfig, ConfigManager, ProjectMode, h
 from basic_memory.project_constraint import (
     ProjectConstraintError,
     ambiguous_constraint_message,
-    canonical_pin_name,
-    claimant_is_the_pin,
+    check_pin_alias,
+    matches_pin,
     constrained_project,
     project_aliases,
     project_constraint_message,
     project_uuid,
-    selector_names_bound_project,
-    spelling_claimants,
     strict_project_selection,
 )
 from basic_memory.project_resolver import ProjectResolver
@@ -187,20 +184,18 @@ async def resolve_project_parameter(
         await enforce_project_constraint(project, context=context)
         config = ConfigManager().config
 
-        # Trigger: a project constraint pins every call to one project.
-        # Why: the resolver applies the pin over any candidate, so neither the
-        #   cached project nor the configured default can change the answer — and
-        #   the API default fallback would query with no project at all, outside
-        #   the pin's configured route.
-        # Outcome: no default discovery, so a pinned server's first request is
-        #   the pin's own.
-        pinned = constrained_project() is not None
+        # The pin already determines the route. Looking up a default could contact
+        # a different workspace, and checking the selector again would use local
+        # config in place of the session's project listing.
+        pinned = constrained_project()
+        if pinned:
+            return _canonicalize_project_name(pinned, config)
 
         # Trigger: project already resolved earlier in the same MCP request
         # Why: the active project is request-constant, so re-discovering the
         #   default project via /v2/projects/ just repeats work
         # Outcome: reuse the cached project name as the explicit candidate
-        if project is None and not pinned:
+        if project is None:
             cached_project = await _get_cached_active_project(context)
             if cached_project is not None:
                 project = cached_project.name
@@ -210,7 +205,7 @@ async def resolve_project_parameter(
         #   for explicit requests adds an avoidable /v2/projects/ round-trip
         # Outcome: skip default lookup when the active project is already known
         default_project: Optional[str] = None
-        if project is None and not pinned:
+        if project is None:
             # ConfigManager reads from the local config file, which doesn't exist in cloud mode.
             # When it returns None, fall back to querying the projects API for the is_default flag.
             default_project = config.default_project
@@ -1905,165 +1900,58 @@ async def _other_workspace_hint(
 # the call stops before anything is looked up for the project it named.
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PinnedProjectIdentity:
-    """The pinned project as its own route resolves it, so a selector can be proven.
-
-    Resolving the selector to compare would be the lookup strict mode forbids,
-    so the only project ever resolved is the pin. ``name`` is the addressable
-    name routing hands to ``get_project_client``, ``permalinks`` every spelling
-    routing accepts for the pin, ``qualified`` the 'workspace/project' spelling
-    this session advertises for it (a cloud route only, where the pin's
-    workspace is known), and ``external_id`` the UUID that names it across
-    workspaces.
-    """
+    """Identity and workspace spellings from the pinned project's own route."""
 
     name: str
-    permalinks: frozenset[str]
-    qualified: frozenset[str]
     external_id: str
-
-    @property
-    def spellings(self) -> frozenset[str]:
-        """Every spelling that provably names the pin."""
-        return frozenset({self.name, *self.permalinks, *self.qualified})
+    qualified: frozenset[str]
 
 
-# One resolve of the pin serves every later strict call in the session, so the
-# identity lives in session state beside the pin it was resolved for: a changed
-# environment never reads an identity belonging to another project.
 _PINNED_IDENTITY_STATE_KEY = "pinned_project_identity"
-
-# Trigger: the pin's own identity is being resolved.
-# Why: ``get_project_client`` re-enters ``resolve_project_parameter`` for the
-#   pin's canonical name, and comparing claimants there would need the identity
-#   that is still being computed — a recursion, not an answer.
-# Outcome: a strict check made during that resolve accepts the pin's own
-#   spelling instead of resolving the identity a second time.
-_RESOLVING_PINNED_IDENTITY: ContextVar[bool] = ContextVar(
-    "resolving_pinned_identity", default=False
-)
 
 
 async def enforce_project_constraint(
-    selector: Optional[str],
+    selector: str | None,
     *,
-    project_id: Optional[str] = None,
-    context: Optional[Context] = None,
+    project_id: str | None = None,
+    context: Context | None = None,
 ) -> None:
-    """Refuse a selector that is not provably the project this server pins.
-
-    Off unless ``BASIC_MEMORY_MCP_PROJECT_STRICT`` sits beside a pin, so a
-    default pinned server keeps applying the pin silently and an unpinned one
-    is unaffected by the flag.
-
-    A selector is accepted when it spells the pin — its name in any case, either
-    permalink spelling, its external id, or the qualified spelling the pin's own
-    route advertises for it — and an omitted selector always means the pin.
-    Everything else refuses here, before any read or write. Only the pin is ever
-    resolved (once per session, cached), never the project the selector named,
-    so a refusal cannot touch it.
-    """
+    """Validate each supplied selector before routing applies the server pin."""
     pinned = constrained_project()
-    if pinned is None or not strict_project_selection():
+    if not pinned or not strict_project_selection():
         return
 
-    spelled = selector.strip() if selector is not None else ""
-    if not spelled and project_id is None:
-        return
-    if _RESOLVING_PINNED_IDENTITY.get():
-        return
-
-    permalinks = project_aliases(pinned)
-    if spelled and selector_names_bound_project(
-        spelled, names={pinned}, permalinks=permalinks, external_ids=()
-    ):
-        # Trigger: the spelling is the pin's own name or permalink.
-        # Why: another addressable project can share it — 'My Docs' and 'my-docs'
-        #   normalize to one permalink — and accepting would substitute the pin
-        #   for the project the caller named (#2215).
-        # Outcome: only a spelling whose claimants are all the pin proceeds.
-        await _refuse_spelling_another_project_claims(spelled, pinned, context=context)
-        return
-
-    # Trigger: the selector is spelled 'workspace/project'.
-    # Why: only the session's own project list knows which project that spelling
-    #   reaches, and it may reach two.
-    # Outcome: accepted when it provably names the pin, refused otherwise.
-    if "/" in spelled:
-        await _refuse_unless_qualified_pin(spelled, pinned, context=context)
-        return
-
-    # Trigger: a UUID selector, or a project_id, with no name to compare.
-    # Why: the pin's external id is the only fact that can prove one, and
-    #   resolving the selector to compare would be the lookup this mode forbids.
-    # Outcome: one resolve of the pinned project, never of the selector.
-    uuid_selector = project_uuid(spelled) if spelled else None
-    if spelled and uuid_selector is None:
-        # Trigger: a bare name that is not one of the pin's own spellings.
-        # Why: a pin written 'workspace/project' is also addressed by its bare
-        #   project name, which only the pin's own route can report.
-        # Outcome: refused without a lookup unless the pin resolves to that name.
-        if "/" not in pinned:
-            raise ProjectConstraintError(project_constraint_message(pinned, spelled))
+    name = selector.strip() if selector else ""
+    uuid_selector = project_uuid(name) if name else None
+    if project_id is not None or uuid_selector:
         identity = await _pinned_project_identity(pinned, context=context)
-        if spelled == identity.name:
+        for candidate in (uuid_selector, project_id):
+            if candidate is not None and project_uuid(candidate) != identity.external_id:
+                raise ProjectConstraintError(
+                    project_constraint_message(pinned, candidate, external_id=identity.external_id)
+                )
+
+    if not name or uuid_selector or name == pinned:
+        return
+    if "/" in name:
+        await _refuse_unless_qualified_pin(name, pinned, context=context)
+        return
+
+    # A workspace-qualified pin can only prove its bare name through its own route.
+    if "/" in pinned:
+        identity = await _pinned_project_identity(pinned, context=context)
+        if name == identity.name:
             return
         raise ProjectConstraintError(
-            project_constraint_message(pinned, spelled, external_id=identity.external_id)
+            project_constraint_message(pinned, name, external_id=identity.external_id)
         )
 
-    identity = await _pinned_project_identity(pinned, context=context)
-    for candidate in (uuid_selector, project_id):
-        if candidate is not None and candidate != identity.external_id:
-            raise ProjectConstraintError(
-                project_constraint_message(
-                    pinned, spelled or str(candidate), external_id=identity.external_id
-                )
-            )
-
-
-async def _refuse_spelling_another_project_claims(
-    selector: str,
-    pinned: str,
-    *,
-    context: Optional[Context],
-) -> None:
-    """Accept a pin spelling only while every project claiming it is the pin.
-
-    The spelling is already the pin's own name or permalink; what is left to
-    check is whether this session can address a *different* project by the same
-    spelling. The name routing re-supplies for the pin always proceeds; one
-    claimant that is not the pin is another project answering to this spelling;
-    two claimants are an ambiguity the caller has to settle.
-    """
-    projects = [
-        (project.name, project.permalink) for project in await addressable_projects(context=context)
-    ]
-    claimants = spelling_claimants(selector, projects=projects)
-    if not claimants:
-        return
-    # Trigger: the selector is the name routing gives the pin — its own, or the
-    #   one project sharing a permalink-pin's spelling.
-    # Why: routing re-supplies that name internally, so refusing it would break
-    #   the pin's own calls rather than catch a caller's mistake.
-    # Outcome: accepted before any claimant can refuse it.
-    if selector.strip() == canonical_pin_name(pinned, projects):
-        return
-    if len(claimants) > 1:
-        raise ProjectConstraintError(ambiguous_constraint_message(pinned, selector, claimants))
-    if claimant_is_the_pin(selector, claimants[0], pinned):
-        return
-    # Trigger: the sole claimant is not provably the pin by name or permalink.
-    # Why: a cloud pin may be listed out of reach of this spelling, and only the
-    #   pin's own route reports the name it answers to.
-    # Outcome: resolved once per session; accepted only on an exact name match.
-    identity = await _pinned_project_identity(pinned, context=context)
-    if selector == identity.name:
-        return
-    raise ProjectConstraintError(
-        project_constraint_message(pinned, selector, external_id=identity.external_id)
-    )
+    if not matches_pin(name, pinned):
+        raise ProjectConstraintError(project_constraint_message(pinned, name))
+    projects = await addressable_projects(context=context)
+    check_pin_alias(name, pinned, [(p.name, p.permalink) for p in projects])
 
 
 async def _refuse_unless_qualified_pin(
@@ -2097,7 +1985,7 @@ async def _refuse_unless_qualified_pin(
         claimed = matches[0]
         if claimed.external_id == identity.external_id or selector == identity.name:
             return
-    elif selector in identity.spellings:
+    elif selector in identity.qualified:
         return
     raise ProjectConstraintError(
         project_constraint_message(pinned, selector, external_id=identity.external_id)
@@ -2121,26 +2009,15 @@ async def _pinned_project_identity(
         if isinstance(stored, dict) and stored.get("pinned") == pinned:
             return PinnedProjectIdentity(
                 name=stored["name"],
-                permalinks=frozenset(stored["permalinks"]),
                 qualified=frozenset(stored["qualified"]),
                 external_id=stored["external_id"],
             )
 
     active = await _get_cached_active_project(context)
-    if active is None or not selector_names_bound_project(
-        active.name, names={pinned}, permalinks=project_aliases(pinned), external_ids=()
-    ):
-        # Trigger: the session has not resolved the pin yet.
-        # Why: an omitted selector is the one form every tool accepts for the
-        #   pin, so routing it asks the pin's own configured route — project
-        #   mode, workspace and client — instead of assuming a local one.
-        # Outcome: the pin is resolved exactly as a normal call resolves it.
-        token = _RESOLVING_PINNED_IDENTITY.set(True)
-        try:
-            async with get_project_client(None, context=context) as (_client, active):
-                pass
-        finally:
-            _RESOLVING_PINNED_IDENTITY.reset(token)
+    if active is None or active.name != pinned:
+        # Omission selects the pin with its configured workspace and no default lookup.
+        async with get_project_client(None, context=context) as (_client, active):
+            pass
 
     workspace = await _get_cached_active_workspace(context)
     qualified = (
@@ -2150,7 +2027,6 @@ async def _pinned_project_identity(
     )
     identity = PinnedProjectIdentity(
         name=active.name,
-        permalinks=frozenset(project_aliases(pinned) | project_aliases(active.name)),
         qualified=qualified,
         external_id=active.external_id,
     )
@@ -2160,7 +2036,6 @@ async def _pinned_project_identity(
             {
                 "pinned": pinned,
                 "name": identity.name,
-                "permalinks": sorted(identity.permalinks),
                 "qualified": sorted(identity.qualified),
                 "external_id": identity.external_id,
             },
