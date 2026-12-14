@@ -51,6 +51,7 @@ def _accepted_note_change_values(
         ),
         "actor_kind": change.actor_kind,
         "actor_name": change.actor_name,
+        "author": change.author,
         "materialized_at": materialized_at,
     }
 

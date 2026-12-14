@@ -688,10 +688,12 @@ async def test_search_uses_probe_pagination_without_count(
     ]
 
     class FakeSearchService:
-        async def search(self, query, *, limit, offset):
+        async def search(self, query, *, limit, offset, display_limit=None):
             assert query.retrieval_mode.value == retrieval_mode
             assert limit == 3
             assert offset == 0
+            # The probe row proves has_more; only the page is hydrated.
+            assert display_limit == 2
             return fake_rows
 
     app.dependency_overrides[get_search_service_v2_external] = lambda: FakeSearchService()
@@ -749,8 +751,10 @@ async def test_semantic_search_total_counts_only_proven_rows(
     ]
 
     class FakeSearchService:
-        async def search(self, query, *, limit, offset):
+        async def search(self, query, *, limit, offset, display_limit=None):
             assert offset == (page - 1) * 2
+            assert limit == 3
+            assert display_limit == 2
             return fake_rows
 
     app.dependency_overrides[get_search_service_v2_external] = lambda: FakeSearchService()
@@ -769,6 +773,72 @@ async def test_semantic_search_total_counts_only_proven_rows(
     assert data["total"] == expected_total
     assert data["total_is_exact"] is False
     assert data["has_more"] is False
+
+
+@pytest.mark.asyncio
+async def test_search_route_reads_the_probe_row_without_hydrating_it(
+    client: AsyncClient,
+    app,
+    v2_project_url: str,
+):
+    """The route asks for page_size + 1 rows and page_size of them with text.
+
+    The extra row only answers ``has_more`` and is sliced away before results are
+    shaped, so hydrating it read a snippet and excerpts nothing returned (#1746).
+    Results, total and has_more are the same as before the probe row went unhydrated.
+    """
+    now = datetime.now(timezone.utc)
+    corpus = [
+        SearchIndexRow(
+            project_id=1,
+            id=row_id,
+            type="entity",
+            file_path=f"notes/probe-{row_id}.md",
+            created_at=now,
+            updated_at=now,
+            title=f"Probe Result {row_id}",
+            permalink=f"notes/probe-{row_id}",
+            score=1.0 - (row_id / 10),
+        )
+        for row_id in range(1, 3)
+    ]
+    calls: list[dict[str, int | None]] = []
+
+    class FakeSearchService:
+        async def search(self, query, *, limit, offset, display_limit=None):
+            calls.append({"limit": limit, "offset": offset, "display_limit": display_limit})
+            return corpus[offset : offset + limit]
+
+    app.dependency_overrides[get_search_service_v2_external] = lambda: FakeSearchService()
+    try:
+        pages = {}
+        for page in (1, 2, 3):
+            response = await client.request(
+                "QUERY",
+                f"{v2_project_url}/search/",
+                json={"text": "probe query", "retrieval_mode": "vector"},
+                params={"page": page, "page_size": 1},
+            )
+            assert response.status_code == 200
+            pages[page] = response.json()
+    finally:
+        app.dependency_overrides.pop(get_search_service_v2_external, None)
+
+    # One probe row past every page, and only a page's worth of rows to hydrate.
+    assert calls == [
+        {"limit": 2, "offset": 0, "display_limit": 1},
+        {"limit": 2, "offset": 1, "display_limit": 1},
+        {"limit": 2, "offset": 2, "display_limit": 1},
+    ]
+    # A full page, with a probe row behind it.
+    assert [result["permalink"] for result in pages[1]["results"]] == ["notes/probe-1"]
+    assert (pages[1]["total"], pages[1]["has_more"]) == (1, True)
+    # The final page: the probe row comes back empty, so there is nothing more.
+    assert [result["permalink"] for result in pages[2]["results"]] == ["notes/probe-2"]
+    assert (pages[2]["total"], pages[2]["has_more"]) == (2, False)
+    # An empty page past the end proves nothing about the offset it skipped.
+    assert pages[3]["results"] == []
+    assert (pages[3]["total"], pages[3]["has_more"]) == (0, False)
 
 
 @pytest.mark.asyncio

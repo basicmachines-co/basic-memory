@@ -28,13 +28,25 @@ pytestmark = pytest.mark.redis
 
 
 class CountingSearchService:
-    """Authoritative empty search whose calls expose cache behavior."""
+    """Authoritative empty search whose calls expose cache behavior.
+
+    The signature mirrors ``SearchService.search`` so the route's probe/display
+    limit reaches this double; it answers an empty page, so the value changes
+    nothing here.
+    """
 
     def __init__(self) -> None:
         self.search_calls = 0
 
-    async def search(self, query: Any, *, limit: int, offset: int) -> list[Any]:
-        del query, limit, offset
+    async def search(
+        self,
+        query: Any,
+        *,
+        limit: int,
+        offset: int,
+        display_limit: int | None = None,
+    ) -> list[Any]:
+        del query, limit, offset, display_limit
         self.search_calls += 1
         return []
 

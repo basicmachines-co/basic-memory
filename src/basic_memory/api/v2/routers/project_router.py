@@ -49,6 +49,7 @@ from basic_memory.models import Project
 from basic_memory.schemas.doctor import ProjectDoctorReport
 from basic_memory.services.project_doctor import diagnose_project
 from basic_memory.repository.project_repository import ProjectRepository
+from basic_memory.runtime.project_partition import note_change_actor_labels
 from basic_memory.schemas.project_info import (
     ProjectItem,
     ProjectList,
@@ -432,6 +433,14 @@ async def list_project_changes(
 
     Files that are not Markdown notes, such as images and PDFs, are not recorded
     yet. A client that must see those still needs a full reload.
+
+    Each change names the signed-in person behind it, when there is one, as
+    `user_id` and `author`: a stable user id and the display label the note's
+    `updated_by` frontmatter carries. `author` is null for local writes, storage
+    changes, system writes, and every change recorded before the journal kept it;
+    it is never derived from `user_id`. `actor_kind` is `user` for a signed-in
+    person with no agent or connector origin, which keeps `agent` and
+    `mcp_client` origins intact with `author` beside them.
     """
     logger.debug(
         f"API v2 request: list_project_changes for project_id={project_id} "
@@ -461,29 +470,33 @@ async def list_project_changes(
             through_position=head,
             limit=limit,
         )
-    # model_validate checks the stored operation string against the published set.
-    changes = [
-        ProjectChange.model_validate(
-            {
-                "position": row.partition_position,
-                "operation": row.operation,
-                "note_external_id": row.note_external_id,
-                "permalink": row.permalink,
-                "title": row.title,
-                "note_type": row.note_type,
-                "file_path": row.file_path,
-                "previous_file_path": row.previous_file_path,
-                "accepted_at": row.accepted_at,
-                "source": row.source,
-                "db_version": row.db_version,
-                "db_checksum": row.db_checksum,
-                "actor_kind": row.actor_kind,
-                "actor_name": row.actor_name,
-                "user_id": row.actor_user_profile_id,
-            }
+    # model_validate checks the stored operation string against the published set. The
+    # actor labels come from the row's trusted author when no origin is recorded.
+    changes: list[ProjectChange] = []
+    for row in rows:
+        actor_kind, actor_name = note_change_actor_labels(row)
+        changes.append(
+            ProjectChange.model_validate(
+                {
+                    "position": row.partition_position,
+                    "operation": row.operation,
+                    "note_external_id": row.note_external_id,
+                    "permalink": row.permalink,
+                    "title": row.title,
+                    "note_type": row.note_type,
+                    "file_path": row.file_path,
+                    "previous_file_path": row.previous_file_path,
+                    "accepted_at": row.accepted_at,
+                    "source": row.source,
+                    "db_version": row.db_version,
+                    "db_checksum": row.db_checksum,
+                    "actor_kind": actor_kind,
+                    "actor_name": actor_name,
+                    "author": row.author,
+                    "user_id": row.actor_user_profile_id,
+                }
+            )
         )
-        for row in rows
-    ]
     next_after = changes[-1].position if changes else after
     return ProjectChangesResponse(
         head=head,
