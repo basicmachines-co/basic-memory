@@ -18,15 +18,7 @@ from basic_memory import db
 from basic_memory.config import BasicMemoryConfig
 from basic_memory.file_utils import FileError
 from basic_memory.indexing.accepted_note_mutation_runner import AcceptedNoteMutationPreparer
-from basic_memory.indexing.file_index_checking import (
-    IndexedFileChecksumRepository,
-    indexed_checksums_by_path,
-)
 from basic_memory.indexing.models import FileIndexResult
-from basic_memory.indexing.note_content_freshness import (
-    NoteFreshenEvidence,
-    unchanged_note_needs_no_reindex,
-)
 from basic_memory.read_cache import ReadCacheChange
 from basic_memory.indexing.directory_delete_runner import (
     DirectoryDeleteRejected,
@@ -41,14 +33,12 @@ from basic_memory.markdown.note_lock import LOCKED_NOTE_MESSAGE, note_is_locked
 from basic_memory.models import Project
 from basic_memory.repository.accepted_note_repositories import AcceptedNoteRepositories
 from basic_memory.repository.entity_repository import EntityRepository
-from basic_memory.repository.note_content_repository import NoteContentRepository
 from basic_memory.runtime.cleanup import (
     RuntimeDirectoryFileSnapshot,
     RuntimeFileDeleteResult,
     RuntimeGuardedFileDeleteOutcome,
     RuntimeNoteFileDeleteJobRequest,
 )
-from basic_memory.runtime.note_file_guards import read_runtime_file_checksum
 from basic_memory.runtime.storage import (
     RuntimeEntityId,
     RuntimeFileChecksum,
@@ -118,19 +108,13 @@ class LocalCurrentNoteEntity(Protocol):
     """Entity fields needed to refresh current markdown before route mutation."""
 
     @property
-    def id(self) -> int: ...
-
-    @property
-    def project_id(self) -> int: ...
-
-    @property
     def file_path(self) -> str: ...
 
     @property
     def content_type(self) -> str: ...
 
 
-class LocalCurrentNoteEntityRepository(IndexedFileChecksumRepository, Protocol):
+class LocalCurrentNoteEntityRepository(Protocol):
     """Entity lookup needed by the local note-content freshener."""
 
     async def get_by_external_id(
@@ -142,38 +126,6 @@ class LocalCurrentNoteEntityRepository(IndexedFileChecksumRepository, Protocol):
     ) -> LocalCurrentNoteEntity | None: ...
 
 
-class LocalCurrentNoteContent(Protocol):
-    """Accepted note content fields the freshener compares against the file."""
-
-    @property
-    def file_path(self) -> str: ...
-
-    @property
-    def db_version(self) -> int: ...
-
-    @property
-    def db_checksum(self) -> str: ...
-
-    @property
-    def file_version(self) -> int | None: ...
-
-    @property
-    def file_checksum(self) -> str | None: ...
-
-    @property
-    def file_write_status(self) -> str: ...
-
-
-class LocalCurrentNoteContentRepository(Protocol):
-    """Accepted note content lookup needed by the local note-content freshener."""
-
-    async def get_by_entity_id(
-        self,
-        session: AsyncSession,
-        entity_id: int,
-    ) -> LocalCurrentNoteContent | None: ...
-
-
 class LocalCurrentNoteFileService(Protocol):
     """Current file-state access needed before mutating accepted note content."""
 
@@ -181,8 +133,6 @@ class LocalCurrentNoteFileService(Protocol):
         self,
         path: RuntimeFilePath,
     ) -> bool: ...
-
-    async def compute_checksum(self, path: RuntimeFilePath) -> RuntimeFileChecksum: ...
 
 
 class LocalCurrentNoteFileIndexer(Protocol):
@@ -194,50 +144,6 @@ class LocalCurrentNoteFileIndexer(Protocol):
         *,
         source: str,
     ) -> FileIndexResult: ...
-
-
-async def note_freshen_evidence(
-    session: AsyncSession,
-    *,
-    entity_repository: LocalCurrentNoteEntityRepository,
-    note_content_repository: LocalCurrentNoteContentRepository,
-    entity: LocalCurrentNoteEntity,
-) -> NoteFreshenEvidence:
-    """Read the accepted and indexed revisions of one note, without touching the file.
-
-    Both reads share the caller's short session so the evidence is one consistent
-    snapshot. The result carries plain scalars only: the session closes before any
-    file I/O, and no transaction is held across the checksum read.
-    """
-    entity_path = Path(entity.file_path).as_posix()
-    note_content = await note_content_repository.get_by_entity_id(session, entity.id)
-    rows = await entity_repository.get_by_file_paths(session, [entity_path])
-    indexed = indexed_checksums_by_path(rows)
-    indexed_row = indexed.get(entity_path)
-    # A missing or ambiguous row leaves the indexed revision unproven, which the
-    # predicate treats as "reindex"; only its masked (None) checksum is meaningful.
-    indexed_checksum = indexed_row.checksum if indexed_row is not None and len(rows) == 1 else None
-    if note_content is None:
-        return NoteFreshenEvidence(
-            entity_file_path=entity_path,
-            note_content_file_path=None,
-            db_version=None,
-            db_checksum=None,
-            file_version=None,
-            file_checksum=None,
-            file_write_status=None,
-            indexed_checksum=indexed_checksum,
-        )
-    return NoteFreshenEvidence(
-        entity_file_path=entity_path,
-        note_content_file_path=Path(note_content.file_path).as_posix(),
-        db_version=note_content.db_version,
-        db_checksum=note_content.db_checksum,
-        file_version=note_content.file_version,
-        file_checksum=note_content.file_checksum,
-        file_write_status=note_content.file_write_status,
-        indexed_checksum=indexed_checksum,
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,30 +172,8 @@ class LocalCurrentNoteContentFreshener:
             if entity is None or not runtime_content_type_is_markdown(entity):
                 return ReadCacheChange()
             file_path = entity.file_path
-            evidence = await note_freshen_evidence(
-                session,
-                entity_repository=self.entity_repository,
-                note_content_repository=NoteContentRepository(project_id=entity.project_id),
-                entity=entity,
-            )
 
         if not await self.file_service.exists(file_path):
-            return ReadCacheChange()
-
-        # FileService.compute_checksum wraps a vanished file in FileError, while the
-        # index pass maps it to FileNotFoundError. An unreadable checksum is unproven
-        # evidence, so fall through to the index pass and keep today's error mapping.
-        try:
-            stored_checksum = await read_runtime_file_checksum(self.file_service, file_path)
-        except (FileError, FileNotFoundError):
-            stored_checksum = None
-
-        # Trigger: the file is already the accepted revision this index holds.
-        # Why: reindexing an unchanged file is a full pass of entity, observation,
-        # section and search writes for bytes nobody edited, and the mutation's own
-        # accept publish follows immediately anyway.
-        # Outcome: skip the pass and retire nothing; unproven evidence reindexes.
-        if unchanged_note_needs_no_reindex(evidence, stored_checksum=stored_checksum):
             return ReadCacheChange()
 
         result = await self.file_indexer.index_file(
