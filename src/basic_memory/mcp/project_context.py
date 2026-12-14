@@ -13,7 +13,6 @@ compatibility with existing MCP tools.
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
@@ -36,6 +35,17 @@ from loguru import logger
 
 import logfire
 from basic_memory.config import BasicMemoryConfig, ConfigManager, ProjectMode, has_cloud_credentials
+from basic_memory.project_constraint import (
+    ProjectConstraintError,
+    ambiguous_constraint_message,
+    check_pin_alias,
+    matches_pin,
+    constrained_project,
+    project_aliases,
+    project_constraint_message,
+    project_uuid,
+    strict_project_selection,
+)
 from basic_memory.project_resolver import ProjectResolver
 from basic_memory.schemas.cloud import (
     WorkspaceInfo,
@@ -169,7 +179,17 @@ async def resolve_project_parameter(
         Resolved project name or None if no resolution possible
     """
     with debug_span("routing.resolve_project", requested_project=project):
+        # Strict selection refuses a selector that is provably not the pin
+        # before the resolver applies the pin over it (#2215).
+        await enforce_project_constraint(project, context=context)
         config = ConfigManager().config
+
+        # The pin already determines the route. Looking up a default could contact
+        # a different workspace, and checking the selector again would use local
+        # config in place of the session's project listing.
+        pinned = constrained_project()
+        if pinned:
+            return _canonicalize_project_name(pinned, config)
 
         # Trigger: project already resolved earlier in the same MCP request
         # Why: the active project is request-constant, so re-discovering the
@@ -1872,6 +1892,155 @@ async def _other_workspace_hint(
     return None
 
 
+# --- Strict project selection (#2215) ---
+# BASIC_MEMORY_MCP_PROJECT pins every call to one project, and by default a
+# selector naming another project is applied silently: the call reads or writes
+# the pin under a name the caller never asked for. --strict-project makes that
+# a refusal. A supplied selector must prove it names the pin; when it cannot,
+# the call stops before anything is looked up for the project it named.
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedProjectIdentity:
+    """Identity and workspace spellings from the pinned project's own route."""
+
+    name: str
+    external_id: str
+    qualified: frozenset[str]
+
+
+_PINNED_IDENTITY_STATE_KEY = "pinned_project_identity"
+
+
+async def enforce_project_constraint(
+    selector: str | None,
+    *,
+    project_id: str | None = None,
+    context: Context | None = None,
+) -> None:
+    """Validate each supplied selector before routing applies the server pin."""
+    pinned = constrained_project()
+    if not pinned or not strict_project_selection():
+        return
+
+    name = selector.strip() if selector else ""
+    uuid_selector = project_uuid(name) if name else None
+    if project_id is not None or uuid_selector:
+        # Resolving a UUID pin would re-enter this check before the client has opened.
+        pinned_id = project_uuid(pinned)
+        if pinned_id is None:
+            pinned_id = (await _pinned_project_identity(pinned, context=context)).external_id
+        for candidate in (uuid_selector, project_id):
+            if candidate is not None and project_uuid(candidate) != pinned_id:
+                raise ProjectConstraintError(
+                    project_constraint_message(pinned, candidate, external_id=pinned_id)
+                )
+
+    if not name or uuid_selector or name == pinned:
+        return
+    if "/" in name:
+        await _refuse_unless_qualified_pin(name, pinned, context=context)
+        return
+
+    # Compare bare spellings with the name returned by the pin's own route.
+    pin_name = pinned
+    if "/" in pinned or project_uuid(pinned):
+        pin_name = (await _pinned_project_identity(pinned, context=context)).name
+    if not matches_pin(name, pin_name):
+        raise ProjectConstraintError(project_constraint_message(pinned, name))
+    projects = await addressable_projects(context=context)
+    check_pin_alias(name, pin_name, [(p.name, p.permalink) for p in projects])
+
+
+async def _refuse_unless_qualified_pin(
+    selector: str,
+    pinned: str,
+    *,
+    context: Optional[Context],
+) -> None:
+    """A slash can belong to a local name or qualify a workspace project."""
+    matches = [
+        project
+        for project in await addressable_projects(context=context)
+        if selector == project.permalink or matches_pin(selector, project.name)
+    ]
+    if len(matches) > 1:
+        raise ProjectConstraintError(
+            ambiguous_constraint_message(pinned, selector, [match.name for match in matches])
+        )
+
+    # Local rows have no UUID. The unique whole name identifies the pin even
+    # when a client copied its lower-case permalink from the project list.
+    if matches and matches[0].external_id is None:
+        pin_name = pinned
+        if project_uuid(pinned):
+            pin_name = (await _pinned_project_identity(pinned, context=context)).name
+        if matches_pin(pin_name, matches[0].name):
+            return
+        raise ProjectConstraintError(project_constraint_message(pinned, selector))
+
+    identity = await _pinned_project_identity(pinned, context=context)
+    if matches:
+        if matches[0].external_id == identity.external_id:
+            return
+    elif selector in identity.qualified or matches_pin(selector, pinned):
+        return
+    raise ProjectConstraintError(
+        project_constraint_message(pinned, selector, external_id=identity.external_id)
+    )
+
+
+async def _pinned_project_identity(
+    pinned: str, *, context: Optional[Context]
+) -> PinnedProjectIdentity:
+    """The pinned project's identity, resolved through the pin's own configured route.
+
+    The pin's route is the one ``get_project_client`` picks for it: its cloud
+    workspace when it is a cloud project, local ASGI otherwise. That is what
+    makes a cloud UUID comparable — a bare client would answer with a same-named
+    local project's id, or with nothing. Resolved once per session and cached in
+    session state; the selector is never resolved, so a refusal still cannot
+    touch the project the caller named.
+    """
+    if context is not None:
+        stored = await context.get_state(_PINNED_IDENTITY_STATE_KEY)
+        if isinstance(stored, dict) and stored.get("pinned") == pinned:
+            return PinnedProjectIdentity(
+                name=stored["name"],
+                qualified=frozenset(stored["qualified"]),
+                external_id=stored["external_id"],
+            )
+
+    active = await _get_cached_active_project(context)
+    if active is None or active.name != pinned:
+        # Omission selects the pin with its configured workspace and no default lookup.
+        async with get_project_client(None, context=context) as (_client, active):
+            pass
+
+    workspace = await _get_cached_active_workspace(context)
+    qualified = (
+        frozenset(f"{workspace.slug}/{spelling}" for spelling in project_aliases(active.name))
+        if workspace is not None
+        else frozenset()
+    )
+    identity = PinnedProjectIdentity(
+        name=active.name,
+        qualified=qualified,
+        external_id=active.external_id,
+    )
+    if context is not None:
+        await context.set_state(
+            _PINNED_IDENTITY_STATE_KEY,
+            {
+                "pinned": pinned,
+                "name": identity.name,
+                "qualified": sorted(identity.qualified),
+                "external_id": identity.external_id,
+            },
+        )
+    return identity
+
+
 async def resolve_project_path_route(
     path: str,
     *,
@@ -1909,6 +2078,16 @@ async def resolve_project_path_route(
     deliberately precedes rule 4; see the mount-precedence note above this
     section for the collision that ordering resolves and the spelling it costs.
     """
+    # --- Strict project selection (#2215) ---
+    # Trigger: this server pins a project with BASIC_MEMORY_MCP_PROJECT and
+    #   strict selection is on.
+    # Why: rule 2 below applies the pin over any selector it is given, so a call
+    #   naming another project reads or writes the pin under a name the caller
+    #   never asked for. The refusal must precede rule 1 too, so a project_id
+    #   never routes on a guess.
+    # Outcome: a ProjectConstraintError before any read, write or lookup.
+    await enforce_project_constraint(project, project_id=project_id, context=context)
+
     if project_id is not None:
         return ProjectPathRoute(project=project, path=path, stripped=False, project_id=project_id)
 
@@ -1922,7 +2101,7 @@ async def resolve_project_path_route(
     #   a prefix here is the ambiguity the caller already resolved.
     # Outcome: no mount claim, no workspace discovery, no agreement, no
     #   conflict, no strip, and no UUID lookup — the path is untouched.
-    constraint = os.environ.get("BASIC_MEMORY_MCP_PROJECT")
+    constraint = constrained_project()
     explicit = constraint or project
     if explicit is not None:
         config = ConfigManager().config

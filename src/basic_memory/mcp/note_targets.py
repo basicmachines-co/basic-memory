@@ -30,6 +30,7 @@ from basic_memory.mcp.project_context import (
 )
 from basic_memory.mcp.refusals import refusal, revision_conflict
 from basic_memory.mcp.tool_params import OutputFormat, parse_project, routing_arguments
+from basic_memory.project_constraint import ProjectConstraintError
 from basic_memory.schemas.memory import (
     EntitySummary,
     GraphContext,
@@ -102,6 +103,13 @@ async def open_project_target(
         route = await resolve_project_path_route(
             target, project=project_name, project_id=project_id, context=context
         )
+    except ProjectConstraintError as error:
+        raise refusal(
+            "INVALID_ARGUMENTS",
+            str(error),
+            try_instead="bm_project_list(output_format='json') to see the pinned name and ID",
+            output_format=output_format,
+        ) from error
     except UnqualifiedPathRefusedError as error:
         raise refusal(
             "INVALID_ARGUMENTS",

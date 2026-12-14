@@ -63,7 +63,11 @@ ProjectParam = Annotated[
             "leading folder is always a folder, even when it matches a project: with "
             "project='main', path='docs/note.md' is the folder docs, while "
             "path='main/docs/note.md' is a nested folder named main. A name, "
-            "'workspace/project' and a UUID all follow this one rule."
+            "'workspace/project' and a UUID all follow this one rule. A server started "
+            "with --project and --strict-project refuses a value that is not provably "
+            "that project: pass the pinned name or external id. To use another "
+            "project, start the server pinned to it (`bm mcp --project <that "
+            "project>`) or without `--project`."
         ),
     ),
 ]
@@ -79,7 +83,11 @@ OptionalProjectParam = Annotated[
             "operations; search may instead use `projects` or `all_projects=true`. "
             "Project discovery needs no scope. When you supply project, give the path "
             "within it; do not prepend the project name or ID. Without project, a "
-            "leading segment that names a project you can address selects it."
+            "leading segment that names a project you can address selects it. A server "
+            "started with --project and --strict-project refuses a value that is not "
+            "provably that project: pass the pinned name or external id. To use "
+            "another project, start the server pinned to it (`bm mcp --project <that "
+            "project>`) or without `--project`."
         ),
     ),
 ]
