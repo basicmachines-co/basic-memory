@@ -8,22 +8,39 @@ on the same fixture, database and files. Every other test pins one counterexampl
 that a wider predicate would break -- an external body edit, a missing accepted row,
 an unsettled file write and a refused edit.
 
+Observable equivalence is compared against that control on twin notes: stored bytes,
+accepted markdown, versions, checksums, observations, sections, relations, search rows,
+accepted-change rows, and the change each mutation hands its read cache. The cache is
+the app's real seam: ``RecordingReadCache`` is installed as ``get_read_cache``.
+
 Statement counts compare the two runs inside one test. They are not an absolute
 budget: the module-wide per-tool budgets live in ``test_tool_query_budget.py``.
+Measured on SQLite at this HEAD, and the numbers printed by the runs below:
+
+==================  =======  =======
+scenario            fast     control
+==================  =======  =======
+unchanged edit      172      247
+drifted edit        281      281
+refused edit        9        84
+==================  =======  =======
 """
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
+from datetime import datetime
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI
 from httpx import AsyncClient
 from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.config import BasicMemoryConfig
+from basic_memory.file_utils import parse_frontmatter
 from basic_memory.index import local_notes
 from basic_memory.index.local_dependencies import LocalMarkdownFileIndexer
 from basic_memory.index.local_notes import LocalAcceptedNotePreparerFactory
@@ -34,8 +51,12 @@ from basic_memory.models import (
     Observation,
     Project,
     Relation,
+    RelationSearchRefresh,
 )
 from basic_memory.models.project import AcceptedProjectNoteChange
+from basic_memory.deps.read_cache import get_read_cache
+from basic_memory.index.local_notes import LocalCurrentNoteContentFreshener
+from basic_memory.read_cache import ReadCacheChange, ReadCacheInvalidationStatus
 from basic_memory.services.file_service import FileService
 
 type SessionMaker = async_sessionmaker[AsyncSession]
@@ -92,6 +113,78 @@ def freshen_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
 
 def freshen_calls_for(calls: list[tuple[str, str]], file_path: str) -> list[tuple[str, str]]:
     return [call for call in calls if call == (file_path, FRESHEN_SOURCE)]
+
+
+@dataclass
+class RecordingReadCache:
+    """Record every change a mutation asks the read cache to retire, in order."""
+
+    changes: list[ReadCacheChange] = field(default_factory=list)
+
+    async def invalidate(
+        self, project_id: str, change: ReadCacheChange
+    ) -> ReadCacheInvalidationStatus:
+        self.changes.append(change)
+        return ReadCacheInvalidationStatus.invalidated
+
+    async def invalidate_project(self, project_id: str) -> ReadCacheInvalidationStatus:
+        self.changes.append(ReadCacheChange.whole_project())
+        return ReadCacheInvalidationStatus.invalidated
+
+
+@pytest.fixture
+def freshen_retirements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[ReadCacheChange]:
+    """Record what each freshen hands back: the skip returns nothing, a pass retires."""
+    changes: list[ReadCacheChange] = []
+    original = LocalCurrentNoteContentFreshener.freshen_note_content
+
+    async def record(
+        self: LocalCurrentNoteContentFreshener,
+        *,
+        project_external_id: str,
+        entity_external_id: str,
+    ) -> ReadCacheChange:
+        change = await original(
+            self,
+            project_external_id=project_external_id,
+            entity_external_id=entity_external_id,
+        )
+        changes.append(change)
+        return change
+
+    monkeypatch.setattr(LocalCurrentNoteContentFreshener, "freshen_note_content", record)
+    return changes
+
+
+@pytest.fixture
+def recording_read_cache(app: FastAPI) -> RecordingReadCache:
+    """Install a cache that records what each mutation retires, through the app's seam."""
+    cache = RecordingReadCache()
+    app.dependency_overrides[get_read_cache] = lambda: cache
+    return cache
+
+
+def retired_union(changes: list[ReadCacheChange]) -> ReadCacheChange:
+    """Fold the step-by-step retirements of one edit onto the reads it made stale."""
+    union = ReadCacheChange()
+    for change in changes:
+        union = union | change
+    return union
+
+
+def retired_signature(
+    change: ReadCacheChange, note_external_id: str
+) -> tuple[bool, bool, bool, frozenset[str]]:
+    """One retired change, with the edited note's id folded onto a placeholder."""
+    note_id = str(note_external_id)
+    return (
+        change.project,
+        change.names,
+        change.content,
+        frozenset("<note>" if retired == note_id else retired for retired in change.notes),
+    )
 
 
 # --- The two paths ---
@@ -186,6 +279,8 @@ class NoteState:
     db_version: int
     db_checksum: str
     stored_checksum: str
+    entity_updated_at: datetime
+    note_content_updated_at: datetime
     file_version: int | None
     file_checksum: str | None
     file_write_status: str
@@ -217,7 +312,7 @@ async def note_state(
         content_row = await session.execute(
             text(
                 "SELECT db_version, db_checksum, file_version, file_checksum, "
-                "file_write_status, markdown_content FROM note_content "
+                "file_write_status, markdown_content, updated_at FROM note_content "
                 "WHERE entity_id = :entity_id"
             ),
             {"entity_id": entity.id},
@@ -259,6 +354,8 @@ async def note_state(
         db_version=int(row[0]),
         db_checksum=str(row[1]),
         stored_checksum=stored.checksum,
+        entity_updated_at=entity.updated_at,
+        note_content_updated_at=row[6],
         file_version=None if row[2] is None else int(row[2]),
         file_checksum=None if row[3] is None else str(row[3]),
         file_write_status=str(row[4]),
@@ -312,6 +409,8 @@ async def test_an_unchanged_edit_matches_the_control(
     file_service: FileService,
     engine_factory: tuple[AsyncEngine, SessionMaker],
     freshen_calls: list[tuple[str, str]],
+    recording_read_cache: RecordingReadCache,
+    freshen_retirements: list[ReadCacheChange],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The same edit on twin notes converges to the same state, with the pass skipped."""
@@ -323,12 +422,16 @@ async def test_an_unchanged_edit_matches_the_control(
     assert fast_path != control_path
 
     freshen_calls.clear()
+    recording_read_cache.changes.clear()
+    freshen_retirements.clear()
     with counted_statements(engine_factory[0]) as fast_statements:
         response = await find_replace(
             client, test_project, str(fast["external_id"]), "alphaword", "betaword"
         )
     assert response.status_code == 202, response.text
     assert freshen_calls_for(freshen_calls, fast_path) == []
+    fast_change = retired_union(recording_read_cache.changes)
+    fast_freshen = retired_union(freshen_retirements)
     await drain_pending_materializations()
 
     # Trigger: the guard is the freshener's decision point.
@@ -336,12 +439,16 @@ async def test_an_unchanged_edit_matches_the_control(
     # Outcome: this twin pays the full index pass before its accept.
     force_reindex_path(monkeypatch)
     freshen_calls.clear()
+    recording_read_cache.changes.clear()
+    freshen_retirements.clear()
     with counted_statements(engine_factory[0]) as control_statements:
         control_response = await find_replace(
             client, test_project, str(control["external_id"]), "alphaword", "betaword"
         )
     assert control_response.status_code == 202, control_response.text
     assert freshen_calls_for(freshen_calls, control_path) == [(control_path, FRESHEN_SOURCE)]
+    control_change = retired_union(recording_read_cache.changes)
+    control_freshen = retired_union(freshen_retirements)
     await drain_pending_materializations()
 
     normalize = twin_normalization(fast, control)
@@ -372,6 +479,19 @@ async def test_an_unchanged_edit_matches_the_control(
     assert fast_state.search_rows == control_state.search_rows
     assert fast_state.accepted_changes == control_state.accepted_changes
 
+    # The skipped freshen hands back nothing, while the control's pass retires the note.
+    assert fast_freshen.is_empty, fast_freshen
+    assert str(control["external_id"]) in control_freshen.notes, control_freshen
+    # End to end, the edited note's reads are retired on both paths, and no other note
+    # is retired differently: the freshen's own contribution is the only difference.
+    assert str(fast["external_id"]) in fast_change.notes, fast_change
+    assert retired_signature(fast_change, str(fast["external_id"])) == retired_signature(
+        control_change, str(control["external_id"])
+    )
+    assert retired_signature(fast_change, str(fast["external_id"])) == retired_signature(
+        control_change, str(control["external_id"])
+    )
+
     # Same-run comparison only: the fast edit skips the freshen's own pass.
     assert len(fast_statements) < len(control_statements)
     print(
@@ -382,30 +502,67 @@ async def test_an_unchanged_edit_matches_the_control(
 async def test_an_external_body_edit_is_still_freshened(
     client: AsyncClient,
     test_project: Project,
+    session_maker: SessionMaker,
     file_service: FileService,
+    engine_factory: tuple[AsyncEngine, SessionMaker],
     freshen_calls: list[tuple[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A body edited on disk since the last accept is indexed, not lost."""
-    note = await create_note(client, test_project, title="Drifted Note")
+    """A body edited on disk since the last accept is indexed on both paths, at no extra cost."""
+    fast = await create_note(client, test_project, title="Drift Fast")
+    control = await create_note(client, test_project, title="Drift Control")
     await drain_pending_materializations()
-    file_path = str(note["file_path"])
-
-    stored = (await file_service.read_stored_file(file_path)).content.decode("utf-8")
-    await file_service.write_file(file_path, stored + "\n- [fact] externalword\n")
+    fast_path = str(fast["file_path"])
+    control_path = str(control["file_path"])
+    for external_id, file_path in (
+        (str(fast["external_id"]), fast_path),
+        (str(control["external_id"]), control_path),
+    ):
+        stored = (await file_service.read_stored_file(file_path)).content.decode("utf-8")
+        await file_service.write_file(file_path, stored + "\n- [fact] externalword\n")
+        assert external_id
 
     freshen_calls.clear()
-    response = await find_replace(
-        client, test_project, str(note["external_id"]), "alphaword", "betaword"
-    )
-
+    with counted_statements(engine_factory[0]) as fast_statements:
+        response = await find_replace(
+            client, test_project, str(fast["external_id"]), "alphaword", "betaword"
+        )
     assert response.status_code == 202, response.text
-    assert freshen_calls_for(freshen_calls, file_path) == [(file_path, FRESHEN_SOURCE)]
+    assert freshen_calls_for(freshen_calls, fast_path) == [(fast_path, FRESHEN_SOURCE)]
+
+    force_reindex_path(monkeypatch)
+    freshen_calls.clear()
+    with counted_statements(engine_factory[0]) as control_statements:
+        control_response = await find_replace(
+            client, test_project, str(control["external_id"]), "alphaword", "betaword"
+        )
+    assert control_response.status_code == 202, control_response.text
+    assert freshen_calls_for(freshen_calls, control_path) == [(control_path, FRESHEN_SOURCE)]
     await drain_pending_materializations()
 
-    accepted = (await client.get(entity_url(test_project, str(note["external_id"])))).json()
-    assert "externalword" in accepted["content"]
-    assert "betaword" in accepted["content"]
-    assert "externalword" in (await file_service.read_stored_file(file_path)).content.decode()
+    normalize = twin_normalization(fast, control)
+    for external_id, file_path in (
+        (str(fast["external_id"]), fast_path),
+        (str(control["external_id"]), control_path),
+    ):
+        accepted = (await client.get(entity_url(test_project, external_id))).json()
+        assert "externalword" in accepted["content"]
+        assert "betaword" in accepted["content"]
+        stored = (await file_service.read_stored_file(file_path)).content.decode()
+        assert "externalword" in stored
+        assert "betaword" in stored
+    fast_state = await note_state(
+        session_maker, test_project, str(fast["external_id"]), file_service, normalize=normalize
+    )
+    control_state = await note_state(
+        session_maker, test_project, str(control["external_id"]), file_service, normalize=normalize
+    )
+    assert fast_state.observations == control_state.observations
+    assert fast_state.search_rows == control_state.search_rows
+
+    # Both paths paid the freshen, so the fallback must not cost more than the control.
+    assert len(fast_statements) <= len(control_statements)
+    print(f"drifted edit statements: fast={len(fast_statements)} control={len(control_statements)}")
 
 
 async def test_a_missing_note_content_row_falls_back_and_the_edit_succeeds(
@@ -492,6 +649,8 @@ async def test_a_refused_edit_changes_nothing_on_either_path(
     file_service: FileService,
     engine_factory: tuple[AsyncEngine, SessionMaker],
     freshen_calls: list[tuple[str, str]],
+    recording_read_cache: RecordingReadCache,
+    freshen_retirements: list[ReadCacheChange],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A refused edit skipped the pass, retired nothing, and left the note untouched."""
@@ -510,21 +669,31 @@ async def test_a_refused_edit_changes_nothing_on_either_path(
     assert fast_before.accepted_markdown == control_before.accepted_markdown
 
     freshen_calls.clear()
+    recording_read_cache.changes.clear()
+    freshen_retirements.clear()
     with counted_statements(engine_factory[0]) as fast_statements:
         refused = await find_replace(
             client, test_project, str(fast["external_id"]), "absentword", "betaword"
         )
     assert refused.status_code == 400, refused.text
     assert freshen_calls_for(freshen_calls, fast_path) == []
+    # The narrowing: today's freshen retired the note's content on a refusal; the skip
+    # retires nothing because nothing changed.
+    assert retired_union(freshen_retirements).is_empty, freshen_retirements
+    assert recording_read_cache.changes == []
 
     force_reindex_path(monkeypatch)
     freshen_calls.clear()
+    recording_read_cache.changes.clear()
+    freshen_retirements.clear()
     with counted_statements(engine_factory[0]) as control_statements:
         control_refused = await find_replace(
             client, test_project, str(control["external_id"]), "absentword", "betaword"
         )
     assert control_refused.status_code == 400, control_refused.text
     assert freshen_calls_for(freshen_calls, control_path) == [(control_path, FRESHEN_SOURCE)]
+    control_change = retired_union(recording_read_cache.changes)
+    assert str(control["external_id"]) in control_change.notes
 
     fast_after = await note_state(
         session_maker, test_project, str(fast["external_id"]), file_service, normalize=normalize
@@ -534,9 +703,21 @@ async def test_a_refused_edit_changes_nothing_on_either_path(
     )
 
     # #8601: a refusal leaves versions, checksums, body and derived rows as they were,
-    # on both paths; only the skipped pass differs.
-    assert fast_after == fast_before
-    assert control_after == control_before
+    # on both paths; only the skipped pass differs. The accepted row's own timestamp is
+    # compared as "did it move at all", because the refusal still forks that row.
+    assert fast_before.entity_updated_at == fast_after.entity_updated_at
+    # The narrowing: the skipped pass does not rewrite the accepted row, while the
+    # control's index pass does, so only the control's row timestamp moves.
+    assert fast_before.note_content_updated_at == fast_after.note_content_updated_at
+    assert control_before.note_content_updated_at != control_after.note_content_updated_at
+    fast_unchanged = replace(
+        fast_after, note_content_updated_at=fast_before.note_content_updated_at
+    )
+    control_unchanged = replace(
+        control_after, note_content_updated_at=control_before.note_content_updated_at
+    )
+    assert fast_unchanged == fast_before
+    assert control_unchanged == control_before
     assert fast_after.file_bytes == control_after.file_bytes
     assert "alphaword" in fast_after.file_bytes
     assert fast_after.db_version == control_after.db_version == 1
@@ -627,3 +808,241 @@ async def test_move_and_delete_still_apply(
     assert remaining is None
     assert not (Path(test_project.path) / "moved/fast-moved.md").exists()
     assert not (Path(test_project.path) / "moved/control-moved.md").exists()
+
+
+# --- Counterexamples a wider guard would break ---
+
+
+async def test_a_frontmatter_only_external_edit_is_still_freshened(
+    client: AsyncClient,
+    test_project: Project,
+    file_service: FileService,
+    freshen_calls: list[tuple[str, str]],
+) -> None:
+    """A frontmatter edited on disk is absorbed before the accepted body replaces it."""
+    note = await create_note(client, test_project, title="Metadata Drift")
+    await drain_pending_materializations()
+    file_path = str(note["file_path"])
+    stored = (await file_service.read_stored_file(file_path)).content.decode("utf-8")
+    drifted = stored.replace("type: note\n", "type: note\nstatus: blocked\npriority: high\n", 1)
+    assert drifted != stored, stored
+    await file_service.write_file(file_path, drifted)
+
+    freshen_calls.clear()
+    response = await client.put(
+        entity_url(test_project, str(note["external_id"])),
+        json={
+            "title": "Metadata Drift",
+            "directory": "notes",
+            "content": "Updated through accepted note API",
+        },
+    )
+
+    assert response.status_code == 202, response.text
+    assert freshen_calls_for(freshen_calls, file_path) == [(file_path, FRESHEN_SOURCE)]
+    frontmatter = parse_frontmatter(str(response.json()["content"]))
+    assert frontmatter["status"] == "blocked"
+    assert frontmatter["priority"] == "high"
+
+
+async def test_accepted_db_ahead_of_file_falls_back(
+    client: AsyncClient,
+    test_project: Project,
+    session_maker: SessionMaker,
+    file_service: FileService,
+    freshen_calls: list[tuple[str, str]],
+) -> None:
+    """Accepted content newer than the file never skips, and the edit is not rolled back."""
+    note = await create_note(client, test_project, title="Ahead Note")
+    await drain_pending_materializations()
+    file_path = str(note["file_path"])
+    async with db.scoped_session(session_maker) as session:
+        await session.execute(
+            text(
+                "UPDATE note_content SET db_version = 3, db_checksum = 'stale-checksum' "
+                "WHERE entity_id = (SELECT id FROM entity WHERE external_id = :external_id)"
+            ),
+            {"external_id": str(note["external_id"])},
+        )
+        await session.commit()
+
+    freshen_calls.clear()
+    response = await find_replace(
+        client, test_project, str(note["external_id"]), "alphaword", "betaword"
+    )
+
+    assert response.status_code == 202, response.text
+    assert freshen_calls_for(freshen_calls, file_path) == [(file_path, FRESHEN_SOURCE)]
+    await drain_pending_materializations()
+
+    state = await note_state(
+        session_maker, test_project, str(note["external_id"]), file_service, normalize={}
+    )
+    assert "betaword" in state.accepted_markdown
+    assert "betaword" in state.file_bytes
+    assert state.db_version >= 3
+    assert state.file_version == state.db_version
+    assert state.file_write_status == "synced"
+    assert state.db_checksum == state.file_checksum == state.stored_checksum
+
+
+async def test_a_newer_published_generation_pending_blocks_the_skip(
+    client: AsyncClient,
+    test_project: Project,
+    session_maker: SessionMaker,
+    file_service: FileService,
+    freshen_calls: list[tuple[str, str]],
+) -> None:
+    """A committed publication awaiting its search refresh masks the checksum."""
+    note = await create_note(client, test_project, title="Pending Publication")
+    await drain_pending_materializations()
+    file_path = str(note["file_path"])
+    async with db.scoped_session(session_maker) as session:
+        entity = await session.scalar(
+            select(Entity).where(
+                Entity.project_id == test_project.id,
+                Entity.external_id == str(note["external_id"]),
+            )
+        )
+        assert entity is not None
+        generation = await session.scalar(
+            text("SELECT db_version FROM note_content WHERE entity_id = :entity_id"),
+            {"entity_id": entity.id},
+        )
+        session.add(
+            RelationSearchRefresh(
+                project_id=test_project.id,
+                entity_id=entity.id,
+                publication_generation=int(generation or 0),
+            )
+        )
+        await session.commit()
+
+    freshen_calls.clear()
+    response = await find_replace(
+        client, test_project, str(note["external_id"]), "alphaword", "betaword"
+    )
+
+    assert response.status_code == 202, response.text
+    assert freshen_calls_for(freshen_calls, file_path) == [(file_path, FRESHEN_SOURCE)]
+    await drain_pending_materializations()
+    assert "betaword" in (await file_service.read_stored_file(file_path)).content.decode()
+
+    # Leave nothing of this test's own work item behind for a later pass to refresh.
+    async with db.scoped_session(session_maker) as session:
+        await session.execute(
+            text("DELETE FROM relation_search_refresh WHERE project_id = :project_id"),
+            {"project_id": test_project.id},
+        )
+        await session.commit()
+
+
+async def test_stale_derived_rows_are_restored_by_the_mutation(
+    client: AsyncClient,
+    test_project: Project,
+    session_maker: SessionMaker,
+    file_service: FileService,
+    freshen_calls: list[tuple[str, str]],
+) -> None:
+    """The documented tradeoff: the accept republishes the note's derived rows."""
+    note = await create_note(client, test_project, title="Stale Derived")
+    await drain_pending_materializations()
+    file_path = str(note["file_path"])
+    async with db.scoped_session(session_maker) as session:
+        entity = await session.scalar(
+            select(Entity).where(
+                Entity.project_id == test_project.id,
+                Entity.external_id == str(note["external_id"]),
+            )
+        )
+        assert entity is not None
+        await session.execute(
+            text("DELETE FROM observation WHERE entity_id = :entity_id"), {"entity_id": entity.id}
+        )
+        await session.execute(
+            text("DELETE FROM search_index WHERE entity_id = :entity_id"), {"entity_id": entity.id}
+        )
+        await session.commit()
+
+    freshen_calls.clear()
+    response = await find_replace(
+        client, test_project, str(note["external_id"]), "alphaword", "betaword"
+    )
+
+    assert response.status_code == 202, response.text
+    # The guard held, so the repair is the accept's own publish, not the freshen.
+    assert freshen_calls_for(freshen_calls, file_path) == []
+    await drain_pending_materializations()
+
+    state = await note_state(
+        session_maker, test_project, str(note["external_id"]), file_service, normalize={}
+    )
+    assert ("fact", "betaword holds") in state.observations
+    assert state.search_rows, state.search_rows
+
+
+@pytest.mark.parametrize("disruption", ["missing", "renamed"])
+async def test_a_missing_or_renamed_file_keeps_todays_early_return(
+    disruption: str,
+    client: AsyncClient,
+    test_project: Project,
+    file_service: FileService,
+    freshen_calls: list[tuple[str, str]],
+) -> None:
+    """A file that is gone from its entity path is materialized by the accept, not indexed."""
+    note = await create_note(client, test_project, title=f"Absent {disruption}")
+    await drain_pending_materializations()
+    file_path = str(note["file_path"])
+    stored = Path(test_project.path) / file_path
+    if disruption == "missing":
+        stored.unlink()
+    else:
+        stored.rename(stored.with_name("renamed-away.md"))
+
+    freshen_calls.clear()
+    response = await find_replace(
+        client, test_project, str(note["external_id"]), "alphaword", "betaword"
+    )
+
+    assert response.status_code == 202, response.text
+    assert freshen_calls_for(freshen_calls, file_path) == []
+    await drain_pending_materializations()
+
+    rematerialized = (await file_service.read_stored_file(file_path)).content.decode()
+    assert "betaword" in rematerialized
+    assert stored.exists()
+
+
+async def test_a_locked_note_still_refuses_untouched(
+    client: AsyncClient,
+    test_project: Project,
+    file_service: FileService,
+    freshen_calls: list[tuple[str, str]],
+) -> None:
+    """A locked note refuses the edit and its bytes are never rewritten."""
+    response = await client.post(
+        f"{project_url(test_project)}/entities",
+        json={
+            "title": "Runbook",
+            "directory": "protected",
+            "content": "---\nlocked: true\n---\n\nKeep this exact content.\n",
+        },
+    )
+    assert response.status_code == 202, response.text
+    note = response.json()
+    file_path = str(note["file_path"])
+    before = (await file_service.read_stored_file(file_path)).content
+
+    freshen_calls.clear()
+    refused = await find_replace(
+        client,
+        test_project,
+        str(note["external_id"]),
+        "Keep this exact content.",
+        "Changed content",
+    )
+
+    assert refused.status_code == 423, refused.text
+    assert "locked: true" in refused.text
+    assert (await file_service.read_stored_file(file_path)).content == before
+    assert freshen_calls_for(freshen_calls, file_path) == []
