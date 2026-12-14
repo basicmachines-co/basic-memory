@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -20,7 +21,7 @@ from basic_memory.indexing.note_content_read_repair_runner import (
     run_note_content_read_repair_with_default_reconciler,
 )
 from basic_memory.models import Entity, NoteContent, Project
-from basic_memory.repository import EntityRepository, NoteContentRepository, ProjectRepository
+from basic_memory.repository import EntityRepository, NoteContentRepository
 from basic_memory.read_cache import (
     ReadCacheChange,
     ReadCacheChangeRecorder,
@@ -42,41 +43,62 @@ class AcceptedNoteContent:
     content: str
 
 
-def entity_metadata_only_payload(
-    entity: Entity, *, db_checksum: str | None
-) -> RuntimeNoteContentResponsePayload:
-    """Build the v2 payload for a metadata-only read from loaded columns.
+@dataclass(frozen=True, slots=True)
+class EntityMetadata:
+    """A detached entity snapshot without the note body or graph."""
 
-    The shape mirrors the accepted-note payload (same field names and
-    serialization) with an empty body and graph, so a caller that projects the
-    metadata sees the same values it sees on a full read.
-    """
-    payload: dict[str, object] = {
-        "external_id": entity.external_id,
-        "id": entity.id,
-        "title": entity.title,
-        "note_type": entity.note_type,
-        "content_type": entity.content_type,
-        "permalink": entity.permalink,
-        "file_path": entity.file_path,
-        "content": None,
-        "entity_metadata": (
-            dict(entity.entity_metadata) if entity.entity_metadata is not None else None
-        ),
-        "observations": [],
-        "relations": [],
-        "created_at": entity.created_at.isoformat(),
-        "updated_at": entity.updated_at.isoformat(),
-        "created_by": entity.created_by,
-        "last_updated_by": entity.last_updated_by,
-        "api_version": "v2",
-        "db_checksum": db_checksum,
-    }
-    if not runtime_content_type_is_markdown(entity):
-        # A file that is not a note has no accepted note_content row, so its own
-        # file checksum is the value a caller verifies (EntityResponseV2.checksum).
-        payload["checksum"] = entity.checksum
-    return payload
+    id: int
+    external_id: str
+    title: str
+    note_type: str
+    content_type: str
+    permalink: str | None
+    file_path: str
+    entity_metadata: Mapping[str, object] | None
+    created_at: datetime
+    updated_at: datetime
+    created_by: str | None
+    last_updated_by: str | None
+    checksum: str | None
+    db_checksum: str | None
+
+
+async def _load_entity_metadata(
+    session: AsyncSession, *, project_id: int, entity_external_id: str
+) -> EntityMetadata | None:
+    entity = await EntityRepository(project_id=project_id).get_by_external_id(
+        session, entity_external_id, load_relations=False
+    )
+    if entity is None:
+        return None
+
+    # A note's accepted revision can be ahead of the file on disk. Only non-notes
+    # use the file checksum, even when a note has no accepted revision yet.
+    is_note = runtime_content_type_is_markdown(entity)
+    db_checksum = None
+    if is_note:
+        db_checksum = await NoteContentRepository(project_id=project_id).get_checksum_by_entity_id(
+            session, entity.id
+        )
+
+    return EntityMetadata(
+        id=entity.id,
+        external_id=entity.external_id,
+        title=entity.title,
+        note_type=entity.note_type,
+        content_type=entity.content_type,
+        permalink=entity.permalink,
+        file_path=entity.file_path,
+        entity_metadata=dict(entity.entity_metadata)
+        if entity.entity_metadata is not None
+        else None,
+        created_at=entity.created_at,
+        updated_at=entity.updated_at,
+        created_by=entity.created_by,
+        last_updated_by=entity.last_updated_by,
+        checksum=None if is_note else entity.checksum,
+        db_checksum=db_checksum,
+    )
 
 
 async def load_note_content_query_view(
@@ -197,95 +219,43 @@ class NoteContentQueryService:
             entity_external_id=entity_external_id,
         )
 
-    async def get_note_entity_metadata_payload_with_read_repair(
+    async def get_entity_metadata_with_read_repair(
         self,
         *,
+        project_id: int,
         project_external_id: str,
         entity_external_id: str,
-        session: AsyncSession | None = None,
-        source: str = "read_repair",
         read_cache: ReadCacheInvalidator | None = None,
-    ) -> RuntimeNoteContentResponsePayload | None:
-        """Return entity metadata only, repairing a missing note_content row.
-
-        This is the metadata-only counterpart of
-        ``get_note_entity_payload_with_read_repair``: no Markdown body and no
-        observation/relation rows are loaded, and a markdown note whose
-        note_content row is missing keeps today's read repair (and falls back to
-        the same missing payload when the repair cannot produce a checksum).
-        """
-        payload = await self._load_note_entity_metadata_payload(
-            project_external_id=project_external_id,
-            entity_external_id=entity_external_id,
-            session=session,
-        )
-        if payload is not None or self.read_repair_file_reader is None:
-            return payload
+    ) -> EntityMetadata | None:
+        """Return None only for a missing entity. An unrepaired note has no checksum."""
+        # Release the read connection before repair opens its own transaction.
+        # A local SQLite pool can have just one connection.
+        async with db.scoped_session(self.session_maker) as session:
+            metadata = await _load_entity_metadata(
+                session, project_id=project_id, entity_external_id=entity_external_id
+            )
+        if (
+            metadata is None
+            or metadata.db_checksum is not None
+            or not runtime_content_type_is_markdown(metadata)
+            or self.read_repair_file_reader is None
+        ):
+            return metadata
 
         repaired = await self.reconcile_note_content_from_file(
             project_external_id=project_external_id,
             entity_external_id=entity_external_id,
-            source=source,
+            source="read_repair",
             read_cache=read_cache,
         )
         if not repaired:
-            return None
-        # The repair commits through a separate scoped session, so reopen the read to
-        # avoid stale snapshots in caller-owned transactions.
-        return await self._load_note_entity_metadata_payload(
-            project_external_id=project_external_id,
-            entity_external_id=entity_external_id,
-        )
+            return metadata
 
-    async def _load_note_entity_metadata_payload(
-        self,
-        *,
-        project_external_id: str,
-        entity_external_id: str,
-        session: AsyncSession | None = None,
-    ) -> RuntimeNoteContentResponsePayload | None:
-        """Load the entity plus its accepted checksum, and nothing else.
-
-        The entity is loaded with ``load_relations=False`` (the /resolve shape,
-        #2327) and the checksum comes from a single-column projection, so the
-        payload is built from columns alone. Validating the ORM entity into
-        EntityResponseV2 would lazy-load observations/relations and raise
-        MissingGreenlet outside the greenlet.
-        """
-        if session is None:
-            async with db.scoped_session(self.session_maker) as active_session:
-                return await self._load_note_entity_metadata_payload(
-                    project_external_id=project_external_id,
-                    entity_external_id=entity_external_id,
-                    session=active_session,
-                )
-
-        project = await ProjectRepository().get_by_external_id(session, project_external_id)
-        if project is None:
-            return None
-        entity = await EntityRepository(project_id=project.id).get_by_external_id(
-            session,
-            entity_external_id,
-            load_relations=False,
-        )
-        if entity is None:
-            return None
-        if not runtime_content_type_is_markdown(entity):
-            return entity_metadata_only_payload(entity, db_checksum=None)
-
-        db_checksum = await NoteContentRepository(project_id=project.id).get_checksum_by_entity_id(
-            session, entity.id
-        )
-        # Trigger: a markdown note has no accepted note_content row, even after a
-        # read repair was attempted. Why: the full read answers this case with no
-        # payload, and the route then returns its legacy entity response (content
-        # and db_checksum null) from the ORM entity rather than a 404 — bm_read
-        # reports the null checksum from it. Outcome: the metadata read returns
-        # None here too, so it falls through to that same legacy response instead
-        # of inventing either a checksum or a 404.
-        if db_checksum is None:
-            return None
-        return entity_metadata_only_payload(entity, db_checksum=db_checksum)
+        # Repair committed in another transaction. Read its checksum in a fresh snapshot.
+        async with db.scoped_session(self.session_maker) as fresh_session:
+            return await _load_entity_metadata(
+                fresh_session, project_id=project_id, entity_external_id=entity_external_id
+            )
 
     async def get_note_resource(
         self,
