@@ -14,9 +14,13 @@ import time
 
 import pytest
 from sqlalchemy import event, text
+from sqlalchemy.pool import QueuePool
 
 from basic_memory.config import BasicMemoryConfig, DatabaseBackend, ProjectEntry
 from basic_memory.db import DatabaseType, _create_sqlite_engine
+
+WRITERS_PER_ROUND = 64
+ROUNDS = 40
 
 
 @pytest.mark.asyncio
@@ -40,6 +44,10 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
         nonlocal connections
         connections += 1
 
+    in_flight = 0
+    peak_in_flight = 0
+    slowest_wave = 0.0
+
     started = time.monotonic()
     try:
         async with engine.begin() as connection:
@@ -48,52 +56,83 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
             await connection.execute(text("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)"))
             await connection.execute(text("CREATE VIRTUAL TABLE notes_fts USING fts5(body)"))
 
-        async def write_note(note_id: int) -> None:
+        async def write_note(note_id: int, ready: asyncio.Barrier) -> None:
+            nonlocal in_flight, peak_in_flight
+            # Every writer of the wave is ready before any of them starts, so the wave
+            # is exactly one burst on SQLite's single write lock, never a trickle.
+            await ready.wait()
             async with engine.begin() as connection:
-                await connection.execute(
-                    text("INSERT INTO notes VALUES (:id, :body)"),
-                    {"id": note_id, "body": "searchable note"},
-                )
-                await connection.execute(
-                    text("INSERT INTO notes_fts(rowid, body) VALUES (:id, :body)"),
-                    {"id": note_id, "body": "searchable note"},
-                )
-                assert (
+                in_flight += 1
+                peak_in_flight = max(peak_in_flight, in_flight)
+                try:
                     await connection.execute(
-                        text("SELECT body FROM notes WHERE id = :id"), {"id": note_id}
+                        text("INSERT INTO notes VALUES (:id, :body)"),
+                        {"id": note_id, "body": "searchable note"},
                     )
-                ).scalar_one() == "searchable note"
+                    await connection.execute(
+                        text("INSERT INTO notes_fts(rowid, body) VALUES (:id, :body)"),
+                        {"id": note_id, "body": "searchable note"},
+                    )
+                    assert (
+                        await connection.execute(
+                            text("SELECT body FROM notes WHERE id = :id"), {"id": note_id}
+                        )
+                    ).scalar_one() == "searchable note"
+                finally:
+                    in_flight -= 1
 
-        # Trigger: 64 writers share the pool's connections, and every round they all
-        #   want SQLite's single write lock at once.
+        # Trigger: WRITERS_PER_ROUND logical writers share the pool's connections, and
+        #   every round every one of them wants SQLite's single write lock.
         # Why: SQLite's busy handler polls with growing sleeps (up to 100 ms) instead of
-        #   queueing waiters. When writers ran 40 transactions back to back, the other
-        #   pooled connections could hand the lock between themselves for the whole run
-        #   while one waiter kept sleeping through every free moment; on a slow Windows
-        #   runner that waiter passed busy_timeout (10 s) and raised "database is
-        #   locked" (#1955). Nothing in production holds the write lock saturated for
-        #   20 s, and the busy handler never promised fairness.
-        # Outcome: each round ends when its 64 writes commit, so a waiting connection
-        #   competes only with that round's work (well under a second), never with the
-        #   rest of the run. Contention per round is unchanged.
+        #   queueing waiters, and it promises no fairness. When each round queued all 64
+        #   writers on the pool at once, one waiter could lose every race for as long as
+        #   other writers kept taking the lock, and on a slow Windows runner a whole
+        #   64-writer round can outlast the 10 s busy budget. Measured locally: one
+        #   INSERT waited 0.53 s in the busy handler while 63 transactions committed
+        #   ahead of it, and at a shortened 150 ms busy_timeout the same shape failed 2
+        #   of 2560 writes with "database is locked" while the other 2558 committed -
+        #   starvation, never a deadlock. Native Windows CI then spent the full 10 s
+        #   budget in round 24 of 40 (elapsed=23.30 s), so "a round is well under a
+        #   second" was an assumption this probe does not get to make (#1955).
+        # Outcome: each round runs in waves of one writer per pooled connection,
+        #   released together by a barrier. Every wave still drives every pooled
+        #   connection into the file at once (asserted below), but no waiter can queue
+        #   behind more than one wave, so its busy wait is bounded by pool_width - 1
+        #   transactions instead of 63.
+        pool = engine.pool
+        assert isinstance(pool, QueuePool), f"expected a queue pool, got {type(pool).__name__}"
+        pool_width = pool.size()
         async with asyncio.timeout(90):
-            for index in range(40):
-                async with asyncio.TaskGroup() as writers:
-                    for writer in range(64):
-                        writers.create_task(write_note(writer * 40 + index))
+            for index in range(ROUNDS):
+                for first in range(0, WRITERS_PER_ROUND, pool_width):
+                    ready = asyncio.Barrier(min(pool_width, WRITERS_PER_ROUND - first))
+                    wave_started = time.monotonic()
+                    async with asyncio.TaskGroup() as writers:
+                        for writer in range(first, min(first + pool_width, WRITERS_PER_ROUND)):
+                            writers.create_task(write_note(writer * ROUNDS + index, ready))
+                    slowest_wave = max(slowest_wave, time.monotonic() - wave_started)
+        # A wave that did not put every pooled connection into SQLite at once would pass
+        # this probe without ever contending on the write lock.
+        assert peak_in_flight == pool_width, (
+            f"writers must contend on all {pool_width} pooled connections at once, "
+            f"peak was {peak_in_flight}"
+        )
         async with engine.connect() as connection:
-            assert (await connection.execute(text("SELECT count(*) FROM notes"))).scalar() == 2560
+            assert (
+                await connection.execute(text("SELECT count(*) FROM notes"))
+            ).scalar() == WRITERS_PER_ROUND * ROUNDS
             assert (
                 await connection.execute(
                     text("SELECT count(*) FROM notes_fts WHERE notes_fts MATCH 'searchable'")
                 )
-            ).scalar() == 2560
+            ).scalar() == WRITERS_PER_ROUND * ROUNDS
             assert (await connection.execute(text("PRAGMA integrity_check"))).scalar() == "ok"
     finally:
         await asyncio.wait_for(engine.dispose(), 15)
         print(
             f"pool={type(engine.pool).__name__} connections={connections} "
-            f"elapsed={time.monotonic() - started:.2f}s"
+            f"writers={WRITERS_PER_ROUND} rounds={ROUNDS} peak_in_flight={peak_in_flight} "
+            f"slowest_wave={slowest_wave:.2f}s elapsed={time.monotonic() - started:.2f}s"
         )
 
 
