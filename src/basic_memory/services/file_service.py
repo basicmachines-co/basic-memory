@@ -620,7 +620,7 @@ class FileService:
 
             except Exception as e:  # pragma: no cover
                 logger.error("Failed to compute checksum", path=str(full_path), error=str(e))
-                raise FileError(f"Failed to compute checksum for {path}: {e}")
+                raise FileError(f"Failed to compute checksum for {path}: {e}") from e
 
     async def get_file_metadata(self, path: FilePath) -> FileMetadata:
         """Return file metadata for a given path.
