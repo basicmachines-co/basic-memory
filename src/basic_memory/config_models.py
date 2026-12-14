@@ -15,6 +15,12 @@ from basic_memory.config_migrations import (
     migrate_legacy_projects,
     migrate_legacy_sync_fields,
 )
+from basic_memory.embedding_models import (
+    DEFAULT_FASTEMBED_EMBEDDING_MODEL,
+    DEFAULT_SEMANTIC_MIN_SIMILARITY,
+    MIN_SIMILARITY_BY_MODEL,
+    normalized_embedding_model_name,
+)
 from basic_memory.utils import generate_permalink
 
 
@@ -324,7 +330,7 @@ class BasicMemoryConfig(BaseSettings):
         description="Embedding provider for local semantic indexing/search.",
     )
     semantic_embedding_model: str = Field(
-        default="bge-small-en-v1.5",
+        default=DEFAULT_FASTEMBED_EMBEDDING_MODEL,
         description="Embedding model identifier used by the local provider.",
     )
     semantic_embedding_api_base: str | None = Field(
@@ -459,8 +465,8 @@ class BasicMemoryConfig(BaseSettings):
         gt=0,
     )
     semantic_min_similarity: float = Field(
-        default=0.55,
-        description="Minimum similarity score for vector search results. Results below this threshold are filtered out. 0.0 disables filtering.",
+        default=DEFAULT_SEMANTIC_MIN_SIMILARITY,
+        description="Minimum similarity score for vector search results. Results below this threshold are filtered out. 0.0 disables filtering. When unset, a model with a calibrated floor uses that floor instead.",
         ge=0.0,
         le=1.0,
     )
@@ -974,6 +980,11 @@ class BasicMemoryConfig(BaseSettings):
         cls,
         database_url: str,
         projects: Optional[Dict[str, "ProjectEntry"]] = None,
+        *,
+        semantic_embedding_model: str | None = None,
+        semantic_embedding_dimensions: int | None = None,
+        semantic_embedding_query_prefix: str | None = None,
+        semantic_embedding_document_prefix: str | None = None,
     ) -> "BasicMemoryConfig":
         """Create config for cloud tenant - no config.json, database is source of truth.
 
@@ -987,15 +998,37 @@ class BasicMemoryConfig(BaseSettings):
         Args:
             database_url: Postgres connection URL for tenant database
             projects: Optional project mapping (usually empty, discovered from DB)
+            semantic_embedding_model: Embedding model for this tenant, overriding the
+                environment default
+            semantic_embedding_dimensions: Fixed vector dimensions for that model
+            semantic_embedding_query_prefix: Literal text prefixed to embedded queries
+            semantic_embedding_document_prefix: Literal text prefixed to embedded documents
 
         Returns:
             BasicMemoryConfig configured for cloud mode
         """
-        return cls(  # pragma: no cover
+        # Trigger: a caller passes embedding settings explicitly (a tenant whose model
+        # differs from the environment default).
+        # Why: ``None`` means "keep the environment/default value", so only supplied
+        # arguments may appear in the overrides; passing ``None`` through would clobber
+        # the environment default with ``None``.
+        # Outcome: exactly the requested fields change, and every other field resolves
+        # as it did before this parameter existed.
+        overrides: Dict[str, Any] = {}
+        if semantic_embedding_model is not None:
+            overrides["semantic_embedding_model"] = semantic_embedding_model
+        if semantic_embedding_dimensions is not None:
+            overrides["semantic_embedding_dimensions"] = semantic_embedding_dimensions
+        if semantic_embedding_query_prefix is not None:
+            overrides["semantic_embedding_query_prefix"] = semantic_embedding_query_prefix
+        if semantic_embedding_document_prefix is not None:
+            overrides["semantic_embedding_document_prefix"] = semantic_embedding_document_prefix
+        return cls(
             database_backend=DatabaseBackend.POSTGRES,
             database_url=database_url,
             projects=projects or {},
             skip_initialization_sync=True,
+            **overrides,
         )
 
     model_config = SettingsConfigDict(
@@ -1187,3 +1220,27 @@ class BasicMemoryConfig(BaseSettings):
         if self.semantic_embedding_sync_batch_size is not None:
             return self.semantic_embedding_sync_batch_size
         return self._default_provider_embedding_batch_size()
+
+    def resolved_semantic_min_similarity(self) -> float:
+        """Return the vector similarity floor this config's embedding model implies.
+
+        ``DEFAULT_SEMANTIC_MIN_SIMILARITY`` was measured on the default model, and
+        another model's scores sit on a different scale, so a model with a
+        calibrated floor gets that floor. A per-query ``query.min_similarity``
+        still wins over this value: ``SearchService.prepare_query`` applies it.
+        """
+        # Trigger: the configured floor differs from the default, whether it came from
+        # a constructor argument, config.json, or an assignment after construction.
+        # Why: an explicit floor is the user's measurement of their own model and must
+        # never be overridden. Presence in model_fields_set cannot mean "explicit" here:
+        # every save writes the full dump, so a loaded config always carries the field
+        # even when the user never chose a value.
+        # Outcome: the configured value applies unchanged.
+        if self.semantic_min_similarity != DEFAULT_SEMANTIC_MIN_SIMILARITY:
+            return self.semantic_min_similarity
+        if self.semantic_embedding_provider.strip().lower() != "fastembed":
+            return self.semantic_min_similarity
+        return MIN_SIMILARITY_BY_MODEL.get(
+            normalized_embedding_model_name(self.semantic_embedding_model),
+            self.semantic_min_similarity,
+        )

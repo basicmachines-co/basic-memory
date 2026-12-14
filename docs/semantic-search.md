@@ -162,9 +162,13 @@ not interchangeable: switching in either direction still requires `bm reindex --
 Basic Memory's checked-in multilingual evaluation found that MiniLM preserved the English
 baseline while improving same-language, cross-language, and mixed-language ranking across
 Chinese, Japanese, Korean, Arabic, Russian, Spanish, and Thai. It also has a larger local artifact
-and materially higher memory use than the default. The current `0.55` similarity cutoff hid some
-correctly ranked MiniLM results in the small judged corpus, so deployments should measure their
-own queries before changing `semantic_min_similarity`. See the
+and materially higher memory use than the default. MiniLM's cosine scores sit lower than the
+default model's, so an unset `semantic_min_similarity` resolves to the floor calibrated for that
+model, `0.40`; `bge-small-en-v1.5` keeps `0.55`. An explicit `semantic_min_similarity` always
+wins, and a per-query `min_similarity` wins over both. The default English-only reranker is
+skipped for multilingual embedding models and for non-Latin queries, because it replaces scores
+wholesale and would cancel the cross-lingual ranking; `bm inspect` reports that skip as
+`language_mismatch`. See the
 [multilingual embedding benchmark](multilingual-embedding-benchmark.md) for the corpus, results,
 limitations, and Cloud follow-up.
 
@@ -607,11 +611,15 @@ The advisory is deliberately a question, not a decision. On the default
 note score in the same similarity band (roughly 0.78–0.94 on a 200-note vault
 with no true duplicates), so no threshold separates them and no scores are
 shown. Ranking is reliable — the note an agent probably meant is almost always
-first — which is why the list is short and ordered. On the default model the probe
-uses its own floor, 0.70, above search's `semantic_min_similarity`: notes on
-unrelated topics scored at most 0.67 against their nearest neighbor, so below 0.70
-the list was only noise (#1718). Other models keep `semantic_min_similarity`,
-because their scores sit on a different scale. Only creates ask the index;
+first — which is why the list is short and ordered. The probe's floor is per
+model, not global. On `bge-small-en-v1.5` it uses its own floor, 0.70, above
+search's `semantic_min_similarity`: notes on unrelated topics scored at most 0.67
+against their nearest neighbor, so below 0.70 the list was only noise (#1718).
+Multilingual MiniLM uses 0.50: 0.70 would sit above that model's whole positive
+band and empty the advisory instead of narrowing it. Other models keep
+`semantic_min_similarity`, because their scores sit on a different scale — as does
+a prefixed or resized embedding setup, which is not the setup any floor was
+measured on. Only creates ask the index;
 an overwrite already names its target. The probe is always attempted rather
 than gated on local state, because a local MCP can route a write to a cloud
 project whose server can run semantic search while the local install cannot; a

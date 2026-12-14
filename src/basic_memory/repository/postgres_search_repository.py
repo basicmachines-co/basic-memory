@@ -117,7 +117,7 @@ class PostgresSearchRepository(SearchRepositoryBase):
         self._app_config = app_config or ConfigManager().config
         self._semantic_enabled = True
         self._semantic_vector_k = self._app_config.semantic_vector_k
-        self._semantic_min_similarity = self._app_config.semantic_min_similarity
+        self._semantic_min_similarity = self._app_config.resolved_semantic_min_similarity()
         self._semantic_embedding_sync_batch_size = (
             self._app_config.resolved_embedding_sync_batch_size()
         )

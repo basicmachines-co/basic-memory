@@ -12,6 +12,7 @@ from sqlalchemy import event, text
 
 from basic_memory import db
 from basic_memory.config import BasicMemoryConfig, DatabaseBackend
+from basic_memory.config_models import DEFAULT_FASTEMBED_RERANK_MODEL
 from basic_memory.repository.postgres_search_repository import PostgresSearchRepository
 from basic_memory.repository.search_index_row import SearchIndexRow
 from basic_memory.repository.search_reader import FUSION_BONUS
@@ -100,6 +101,18 @@ class _TraceVectorIndex:
         # "trace-test" is an external index name, so the reader never sends an admission.
         assert admission is None
         return self.matches[:limit]
+
+
+class _EnglishDefaultReranker:
+    """The shipped English-only cross-encoder, by name."""
+
+    model_name = DEFAULT_FASTEMBED_RERANK_MODEL
+
+    async def rerank(self, query: str, documents: list[str]) -> list[float]:
+        return [0.5 for _ in documents]
+
+    def runtime_log_attrs(self) -> dict[str, Any]:
+        return {}
 
 
 class _ReverseReranker:
@@ -1151,6 +1164,29 @@ async def test_empty_page_distinguishes_pagination_from_empty_candidates(
     )
     assert empty_retrieval.final == ()
     assert empty_retrieval.meta.rerank_skipped_reason == "no_candidates"
+
+
+@pytest.mark.asyncio
+async def test_explain_query_reports_a_language_mismatch_skip(
+    session_maker,
+    test_project,
+    app_config,
+):
+    """A non-Latin query never reaches the English-only default reranker."""
+    repository, vector_index = _repository(session_maker, test_project, app_config)
+    await _seed_trace_corpus(repository, vector_index)
+    repository._rerank_provider = _EnglishDefaultReranker()
+    search_service = SearchService(repository, MagicMock(), MagicMock(), session_maker)
+
+    trace = await explain_query(
+        search_service,
+        SearchQuery(text="привет мир", retrieval_mode=SearchRetrievalMode.VECTOR),
+        limit=3,
+        offset=0,
+    )
+
+    assert trace.meta.rerank_applied is False
+    assert trace.meta.rerank_skipped_reason == "language_mismatch"
 
 
 def test_negative_similarities_survive_without_zero_clamping():

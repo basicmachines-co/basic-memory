@@ -10,6 +10,7 @@ from basic_memory.repository.script_ngrams import (
     ScriptExpressionOperator,
     analyze_script_query,
     build_script_ngrams,
+    contains_non_latin_text,
     parse_script_expression,
     script_ngram_inputs,
     script_query_token_groups,
@@ -39,6 +40,24 @@ def test_script_runs_cover_cjk_scripts_and_normalize_width(
     expected: tuple[tuple[str, ...], ...],
 ) -> None:
     assert script_runs(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("привет мир", True),
+        ("适者生存", True),
+        ("مرحبا بالعالم", True),
+        ("sourdough recipe", False),
+        ("café résumé", False),
+        ("hello мир", True),
+    ],
+)
+def test_contains_non_latin_text_matches_only_non_latin_scripts(
+    text: str,
+    expected: bool,
+) -> None:
+    assert contains_non_latin_text(text) is expected
 
 
 def test_script_run_grams_preserve_order_and_single_character_queries() -> None:

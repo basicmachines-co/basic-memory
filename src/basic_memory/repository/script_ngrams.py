@@ -83,9 +83,48 @@ _JOIN_CONTROLS = "\u200c\u200d"
 _SCRIPT_RUN_BODY = re.compile(f"[{_SCRIPT_CHARACTER_CLASS}{_JOIN_CONTROLS}]+")
 _COMBINING_MARK_CATEGORIES = frozenset({"Mn", "Mc", "Me"})
 
+# Scripts the English-only default reranker cannot read. The script-search ranges above
+# already cover CJK, Hangul, Thai, Lao, Tibetan, Myanmar, and Khmer; these add the
+# alphabetic and abjad scripts that tokenize normally but still read as foreign text.
+_NON_LATIN_RANGES: tuple[tuple[int, int], ...] = (
+    *_SCRIPT_SEARCH_RANGES,
+    (0x0370, 0x03FF),  # Greek
+    (0x1F00, 0x1FFF),  # Greek extended
+    (0x0400, 0x04FF),  # Cyrillic
+    (0x0500, 0x052F),  # Cyrillic supplement
+    (0x0530, 0x058F),  # Armenian
+    (0x0590, 0x05FF),  # Hebrew
+    (0x0600, 0x06FF),  # Arabic
+    (0x0750, 0x077F),  # Arabic supplement
+    (0x08A0, 0x08FF),  # Arabic extended-A
+    (0x0900, 0x097F),  # Devanagari
+    (0x0980, 0x09FF),  # Bengali
+    (0x0A00, 0x0A7F),  # Gurmukhi
+    (0x0A80, 0x0AFF),  # Gujarati
+    (0x0B00, 0x0B7F),  # Oriya
+    (0x0B80, 0x0BFF),  # Tamil
+    (0x0C00, 0x0C7F),  # Telugu
+    (0x0C80, 0x0CFF),  # Kannada
+    (0x0D00, 0x0D7F),  # Malayalam
+)
+_NON_LATIN_CHARACTER = re.compile(
+    "[{}]".format("".join(f"\\U{lower:08x}-\\U{upper:08x}" for lower, upper in _NON_LATIN_RANGES))
+)
+
 
 def is_script_search_character(character: str) -> bool:
     return _SCRIPT_CHARACTER.match(character) is not None
+
+
+def contains_non_latin_text(text: str) -> bool:
+    """Whether text holds a character from a script outside Latin.
+
+    Named for the reranker guard (#8970 §5): the default cross-encoder is English-only,
+    so it must not reorder the candidates of a Cyrillic, CJK, or Arabic query. Accented
+    Latin stays Latin on purpose — ``café`` and ``ñ`` are English-model vocabulary, and
+    reranking them is still useful.
+    """
+    return _NON_LATIN_CHARACTER.search(text) is not None
 
 
 def script_runs(text: str) -> tuple[tuple[str, ...], ...]:

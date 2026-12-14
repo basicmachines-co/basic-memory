@@ -299,7 +299,7 @@ def create_search_reader(
         embedding_provider=embedding_provider,
         embedding_model=semantic_embedding_identity(embedding_provider),
         vector_k=app_config.semantic_vector_k,
-        min_similarity=app_config.semantic_min_similarity,
+        min_similarity=app_config.resolved_semantic_min_similarity(),
     )
     rerank_provider = create_rerank_provider(app_config)
     rerank = (

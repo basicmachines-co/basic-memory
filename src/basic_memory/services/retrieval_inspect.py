@@ -16,7 +16,10 @@ from basic_memory.models import Entity
 from basic_memory.repository.note_content_repository import NoteContentRepository
 from basic_memory.repository.search_index_row import SearchIndexRow
 from basic_memory.repository.search_repository import SearchRepository
-from basic_memory.repository.search_reader import FUSION_FORMULA_VERSION
+from basic_memory.repository.search_reader import (
+    FUSION_FORMULA_VERSION,
+    rerank_cannot_read_query,
+)
 from basic_memory.repository.search_repository_base import ChunkManifestRow
 from basic_memory.repository.search_trace import (
     FinalResultEntry,
@@ -529,6 +532,15 @@ async def explain_query(
         rerank_skipped_reason = "fts_mode"
     elif reranker_model is None:
         rerank_skipped_reason = "disabled"
+    elif rerank_cannot_read_query(
+        reranker_model=reranker_model,
+        embedding_model=repository.configured_embedding_model,
+        query_text=query.text,
+    ):
+        # Trigger: the English-only default reranker would rescore a query it cannot read.
+        # Why: the pipeline skips it, so reporting "not_applied" would hide the reason.
+        # Outcome: inspection shows the skip instead of a silent stage.
+        rerank_skipped_reason = "language_mismatch"
     elif not results:
         # Trigger: the final page is empty while earlier stages captured candidates.
         # Why: hydrated chunks can still lose their whole row to the similarity
