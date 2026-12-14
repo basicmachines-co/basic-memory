@@ -67,6 +67,9 @@ class LocalWikiSourceState:
     # Skipped notes still reserve their permalinks, so a change to one must
     # invalidate a plan that decided which generated pages may be written.
     skipped_sources: tuple[WikiSkippedSource, ...]
+    # A deleted generated page decides whether its folder is removed, so a journal
+    # entry that changes it must invalidate the plan as well.
+    deleted_reserved_paths: tuple[str, ...]
     ignore_patterns: tuple[str, ...]
 
 
@@ -84,9 +87,10 @@ class LocalWikiInspection:
 
 @dataclass(frozen=True, slots=True)
 class AppliedLocalWikiProjection:
-    """Reserved documents written by one successful local projection."""
+    """Reserved documents written and deleted by one successful local projection."""
 
     paths: tuple[str, ...]
+    deleted_paths: tuple[str, ...]
 
 
 async def inspect_local_wiki_projection(
@@ -147,7 +151,7 @@ async def inspect_local_wiki_projection(
         state = LocalWikiState.partial
     elif not root_initialized:
         state = LocalWikiState.uninitialized
-    elif plan.writes:
+    elif plan.writes or plan.deletes:
         state = LocalWikiState.outdated
     else:
         state = LocalWikiState.current
@@ -207,12 +211,44 @@ async def apply_local_wiki_projection(
         current_checksum = sha256(target.read_bytes()).hexdigest()
         if current_checksum != write.expected_checksum:
             raise LocalWikiWriteConflict(f"Wiki reserved path changed after planning: {write.path}")
+    for delete in plan.deletes:
+        target = inspection.project_root / delete.path
+        _require_safe_projection_destination(
+            project_root=inspection.project_root,
+            target=target,
+            relative_path=delete.path,
+        )
+        if not target.is_file():
+            raise LocalWikiWriteConflict(
+                f"Wiki reserved path disappeared after planning: {delete.path}"
+            )
+        if sha256(target.read_bytes()).hexdigest() != delete.expected_checksum:
+            raise LocalWikiWriteConflict(
+                f"Wiki reserved path changed after planning: {delete.path}"
+            )
 
+    # Deletes run before any awaited write, and each re-reads its page right before the
+    # unlink. A person can edit the page while the parent index is being written; a
+    # delete that ran after those awaits would remove their bytes on a stale checksum.
+    for delete in plan.deletes:
+        target = inspection.project_root / delete.path
+        if sha256(target.read_bytes()).hexdigest() != delete.expected_checksum:
+            raise LocalWikiWriteConflict(
+                f"Wiki reserved path changed after planning: {delete.path}"
+            )
+        target.unlink()
+        # The folder was removed with its last generated page. Anything else in it
+        # (an attachment, an ignored file) keeps the directory on disk.
+        if not any(target.parent.iterdir()):
+            target.parent.rmdir()
     for write in plan.writes:
         target = inspection.project_root / write.path
         target.parent.mkdir(parents=True, exist_ok=True)
         await write_file_atomic_bytes(target, write.content)
-    return AppliedLocalWikiProjection(paths=tuple(write.path for write in plan.writes))
+    return AppliedLocalWikiProjection(
+        paths=tuple(write.path for write in plan.writes),
+        deleted_paths=tuple(delete.path for delete in plan.deletes),
+    )
 
 
 def _require_safe_projection_destination(
@@ -283,6 +319,7 @@ def _source_state(
         changes=snapshot.changes,
         reserved_documents=snapshot.reserved_documents,
         skipped_sources=snapshot.skipped_sources,
+        deleted_reserved_paths=snapshot.deleted_reserved_paths,
         ignore_patterns=tuple(sorted(ignore_patterns)),
     )
 
@@ -414,6 +451,26 @@ async def _load_local_wiki_snapshot(
             )
         )
 
+    # Trigger: a person deleted a generated index.md or log.md from the folder.
+    # Why: the file delete comes back as a storage row, which `source_rows` leaves out
+    #   as projector output, so the planner could not see it and rewrote the page.
+    # Outcome: the planner learns which generated pages were deleted from the whole
+    #   journal, and removes their folder when nothing else is left in it.
+    present_reserved_keys = {document.path.casefold() for document in reserved_documents}
+    last_operation_by_path: dict[str, WikiChangeOperation] = {}
+    for change in change_rows:
+        last_operation_by_path[change.file_path] = WikiChangeOperation(change.operation)
+        if change.previous_file_path is not None:
+            last_operation_by_path[change.previous_file_path] = WikiChangeOperation.deleted
+    deleted_reserved_paths = tuple(
+        path
+        for path, operation in last_operation_by_path.items()
+        if operation is WikiChangeOperation.deleted
+        and PurePosixPath(path).name.casefold() in RESERVED_WIKI_FILENAMES
+        and path.casefold() not in present_reserved_keys
+        and wiki_source_path_problem(path) is None
+    )
+
     source_partition_position = max(
         (change.partition_position for change in source_rows), default=0
     )
@@ -431,4 +488,5 @@ async def _load_local_wiki_snapshot(
         changes=tuple(changes),
         reserved_documents=tuple(reserved_documents),
         skipped_sources=tuple(skipped_sources),
+        deleted_reserved_paths=deleted_reserved_paths,
     )

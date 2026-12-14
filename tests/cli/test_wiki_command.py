@@ -70,6 +70,7 @@ def _configure_cli(monkeypatch, captured: list[dict[str, object]]) -> None:
                     state="current",
                     created=0,
                     updated=0,
+                    deleted=0,
                     unchanged=2,
                 )
             ],
@@ -110,6 +111,7 @@ def test_wiki_validate_exits_nonzero_when_rebuild_is_needed(monkeypatch):
                     state="outdated",
                     created=0,
                     updated=1,
+                    deleted=0,
                     unchanged=1,
                     writes=["index.md"],
                 )
@@ -272,3 +274,36 @@ def test_wiki_rebuild_preserves_identity_conflict_in_cli_status(config_home, con
     assert json.loads(validated.stdout)["projects"][0]["state"] == "conflicted"
     assert (config_home / "index.md").read_bytes() == index_bytes
     assert source.read_bytes() == source_bytes
+
+
+@pytest.mark.usefixtures("engine_factory")
+def test_wiki_rebuild_removes_a_folder_after_its_generated_page_is_deleted(
+    config_home, config_manager
+):
+    """A real file delete, picked up by indexing, removes the emptied folder (#2345)."""
+    run_with_cleanup(db.shutdown_db())
+    env = {"BASIC_MEMORY_NO_PROMOS": "1"}
+    args = ["--project", "test-project", "--json"]
+    (config_home / "overview.md").write_text("# Overview\n", encoding="utf-8")
+    folder = config_home / "projects"
+    folder.mkdir()
+    (folder / "plan.md").write_text("# Plan\n", encoding="utf-8")
+    assert runner.invoke(cli_app, ["wiki", "rebuild", *args], env=env).exit_code == 0
+    (folder / "plan.md").rename(config_home / "plan.md")
+    assert runner.invoke(cli_app, ["wiki", "rebuild", *args], env=env).exit_code == 0
+    assert (folder / "log.md").is_file()
+
+    (folder / "index.md").unlink()
+    rebuilt = runner.invoke(cli_app, ["wiki", "rebuild", *args], env=env)
+
+    assert rebuilt.exit_code == 0, rebuilt.stdout
+    report = json.loads(rebuilt.stdout)["projects"][0]
+    assert report["deletes"] == ["projects/log.md"]
+    assert report["deleted"] == 1
+    assert not folder.exists()
+    root_index = (config_home / "index.md").read_text(encoding="utf-8")
+    assert "[[projects/index|Projects]]" not in root_index
+    status = runner.invoke(cli_app, ["wiki", "status", *args], env=env)
+    status_report = json.loads(status.stdout)["projects"][0]
+    assert status_report["state"] == "current"
+    assert status_report["writes"] == [] and status_report["deletes"] == []

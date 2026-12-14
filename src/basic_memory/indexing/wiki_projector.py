@@ -241,8 +241,22 @@ class WikiProjectionSnapshot:
     changes: tuple[WikiSourceChange, ...]
     reserved_documents: tuple[WikiReservedDocument, ...] = ()
     skipped_sources: tuple[WikiSkippedSource, ...] = ()
+    # Reserved index.md/log.md paths that are absent now because the latest journal
+    # row for the path deleted them. Adapters read this from their journal: a local
+    # file delete is journaled as a storage row, which `changes` leaves out as
+    # projector output. Empty means the adapter reports no such deletes.
+    deleted_reserved_paths: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        normalized_deleted = tuple(
+            sorted({_normalize_note_path(path) for path in self.deleted_reserved_paths})
+        )
+        if any(
+            PurePosixPath(path).name.lower() not in RESERVED_WIKI_FILENAMES
+            for path in normalized_deleted
+        ):
+            raise ValueError("Wiki deleted reserved paths must name index.md or log.md")
+        object.__setattr__(self, "deleted_reserved_paths", normalized_deleted)
         if not self.project_id.strip():
             raise ValueError("Wiki projection snapshot requires a project_id")
         if not self.project_name.strip():
@@ -272,6 +286,14 @@ class WikiProjectionWrite:
     content: bytes
     checksum: str
     expected_checksum: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class WikiProjectionDelete:
+    """Checksum-protected removal of a generated page whose folder was removed."""
+
+    path: str
+    expected_checksum: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,6 +339,7 @@ class WikiProjectionResult:
     # Reserved paths where a person's own note is stored. The Wiki leaves the note
     # alone and projects every other page, so these do not make the run conflicted.
     user_documents: tuple[WikiProjectionConflict, ...] = ()
+    deleted: int = 0
 
     @property
     def state(self) -> WikiProjectionState:
@@ -335,6 +358,7 @@ class WikiProjectionPlan:
 
     request: WikiProjectionRequest
     writes: tuple[WikiProjectionWrite, ...]
+    deletes: tuple[WikiProjectionDelete, ...]
     unchanged_paths: tuple[str, ...]
     result: WikiProjectionResult
 
@@ -439,6 +463,7 @@ def _plan_wiki_projection(
         return WikiProjectionPlan(
             request=request,
             writes=(),
+            deletes=(),
             unchanged_paths=(),
             result=WikiProjectionResult(
                 source_watermark=request.through_partition_position,
@@ -478,22 +503,34 @@ def _plan_wiki_projection(
                 "Wiki projection scope collides with an existing source note path: "
                 f"{requested_scope}, {existing_note.path}"
             )
+    # Trigger: a person deleted one generated page of a folder that holds nothing else.
+    # Why: its generated sibling alone used to prove the folder still existed, so each
+    #   run rewrote the deleted page and deleting the pair one at a time never ended (#2345).
+    # Outcome: the folder counts as removed. Its leftover generated pages are deleted,
+    #   and its parent index is rendered again without the section.
+    abandoned_scopes = _abandoned_scopes(snapshot, notes, created_scopes=created_scopes)
+    live_reserved_documents = tuple(
+        document
+        for document in snapshot.reserved_documents
+        if _parent_scope(document.path) not in abandoned_scopes
+    )
     scopes = _projection_scopes(
         request,
-        snapshot,
+        live_reserved_documents,
         notes,
         new_changes,
         created_scopes=created_scopes,
         repair_complete_projection=projector_only_advance,
+        abandoned_scopes=abandoned_scopes,
     )
     projector_owned_index_scopes = {
         _parent_scope(document.path)
-        for document in snapshot.reserved_documents
+        for document in live_reserved_documents
         if document.projector_owned and PurePosixPath(document.path).name.casefold() == "index.md"
     }
     retained_scope_ancestors = {
         scope
-        for document in snapshot.reserved_documents
+        for document in live_reserved_documents
         if document.projector_owned and PurePosixPath(document.path).name.casefold() == "index.md"
         for scope in affected_wiki_scopes(document.path)
     }
@@ -640,9 +677,18 @@ def _plan_wiki_projection(
         else:
             updated += 1
 
+    # Only the projector's own pages are ever deleted: a page a person wrote keeps
+    # its folder alive, so it never belongs to an abandoned scope.
+    deletes = tuple(
+        WikiProjectionDelete(path=document.path, expected_checksum=document.checksum)
+        for document in sorted(snapshot.reserved_documents, key=lambda document: document.path)
+        if _parent_scope(document.path) in abandoned_scopes
+    )
+
     return WikiProjectionPlan(
         request=request,
         writes=tuple(writes),
+        deletes=deletes,
         unchanged_paths=tuple(unchanged_paths),
         result=WikiProjectionResult(
             source_watermark=request.through_partition_position,
@@ -656,21 +702,63 @@ def _plan_wiki_projection(
             scope_collisions=scope_collisions,
             identity_collisions=identity_collisions,
             user_documents=user_documents,
+            deleted=len(deletes),
         ),
     )
 
 
+def _abandoned_scopes(
+    snapshot: WikiProjectionSnapshot,
+    notes: tuple[WikiSourceNote, ...],
+    *,
+    created_scopes: tuple[str, ...],
+) -> frozenset[str]:
+    """Return folders a person removed by deleting one of their generated pages.
+
+    A folder is removed only when nothing of its own is left: no note anywhere under
+    it (an unportable one included), no page a person wrote, and no subfolder. Any of
+    those keeps the folder alive, and the deleted page is written again as before. The
+    project root is never removed, and a folder being created in this plan always lives.
+    """
+    created = {
+        scope for created_scope in created_scopes for scope in _scope_and_ancestors(created_scope)
+    }
+    candidates = {_parent_scope(path) for path in snapshot.deleted_reserved_paths} - {""} - created
+    occupied_paths = [note.path for note in notes]
+    occupied_paths.extend(source.path for source in snapshot.skipped_sources)
+    return frozenset(
+        scope
+        for scope in candidates
+        if not any(_is_descendant(path, scope) for path in occupied_paths)
+        and not any(
+            _is_descendant(document.path, scope)
+            and (_parent_scope(document.path) != scope or not document.projector_owned)
+            for document in snapshot.reserved_documents
+        )
+    )
+
+
+def _scope_and_ancestors(scope: str) -> tuple[str, ...]:
+    path = PurePosixPath(scope)
+    scopes: list[str] = []
+    while path != PurePosixPath("."):
+        scopes.append(path.as_posix())
+        path = path.parent
+    return tuple(scopes)
+
+
 def _projection_scopes(
     request: WikiProjectionRequest,
-    snapshot: WikiProjectionSnapshot,
+    reserved_documents: tuple[WikiReservedDocument, ...],
     notes: tuple[WikiSourceNote, ...],
     new_changes: tuple[WikiSourceChange, ...],
     *,
     created_scopes: tuple[str, ...],
     repair_complete_projection: bool,
+    abandoned_scopes: frozenset[str],
 ) -> tuple[str, ...]:
     current_paths = [note.path for note in notes]
-    current_paths.extend(document.path for document in snapshot.reserved_documents)
+    current_paths.extend(document.path for document in reserved_documents)
     current_scopes = set(affected_wiki_scopes(*current_paths))
     if request.is_full_rebuild or repair_complete_projection:
         # Historical changes feed logs, but only current notes and reserved documents prove
@@ -680,6 +768,11 @@ def _projection_scopes(
     paths = [change.path for change in new_changes]
     paths.extend(change.previous_path for change in new_changes if change.previous_path is not None)
     scopes = set(affected_wiki_scopes(*paths))
+    # A removed folder's parents still list it until they are rendered again, and the
+    # delete that removed it may be journaled where `new_changes` cannot see it. The
+    # root is already in `scopes`; this adds the folders in between.
+    for abandoned_scope in abandoned_scopes:
+        scopes.update(_scope_and_ancestors(abandoned_scope)[1:])
     for requested_scope in request.requested_scopes:
         scope = PurePosixPath(requested_scope)
         while scope != PurePosixPath("."):

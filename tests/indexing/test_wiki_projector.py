@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from markdown_it import MarkdownIt
 
@@ -14,6 +14,7 @@ from basic_memory.indexing.wiki_projector import (
     USER_DOCUMENT_REASON,
     WikiChangeOperation,
     WikiProjectionConflict,
+    WikiProjectionDelete,
     WikiProjectionReason,
     WikiProjectionRequest,
     WikiProjectionPlan,
@@ -2149,3 +2150,304 @@ def test_skipped_source_keeps_its_permalink_reserved() -> None:
 
     assert [conflict.path for conflict in plan.result.identity_collisions] == ["guides/index.md"]
     assert "guides/index.md" not in {write.path for write in plan.writes}
+
+
+# --- Removing an emptied folder (#2345) ---
+# A folder's generated index.md and log.md used to keep each other alive: deleting one
+# left the other as proof the folder existed, so the next run rewrote the deleted page.
+
+
+class _FolderProject:
+    """A projected project whose `projects/` folder was emptied by moving its note out."""
+
+    def __init__(self, *, extra_notes: tuple[WikiSourceNote, ...] = ()) -> None:
+        self.notes = {
+            note.path: note
+            for note in (
+                WikiSourceNote(
+                    path="overview.md",
+                    permalink="overview",
+                    title="Overview",
+                    note_type="Note",
+                    checksum="overview-checksum",
+                ),
+                *extra_notes,
+            )
+        }
+        self.changes: list[WikiSourceChange] = []
+        self.documents: dict[str, WikiReservedDocument] = {}
+        self.deleted_pages: set[str] = set()
+        self.output_watermark = 0
+        self._accept(WikiChangeOperation.created, "overview.md")
+        self.notes["projects/plan.md"] = WikiSourceNote(
+            path="projects/plan.md",
+            permalink="projects/plan",
+            title="Plan",
+            note_type="Note",
+            checksum="plan-checksum",
+        )
+        self._accept(WikiChangeOperation.created, "projects/plan.md")
+        self.project(WikiProjectionReason.manual_rebuild)
+        moved = self.notes.pop("projects/plan.md")
+        self.notes["plan.md"] = replace(moved, path="plan.md")
+        self._accept(WikiChangeOperation.moved, "plan.md", previous_path="projects/plan.md")
+        self.project()
+
+    def _accept(
+        self,
+        operation: WikiChangeOperation,
+        path: str,
+        *,
+        previous_path: str | None = None,
+        source: str = "mcp",
+    ) -> None:
+        self.changes.append(
+            WikiSourceChange(
+                partition_position=len(self.changes) + 1,
+                operation=operation,
+                path=path,
+                permalink=path.removesuffix(".md"),
+                previous_path=previous_path,
+                title=PurePosixPath(path).stem.title(),
+                accepted_at=ACCEPTED_AT,
+                materialized=True,
+                source=source,
+            )
+        )
+
+    def delete_page(self, path: str) -> None:
+        """A person deletes one generated page, as bm_delete or the web UI does."""
+        del self.documents[path]
+        self.deleted_pages.add(path)
+        self._accept(WikiChangeOperation.deleted, path)
+
+    def project(
+        self,
+        reason: WikiProjectionReason = WikiProjectionReason.accepted_note,
+    ) -> WikiProjectionPlan:
+        """Run one projection and apply its writes and deletes."""
+        position = len(self.changes)
+        plan = plan_wiki_projection(
+            _request(position=position, reason=reason, scopes=()),
+            WikiProjectionSnapshot(
+                project_id="project-88",
+                project_name="Project 88",
+                source_partition_position=position,
+                current_output_watermark=self.output_watermark,
+                source_accepted_at=ACCEPTED_AT,
+                notes=tuple(self.notes.values()),
+                changes=tuple(self.changes),
+                reserved_documents=tuple(self.documents.values()),
+                deleted_reserved_paths=tuple(self.deleted_pages),
+            ),
+        )
+        for write in plan.writes:
+            self.documents[write.path] = _reserved(write.path, write.content)
+        for delete in plan.deletes:
+            assert self.documents[delete.path].checksum == delete.expected_checksum
+            del self.documents[delete.path]
+            self.deleted_pages.add(delete.path)
+        self.output_watermark = plan.result.output_watermark
+        return plan
+
+
+def test_an_emptied_folder_keeps_its_pages_until_one_is_deleted() -> None:
+    project = _FolderProject()
+
+    # Moving the last note out leaves an empty folder, which still shows in the Wiki.
+    assert {"projects/index.md", "projects/log.md"} <= set(project.documents)
+    assert "[[projects/index|Projects]]" in project.documents["index.md"].content.decode()
+
+
+@pytest.mark.parametrize(
+    ("deleted", "leftover"),
+    [("projects/index.md", "projects/log.md"), ("projects/log.md", "projects/index.md")],
+)
+def test_deleting_one_page_of_an_empty_folder_removes_the_folder(
+    deleted: str, leftover: str
+) -> None:
+    project = _FolderProject()
+    leftover_checksum = project.documents[leftover].checksum
+
+    project.delete_page(deleted)
+    plan = project.project()
+
+    # The deleted page is not written back; its generated sibling goes with it.
+    assert not any(write.path.startswith("projects/") for write in plan.writes)
+    assert plan.deletes == (
+        WikiProjectionDelete(path=leftover, expected_checksum=leftover_checksum),
+    )
+    assert plan.result.deleted == 1
+    assert plan.result.state is WikiProjectionState.current
+    root_index = next(write for write in plan.writes if write.path == "index.md")
+    assert b"[[projects/index|Projects]]" not in root_index.content
+    assert not any(path.startswith("projects/") for path in project.documents)
+
+
+@pytest.mark.parametrize("deleted", ["projects/index.md", "projects/log.md"])
+def test_a_removed_folder_stays_removed_on_later_runs(deleted: str) -> None:
+    project = _FolderProject()
+    project.delete_page(deleted)
+    project.project()
+    project._accept(WikiChangeOperation.updated, "overview.md")
+
+    later = project.project()
+    rebuilt = project.project(WikiProjectionReason.manual_rebuild)
+
+    for plan in (later, rebuilt):
+        assert not any(write.path.startswith("projects/") for write in plan.writes)
+        assert plan.deletes == ()
+    assert not any(path.startswith("projects/") for path in project.documents)
+    assert "[[projects/index|Projects]]" not in project.documents["index.md"].content.decode()
+
+
+def test_a_full_rebuild_removes_a_folder_whose_page_was_deleted() -> None:
+    project = _FolderProject()
+    project.delete_page("projects/index.md")
+
+    plan = project.project(WikiProjectionReason.manual_rebuild)
+
+    assert [delete.path for delete in plan.deletes] == ["projects/log.md"]
+    assert not any(write.path.startswith("projects/") for write in plan.writes)
+
+
+def test_a_folder_with_a_note_rewrites_its_deleted_page() -> None:
+    project = _FolderProject(
+        extra_notes=(
+            WikiSourceNote(
+                path="projects/kept.md",
+                permalink="projects/kept",
+                title="Kept",
+                note_type="Note",
+                checksum="kept-checksum",
+            ),
+        )
+    )
+
+    project.delete_page("projects/index.md")
+    plan = project.project()
+
+    assert "projects/index.md" in {write.path for write in plan.writes}
+    assert plan.deletes == ()
+
+
+def test_a_folder_with_an_unportable_note_is_kept() -> None:
+    project = _FolderProject()
+    project.delete_page("projects/index.md")
+    position = len(project.changes)
+
+    plan = plan_wiki_projection(
+        _request(position=position, scopes=()),
+        WikiProjectionSnapshot(
+            project_id="project-88",
+            project_name="Project 88",
+            source_partition_position=position,
+            current_output_watermark=project.output_watermark,
+            source_accepted_at=ACCEPTED_AT,
+            notes=tuple(project.notes.values()),
+            changes=tuple(project.changes),
+            reserved_documents=tuple(project.documents.values()),
+            skipped_sources=(
+                WikiSkippedSource(
+                    path="projects/ Draft/note.md",
+                    reason="boundary whitespace",
+                    permalink="projects/draft/note",
+                ),
+            ),
+            deleted_reserved_paths=tuple(project.deleted_pages),
+        ),
+    )
+
+    assert plan.deletes == ()
+    assert "projects/index.md" in {write.path for write in plan.writes}
+
+
+def test_a_folder_with_a_users_own_page_is_kept() -> None:
+    project = _FolderProject()
+    project.documents["projects/log.md"] = _reserved(
+        "projects/log.md", b"# My own log\n", owned=False
+    )
+
+    project.delete_page("projects/index.md")
+    plan = project.project()
+
+    # The person's page is theirs to delete; the folder stays and gets its index back.
+    assert plan.deletes == ()
+    assert "projects/index.md" in {write.path for write in plan.writes}
+    assert project.documents["projects/log.md"].content == b"# My own log\n"
+
+
+def test_a_folder_with_a_subfolder_is_kept() -> None:
+    project = _FolderProject()
+    sub = plan_wiki_folder_creation(
+        _request(
+            position=len(project.changes),
+            reason=WikiProjectionReason.folder_created,
+            scopes=("projects/archive",),
+        ),
+        WikiProjectionSnapshot(
+            project_id="project-88",
+            project_name="Project 88",
+            source_partition_position=len(project.changes),
+            current_output_watermark=project.output_watermark,
+            source_accepted_at=ACCEPTED_AT,
+            notes=tuple(project.notes.values()),
+            changes=tuple(project.changes),
+            reserved_documents=tuple(project.documents.values()),
+        ),
+    )
+    for write in sub.writes:
+        project.documents[write.path] = _reserved(write.path, write.content)
+
+    project.delete_page("projects/index.md")
+    plan = project.project()
+
+    assert plan.deletes == ()
+    assert "projects/index.md" in {write.path for write in plan.writes}
+
+
+def test_creating_a_removed_folder_again_brings_it_back() -> None:
+    project = _FolderProject()
+    project.delete_page("projects/index.md")
+    project.project()
+    position = len(project.changes)
+
+    recreated = plan_wiki_folder_creation(
+        _request(
+            position=position,
+            reason=WikiProjectionReason.folder_created,
+            scopes=("projects",),
+        ),
+        WikiProjectionSnapshot(
+            project_id="project-88",
+            project_name="Project 88",
+            source_partition_position=position,
+            current_output_watermark=project.output_watermark,
+            source_accepted_at=ACCEPTED_AT,
+            notes=tuple(project.notes.values()),
+            changes=tuple(project.changes),
+            reserved_documents=tuple(project.documents.values()),
+            deleted_reserved_paths=tuple(project.deleted_pages),
+        ),
+    )
+
+    assert {"projects/index.md", "projects/log.md"} <= {write.path for write in recreated.writes}
+    assert recreated.deletes == ()
+    root_index = next(write for write in recreated.writes if write.path == "index.md")
+    assert b"[[projects/index|Projects]]" in root_index.content
+
+
+def test_the_root_pages_are_never_a_removed_folder() -> None:
+    project = _FolderProject()
+    project.delete_page("index.md")
+
+    plan = project.project()
+
+    assert "index.md" in {write.path for write in plan.writes}
+    assert plan.deletes == ()
+
+
+@pytest.mark.parametrize("path", ["projects/plan.md", "/projects/index.md"])
+def test_snapshot_rejects_deleted_paths_that_are_not_reserved_pages(path: str) -> None:
+    with pytest.raises(ValueError, match="index.md or log.md|project-relative"):
+        replace(_snapshot(), deleted_reserved_paths=(path,))
