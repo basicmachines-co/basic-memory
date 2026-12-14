@@ -125,6 +125,7 @@ class _ConcreteRepo(SearchRepositoryBase):
         session: AsyncSession | None = None,
         *,
         candidate_keys: Sequence[SearchIndexKey] | None = None,
+        display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
         with_text: bool = True,
     ) -> list[SearchIndexRow]:

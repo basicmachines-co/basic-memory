@@ -110,14 +110,19 @@ class NoteContentRepository(Repository[NoteContent]):
 
         return entity
 
+    @staticmethod
+    def _apply_identity(note_content: NoteContent, entity: Entity) -> None:
+        """Mirror project identity from an already-loaded entity onto note content."""
+        note_content.project_id = entity.project_id
+        note_content.external_id = entity.external_id
+        note_content.file_path = Path(entity.file_path).as_posix()
+
     async def _align_identity_fields(
         self, session: AsyncSession, note_content: NoteContent
     ) -> None:
         """Mirror project identity from entity before persisting note content."""
         entity = await self._load_entity_identity(session, note_content.entity_id)
-        note_content.project_id = entity.project_id
-        note_content.external_id = entity.external_id
-        note_content.file_path = Path(entity.file_path).as_posix()
+        self._apply_identity(note_content, entity)
 
     async def get_by_entity_id(
         self, session: AsyncSession, entity_id: int
@@ -226,8 +231,17 @@ class NoteContentRepository(Repository[NoteContent]):
         self,
         session: AsyncSession,
         write: AcceptedNoteContentWrite,
+        *,
+        existing_note_content: NoteContent | None = None,
+        identity_entity: Entity | None = None,
     ) -> NoteContent:
-        """Insert or update the DB-accepted note snapshot for a pending file write."""
+        """Insert or update the DB-accepted note snapshot for a pending file write.
+
+        ``existing_note_content`` and ``identity_entity`` let a caller that already
+        read the row and its entity under the note lock hand them in instead of
+        paying for the same two SELECTs again. Other callers omit them and get the
+        load below.
+        """
         note_content = NoteContent(
             entity_id=write.entity_id,
             markdown_content=write.markdown_content,
@@ -242,9 +256,26 @@ class NoteContentRepository(Repository[NoteContent]):
             last_materialization_error=None,
             last_materialization_attempt_at=None,
         )
-        await self._align_identity_fields(session, note_content)
+        # Trigger: the accepted-note mutation runners already hold the note lock and
+        #   carry the entity they refreshed under it.
+        # Why: identity fields come from that entity, so reloading it produces the
+        #   same values; the lock is what makes the carried entity current.
+        # Outcome: no Entity read on that path; every other caller still loads it.
+        if identity_entity is not None:
+            self._apply_identity(note_content, identity_entity)
+        else:
+            await self._align_identity_fields(session, note_content)
 
-        existing = await self.select_by_id(session, write.entity_id)
+        # Trigger: the caller also holds the note_content row this transaction read
+        #   after taking the lock.
+        # Why: that read is the same row this SELECT would return, and the lock keeps
+        #   it the committed one; the conditional UPDATE below is still the guard that
+        #   refuses a write planned against a stale version.
+        # Outcome: no NoteContent read on that path; other callers select as before.
+        if existing_note_content is not None and existing_note_content.entity_id == write.entity_id:
+            existing = existing_note_content
+        else:
+            existing = await self.select_by_id(session, write.entity_id)
         if existing is None:
             session.add(note_content)
             await session.flush()

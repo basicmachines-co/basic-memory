@@ -22,6 +22,7 @@ from basic_memory.mcp.container import McpContainer, installed_container as inst
 from basic_memory.mcp.empty_results import EmptyListResultMiddleware
 from basic_memory.mcp.error_results import ToolErrorResultMiddleware
 from basic_memory.mcp.missing_project import MissingProjectMiddleware
+from basic_memory.mcp.observation_categories import NON_ASSERTION_GUIDANCE
 from basic_memory.read_cache import ReadCacheUnavailable
 from basic_memory.read_cache.redis import RedisReadCache
 from basic_memory.read_cache.lifecycle import open_redis_read_cache
@@ -253,6 +254,7 @@ BASIC_MEMORY_INSTRUCTIONS = (
     "bm_context. Read before editing with bm_edit; use the returned checksum to guard changes. "
     "bm_write creates notes and explicitly overwrites them; bm_edit never creates missing notes. "
     "Use returned paths for subsequent reads and writes.\n\n"
+    f"{NON_ASSERTION_GUIDANCE}\n\n"
     "bm_project_list() discovers projects, grouped by workspace. Pass a project name, "
     "workspace/project, or external UUID through the required project parameter on note, "
     "folder, context and schema calls. When you supply project, give the path within that "

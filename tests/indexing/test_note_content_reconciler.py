@@ -1161,3 +1161,166 @@ async def test_unwritten_accepted_api_note_still_defers_observed_file(
         "api",
     )
     assert await _journal_rows(session_maker, test_project) == []
+
+
+# --- Materialization enqueue failure markers, against a real database ---
+
+
+async def _accept_note_versions(
+    session_maker: Any,
+    project: Project,
+    entity: Entity,
+    *contents: str,
+) -> None:
+    """Accept each content string as one committed version, oldest first."""
+    for db_version, content in enumerate(contents, start=1):
+        async with db.scoped_session(session_maker) as session:
+            await NoteContentRepository(project_id=project.id).accept_write(
+                session,
+                AcceptedNoteContentWrite(
+                    entity_id=entity.id,
+                    markdown_content=content,
+                    db_version=db_version,
+                    db_checksum=await file_utils.compute_checksum(content),
+                    last_source="api",
+                    updated_at=ACCEPTED_AT,
+                ),
+            )
+
+
+@pytest.mark.asyncio
+async def test_unversioned_failure_marker_overwrites_newer_accepted_version(
+    session_maker: Any, test_project: Project, sample_entity: Entity
+) -> None:
+    """The 3-keyword marker Cloud passes today cannot tell that v2 replaced v1.
+
+    Documented limit of the unversioned marker: it carries no accepted version, so
+    an enqueue failure for v1 lands on whichever version the row holds now. The
+    version-bound marker (``expected_db_version``) exists to close exactly this gap.
+    """
+    await _accept_note_versions(session_maker, test_project, sample_entity, "# v1", "# v2")
+
+    await RepositoryNoteMaterializationFailureMarker(
+        session_maker=session_maker
+    ).mark_note_materialization_failed(
+        project_id=test_project.id,
+        entity_id=sample_entity.id,
+        error_message="pgq unavailable",
+    )
+
+    stored = await _stored_note_content(session_maker, test_project, sample_entity)
+    assert stored is not None
+    assert (stored.db_version, stored.file_write_status) == (2, "failed")
+    assert stored.last_materialization_error == "pgq unavailable"
+    assert stored.last_materialization_attempt_at is not None
+    assert stored.markdown_content == "# v2"
+    assert await _journal_rows(session_maker, test_project) == []
+
+
+@pytest.mark.asyncio
+async def test_version_bound_failure_marker_leaves_newer_accepted_version_untouched(
+    session_maker: Any, test_project: Project, sample_entity: Entity
+) -> None:
+    """An enqueue failure for v1 that arrives after v2 was accepted changes nothing.
+
+    v2 is the accepted version now and its own materialization will run, so the
+    stale failure is dropped (the version-guarded write matches no row) rather than
+    relabeling v2 'failed'. No bytes, checksum or version move.
+    """
+    await _accept_note_versions(session_maker, test_project, sample_entity, "# v1", "# v2")
+
+    await RepositoryNoteMaterializationFailureMarker(
+        session_maker=session_maker
+    ).mark_note_materialization_failed(
+        project_id=test_project.id,
+        entity_id=sample_entity.id,
+        error_message="pgq unavailable",
+        expected_db_version=1,
+    )
+
+    stored = await _stored_note_content(session_maker, test_project, sample_entity)
+    assert stored is not None
+    assert stored.file_write_status == "pending"
+    assert stored.last_materialization_error is None
+    assert stored.last_materialization_attempt_at is None
+    assert stored.db_version == 2
+    assert stored.db_checksum == await file_utils.compute_checksum("# v2")
+    assert stored.markdown_content == "# v2"
+    assert await _journal_rows(session_maker, test_project) == []
+    assert await _partition_head(session_maker, test_project) == 0
+
+
+@pytest.mark.asyncio
+async def test_version_bound_failure_marker_records_failure_at_current_version(
+    session_maker: Any, test_project: Project, sample_entity: Entity
+) -> None:
+    """A failure for the version the row still holds is recorded exactly as before."""
+    await _accept_note_versions(session_maker, test_project, sample_entity, "# v1")
+    accepted_checksum = await file_utils.compute_checksum("# v1")
+
+    await RepositoryNoteMaterializationFailureMarker(
+        session_maker=session_maker
+    ).mark_note_materialization_failed(
+        project_id=test_project.id,
+        entity_id=sample_entity.id,
+        error_message="pgq unavailable",
+        expected_db_version=1,
+    )
+
+    stored = await _stored_note_content(session_maker, test_project, sample_entity)
+    assert stored is not None
+    assert stored.file_write_status == "failed"
+    assert stored.last_materialization_error == "pgq unavailable"
+    assert isinstance(stored.last_materialization_attempt_at, datetime)
+    assert stored.db_version == 1
+    assert stored.db_checksum == accepted_checksum
+    assert stored.markdown_content == "# v1"
+    assert await _journal_rows(session_maker, test_project) == []
+    assert await _partition_head(session_maker, test_project) == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settled_status", ["synced", "external_change_detected"])
+async def test_version_bound_failure_marker_overwrites_settled_status_at_same_version(
+    session_maker: Any,
+    test_project: Project,
+    sample_entity: Entity,
+    settled_status: str,
+) -> None:
+    """Retained limit: a same-version row that is already settled is still relabeled failed.
+
+    The version guard only closes the newer-accepted-version window. A row whose
+    bytes already reached storage ('synced') or were flagged as an external change
+    keeps its old behaviour: the marker flips it to 'failed'. That drift is benign
+    and repaired by the next materialization read, so no extra machinery is added.
+    """
+    await _store_note_content(
+        session_maker,
+        test_project,
+        sample_entity,
+        content="# v1\n",
+        db_version=1,
+        file_write_status=settled_status,
+    )
+    settled_checksum = await file_utils.compute_checksum("# v1\n")
+
+    await RepositoryNoteMaterializationFailureMarker(
+        session_maker=session_maker
+    ).mark_note_materialization_failed(
+        project_id=test_project.id,
+        entity_id=sample_entity.id,
+        error_message="pgq unavailable",
+        expected_db_version=1,
+    )
+
+    stored = await _stored_note_content(session_maker, test_project, sample_entity)
+    assert stored is not None
+    assert stored.file_write_status == "failed"
+    assert stored.last_materialization_error == "pgq unavailable"
+    assert (stored.db_version, stored.db_checksum, stored.markdown_content) == (
+        1,
+        settled_checksum,
+        "# v1\n",
+    )
+    assert await _journal_rows(session_maker, test_project) == []
+    assert await _partition_head(session_maker, test_project) == 0

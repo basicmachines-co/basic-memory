@@ -53,8 +53,13 @@ class ScopedSearchService:
         *,
         limit: int,
         offset: int,
+        display_limit: int | None = None,
     ) -> list[SearchIndexRow]:
-        """One ranking over every project in scope."""
+        """One ranking over every project in scope.
+
+        ``display_limit`` hydrates preview text for at most that many leading rows; see
+        ``SearchReader.search``.
+        """
         prepared = prepare_search_query(query)
         if prepared is None:
             return []
@@ -65,7 +70,11 @@ class ScopedSearchService:
             query, prepared.search_text, prepared.retrieval_mode
         )
         return await self.reader.search(
-            prepared, limit=limit, offset=offset, allow_relaxed=allow_relaxed
+            prepared,
+            limit=limit,
+            offset=offset,
+            allow_relaxed=allow_relaxed,
+            display_limit=display_limit,
         )
 
     # --- Hydration, bounded by the scope ---

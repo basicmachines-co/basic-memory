@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import pytest
 from sqlalchemy import text
 
+from basic_memory.mcp.observation_categories import NON_ASSERTION_CATEGORIES
 from basic_memory.mcp.prompts.getting_started import getting_started
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.tools.projects import bm_recent
@@ -39,6 +40,24 @@ def test_server_sets_first_connect_instructions():
     assert "unprompted" not in instructions
     # find refuses an unqualified root path with several projects, like grep and tail (#1634).
     assert "bm_find" in instructions
+
+
+def test_server_instructions_state_which_observation_categories_are_unconfirmed():
+    """The instructions say which observations are proposals, so a proposal stays one.
+
+    Some MCP clients hide server instructions, so the tool descriptions carry the same
+    guidance. The approved sentence is pinned below as a literal: comparing it with the
+    constant that builds it would pass for any reword, which is what this test exists to
+    catch. Only the category names come from the shared list, so they cannot drift.
+    """
+    instructions = mcp.instructions
+    assert instructions is not None
+    assert (
+        "Present idea, hypothesis, question, assumption and open-loop observations "
+        "as ideas or open questions, not as facts or decisions."
+    ) in instructions
+    for category in NON_ASSERTION_CATEGORIES:
+        assert category in instructions
 
 
 # --- recent_activity empty-state (lever 1b, primary) ---

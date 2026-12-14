@@ -914,6 +914,29 @@ async def test_a_link_resolved_into_another_project_is_never_stored(
 
 
 @pytest.mark.asyncio
+async def test_a_link_batch_is_never_cached(
+    cached_app: CachedApp, client: AsyncClient, project_url: str
+) -> None:
+    """Rule: the batch route carries no cached_read dependency, so it never stores or serves.
+
+    An item may depend on another project's names, which the route project's names group
+    does not track, so there is no group a whole batch answer could safely join.
+    """
+    target = await _create(client, project_url, "Batch Link Target")
+    url = f"{project_url}/knowledge/links/resolve-batch"
+    body = {"targets": [{"identifier": "Batch Link Target"}]}
+
+    first = await _query(client, url, body)
+    second = await _query(client, url, body)
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert second.json()["items"][0]["link"]["external_id"] == target["external_id"]
+    assert (_status(first), _status(second)) == (None, None)
+    assert await _stored_entries(cached_app.cache, ReadCacheOperation.link_resolve) == set()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("route", "operation", "earlier_operation"),
     [

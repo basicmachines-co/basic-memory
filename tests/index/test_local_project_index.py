@@ -469,6 +469,114 @@ async def test_local_project_index_indexes_regular_files(
     assert image_entity.checksum == sha256(b"png-ish").hexdigest()
 
 
+async def test_local_project_index_streams_regular_file_checksums_without_loading_bytes(
+    test_project: Project,
+    project_config,
+    entity_repository,
+    session_maker: async_sessionmaker[AsyncSession],
+    config_manager,
+    monkeypatch,
+) -> None:
+    """Project indexing checksums regular files without reading their bytes into memory."""
+    del config_manager
+
+    note_bytes = b"# Note\n\n- [decision] Keep this observation\n"
+    pdf_bytes = b"%PDF-1.4\n" + b"p" * (1024 * 1024)
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"g" * (64 * 1024)
+    bin_bytes = b"\x00\x01\x02\x03" * 4096
+    file_bytes_by_path = {
+        "notes/a.md": note_bytes,
+        "assets/big.pdf": pdf_bytes,
+        "assets/pic.png": png_bytes,
+        "assets/blob.bin": bin_bytes,
+    }
+    for relative_path, data in file_bytes_by_path.items():
+        target = project_config.home / relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    original_read_file_bytes = FileService.read_file_bytes
+
+    async def forbid_regular_file_reads(self: FileService, path: str) -> bytes:
+        assert not str(path).endswith((".pdf", ".png", ".bin")), (
+            f"regular file bytes must not be loaded: {path}"
+        )
+        return await original_read_file_bytes(self, path)
+
+    monkeypatch.setattr(FileService, "read_file_bytes", forbid_regular_file_reads)
+
+    first = await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+        force_full=True,
+        embeddings=False,
+    )
+
+    assert first.enqueued_files == 4
+    file_results = [
+        file_result for batch in first.batch_results for file_result in batch.file_results
+    ]
+    assert len(file_results) == 4
+    assert {file_result.status for file_result in file_results} == {IndexFileJobStatus.processed}
+
+    expected_content_types = {
+        "notes/a.md": "text/markdown",
+        "assets/big.pdf": "application/pdf",
+        "assets/pic.png": "image/png",
+        "assets/blob.bin": "application/octet-stream",
+    }
+    entity_ids: dict[str, int] = {}
+    async with db.scoped_session(session_maker) as session:
+        for relative_path, data in file_bytes_by_path.items():
+            entity = await entity_repository.get_by_file_path(session, relative_path)
+            assert entity is not None, relative_path
+            # Note indexing may inject identity frontmatter, so hash what is on disk
+            # now; regular files must still hold exactly the bytes we wrote.
+            indexed_bytes = (Path(project_config.home) / relative_path).read_bytes()
+            if relative_path.startswith("assets/"):
+                assert indexed_bytes == data, relative_path
+                # Regular-file entities record the bytes the reader metered.
+                assert entity.size == len(data), relative_path
+            assert entity.checksum == sha256(indexed_bytes).hexdigest(), relative_path
+            assert entity.content_type == expected_content_types[relative_path], relative_path
+            entity_ids[relative_path] = entity.id
+        note = await entity_repository.get_by_file_path(session, "notes/a.md")
+        assert note is not None
+        assert [observation.content for observation in note.observations] == [
+            "Keep this observation"
+        ]
+        note_content = await NoteContentRepository(test_project.id).get_by_file_path(
+            session,
+            "notes/a.md",
+        )
+    assert note_content is not None
+    assert "Keep this observation" in note_content.markdown_content
+
+    rewritten_pdf_bytes = b"%PDF-1.4\n" + b"r" * (1024 * 1024)
+    assert len(rewritten_pdf_bytes) == len(pdf_bytes)
+    (project_config.home / "assets" / "big.pdf").write_bytes(rewritten_pdf_bytes)
+
+    second = await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+        embeddings=False,
+    )
+
+    assert second.enqueued_files == 1
+    async with db.scoped_session(session_maker) as session:
+        rewritten_entity = await entity_repository.get_by_file_path(session, "assets/big.pdf")
+        matching_ids = (
+            (await session.execute(Select(Entity.id).where(Entity.file_path == "assets/big.pdf")))
+            .scalars()
+            .all()
+        )
+    assert rewritten_entity is not None
+    assert rewritten_entity.id == entity_ids["assets/big.pdf"]
+    assert rewritten_entity.checksum == sha256(rewritten_pdf_bytes).hexdigest()
+    assert rewritten_entity.size == len(rewritten_pdf_bytes)
+    assert matching_ids == [entity_ids["assets/big.pdf"]]
+
+
 async def test_local_project_index_updates_regular_file_checksum(
     test_project: Project,
     project_config,

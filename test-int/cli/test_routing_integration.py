@@ -108,8 +108,29 @@ def _stub_auto_update(monkeypatch, mcp_mod) -> None:
     monkeypatch.setattr(mcp_mod, "run_auto_update", skipped_auto_update)
 
 
+def _stub_note_events(monkeypatch) -> None:
+    """Keep `bm mcp` routing tests from registering MCP Events on the shared server.
+
+    The command is the local server's composition root, so it registers the default
+    note-events extension on the process-wide `basic_memory.mcp.server.mcp`, and
+    `register_note_events` has no counterpart that removes it. Test-int reuses that
+    server for every MCP client, and a registered extension opens the process's one
+    note change feed in each client lifespan, so a later test holding two client
+    sessions at once failed with "A note change feed is already open in this process".
+    These tests assert routing env only; tests/cli/test_mcp_command.py runs the same
+    registration unstubbed.
+    """
+    import basic_memory.mcp.events as note_events
+
+    monkeypatch.setattr(note_events, "register_default_note_events", lambda server, config: None)
+
+
 class TestMcpCommandRouting:
     """Tests that MCP routing varies by transport."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated_note_events(self, monkeypatch) -> None:
+        _stub_note_events(monkeypatch)
 
     def test_mcp_stdio_does_not_force_local(self, monkeypatch):
         """Stdio transport should not inject explicit local routing env vars."""
