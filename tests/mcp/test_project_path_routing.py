@@ -2359,3 +2359,25 @@ async def test_omitted_project_keeps_the_exact_pin_when_a_permalink_collides(
     assert await project_context.resolve_project_parameter(route.project) == "my-docs"
     with pytest.raises(ProjectConstraintError):
         await project_context.resolve_project_parameter("My Docs")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selector", ["research/2026", "RESEARCH/2026"])
+async def test_local_slash_pin_accepts_its_own_permalink(
+    config_manager, tmp_path, monkeypatch, selector
+):
+    name = "Research/2026"
+    config = config_manager.load_config()
+    config.projects[name] = ProjectEntry(path=str(tmp_path))
+    config_manager.save_config(config)
+    _pin(monkeypatch, name)
+    context = ContextState()
+    await context.set_state(
+        "active_project",
+        ProjectItem(id=1, external_id="research-id", name=name, path=str(tmp_path)).model_dump(),
+    )
+
+    route = await resolve_project_path_route(
+        "notes/x.md", project=selector, project_id=None, context=ctx(context)
+    )
+    assert route == ProjectPathRoute(project=name, path="notes/x.md", stripped=False)

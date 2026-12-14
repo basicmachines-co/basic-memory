@@ -1963,30 +1963,27 @@ async def _refuse_unless_qualified_pin(
     *,
     context: Optional[Context],
 ) -> None:
-    """Accept a qualified spelling only when the row it names is provably the pin.
-
-    A project *name* may itself contain '/', so a spelling that merely ends in
-    the pin's permalink can name a different project: with a pin named 'docs',
-    the addressable project called 'team/docs' is not it. Identity, not the tail
-    of the spelling, decides. Two facts prove it: the addressable row the
-    spelling names carries the pin's own external id, or the spelling is one the
-    pin's own route advertises for it — a cloud session lists its projects by
-    bare name, so an advertised 'workspace/project' alias never appears as a row.
-    """
+    """A slash can belong to a local name or qualify a workspace project."""
     matches = [
         project
         for project in await addressable_projects(context=context)
-        if selector in (project.name, project.permalink)
+        if selector == project.permalink or matches_pin(selector, project.name)
     ]
     if len(matches) > 1:
         raise ProjectConstraintError(
             ambiguous_constraint_message(pinned, selector, [match.name for match in matches])
         )
 
+    # Local rows have no UUID. The unique whole name identifies the pin even
+    # when a client copied its lower-case permalink from the project list.
+    if matches and matches[0].external_id is None:
+        if matches_pin(pinned, matches[0].name):
+            return
+        raise ProjectConstraintError(project_constraint_message(pinned, selector))
+
     identity = await _pinned_project_identity(pinned, context=context)
     if matches:
-        claimed = matches[0]
-        if claimed.external_id == identity.external_id or selector == identity.name:
+        if matches[0].external_id == identity.external_id:
             return
     elif selector in identity.qualified:
         return
