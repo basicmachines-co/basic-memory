@@ -586,3 +586,43 @@ async def test_knowledge_client_resolve_link_raises_other_failures():
             await KnowledgeClient(http_client, "project-123").resolve_link(
                 "[[x]]", source_path="notes/New.md"
             )
+
+
+@pytest.mark.asyncio
+async def test_knowledge_client_get_entity_opts_into_metadata_only():
+    """include_content=false travels as a query param; the default request is unchanged.
+
+    An older server ignores the undeclared param and answers the full body, which the
+    client still validates, so the metadata read keeps its compatibility story.
+    """
+    full_body = {
+        "id": 7,
+        "external_id": "entity-uuid-123",
+        "title": "Plan",
+        "permalink": "notes/plan",
+        "file_path": "notes/Plan.md",
+        "note_type": "note",
+        "content_type": "text/markdown",
+        "content": "# Plan\n\nbody\n",
+        "db_checksum": "d" * 64,
+        "observations": [],
+        "relations": [],
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    }
+    seen: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.url.params))
+        return httpx.Response(200, json=full_body)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://example.test"
+    ) as http_client:
+        client = KnowledgeClient(http_client, "project-123")
+        metadata = await client.get_entity("entity-uuid-123", include_content=False)
+        await client.get_entity("entity-uuid-123")
+
+    assert seen[0] == {"include_content": "false"}
+    assert seen[1] == {}
+    assert metadata.content == "# Plan\n\nbody\n"

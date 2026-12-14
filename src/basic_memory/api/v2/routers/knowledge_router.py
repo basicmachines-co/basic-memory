@@ -1034,7 +1034,12 @@ class NoteSlice:
 
     @classmethod
     def from_values(
-        cls, *, section: str | None, lines: str | None, max_tokens: int | None
+        cls,
+        *,
+        section: str | None,
+        lines: str | None,
+        max_tokens: int | None,
+        include_content: bool = True,
     ) -> "NoteSlice":
         """Validate raw slice params, raising ValueError with the route's 422 message."""
         if section is not None and lines is not None:
@@ -1052,7 +1057,12 @@ class NoteSlice:
             line_range = parse_line_range(lines)
             if line_range is None:
                 raise ValueError(f"Invalid lines range: '{lines}' (expected 'N-M', 'N-', or 'N')")
-        return cls(selector=selector, line_range=line_range, max_tokens=max_tokens)
+        note_slice = cls(selector=selector, line_range=line_range, max_tokens=max_tokens)
+        if not include_content and not note_slice.is_whole_note:
+            raise ValueError(
+                "include_content=false cannot be combined with section, lines or max_tokens."
+            )
+        return note_slice
 
     @classmethod
     def from_query(cls, request: Request) -> "NoteSlice":
@@ -1060,6 +1070,7 @@ class NoteSlice:
         query = request.query_params
         raw_max_tokens = query.get("max_tokens")
         return cls.from_values(
+            include_content=_INCLUDE_CONTENT.validate_python(query.get("include_content", "true")),
             section=query.get("section"),
             lines=query.get("lines"),
             # The route declares max_tokens as an int >= 1; the same validation keeps a
@@ -1075,6 +1086,7 @@ class NoteSlice:
 
 
 _MAX_TOKENS = TypeAdapter(Annotated[int, Field(ge=1)])
+_INCLUDE_CONTENT = TypeAdapter(bool)
 
 
 def _apply_note_slice(result: EntityResponseV2, note_slice: NoteSlice) -> EntityResponseV2:
@@ -1119,6 +1131,8 @@ class NoteSliceRead:
     params: frozenset[str] = frozenset({"section", "lines", "max_tokens"})
 
     def check(self, request: Request) -> None:
+        # The cache strips slice parameters before filling an entry. Validate
+        # the original request here so hits and misses reject the same combinations.
         NoteSlice.from_query(request)
 
     def store(self, response: Response) -> bytes:
@@ -1153,7 +1167,7 @@ async def get_entity_by_id(
     ],
     entity_repository: EntityRepositoryV2ExternalDep,
     note_content_query_service: NoteContentQueryServiceDep,
-    session: SessionDep,
+    session_maker: SessionMakerDep,
     read_cache: ReadCacheDep,
     entity_id: str = Path(..., description="Entity external ID (UUID)"),
     section: str | None = Query(
@@ -1172,6 +1186,12 @@ async def get_entity_by_id(
         description="Approximate token budget; longer content is truncated at a "
         "section or paragraph boundary with an explicit marker and a continue line.",
     ),
+    include_content: bool = Query(
+        True,
+        description="Set false to return entity metadata only: content is null and "
+        "observations/relations are empty. Cannot be combined with section, lines or "
+        "max_tokens.",
+    ),
 ) -> EntityResponseV2:
     """Get an entity by its external ID (UUID).
 
@@ -1183,6 +1203,7 @@ async def get_entity_by_id(
         section: Optional heading selector returning one section slice
         lines: Optional document-absolute line range slice
         max_tokens: Optional token-budget truncation of the returned content
+        include_content: False answers metadata only, without the note body or graph
 
     Returns:
         Complete entity with observations and relations; when a slice param is
@@ -1202,26 +1223,41 @@ async def get_entity_by_id(
         logger.debug("API v2 request: get_entity_by_id entity_id={}", entity_id)
 
         try:
-            note_slice = NoteSlice.from_values(section=section, lines=lines, max_tokens=max_tokens)
+            note_slice = NoteSlice.from_values(
+                section=section, lines=lines, max_tokens=max_tokens, include_content=include_content
+            )
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+
+        if not include_content:
+            metadata = await note_content_query_service.get_entity_metadata_with_read_repair(
+                project_id=project_id,
+                project_external_id=project_external_id,
+                entity_external_id=entity_id,
+                read_cache=read_cache,
+            )
+            if metadata is None:
+                raise HTTPException(
+                    status_code=404, detail=f"Entity with external_id '{entity_id}' not found"
+                )
+            return EntityResponseV2.model_validate(metadata)
 
         note_payload = await note_content_query_service.get_note_entity_payload_with_read_repair(
             project_external_id=project_external_id,
             entity_external_id=entity_id,
-            session=session,
             read_cache=read_cache,
         )
         if note_payload is not None:
             result = entity_response_from_note_content_payload(note_payload)
         else:
-            entity = await entity_repository.get_by_external_id(session, entity_id)
-            if not entity:
-                raise HTTPException(
-                    status_code=404,
-                    detail=f"Entity with external_id '{entity_id}' not found",
-                )
-            result = EntityResponseV2.model_validate(entity)
+            async with db.scoped_session(session_maker) as session:
+                entity = await entity_repository.get_by_external_id(session, entity_id)
+                if not entity:
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Entity with external_id '{entity_id}' not found",
+                    )
+                result = EntityResponseV2.model_validate(entity)
         logger.debug(f"API v2 response: external_id={entity_id}, title='{result.title}'")
         return _apply_note_slice(result, note_slice)
 

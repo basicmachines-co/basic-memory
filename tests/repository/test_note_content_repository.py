@@ -986,3 +986,20 @@ async def test_find_accepted_content_versions_reads_this_notes_journal(
     assert no_history == AcceptedNoteContentVersions(
         newest_db_version=None, matched_db_version=None
     )
+
+
+@pytest.mark.asyncio
+async def test_get_checksum_by_entity_id_reads_only_the_checksum(
+    session_maker, test_project: Project, sample_entity
+):
+    """The metadata read gets the accepted checksum, and None when no row exists."""
+    repository = NoteContentRepository(project_id=test_project.id)
+
+    async with db.scoped_session(session_maker) as session:
+        assert await repository.get_checksum_by_entity_id(session, sample_entity.id) is None
+
+        await repository.create(session, build_note_content_payload(sample_entity.id))
+
+        assert (
+            await repository.get_checksum_by_entity_id(session, sample_entity.id) == "db-checksum-1"
+        )
