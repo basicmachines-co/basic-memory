@@ -51,7 +51,8 @@ class AcceptedObservationWrite:
 
     def source_hash(self) -> str:
         """Hash the persisted fact. Its position and valid time are published separately."""
-        fields = (self.stored_category, self.content, self.context, self.tags)
+        # Legacy rows can store empty metadata where the Markdown parser returns None.
+        fields = (self.stored_category, self.content, self.context or None, self.tags or None)
         return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
 
