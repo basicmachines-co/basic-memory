@@ -141,7 +141,7 @@ class EntityVectorShardPlan:
 
 @dataclass(frozen=True, slots=True)
 class ChunkMetadataUpdate:
-    """A reused chunk whose embedding stays but whose location or fingerprint moved."""
+    """A reused chunk whose embedding stays but whose source location moved."""
 
     row_id: int
     source_row_id: int
@@ -1036,7 +1036,6 @@ def plan_entity_vector_jobs_prefetched(
     if not chunk_records:
         return delete_entity_chunks()
 
-    current_entity_fingerprint = repository._build_entity_fingerprint(chunk_records)
     current_embedding_model = repository._embedding_model_key()
     current_vector_index = repository._semantic_vector_index_name
     existing_by_key = {row.chunk_key: row for row in existing_rows}
@@ -1056,36 +1055,6 @@ def plan_entity_vector_jobs_prefetched(
     ]
     orphan_ids = {row.id for row in existing_rows if not row.has_embedding}
 
-    # Trigger: all persisted chunk metadata already matches this entity's
-    # current fingerprint/model and every chunk still has an embedding.
-    # Why: unchanged entities should stop in prepare instead of paying write
-    # or queue accounting they never actually used.
-    # Outcome: skip-only entities return immediately with zero embedding jobs.
-    skip_unchanged_entity = (
-        len(existing_rows) == built_chunk_records_count
-        and not stale_ids
-        and not orphan_ids
-        and bool(existing_rows)
-        and all(
-            row.entity_fingerprint == current_entity_fingerprint
-            and row.embedding_model == current_embedding_model
-            and row.vector_index in {"", current_vector_index}
-            for row in existing_rows
-        )
-    )
-    if skip_unchanged_entity:
-        prepare_seconds = time.perf_counter() - prepare_start
-        return PreparedEntityVectorSync(
-            entity_id=entity_id,
-            sync_start=sync_start,
-            source_rows_count=source_rows_count,
-            embedding_jobs=[],
-            chunks_total=built_chunk_records_count,
-            chunks_skipped=built_chunk_records_count,
-            entity_skipped=True,
-            prepare_seconds=prepare_seconds,
-        )
-
     metadata_updates: list[ChunkMetadataUpdate] = []
     pending_records: list[VectorChunkRecord] = []
     skipped_chunks_count = 0
@@ -1096,7 +1065,6 @@ def plan_entity_vector_jobs_prefetched(
             continue
 
         same_source_hash = current.source_hash == record["source_hash"]
-        same_entity_fingerprint = current.entity_fingerprint == current_entity_fingerprint
         same_location = (
             current.source_row_id == record["source_row_id"]
             and current.chunk_index == record["chunk_index"]
@@ -1110,9 +1078,8 @@ def plan_entity_vector_jobs_prefetched(
             and same_embedding_model
             and same_vector_index
         ):
-            # The text is unchanged, so the embedding is reused. Only the manifest's
-            # pointer to the (possibly recreated) search row and the fingerprint move.
-            if not same_entity_fingerprint or not same_location:
+            # A sibling edit changes the note fingerprint but leaves this vector valid.
+            if not same_location:
                 metadata_updates.append(
                     ChunkMetadataUpdate(
                         row_id=current.id,
@@ -1124,6 +1091,19 @@ def plan_entity_vector_jobs_prefetched(
             continue
 
         pending_records.append(record)
+
+    if not pending_records and not metadata_updates and not stale_ids:
+        prepare_seconds = time.perf_counter() - prepare_start
+        return PreparedEntityVectorSync(
+            entity_id=entity_id,
+            sync_start=sync_start,
+            source_rows_count=source_rows_count,
+            embedding_jobs=[],
+            chunks_total=built_chunk_records_count,
+            chunks_skipped=built_chunk_records_count,
+            entity_skipped=True,
+            prepare_seconds=prepare_seconds,
+        )
 
     shard_plan = repository._plan_entity_vector_shard(pending_records)
     repository._log_vector_shard_plan(entity_id=entity_id, shard_plan=shard_plan)
@@ -1148,7 +1128,7 @@ def plan_entity_vector_jobs_prefetched(
         stale_deletions=stale_deletions,
         metadata_updates=metadata_updates,
         scheduled_records=scheduled_records,
-        entity_fingerprint=current_entity_fingerprint,
+        entity_fingerprint=repository._build_entity_fingerprint(chunk_records),
         embedding_model=current_embedding_model,
         chunks_total=built_chunk_records_count,
         chunks_skipped=skipped_chunks_count,
@@ -1235,13 +1215,7 @@ async def apply_chunk_metadata_updates(
     entity_fingerprint: str,
     embedding_model: str,
 ) -> None:
-    """Move reused chunks to the current fingerprint and location, set-based.
-
-    Any edit changes the entity fingerprint, so every reused chunk of the note gets
-    an update. One statement per row made an edit to an 8k-chunk note cost 8k
-    database round trips before a single chunk was embedded (#1786). Each batch is
-    one statement, so the round trips scale with the batch count instead.
-    """
+    """Repair moved source pointers in bounded batches after a rewrite (#1786)."""
     timestamp_expr = repository._timestamp_now_expr()
     for start in range(0, len(metadata_updates), CHUNK_METADATA_UPDATE_BATCH_SIZE):
         batch = metadata_updates[start : start + CHUNK_METADATA_UPDATE_BATCH_SIZE]
