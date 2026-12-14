@@ -227,17 +227,24 @@ async def apply_local_wiki_projection(
                 f"Wiki reserved path changed after planning: {delete.path}"
             )
 
-    for write in plan.writes:
-        target = inspection.project_root / write.path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        await write_file_atomic_bytes(target, write.content)
+    # Deletes run before any awaited write, and each re-reads its page right before the
+    # unlink. A person can edit the page while the parent index is being written; a
+    # delete that ran after those awaits would remove their bytes on a stale checksum.
     for delete in plan.deletes:
         target = inspection.project_root / delete.path
+        if sha256(target.read_bytes()).hexdigest() != delete.expected_checksum:
+            raise LocalWikiWriteConflict(
+                f"Wiki reserved path changed after planning: {delete.path}"
+            )
         target.unlink()
         # The folder was removed with its last generated page. Anything else in it
         # (an attachment, an ignored file) keeps the directory on disk.
         if not any(target.parent.iterdir()):
             target.parent.rmdir()
+    for write in plan.writes:
+        target = inspection.project_root / write.path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        await write_file_atomic_bytes(target, write.content)
     return AppliedLocalWikiProjection(
         paths=tuple(write.path for write in plan.writes),
         deleted_paths=tuple(delete.path for delete in plan.deletes),

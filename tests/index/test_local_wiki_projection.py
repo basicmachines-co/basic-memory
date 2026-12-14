@@ -695,3 +695,40 @@ async def test_local_wiki_refuses_a_delete_whose_page_changed_after_planning(
         await apply_local_wiki_projection(inspection, session_maker=session_maker)
     assert (folder / "log.md").read_text(encoding="utf-8") == "# Now my own log\n"
     assert (config_home / "index.md").read_bytes() == original_root
+
+
+@pytest.mark.asyncio
+async def test_local_wiki_never_deletes_a_page_edited_while_indexes_are_written(
+    config_home,
+    session_maker,
+    test_project,
+    monkeypatch,
+):
+    """An edit that lands during the awaited index writes must not be unlinked."""
+    (config_home / "overview.md").write_text("# Overview\n", encoding="utf-8")
+    folder = config_home / "projects"
+    folder.mkdir()
+    (folder / "plan.md").write_text("# Plan\n", encoding="utf-8")
+    initial = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+    await apply_local_wiki_projection(initial, session_maker=session_maker)
+    (folder / "plan.md").rename(config_home / "plan.md")
+    (folder / "index.md").unlink()
+    await _journal_storage_delete(session_maker, test_project, position=1, path="projects/index.md")
+    inspection = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+    assert [delete.path for delete in inspection.plan.deletes] == ["projects/log.md"]
+    assert inspection.plan.writes
+
+    write_file = local_wiki_projection.write_file_atomic_bytes
+
+    async def write_while_a_person_edits(target, content):
+        folder.mkdir(exist_ok=True)
+        (folder / "log.md").write_text("# Typed during the rebuild\n", encoding="utf-8")
+        await write_file(target, content)
+
+    monkeypatch.setattr(
+        local_wiki_projection, "write_file_atomic_bytes", write_while_a_person_edits
+    )
+
+    await apply_local_wiki_projection(inspection, session_maker=session_maker)
+
+    assert (folder / "log.md").read_text(encoding="utf-8") == "# Typed during the rebuild\n"
