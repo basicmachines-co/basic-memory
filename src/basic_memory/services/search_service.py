@@ -651,12 +651,14 @@ class SearchService:
             #   the previous projection, or to none on a first index, and stays retryable.
             try:
                 async with db.scoped_session(self.repository.session_maker) as session:
-                    await self.repository.delete_by_entity_id(entity_id=entity.id, session=session)
                     if entity.is_markdown:
                         await self.index_entity_markdown(
                             entity, replacement_content, session=session
                         )
                     else:
+                        await self.repository.delete_by_entity_id(
+                            entity_id=entity.id, session=session
+                        )
                         await self.index_entity_file(entity, session=session)
             except DBAPIError as error:
                 # Trigger: another refresh of this entity overlapped this one on Postgres
@@ -1230,7 +1232,8 @@ class SearchService:
                 )
             )
 
-        await self.repository.bulk_index_items(rows_to_index, session)
+        async with db.scoped_session(self.repository.session_maker, session) as transaction:
+            await self.repository.replace_entity_rows(entity.id, rows_to_index, transaction)
 
     async def delete_by_permalink(self, permalink: str, search_item_type: SearchItemType):
         """Delete the search row one permalink owns for the given row kind."""

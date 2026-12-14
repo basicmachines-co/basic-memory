@@ -1037,6 +1037,13 @@ class SearchRepositoryBase(ABC):
             )
             logger.debug(f"indexed row {search_index_row}")
 
+    async def replace_entity_rows(
+        self, entity_id: int, rows: list[SearchIndexRow], session: AsyncSession
+    ) -> None:
+        """Publish the full search projection in the caller's transaction."""
+        await self.delete_by_entity_id(entity_id=entity_id, session=session)
+        await self.bulk_index_items(rows, session)
+
     async def bulk_index_items(
         self, search_index_rows: List[SearchIndexRow], session: AsyncSession | None = None
     ) -> None:
