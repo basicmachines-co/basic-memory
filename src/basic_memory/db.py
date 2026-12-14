@@ -212,6 +212,21 @@ async def pin_sqlite_read_snapshot(session: AsyncSession) -> None:
     SELECT until the enclosing scope commits or rolls back. It takes no write
     lock, so concurrent writers and other readers are unaffected.
     """
+    await _begin_sqlite_transaction(session, write=False)
+
+
+async def begin_sqlite_projection_write(session: AsyncSession) -> None:
+    """Keep SQLite's writer slot across the read and write halves of a diff.
+
+    The old unconditional DELETE acquired it before inspecting existing rows.
+    Two publishers that both read an empty projection first could otherwise
+    insert the same facts twice. PostgreSQL serializes on the note generation.
+    """
+    if session.get_bind().dialect.name == "sqlite":
+        await _begin_sqlite_transaction(session, write=True)
+
+
+async def _begin_sqlite_transaction(session: AsyncSession, *, write: bool) -> None:
     connection = await session.connection()
     raw_connection = await connection.get_raw_connection()
     # aiosqlite.Connection, whose flag tracks the driver-level transaction: true once
@@ -222,7 +237,7 @@ async def pin_sqlite_read_snapshot(session: AsyncSession) -> None:
     # transaction within a transaction".
     if driver_connection.in_transaction:
         return
-    await connection.exec_driver_sql("BEGIN")
+    await connection.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
 
 
 _SQLITE_SYNCHRONOUS = {"OFF", "NORMAL", "FULL", "EXTRA"}
