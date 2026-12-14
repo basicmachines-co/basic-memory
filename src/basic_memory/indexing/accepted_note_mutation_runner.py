@@ -1057,13 +1057,21 @@ async def _run_accepted_note_update(
             data=request.data,
             dependencies=dependencies,
         )
-    await reject_conflicting_accepted_note_file_path(
-        session,
-        project_id=project.id,
-        file_path=data.file_path,
-        allowed_entity_external_id=request.entity_external_id,
-        dependencies=dependencies,
-    )
+    # Trigger: the resolved path is exactly the one the refreshed entity already owns.
+    # Why: entity.file_path is unique per project (uix_entity_file_path_project), so a
+    #     lookup by that exact path can only find this entity, which the caller is
+    #     allowed to write; the conflict scan cannot reject and would be a wasted read
+    #     under the note lock. Any relocation, case variant or other path still scans.
+    # Outcome: unchanged-path PUTs skip the lookup; every other mutation keeps it.
+    unchanged_path = entity is not None and data.file_path == entity.file_path
+    if not unchanged_path:
+        await reject_conflicting_accepted_note_file_path(
+            session,
+            project_id=project.id,
+            file_path=data.file_path,
+            allowed_entity_external_id=request.entity_external_id,
+            dependencies=dependencies,
+        )
     if existing_file_path is not None and data.file_path != existing_file_path:
         await reject_equivalent_note_file_path_on_rename(
             session,
