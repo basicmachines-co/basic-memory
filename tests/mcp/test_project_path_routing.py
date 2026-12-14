@@ -2138,11 +2138,13 @@ async def test_strict_pin_proves_an_id_by_resolving_the_pin_only(multi_project_c
     assert resolved == ["main"]
 
 
-def _pin_resolver(external_id: str):
+def _pin_resolver(external_id: str, *, name: str | None = None):
     """A get_active_project stand-in that answers for the pin only."""
 
     async def resolve(client, project=None, context=None, headers=None):
-        return ProjectItem(id=1, external_id=external_id, name=project or "main", path="/tmp/pin")
+        return ProjectItem(
+            id=1, external_id=external_id, name=name or project or "main", path="/tmp/pin"
+        )
 
     return resolve
 
@@ -2362,25 +2364,24 @@ async def test_omitted_project_keeps_the_exact_pin_when_a_permalink_collides(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("selector", ["research/2026", "RESEARCH/2026"])
+@pytest.mark.parametrize("pin", ["Research/2026", "11111111-1111-1111-1111-111111111111"])
+@pytest.mark.parametrize("selector", ["Research/2026", "research/2026", "RESEARCH/2026"])
 async def test_local_slash_pin_accepts_its_own_permalink(
-    config_manager, tmp_path, monkeypatch, selector
+    config_manager, tmp_path, monkeypatch, selector, pin
 ):
     name = "Research/2026"
     config = config_manager.load_config()
     config.projects[name] = ProjectEntry(path=str(tmp_path))
     config_manager.save_config(config)
-    _pin(monkeypatch, name)
-    context = ContextState()
-    await context.set_state(
-        "active_project",
-        ProjectItem(id=1, external_id="research-id", name=name, path=str(tmp_path)).model_dump(),
-    )
+    _pin(monkeypatch, pin)
 
-    route = await resolve_project_path_route(
-        "notes/x.md", project=selector, project_id=None, context=ctx(context)
+    monkeypatch.setattr(
+        project_context,
+        "get_active_project",
+        _pin_resolver("11111111-1111-1111-1111-111111111111", name=name),
     )
-    assert route == ProjectPathRoute(project=name, path="notes/x.md", stripped=False)
+    route = await resolve_project_path_route("notes/x.md", project=selector, project_id=None)
+    assert route == ProjectPathRoute(project=pin, path="notes/x.md", stripped=False)
 
 
 @pytest.mark.asyncio

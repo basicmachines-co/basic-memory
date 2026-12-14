@@ -1972,7 +1972,10 @@ async def _refuse_unless_qualified_pin(
     # Local rows have no UUID. The unique whole name identifies the pin even
     # when a client copied its lower-case permalink from the project list.
     if matches and matches[0].external_id is None:
-        if matches_pin(pinned, matches[0].name):
+        pin_name = pinned
+        if project_uuid(pinned):
+            pin_name = (await _pinned_project_identity(pinned, context=context)).name
+        if matches_pin(pin_name, matches[0].name):
             return
         raise ProjectConstraintError(project_constraint_message(pinned, selector))
 
