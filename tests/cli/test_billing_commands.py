@@ -9,6 +9,7 @@ import re
 from unittest.mock import Mock, patch
 
 import pytest
+from fastmcp.exceptions import ToolError
 from typer.testing import CliRunner
 
 from basic_memory.cli.app import app
@@ -416,15 +417,33 @@ class TestBillingUsageWorkspaceChoice:
         assert "workspace: team-beta" in _plain(result.stdout)
         assert "url" not in captured
 
-    def test_workspace_listing_failure_reports_and_never_falls_back(self):
+    @pytest.mark.parametrize(
+        "listing_error",
+        [
+            # The real failure modes: `call_get` raises fastmcp ToolError for a
+            # rejected credential (HTTPStatusError) and for an unreachable host
+            # (TransportError), before any billing request is attempted.
+            ToolError(
+                "Authentication failed: the configured cloud API key was rejected by the server."
+            ),
+            ToolError(
+                "Request timed out (ReadTimeout): the server did not respond to "
+                "GET /workspaces/ within 30s"
+            ),
+            RuntimeError("Workspace discovery requires OAuth login."),
+        ],
+    )
+    def test_workspace_listing_failure_reports_and_never_falls_back(self, listing_error):
         result, captured = _invoke(
             ["usage", "--workspace", "acme"],
             payload=USAGE_PLAN_RESPONSE,
-            workspaces=RuntimeError("Workspace discovery requires OAuth login."),
+            workspaces=listing_error,
         )
 
         assert result.exit_code == 1
-        assert "Workspace discovery requires OAuth login." in _plain(result.stdout)
+        # The Cloud's reason is reported, not a traceback from the failed listing.
+        assert _plain(str(listing_error)) in _plain(result.stdout)
+        assert "Traceback" not in result.output
         # A failed listing never turns into a billing request for another tenant.
         assert "url" not in captured
 

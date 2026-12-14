@@ -154,9 +154,12 @@ def _read_usage(workspace: Optional[str]) -> BillingUsageResponse:
         tenant_id = run_with_cleanup(_resolve_tenant_id(workspace))
     except typer.Exit:
         raise
-    except RuntimeError as error:
-        # Trigger: workspace listing needs credentials the run does not have, or
-        # the listing itself failed.
+    except Exception as error:
+        # Trigger: resolving a slug/name needs the workspace listing, and it failed:
+        # no credential this run can use, the Cloud rejected the API key, or the
+        # host was unreachable. `call_get` raises fastmcp ToolError for
+        # HTTPStatusError and TransportError, so catching RuntimeError alone let a
+        # rejected key escape as a traceback.
         # Why: falling back to another workspace would show the wrong tenant's
         # usage, so there is no fallback and no retry.
         # Outcome: report the reason and stop without touching the billing route.
