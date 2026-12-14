@@ -7,7 +7,6 @@ from itertools import batched
 from typing import Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer
 
 from basic_memory import db
 from basic_memory.models import NoteSection
@@ -108,11 +107,10 @@ class NoteSectionRepository(Repository[NoteSection]):
         # A literal slash and nested headings can produce the same joined path.
         # Keep all candidates in document order, including legacy duplicate rows.
         existing: dict[tuple[str, str, int, int], deque[NoteSection]] = defaultdict(deque)
-        # Avoid transferring the entire ancestor path for every nested heading.
         query = (
             self.select()
             .where(NoteSection.entity_id == entity_id)
-            .options(defer(NoteSection.heading_path))
+            .execution_options(populate_existing=True)
             .order_by(NoteSection.start_line)
         )
         for row in await session.scalars(query):
@@ -124,9 +122,11 @@ class NoteSectionRepository(Repository[NoteSection]):
             digest = heading_path_digest(section.heading_path)
             key = (digest, section.heading, section.level, section.duplicate_index)
             if matches := existing.get(key):
-                # Only changed coordinates need flushing. An append usually
-                # extends the last section and its ancestors.
+                # A damaged path can still have the expected cached digest.
+                # Restore it even if none of the coordinates moved.
                 row = matches.popleft()
+                if row.heading_path != section.heading_path:
+                    row.heading_path = section.heading_path
                 if (row.start_line, row.end_line, row.start_offset, row.end_offset) == (
                     section.start_line,
                     section.end_line,

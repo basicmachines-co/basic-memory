@@ -498,3 +498,27 @@ async def test_reconcile_sections_keeps_survivors_and_moves_their_ranges(
         10,
         27,
     )
+
+
+@pytest.mark.asyncio
+async def test_republish_repairs_path_even_if_cached_digest_matches(
+    sample_entity: Entity, session_maker: async_sessionmaker[AsyncSession]
+):
+    repository = NoteSectionRepository(project_id=sample_entity.project_id)
+    await _add_note_content_generation(session_maker, sample_entity, generation=1)
+    section = _section("Topic", heading_path="Spec/Topic")
+    async with db.scoped_session(session_maker) as session:
+        await repository.replace_sections_for_generation(
+            session, entity_id=sample_entity.id, generation=1, sections=[section]
+        )
+        [row] = await repository.find_by_entity(session, sample_entity.id)
+        row.heading_path = "broken"
+
+    async with db.scoped_session(session_maker) as session:
+        await repository.replace_sections_for_generation(
+            session, entity_id=sample_entity.id, generation=1, sections=[section]
+        )
+
+    async with db.scoped_session(session_maker) as session:
+        [repaired] = await repository.find_by_entity(session, sample_entity.id)
+        assert repaired.heading_path == section.heading_path
