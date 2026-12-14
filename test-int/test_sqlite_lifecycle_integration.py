@@ -59,7 +59,7 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
     pool_waiters = 0
     peak_pool_waiters = 0
     slowest_burst = 0.0
-    busy_wait = 0.0
+    waited_for_lock = 0.0
 
     started = time.monotonic()
     try:
@@ -183,23 +183,26 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
         #   HELD_LOCK_SECONDS turns this red.
 
         async def insert_after_wait(note_id: int) -> None:
+            nonlocal waited_for_lock
             async with engine.begin() as connection:
+                # Timed from here, so the measurement covers the wait for the write lock
+                # alone: a holder that never takes it leaves this near zero.
+                lock_wait_started = time.monotonic()
                 await connection.execute(insert_note, {"id": note_id, "body": "searchable note"})
+                waited_for_lock = time.monotonic() - lock_wait_started
 
         async with engine.connect() as holder:
             await holder.exec_driver_sql("BEGIN IMMEDIATE")
             await holder.execute(insert_note, {"id": 10_000, "body": "searchable note"})
-            hold_started = time.monotonic()
             blocked = asyncio.create_task(insert_after_wait(10_001))
             await asyncio.sleep(HELD_LOCK_SECONDS)
             await holder.commit()
             await blocked
-            busy_wait = time.monotonic() - hold_started
-        assert busy_wait >= HELD_LOCK_SECONDS, (
-            f"the blocked writer returned before the write lock was released, {busy_wait:.2f}s"
+        assert waited_for_lock >= HELD_LOCK_SECONDS, (
+            f"the writer never waited for the write lock, only {waited_for_lock:.2f}s"
         )
-        assert busy_wait < BUSY_TIMEOUT_SECONDS, (
-            f"the blocked writer waited {busy_wait:.2f}s, at the busy budget instead of through it"
+        assert waited_for_lock < BUSY_TIMEOUT_SECONDS, (
+            f"the writer waited {waited_for_lock:.2f}s, at the busy budget instead of through it"
         )
 
         async with engine.connect() as connection:
@@ -213,7 +216,7 @@ async def test_file_sqlite_concurrent_writes_commit_and_dispose(tmp_path: Path) 
             f"pool={type(engine.pool).__name__} connections={connections} "
             f"pool_width={pool_width} writers={WRITERS_PER_ROUND} rounds={ROUNDS} "
             f"peak_in_flight={peak_in_flight} peak_pool_waiters={peak_pool_waiters} "
-            f"slowest_burst={slowest_burst:.2f}s busy_wait={busy_wait:.2f}s "
+            f"slowest_burst={slowest_burst:.2f}s waited_for_lock={waited_for_lock:.2f}s "
             f"elapsed={time.monotonic() - started:.2f}s"
         )
 
