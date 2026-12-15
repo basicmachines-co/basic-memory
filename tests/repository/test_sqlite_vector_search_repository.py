@@ -2844,14 +2844,16 @@ async def test_oversized_chunk_splits_and_neighbours_stay_ready_and_searchable(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 120}], indirect=True)
-async def test_irreducible_chunk_stays_pending_and_reports_only_its_entity(
+async def test_irreducible_chunk_stays_pending_and_neighbours_self_heal_next_pass(
     search_repository,
     fake_embedding_endpoint,
 ):
-    """An input that cannot fit keeps its row pending and is reported as a failed entity.
+    """An input that cannot fit keeps its row pending while its neighbours stay usable.
 
-    The neighbour's rows are already ``ready`` when the flush raises, so they stay
-    searchable even though the batch result names the flush's entities.
+    Both entities are one chunk each, so they share the failing flush and the unchanged
+    failure path names both of them (``affected_entity_ids`` is every entity whose job
+    was in that flush). The neighbour's rows are already ``ready`` and searchable when
+    the flush raises, and a later pass stamps its checksum without rewriting a vector.
     """
     provider = PrefixingEmbeddingProvider(
         OpenAIEmbeddingProvider(
@@ -2886,28 +2888,36 @@ async def test_irreducible_chunk_stays_pending_and_reports_only_its_entity(
             entity_id=3004,
             title="Irreducible",
             permalink="specs/irreducible",
-            content_stems="auth session token detail " * 60,
+            # One chunk that splits, whose halves still exceed the endpoint's budget.
+            content_stems="auth session token detail " * 12,
         )
     )
 
     result = await search_repository.sync_entity_vectors_batch([3003, 3004])
 
     # The neighbour is embedded and searchable; its row is never rolled back.
-    assert {row["embedding_status"] for row in await _manifest_state(search_repository, 3003)} == {
-        "ready"
-    }
+    published = await _manifest_state(search_repository, 3003)
+    assert {row["embedding_status"] for row in published} == {"ready"}
     neighbour_hits = await search_repository.search(
         search_text="schema",
         retrieval_mode=SearchRetrievalMode.VECTOR,
         limit=10,
     )
     assert 3003 in {hit.id for hit in neighbour_hits}
-    # The irreducible entity is reported, and its rows keep waiting.
-    assert result.entities_failed == 1
-    assert result.failed_entity_ids == (3004,)
+    # The failure path reports every entity whose job was in the failing flush.
+    assert result.entities_failed == 2
+    assert result.failed_entity_ids == (3003, 3004)
     assert result.sample_errors
-    # Only the rows that cannot fit keep waiting; the ones that fit did embed.
-    irreducible_statuses = {
-        row["embedding_status"] for row in await _manifest_state(search_repository, 3004)
+    # The irreducible entity's only row keeps waiting.
+    assert {row["embedding_status"] for row in await _manifest_state(search_repository, 3004)} == {
+        "pending"
     }
-    assert "pending" in irreducible_statuses
+
+    # Trigger: the neighbour is re-prepared on the next pass because its checksum stamp
+    # was deferred with the failed flush. Why: its rows are already ready, so the pass
+    # writes nothing and only stamps. Outcome: the entity reports synced with its row,
+    # checksum and vector untouched.
+    healed = await search_repository.sync_entity_vectors_batch([3003])
+    assert healed.entities_synced == 1
+    assert healed.failed_entity_ids == ()
+    assert await _manifest_state(search_repository, 3003) == published

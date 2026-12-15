@@ -28,8 +28,8 @@ from basic_memory.repository.embedding_provider import (
 )
 from basic_memory.repository.semantic_errors import SemanticEmbeddingInputTooLongError
 
-# Smallest piece a split produces. Below it, more requests cannot make progress: the
-# endpoint already rejected a larger piece of the same text.
+# Smallest input a split still cuts. At or below it, halving only produces two pieces
+# the endpoint has no better reason to accept, and the depth cap bounds the rest.
 MIN_OVERFLOW_SPLIT_CHARS = 256
 # Bisection depth cap. It bounds the work at one request per batch node instead of an
 # unbounded loop when an endpoint rejects inputs for a reason the split cannot fix.
@@ -168,8 +168,14 @@ async def _reduce_rejected(
         return left + right
 
     text = texts[0]
-    # Trigger: nothing is left to cut, so this input cannot fit however it is partitioned.
-    if len(text) < 2 * MIN_OVERFLOW_SPLIT_CHARS:
+    # Trigger: the input is already at or below the smallest piece worth sending, so a
+    #          halving only produces two pieces the endpoint has no better reason to
+    #          accept.
+    # Why: rejection of a larger piece does not imply a smaller piece of the same text
+    #      fails, so the floor, not the rejection, is what stops the split; without it a
+    #      caller could split forever on an input that never fits.
+    # Outcome: the input is reported as irreducible and its manifest row keeps waiting.
+    if len(text) <= MIN_OVERFLOW_SPLIT_CHARS:
         return [None]
 
     counters.split_operations += 1

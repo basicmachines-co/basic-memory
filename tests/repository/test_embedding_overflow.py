@@ -111,8 +111,8 @@ async def test_irreducible_input_is_none_and_neighbours_still_embed(fake_embeddi
     """An input no split can fit is reported, and the rest of the batch is kept."""
     provider = _provider(fake_embedding_endpoint.base_url)
     chunks, _overlong_index = _mixed_batch()
-    # Over the budget, but shorter than the smallest splittable piece: the budget is
-    # below the prefix plus that piece, so no partition of this text can fit.
+    # Over the budget and long enough to split once; its two halves still do not fit,
+    # land at the floor, and stay irreducible.
     irreducible_chunk = "auth session token detail " * 12 + "login retry budget"
 
     isolated = await embed_texts_isolating_overflow(
@@ -124,17 +124,33 @@ async def test_irreducible_input_is_none_and_neighbours_still_embed(fake_embeddi
     assert isolated.vectors[0] == [1.0, 0.0, 0.0, 0.0]
     assert isolated.vectors[2] == [0.0, 1.0, 0.0, 0.0]
     assert len(isolated.vectors) == 3
-    # Retries stay bounded: one request per bisection node, never a retry of a piece
-    # the size floor already ruled out.
-    assert len(fake_embedding_endpoint.requests) == 5
+    # Retries stay bounded: one request per bisection node, plus the one split attempt.
+    assert len(fake_embedding_endpoint.requests) == 8
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 300}], indirect=True)
-async def test_split_chunk_without_a_fitting_part_is_irreducible(fake_embedding_endpoint):
-    """A chunk that splits into parts which still do not fit is one irreducible input."""
+@pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 200}], indirect=True)
+async def test_chunk_below_twice_the_floor_is_still_split(fake_embedding_endpoint):
+    """A 300-char chunk over a 200-char budget splits: its parts fit, so it must not fail.
+
+    The floor is the smallest input worth cutting, not twice it: a rejected 300-char
+    input still halves into two 150-char parts that the endpoint accepts.
+    """
     provider = _provider(fake_embedding_endpoint.base_url)
-    text = "auth session token detail " * 28  # long enough to split, too long per part
+
+    isolated = await embed_texts_isolating_overflow(provider, ["x" * 300])
+
+    assert isolated.vectors == ([0.0, 0.0, 0.0, 1.0],)
+    # The rejected batch, then the two parts in one request.
+    assert len(fake_embedding_endpoint.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 10}], indirect=True)
+async def test_split_chunk_without_a_fitting_part_is_irreducible(fake_embedding_endpoint):
+    """A chunk whose parts never fit, at any depth, is one irreducible input."""
+    provider = _provider(fake_embedding_endpoint.base_url)
+    text = "auth session token detail " * 28
 
     isolated = await embed_texts_isolating_overflow(provider, [text])
 
