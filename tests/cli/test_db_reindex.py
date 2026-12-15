@@ -1091,28 +1091,59 @@ async def test_reindex_still_refuses_a_configured_cloud_project(app_config, conf
 
 
 class _EmbeddingProvider:
-    """A 384-dimensional stub: embeds locally and never loads a model."""
+    """A 384-dimensional stub: embeds locally, never loads a model, counts the work."""
 
     model_name = "stub-384"
     dimensions = 384
 
+    def __init__(self) -> None:
+        self.embed_calls = 0
+
     async def embed_query(self, text: str) -> list[float]:
+        self.embed_calls += 1
         return [0.1] * self.dimensions
 
     async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        self.embed_calls += len(texts)
         return [[0.1] * self.dimensions for _ in texts]
 
 
 class _NoEmbeddingProvider(_EmbeddingProvider):
-    """The same provider, failing the test if anything embeds."""
+    """The same provider, counting and refusing every embedding.
+
+    Counting matters: the indexing pipeline records a failed chunk instead of
+    propagating a provider error, so a count is what proves nothing embedded.
+    """
 
     @override
     async def embed_query(self, text: str) -> list[float]:
+        self.embed_calls += 1
         raise AssertionError("a search-only reindex must not embed a query")
 
     @override
     async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        self.embed_calls += len(texts)
         raise AssertionError("a search-only reindex must not embed documents")
+
+
+def _patch_embedding_provider(monkeypatch, provider):
+    """Make every CLI search repository use ``provider``.
+
+    `create_search_repository` resolves the provider itself and injects it into
+    `SQLiteSearchRepository`, so patching the repository's own default factory would
+    never take effect. Returns the constructions the CLI made, so a test can show the
+    patch was live rather than inert.
+    """
+    from basic_memory.repository import search_repository
+
+    constructed: list[object] = []
+
+    def create(_config):
+        constructed.append(provider)
+        return provider
+
+    monkeypatch.setattr(search_repository, "create_embedding_provider", create)
+    return constructed
 
 
 def _write_note(config_home) -> None:
@@ -1195,13 +1226,9 @@ def test_reindex_search_keeps_vectors_built_at_another_dimension(
     a search-only run can never rebuild them.
     """
     from basic_memory.cli.commands.command_utils import run_with_cleanup
-    from basic_memory.repository import sqlite_search_repository
 
-    monkeypatch.setattr(
-        sqlite_search_repository,
-        "create_embedding_provider",
-        lambda _config: _NoEmbeddingProvider(),
-    )
+    provider = _NoEmbeddingProvider()
+    constructed = _patch_embedding_provider(monkeypatch, provider)
     _write_note(config_home)
     # The CLI opens its own sessions against the persistent database, not the
     # in-memory engine the SQLite fixtures hand out.
@@ -1229,6 +1256,10 @@ def test_reindex_search_keeps_vectors_built_at_another_dimension(
     assert "float[1024]" in vector_sql
     assert vector_rows == 1
     assert (ready, pending) == (1, 0)
+    # The refusing provider really was the one these runs built repositories with, and
+    # neither run embedded: a search-only reindex has no embedding pass to rebuild with.
+    assert constructed
+    assert provider.embed_calls == 0
 
 
 @pytest.mark.usefixtures("engine_factory")
@@ -1242,13 +1273,9 @@ def test_reindex_embeddings_full_rebuilds_storage_built_at_another_dimension(
     so the rebuild has to happen before that sweep, not after it.
     """
     from basic_memory.cli.commands.command_utils import run_with_cleanup
-    from basic_memory.repository import sqlite_search_repository
 
-    monkeypatch.setattr(
-        sqlite_search_repository,
-        "create_embedding_provider",
-        lambda _config: _EmbeddingProvider(),
-    )
+    provider = _EmbeddingProvider()
+    constructed = _patch_embedding_provider(monkeypatch, provider)
     _write_note(config_home)
     run_with_cleanup(db.shutdown_db())
 
@@ -1272,3 +1299,6 @@ def test_reindex_embeddings_full_rebuilds_storage_built_at_another_dimension(
     assert vector_rows >= 1
     assert ready >= 1
     assert pending == 0
+    # The rebuild re-embedded through the patched provider, not a real model.
+    assert constructed
+    assert provider.embed_calls >= 1
