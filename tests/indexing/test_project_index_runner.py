@@ -367,3 +367,48 @@ async def test_run_project_index_coordinator_records_fanout_failure_before_rerai
             "fan-out failed",
         )
     ]
+
+
+@pytest.mark.asyncio
+async def test_run_project_index_coordinator_bounds_batches_by_the_byte_budget() -> None:
+    events: list[str] = []
+    observed_files = (
+        RuntimeObservedIndexFile(path="notes/a.md", checksum="a", size=10),
+        RuntimeObservedIndexFile(path="notes/b.md", checksum="b", size=10),
+        RuntimeObservedIndexFile(path="notes/c.md", checksum="c", size=10),
+    )
+
+    class ObservedFileSource:
+        async def list_observed_index_files(self) -> tuple[RuntimeObservedIndexFile, ...]:
+            events.append("list")
+            return observed_files
+
+    workflow_starter = FakeWorkflowStarter(events)
+    batch_enqueuer = FakeBatchEnqueuer(events)
+
+    result = await run_project_index_coordinator(
+        project_index_request(),
+        coordinator_job_id=11,
+        observed_file_source=ObservedFileSource(),
+        change_detector=FakeChangeDetector(
+            events,
+            ChangeReport(new_files=[observed_file.path for observed_file in observed_files]),
+        ),
+        maintenance_runner=FakeProjectIndexMaintenanceRunner(events),
+        moved_entity_search_refresher=FakeMovedEntitySearchRefresher(events),
+        workflow_starter=workflow_starter,
+        batch_enqueuer=batch_enqueuer,
+        fanout_failure_recorder=FakeFanoutFailureRecorder(events),
+        batch_size=10,
+        batch_max_bytes=20,
+    )
+
+    assert [queued.file_paths for queued in batch_enqueuer.requests] == [
+        ("notes/a.md", "notes/b.md"),
+        ("notes/c.md",),
+    ]
+    assert [queued.batch_index for queued in batch_enqueuer.requests] == [0, 1]
+    assert [queued.batch_count for queued in batch_enqueuer.requests] == [2, 2]
+    assert result.enqueued_batches == 2
+    assert result.total_files == 3
+    assert workflow_starter.batch_count == 2

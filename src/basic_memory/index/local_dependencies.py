@@ -236,6 +236,9 @@ class LocalIndexProjectDependencies:
     link_resolver: RelationTargetBatchResolver
     search_service: LocalIndexSearchService
     entity_service: LocalIndexEntityService
+    # Configured byte budget for one project-index file batch; None leaves the
+    # coordinator's count-only plan.
+    index_batch_max_bytes: int | None = None
     external_vector_cleaner: ProjectIndexExternalVectorCleaner | None = None
 
 
@@ -863,5 +866,6 @@ async def build_local_index_project_dependencies(
         link_resolver=bulk_link_resolver,
         search_service=search_service,
         entity_service=entity_service,
+        index_batch_max_bytes=app_config.index_batch_max_bytes,
         external_vector_cleaner=search_repository,
     )

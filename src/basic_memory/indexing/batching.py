@@ -7,6 +7,49 @@ from collections.abc import Mapping, Sequence
 from basic_memory.indexing.models import IndexBatch, IndexFileMetadata
 
 
+def plan_index_batch_ranges(
+    sizes: Sequence[int | None],
+    *,
+    max_files: int,
+    max_bytes: int | None = None,
+) -> tuple[range, ...]:
+    """Group consecutive positions into batches bounded by file count and total bytes.
+
+    Positions keep the caller's order: nothing is sorted here. ``max_bytes=None``
+    leaves only the count bound. A position with an unknown size costs no bytes, so
+    it never splits a batch on its own and is never dropped; the count bound still
+    applies to it. One file larger than ``max_bytes`` gets a batch of its own that
+    may exceed the budget.
+    """
+    if max_files <= 0:
+        raise ValueError("max_files must be greater than zero")
+    if max_bytes is not None and max_bytes <= 0:
+        raise ValueError("max_bytes must be greater than zero")
+
+    batches: list[range] = []
+    start = 0
+    held_bytes = 0
+    for position, size in enumerate(sizes):
+        file_bytes = max(size, 0) if size is not None else 0
+        # Trigger: the active batch already holds max_files entries, or this file
+        #   would push its total bytes past the budget.
+        # Why: the batch reader keeps every loaded file alive until the batch is
+        #   indexed, so retention is the batch's total bytes, not its file count (#382).
+        # Outcome: close the batch here and start the next one at this file, so an
+        #   oversized file ends up alone and is never merged into a neighbour.
+        if position > start and (
+            position - start >= max_files
+            or (max_bytes is not None and held_bytes + file_bytes > max_bytes)
+        ):
+            batches.append(range(start, position))
+            start = position
+            held_bytes = 0
+        held_bytes += file_bytes
+    if start < len(sizes):
+        batches.append(range(start, len(sizes)))
+    return tuple(batches)
+
+
 def build_index_batches(
     paths: Sequence[str],
     metadata_by_path: Mapping[str, IndexFileMetadata],
@@ -15,49 +58,22 @@ def build_index_batches(
     max_bytes: int,
 ) -> list[IndexBatch]:
     """Build deterministic batches bounded by file count and total bytes."""
-    if max_files <= 0:
-        raise ValueError("max_files must be greater than zero")
-    if max_bytes <= 0:
-        raise ValueError("max_bytes must be greater than zero")
-
     ordered_paths = sorted(paths)
-    batches: list[IndexBatch] = []
-    current_paths: list[str] = []
-    current_bytes = 0
-
+    ordered_sizes: list[int] = []
     for path in ordered_paths:
         metadata = metadata_by_path.get(path)
         if metadata is None:
             raise KeyError(f"Missing metadata for path: {path}")
+        ordered_sizes.append(max(metadata.size, 0))
 
-        file_bytes = max(metadata.size, 0)
-
-        # Trigger: the next file would overflow the active batch.
-        # Why: keep batches memory-bounded and predictable for both local and remote callers.
-        # Outcome: flush the current batch before placing the next file.
-        if current_paths and (
-            len(current_paths) >= max_files or current_bytes + file_bytes > max_bytes
-        ):
-            batches.append(IndexBatch(paths=current_paths, total_bytes=current_bytes))
-            current_paths = []
-            current_bytes = 0
-
-        # Trigger: one file is larger than the configured byte budget.
-        # Why: we still need to index it, but splitting a single file is out of scope.
-        # Outcome: emit a dedicated single-file batch that may exceed max_bytes.
-        if file_bytes > max_bytes:
-            batches.append(IndexBatch(paths=[path], total_bytes=file_bytes))
-            continue
-
-        current_paths.append(path)
-        current_bytes += file_bytes
-
-        if len(current_paths) >= max_files or current_bytes == max_bytes:
-            batches.append(IndexBatch(paths=current_paths, total_bytes=current_bytes))
-            current_paths = []
-            current_bytes = 0
-
-    if current_paths:
-        batches.append(IndexBatch(paths=current_paths, total_bytes=current_bytes))
-
-    return batches
+    return [
+        IndexBatch(
+            paths=[ordered_paths[position] for position in batch_range],
+            total_bytes=sum(ordered_sizes[position] for position in batch_range),
+        )
+        for batch_range in plan_index_batch_ranges(
+            ordered_sizes,
+            max_files=max_files,
+            max_bytes=max_bytes,
+        )
+    ]

@@ -1,7 +1,9 @@
 """Tests for deterministic indexing batch planning."""
 
+import pytest
+
 from basic_memory.indexing.models import IndexFileMetadata
-from basic_memory.indexing.batching import build_index_batches
+from basic_memory.indexing.batching import build_index_batches, plan_index_batch_ranges
 
 
 def test_build_index_batches_respects_max_files() -> None:
@@ -83,3 +85,62 @@ def test_build_index_batches_is_deterministic() -> None:
         ["notes/a.md", "notes/b.md"],
         ["notes/c.md"],
     ]
+
+
+def test_plan_index_batch_ranges_keeps_caller_order() -> None:
+    sizes = [50, 10, 40, 20]
+
+    ranges = plan_index_batch_ranges(sizes, max_files=10, max_bytes=70)
+
+    # Nothing is sorted: the caller's 50, 10, 40, 20 order decides the groups
+    # (sorting first would give [10, 20, 40] then [50]).
+    assert ranges == (range(0, 2), range(2, 4))
+
+
+def test_plan_index_batch_ranges_count_bound_without_byte_budget() -> None:
+    ranges = plan_index_batch_ranges([10, 10, 10, 10, 10], max_files=2)
+
+    assert ranges == (range(0, 2), range(2, 4), range(4, 5))
+
+
+def test_plan_index_batch_ranges_byte_bound() -> None:
+    ranges = plan_index_batch_ranges([10, 10, 10], max_files=10, max_bytes=25)
+
+    assert ranges == (range(0, 2), range(2, 3))
+
+
+def test_plan_index_batch_ranges_exact_byte_boundary_stays_together() -> None:
+    ranges = plan_index_batch_ranges([10, 15, 1], max_files=10, max_bytes=25)
+
+    assert ranges == (range(0, 2), range(2, 3))
+
+
+def test_plan_index_batch_ranges_puts_oversized_file_alone() -> None:
+    ranges = plan_index_batch_ranges([10, 100, 10], max_files=10, max_bytes=25)
+
+    assert ranges == (range(0, 1), range(1, 2), range(2, 3))
+
+
+def test_plan_index_batch_ranges_keeps_unknown_sizes_and_never_drops_them() -> None:
+    ranges = plan_index_batch_ranges([None, None, None], max_files=10, max_bytes=1)
+
+    assert ranges == (range(0, 3),)
+
+
+def test_plan_index_batch_ranges_count_bound_still_applies_to_unknown_sizes() -> None:
+    ranges = plan_index_batch_ranges([None, None, None], max_files=2)
+
+    assert ranges == (range(0, 2), range(2, 3))
+
+
+def test_plan_index_batch_ranges_of_nothing_is_empty() -> None:
+    assert plan_index_batch_ranges([], max_files=10, max_bytes=25) == ()
+
+
+def test_plan_index_batch_ranges_rejects_non_positive_limits() -> None:
+    with pytest.raises(ValueError, match="max_files must be greater than zero"):
+        plan_index_batch_ranges([10], max_files=0)
+    with pytest.raises(ValueError, match="max_bytes must be greater than zero"):
+        plan_index_batch_ranges([10], max_files=1, max_bytes=0)
+    with pytest.raises(ValueError, match="max_bytes must be greater than zero"):
+        plan_index_batch_ranges([10], max_files=1, max_bytes=-1)
