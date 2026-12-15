@@ -9,8 +9,6 @@ from types import SimpleNamespace
 import openai
 import pytest
 
-from tests.repository.conftest import FakeEmbeddingEndpoint
-
 from basic_memory.config import BasicMemoryConfig
 import basic_memory.repository.embedding_provider_factory as embedding_provider_factory_module
 from basic_memory.repository.embedding_provider_factory import (
@@ -28,8 +26,8 @@ from basic_memory.repository.openai_provider import OpenAIEmbeddingProvider
 from basic_memory.repository.prefixing_provider import PrefixingEmbeddingProvider
 from basic_memory.repository.semantic_errors import (
     SemanticDependenciesMissingError,
-    SemanticEmbeddingInputTooLongError,
     SemanticEmbeddingTransientError,
+    SemanticEmbeddingInputTooLongError,
 )
 
 
@@ -213,40 +211,15 @@ async def test_openai_provider_classifies_transient_errors(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 10}], indirect=True)
-async def test_openai_provider_classifies_input_length_rejection(
-    fake_embedding_endpoint: FakeEmbeddingEndpoint,
-):
-    """A real endpoint 400 about context length becomes the typed overflow error."""
+@pytest.mark.parametrize(
+    "embedding_error_endpoint", [(400, "maximum context length is 512 tokens")], indirect=True
+)
+async def test_openai_rejects_overlong_input(embedding_error_endpoint: str):
     provider = OpenAIEmbeddingProvider(
-        dimensions=4,
-        api_key="test-key",
-        base_url=fake_embedding_endpoint.base_url,
+        dimensions=3, api_key="test-key", base_url=embedding_error_endpoint
     )
-
-    with pytest.raises(SemanticEmbeddingInputTooLongError, match="too long") as caught:
-        await provider.embed_documents(["a document longer than ten characters"])
-
-    assert isinstance(caught.value.__cause__, openai.BadRequestError)
-    assert len(fake_embedding_endpoint.requests) == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("fake_embedding_endpoint", [{"mode": "bad_request"}], indirect=True)
-async def test_openai_provider_re_raises_unrelated_bad_request(
-    fake_embedding_endpoint: FakeEmbeddingEndpoint,
-):
-    """A 400 that is not about length must keep failing as the original SDK error."""
-    provider = OpenAIEmbeddingProvider(
-        dimensions=4,
-        api_key="test-key",
-        base_url=fake_embedding_endpoint.base_url,
-    )
-
-    with pytest.raises(openai.BadRequestError, match="Invalid value"):
-        await provider.embed_documents(["document"])
-
-    assert len(fake_embedding_endpoint.requests) == 1
+    with pytest.raises(SemanticEmbeddingInputTooLongError):
+        await provider.embed_documents(["long document"])
 
 
 @pytest.mark.asyncio

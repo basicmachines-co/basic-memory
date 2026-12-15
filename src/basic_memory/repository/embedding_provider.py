@@ -35,34 +35,21 @@ class EmbeddingIdentityProvider(Protocol):
         ...
 
 
-# Literal markers endpoints use when they reject an input for its length.
-# Kept narrow on purpose: a rejection is classified only after the provider has
-# established that the response was a bad request, so these never stand alone.
-# A bare "exceeds the maximum" is unsafe: parameter and `dimensions` 400s say
-# "requested dimensions exceeds the maximum supported value", which must keep
-# failing loudly instead of being split and retried as an overflow.
-INPUT_LENGTH_REJECTION_MARKERS = (
-    "maximum context length",
-    "context length",
-    "context window",
-    "too many tokens",
-    "input is too long",
-    "maximum input length",
-    "input length exceeds",
-    "reduce the length",
-    "prompt is too long",
-)
-
-
 def is_input_length_rejection(error: BaseException) -> bool:
-    """Return whether a provider error says the input was too long for the model.
-
-    Why: callers pair this with a 400/bad-request class check. The class says the
-    request was refused and the markers say the reason was length, so a malformed
-    request keeps failing loudly instead of being split and retried as an overflow.
-    """
+    """Recognize input limits in provider 400s without retrying invalid parameters."""
     message = str(error).lower()
-    return any(marker in message for marker in INPUT_LENGTH_REJECTION_MARKERS)
+    return any(
+        marker in message
+        for marker in (
+            "maximum context length",
+            "context length exceeded",
+            "context_length_exceeded",
+            "too many tokens",
+            "input is too long",
+            "maximum input length",
+            "input length exceeds",
+        )
+    )
 
 
 def unit_normalized(vector: list[float]) -> list[float]:

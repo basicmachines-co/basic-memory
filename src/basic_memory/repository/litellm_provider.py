@@ -201,27 +201,19 @@ class LiteLLMEmbeddingProvider:
                 if input_type:
                     params["input_type"] = input_type
 
-                # Trigger: the endpoint refused this request as a bad request.
-                # Why: length rejections need isolation and splitting, not a retry of
-                #      the same bytes; every other bad request is a real fault and must
-                #      keep propagating unchanged.
-                # Outcome: only a context-window or input-length rejection becomes the
-                #          typed error the batch isolator understands.
-                # Trigger: the hosted embedding endpoint is offline, overloaded, or slow.
-                # Why: raw LiteLLM exceptions surface as generic search failures, so
-                #      callers cannot tell a network outage from a bad query.
-                # Outcome: a typed transient error that the API maps to a retryable 503.
+                # Only input limits can be isolated by retrying a smaller batch.
+                # Outages keep the retryable error used by the API.
                 try:
                     response = await litellm.aembedding(**params)
                 except (litellm.ContextWindowExceededError, litellm.BadRequestError) as exc:
-                    if isinstance(exc, litellm.ContextWindowExceededError) or (
-                        is_input_length_rejection(exc)
+                    if not (
+                        isinstance(exc, litellm.ContextWindowExceededError)
+                        or is_input_length_rejection(exc)
                     ):
-                        raise SemanticEmbeddingInputTooLongError(
-                            "Embedding provider rejected an input as too long for model "
-                            f"{self.model_name!r}."
-                        ) from exc
-                    raise
+                        raise
+                    raise SemanticEmbeddingInputTooLongError(
+                        f"Embedding input too long for model {self.model_name!r}."
+                    ) from exc
                 except (
                     litellm.Timeout,
                     litellm.APIConnectionError,
@@ -285,7 +277,5 @@ class LiteLLMEmbeddingProvider:
         return await self._embed(texts, input_type=self.document_input_type)
 
     async def embed_query(self, text: str) -> list[float]:
-        # Query text is intentionally not isolated or split: a too-long query is a user
-        # input problem that must fail fast rather than silently retrieving on a fragment.
         vectors = await self._embed([text], input_type=self.query_input_type)
         return vectors[0] if vectors else [0.0] * self.dimensions

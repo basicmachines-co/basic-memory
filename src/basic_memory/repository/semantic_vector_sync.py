@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -13,9 +13,8 @@ from loguru import logger
 from sqlalchemy import text
 
 from basic_memory import db
-from basic_memory.repository.embedding_overflow import embed_texts_isolating_overflow
 from basic_memory.repository.semantic_chunking import VectorChunkRecord
-from basic_memory.repository.semantic_errors import SemanticEmbeddingIrreducibleInputError
+from basic_memory.repository.semantic_errors import SemanticEmbeddingInputTooLongError
 from basic_memory.runtime.note_object_metadata import NOTE_SOURCE_WIKI_PROJECTOR
 from basic_memory.runtime.vector_sync import (
     VECTOR_SYNC_SAMPLE_ERROR_LIMIT,
@@ -365,42 +364,51 @@ async def sync_entity_vectors_internal(
         completed_entities += 1
         progress_callback(entity_id, completed_entities, total_entities)
 
-    prepare_window_size = repository._vector_prepare_window_size()
+    async def flush(jobs: list[PendingEmbeddingJob]) -> None:
+        try:
+            embed_seconds, write_seconds = await repository._flush_embedding_jobs(
+                flush_jobs=jobs,
+                entity_runtime=entity_runtime,
+                synced_entity_ids=synced_entity_ids,
+            )
+        except Exception as exc:
+            if not continue_on_error:
+                raise
+            # The endpoint rejects a whole request without naming the oversized input.
+            # Only subdivide rejected batches. Each chunk keeps its original text and
+            # hash, and a rejected singleton stays pending for a future reindex.
+            if isinstance(exc, SemanticEmbeddingInputTooLongError):
+                if len(jobs) > 1:
+                    middle = len(jobs) // 2
+                    await flush(jobs[:middle])
+                    await flush(jobs[middle:])
+                    return
+                job = jobs[0]
+                exc = SemanticEmbeddingInputTooLongError(
+                    f"{exc} entity_id={job.entity_id} chunk_row_id={job.chunk_row_id}"
+                )
 
-    def handle_flush_failure(
-        exc: Exception, flush_jobs: list[PendingEmbeddingJob], *, label: str
-    ) -> None:
-        """Fail only the entities a flush error belongs to, and finalize its neighbours.
+            batch_counters.record_error(exc)
+            affected = sorted({job.entity_id for job in jobs})
+            failed_entity_ids.update(affected)
+            synced_entity_ids.difference_update(affected)
+            deferred_entity_ids.difference_update(affected)
+            for entity_id in affected:
+                # A note may have rejected chunks in more than one batch.
+                if entity_runtime.pop(entity_id, None) is not None:
+                    emit_progress(entity_id)
+            logger.warning(
+                "Vector batch sync flush failed: project_id={project_id} "
+                "affected_entities={affected} chunk_count={count} error={error}",
+                project_id=repository.project_id,
+                affected=affected,
+                count=len(jobs),
+                error=str(exc),
+            )
+            return
 
-        Trigger: ``_flush_embedding_jobs`` raised while ``continue_on_error`` is set.
-        Why: an irreducible input leaves only its own entity undone, while the flush's
-        neighbours already persisted their vectors and reached ``remaining_jobs == 0``.
-        Failing every job in the flush would strand those neighbours: their runtime is
-        dropped, so the orphan fail-safe below cannot rescue them either.
-        Outcome: exactly the owning entities are reported failed; the same flush's
-        completed neighbours finalize and are emitted as synced.
-        """
-        batch_counters.record_error(exc)
-        affected_entity_ids = failed_entity_ids_for_flush(exc, flush_jobs=flush_jobs)
-        failed_entity_ids.update(affected_entity_ids)
-        synced_entity_ids.difference_update(affected_entity_ids)
-        deferred_entity_ids.difference_update(affected_entity_ids)
-        for affected_entity_id in affected_entity_ids:
-            # Trigger: an entity can own jobs in more than one flush, so it can fail
-            #          again on a later flush of the same run.
-            # Why: progress counts terminal entities once, not once per flush.
-            # Outcome: only the flush that drops the entity's runtime emits progress.
-            if entity_runtime.pop(affected_entity_id, None) is not None:
-                emit_progress(affected_entity_id)
-        logger.warning(
-            "Vector batch sync {label} failed: project_id={project_id} "
-            "affected_entities={affected_entities} chunk_count={chunk_count} error={error}",
-            label=label,
-            project_id=repository.project_id,
-            affected_entities=affected_entity_ids,
-            chunk_count=len(flush_jobs),
-            error=str(exc),
-        )
+        batch_counters.embed_seconds_total += embed_seconds
+        batch_counters.write_seconds_total += write_seconds
         batch_counters.queue_wait_seconds_total += repository._finalize_completed_entity_syncs(
             entity_runtime=entity_runtime,
             synced_entity_ids=synced_entity_ids,
@@ -408,6 +416,7 @@ async def sync_entity_vectors_internal(
             progress_callback=emit_progress,
         )
 
+    prepare_window_size = repository._vector_prepare_window_size()
     with logfire.span(
         "basic_memory.vector_sync.batch",
         project_id=repository.project_id,
@@ -502,50 +511,10 @@ async def sync_entity_vectors_internal(
                 while len(pending_jobs) >= repository._semantic_embedding_sync_batch_size:
                     flush_jobs = pending_jobs[: repository._semantic_embedding_sync_batch_size]
                     pending_jobs = pending_jobs[repository._semantic_embedding_sync_batch_size :]
-                    try:
-                        embed_seconds, write_seconds = await repository._flush_embedding_jobs(
-                            flush_jobs=flush_jobs,
-                            entity_runtime=entity_runtime,
-                            synced_entity_ids=synced_entity_ids,
-                        )
-                        batch_counters.embed_seconds_total += embed_seconds
-                        batch_counters.write_seconds_total += write_seconds
-                        batch_counters.queue_wait_seconds_total += (
-                            repository._finalize_completed_entity_syncs(
-                                entity_runtime=entity_runtime,
-                                synced_entity_ids=synced_entity_ids,
-                                deferred_entity_ids=deferred_entity_ids,
-                                progress_callback=emit_progress,
-                            )
-                        )
-                    except Exception as exc:
-                        if not continue_on_error:
-                            raise
-                        handle_flush_failure(exc, flush_jobs, label="flush")
+                    await flush(flush_jobs)
 
         if pending_jobs:
-            flush_jobs = list(pending_jobs)
-            pending_jobs = []
-            try:
-                embed_seconds, write_seconds = await repository._flush_embedding_jobs(
-                    flush_jobs=flush_jobs,
-                    entity_runtime=entity_runtime,
-                    synced_entity_ids=synced_entity_ids,
-                )
-                batch_counters.embed_seconds_total += embed_seconds
-                batch_counters.write_seconds_total += write_seconds
-                batch_counters.queue_wait_seconds_total += (
-                    repository._finalize_completed_entity_syncs(
-                        entity_runtime=entity_runtime,
-                        synced_entity_ids=synced_entity_ids,
-                        deferred_entity_ids=deferred_entity_ids,
-                        progress_callback=emit_progress,
-                    )
-                )
-            except Exception as exc:
-                if not continue_on_error:
-                    raise
-                handle_flush_failure(exc, flush_jobs, label="final flush")
+            await flush(pending_jobs)
 
         # Trigger: this should never happen after all flushes succeed.
         # Why: remaining jobs mean runtime tracking drifted from queued jobs.
@@ -1369,22 +1338,6 @@ async def upsert_scheduled_chunk_records(
     return embedding_jobs
 
 
-def failed_entity_ids_for_flush(
-    error: BaseException, *, flush_jobs: Sequence[PendingEmbeddingJob]
-) -> list[int]:
-    """Return the entity IDs a failed flush should report as failed.
-
-    Trigger: ``_flush_embedding_jobs`` raised for one queued flush.
-    Why: an irreducible input breaks only the entity that owns it — the flush's other
-    entities persisted their vectors before the raise — while a provider-wide failure
-    breaks every job in the flush.
-    Outcome: the caller fails exactly the entities the error belongs to.
-    """
-    if isinstance(error, SemanticEmbeddingIrreducibleInputError):
-        return sorted(error.entity_ids)
-    return sorted({job.entity_id for job in flush_jobs})
-
-
 async def flush_embedding_jobs(
     repository: SearchRepositoryBase,
     flush_jobs: list[PendingEmbeddingJob],
@@ -1398,36 +1351,23 @@ async def flush_embedding_jobs(
 
     embed_start = time.perf_counter()
     texts = [job.chunk_text for job in flush_jobs]
-    isolated = await embed_texts_isolating_overflow(repository._embedding_provider, texts)
+    embeddings = await repository._embedding_provider.embed_documents(texts)
     embed_seconds = time.perf_counter() - embed_start
-
-    # Trigger: an input was too long for the provider at every split.
-    # Why: its manifest row must keep waiting for a smaller chunk, while the rest of the
-    #      flush is already embeddable and must not be held back by it.
-    # Outcome: only the embeddable jobs are written; the irreducible ones are reported
-    #          to the caller below, attributed to the entities that own them.
-    embeddable_jobs: list[PendingEmbeddingJob] = []
-    embeddable_vectors: list[list[float]] = []
-    irreducible_jobs: list[PendingEmbeddingJob] = []
-    for job, vector in zip(flush_jobs, isolated.vectors, strict=True):
-        if vector is None:
-            irreducible_jobs.append(job)
-        else:
-            embeddable_jobs.append(job)
-            embeddable_vectors.append(vector)
+    if len(embeddings) != len(flush_jobs):
+        raise RuntimeError("Embedding provider returned an unexpected number of vectors.")
 
     write_start = time.perf_counter()
-    persistence = await repository._persist_embeddings(embeddable_jobs, embeddable_vectors)
+    persistence = await repository._persist_embeddings(flush_jobs, embeddings)
     write_seconds = time.perf_counter() - write_start
 
-    expected_row_ids = {job.chunk_row_id for job in embeddable_jobs}
+    expected_row_ids = {job.chunk_row_id for job in flush_jobs}
     classified_row_ids = persistence.persisted_row_ids | persistence.superseded_row_ids
     if classified_row_ids != expected_row_ids:
         raise RuntimeError("Embedding persistence did not classify every manifest row.")
 
     flush_size = len(flush_jobs)
     entity_job_counts: dict[int, int] = {}
-    for job in embeddable_jobs:
+    for job in flush_jobs:
         entity_job_counts[job.entity_id] = entity_job_counts.get(job.entity_id, 0) + 1
         if job.chunk_row_id in persistence.superseded_row_ids:
             runtime = entity_runtime.get(job.entity_id)
@@ -1447,21 +1387,6 @@ async def flush_embedding_jobs(
 
         if runtime.remaining_jobs <= 0 and runtime.entity_complete and not runtime.superseded:
             synced_entity_ids.add(entity_id)
-
-    if irreducible_jobs:
-        # Trigger: these inputs cannot fit the model however they are partitioned.
-        # Why: their rows stay pending, so the flush did not complete and the caller's
-        #      continue_on_error path must report their entities instead of claiming
-        #      success. Neighbours persist first so they keep their vectors, and the
-        #      error carries the owning entities so the caller fails only those.
-        # Outcome: the run records the owning entities as failed plus a sample error, the
-        #          flush's neighbours finalize, and the next index pass retries the rows.
-        raise SemanticEmbeddingIrreducibleInputError(
-            "Embedding provider rejected an input as too long at every split: "
-            f"chunk_row_ids={sorted(job.chunk_row_id for job in irreducible_jobs)}",
-            chunk_row_ids=[job.chunk_row_id for job in irreducible_jobs],
-            entity_ids=sorted({job.entity_id for job in irreducible_jobs}),
-        )
 
     return embed_seconds, write_seconds
 

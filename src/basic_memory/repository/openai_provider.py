@@ -127,16 +127,8 @@ class OpenAIEmbeddingProvider:
 
         async def embed_batch(batch_index: int, batch: list[str]) -> None:
             async with semaphore:
-                # Trigger: the endpoint refused this request as a bad request.
-                # Why: a length rejection can be isolated and split by the batch
-                #      caller; any other bad request is a real fault whose original
-                #      error must keep propagating, retryable or not.
-                # Outcome: only an input-length rejection becomes the typed error.
-                # Trigger: the embedding endpoint is offline, overloaded, or slow.
-                # Why: raw SDK exceptions surface as generic search failures, so
-                #      callers cannot tell a network outage from a bad query.
-                # Outcome: a typed transient error that the API maps to a retryable 503.
-                # APITimeoutError subclasses APIConnectionError; InternalServerError is any 5xx.
+                # Only input limits can be isolated by retrying a smaller batch.
+                # Outages keep the retryable error used by the API.
                 try:
                     response = await client.embeddings.create(
                         model=self.model_name,
@@ -146,8 +138,7 @@ class OpenAIEmbeddingProvider:
                     if not is_input_length_rejection(exc):
                         raise
                     raise SemanticEmbeddingInputTooLongError(
-                        "Embedding provider rejected an input as too long for model "
-                        f"{self.model_name!r}."
+                        f"Embedding input too long for model {self.model_name!r}."
                     ) from exc
                 except (
                     openai.APIConnectionError,
@@ -200,7 +191,5 @@ class OpenAIEmbeddingProvider:
         return all_vectors
 
     async def embed_query(self, text: str) -> list[float]:
-        # Query text is intentionally not isolated or split: a too-long query is a user
-        # input problem that must fail fast rather than silently retrieving on a fragment.
         vectors = await self.embed_documents([text])
         return vectors[0] if vectors else [0.0] * self.dimensions
