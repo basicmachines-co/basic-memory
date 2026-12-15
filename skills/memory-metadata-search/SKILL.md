@@ -128,13 +128,18 @@ Four tools answer four different questions:
 - `bm_recent` / `bm_changes` — which notes changed, not what is true.
 
 `bm_observations` reads the dated qualifiers a note carries (see
-**memory-notes**), so it answers what was true on a date.
-`bm_search(valid_at="2026-07-01", project="<project>")` and
-`bm_search(valid_overlaps="[2026-07-01,2026-08-01)", project="<project>")` also
-return the matching facts — a temporal filter, or a `categories` filter,
-switches `bm_search` from notes to observation rows, ranked by relevance. Use it
-to rank facts against note text in one call; use `bm_observations` to list them
-with recorded time, authored qualifiers and `next_cursor` paging.
+**memory-notes**), so it answers what was true on a date. `bm_search` reads them
+too: a temporal filter, or a `categories` filter, switches its implicit default
+from notes to observation rows.
+
+```python
+bm_search(query="cache layer", valid_at="2026-07-01", project="<project>")
+```
+
+The `query` is what ranks those rows. Without one, `bm_search(valid_at=...)`
+and `bm_search(valid_overlaps=...)` still return the dated facts, but in index
+order with no score. Use `bm_observations` to list them with recorded time,
+authored qualifiers and `next_cursor` paging.
 
 ### Facts: `bm_observations`
 
