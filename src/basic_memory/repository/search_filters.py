@@ -8,6 +8,7 @@ shared ones. ``FtsBackend`` is the narrow contract through which the shared read
 runs a compiled full-text statement on one engine.
 """
 
+import json
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -25,6 +26,7 @@ from basic_memory.repository.search_scope import ProjectScope
 from basic_memory.repository.search_trace import SearchTraceCollector
 from basic_memory.repository.temporal_filters import build_temporal_predicate
 from basic_memory.runtime.storage import RUNTIME_MARKDOWN_CONTENT_TYPE
+from basic_memory.schemas.observations import ObservationQuery
 from basic_memory.schemas.search import normalize_file_path_prefix
 
 # Newest edits first whenever the caller filtered on ``after_date``.
@@ -267,6 +269,42 @@ def candidate_key_restriction_condition(
     return f"({' OR '.join(branches)})"
 
 
+def _observation_condition(
+    scope: ProjectScope,
+    params: dict[str, Any],
+    dialect: FilterDialect,
+    query: ObservationQuery,
+) -> str:
+    """Admit current facts before ranking. Search metadata and updated_at belong to notes."""
+    conditions = [scope.predicate("o.project_id", params)]
+    if query.identifier is not None:
+        params["obs_note"] = query.identifier
+        conditions.append("e.external_id = :obs_note")
+    if query.tags:
+        if dialect == POSTGRES_FILTER_DIALECT:
+            params["obs_tags"] = json.dumps(query.tags)
+            conditions.append("CAST(o.tags AS jsonb) @> CAST(:obs_tags AS jsonb)")
+        else:
+            for index, tag in enumerate(query.tags):
+                name = f"obs_tag_{index}"
+                params[name] = tag
+                conditions.append(f":{name} IN (SELECT value FROM json_each(o.tags))")
+    for key, bound, op in (("obs_since", query.since, ">="), ("obs_until", query.until, "<")):
+        if bound is not None:
+            # SQLite stores local wall time without an offset. Keep microseconds at the boundary.
+            params[key] = (
+                bound.astimezone().replace(tzinfo=None).isoformat(" ", timespec="microseconds")
+                if dialect == SQLITE_FILTER_DIALECT
+                else bound
+            )
+            conditions.append(f"COALESCE(o.created_at, e.created_at) {op} :{key}")
+    # A correlated outer predicate prevents SQLite from using MATCH in hybrid searches.
+    return (
+        "search_index.id IN (SELECT o.id FROM observation o JOIN entity e ON e.id = o.entity_id "
+        "AND e.project_id = o.project_id WHERE " + " AND ".join(conditions) + ")"
+    )
+
+
 def shared_filter_conditions(
     scope: ProjectScope,
     params: dict[str, Any],
@@ -282,6 +320,9 @@ def shared_filter_conditions(
     projects out of every candidate window.
     """
     conditions = [scope.predicate("search_index.project_id", params)]
+
+    if query.observation_filter is not None:
+        conditions.append(_observation_condition(scope, params, dialect, query.observation_filter))
 
     if isinstance(query.permalink, list):
         alternatives = []

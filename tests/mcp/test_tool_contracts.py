@@ -94,6 +94,7 @@ EXPECTED_TOOL_SIGNATURES: dict[str, list[str]] = {
         "categories",
         "tags",
         "query",
+        "mode",
         "since",
         "until",
         "valid_at",

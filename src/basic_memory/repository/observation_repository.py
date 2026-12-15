@@ -231,6 +231,19 @@ class ObservationRepository(Repository[Observation]):
             observation_ids=tuple(row.id for row in rows),
         )
 
+    async def by_rank(self, session: AsyncSession, ids: Sequence[int]) -> list[Observation]:
+        """Hydrate one ranked page, skipping facts removed since retrieval."""
+        if not ids:
+            return []
+        stmt = (
+            select(Observation)
+            .join(Observation.entity)
+            .options(contains_eager(Observation.entity))
+            .where(Observation.project_id == self.project_id, Observation.id.in_(ids))
+        )
+        by_id = {row.id: row for row in await session.scalars(stmt)}
+        return [by_id[key] for key in ids if key in by_id]
+
     async def timeline(
         self, session: AsyncSession, query: ObservationQuery
     ) -> Sequence[Observation]:

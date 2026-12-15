@@ -72,6 +72,7 @@ from basic_memory.repository.semantic_vector_sync import (
     VectorChunkState,
 )
 from basic_memory.runtime.vector_sync import VectorSyncBatchResult
+from basic_memory.schemas.observations import ObservationQuery
 from basic_memory.schemas.search import (
     SearchItemType,
     SearchRetrievalMode,
@@ -359,6 +360,29 @@ class SearchRepositoryBase(ABC):
         - Postgres: CREATE TABLE with tsvector column and GIN indexes
         """
         pass
+
+    async def ranked_observations(self, query: ObservationQuery) -> list[SearchIndexRow]:
+        """Use the same admission and ranking for both legs of a hybrid search."""
+        if query.mode == "literal":
+            raise ValueError("Literal observations use the timeline")
+        prepared = PreparedSearchQuery(
+            search_text=query.query,
+            retrieval_mode=SearchRetrievalMode.VECTOR
+            if query.mode == "semantic"
+            else SearchRetrievalMode.HYBRID,
+            search_item_types=[SearchItemType.OBSERVATION],
+            categories=query.categories,
+            file_path_prefix=query.path,
+            temporal=query.temporal,
+            observation_filter=query
+            if query.identifier is not None or query.tags or query.since or query.until
+            else None,
+        )
+        reader = await self._reader_for(prepared)
+        # The observation table supplies the full fact, so no search snippets are needed.
+        return await reader.search(
+            prepared, offset=query.rank_offset, limit=query.limit + 1, display_limit=0
+        )
 
     async def search(
         self,

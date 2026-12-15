@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from basic_memory.repository.script_ngrams import ScriptTokenGroup, script_query_token_groups
+from basic_memory.schemas.observations import ObservationQuery
 from basic_memory.schemas.search import SearchItemType, SearchRetrievalMode
 from basic_memory.temporal import TemporalFilter
 
@@ -32,6 +33,7 @@ class PreparedSearchQuery:
     temporal: TemporalFilter | None = None
     retrieval_mode: SearchRetrievalMode = SearchRetrievalMode.FTS
     min_similarity: float | None = None
+    observation_filter: ObservationQuery | None = None
 
     @property
     def filter_kinds(self) -> list[str]:
@@ -51,6 +53,7 @@ class PreparedSearchQuery:
             "metadata_filters": self.metadata_filters,
             "file_path_prefix": self.file_path_prefix,
             "temporal": self.temporal,
+            "observation_filter": self.observation_filter,
         }
         return sorted(name for name, value in present.items() if value)
 

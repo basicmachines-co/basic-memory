@@ -131,6 +131,23 @@ await bm_read(
 This returns the full Cache note shown above, including both decisions and the
 encryption requirement.
 
+### Which recent decisions could reduce infrastructure costs?
+
+Use `mode="semantic"` to find related ideas even when the wording differs.
+Use `mode="hybrid"` to include keyword matches too. Both return a relevance
+score and the source note UUID. Omit `mode` to keep literal substring matching
+and newest-first ordering.
+
+```python
+await bm_observations(
+    project="work",
+    query="reducing infrastructure costs",
+    mode="semantic",
+    categories=["decision"],
+    since="30d",
+)
+```
+
 ## v1.1.0 (2026-12-06)
 
 Basic Memory 1.1 gives every MCP tool one operation: `bm_project` and `bm_schema` are
