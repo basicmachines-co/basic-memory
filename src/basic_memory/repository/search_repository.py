@@ -36,6 +36,7 @@ from basic_memory.repository.semantic_vector_index_factory import (
 from basic_memory.repository.sqlite_search_query import SQLiteFts
 from basic_memory.runtime.vector_sync import VectorSyncBatchResult
 from basic_memory.repository.sqlite_search_repository import SQLiteSearchRepository
+from basic_memory.schemas.observations import ObservationQuery
 from basic_memory.schemas.search import SearchItemType, SearchRetrievalMode
 from basic_memory.temporal import TemporalFilter
 
@@ -94,6 +95,10 @@ class SearchRepository(Protocol):
 
     async def semantic_effectively_enabled(self) -> bool:
         """Return whether semantic retrieval can actually run right now."""
+        ...
+
+    async def ranked_observations(self, query: ObservationQuery) -> list[SearchIndexRow]:
+        """Rank one observation page plus a lookahead row."""
         ...
 
     async def search(

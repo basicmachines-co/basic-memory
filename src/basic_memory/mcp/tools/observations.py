@@ -10,7 +10,7 @@ from basic_memory.mcp.note_targets import open_project_target, resolve_note
 from basic_memory.mcp.refusals import refusal
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.tool_params import OutputFormat, ProjectParam
-from basic_memory.schemas.observations import ObservationPage, ObservationQuery
+from basic_memory.schemas.observations import ObservationMode, ObservationPage, ObservationQuery
 
 
 @mcp.tool(
@@ -18,7 +18,7 @@ from basic_memory.schemas.observations import ObservationPage, ObservationQuery
     title="List observations",
     tags={"navigation", "notes"},
     description=(
-        "List current observations newest recorded first, including decisions, requirements or questions. "
+        "List current observations newest recorded first. For relevance, pass query with mode=semantic or hybrid. "
         "Use categories=['decision'], since='7d' for recently recorded decisions. "
         "Use valid_at='2026-07-27' or valid_overlaps='[2026-06-01,2026-08-01)' with time_kind='effective' "
         "for when a decision applies. Authored time and recorded time filter independently. "
@@ -49,8 +49,14 @@ async def bm_observations(
         list[str] | None, Field(description="Require all of these observation tags.")
     ] = None,
     query: Annotated[
-        str | None, Field(description="Literal substring of observation text.")
+        str | None, Field(description="Substring in literal mode, search terms in ranked modes.")
     ] = None,
+    mode: Annotated[
+        ObservationMode,
+        Field(
+            description="Literal keeps newest first. Semantic ranks by meaning. Hybrid combines text and meaning. Ranked modes require query and semantic search."
+        ),
+    ] = "literal",
     since: Annotated[
         str | None, Field(description="Inclusive recorded time, ISO date/time or 7d, 24h, 2w.")
     ] = None,
@@ -85,6 +91,7 @@ async def bm_observations(
                 categories=categories,
                 tags=tags,
                 query=query,
+                mode=mode,
                 since=since,
                 until=until,
                 valid_at=valid_at,
@@ -120,10 +127,20 @@ async def bm_observations(
         qualifier = " ".join(t.source_text for t in item.temporal)
         inferred = " (inferred)" if item.inferred else ""
         content = f"{qualifier} {item.content}" if qualifier else item.content
+        score = f"score={item.score:.4f} " if item.score is not None else ""
         lines.append(
-            f"{item.created_at.isoformat()}{inferred} [{item.category}] {content} "
+            f"{score}{item.created_at.isoformat()}{inferred} [{item.category}] {content} "
             f"— {item.file_path} entity_external_id={item.entity_external_id}"
         )
+    if not lines:
+        lines.append("No matching observations.")
+    if page.semantic_index_current_as_of is not None:
+        lines.append(
+            f"Semantic results current as of {page.semantic_index_current_as_of.isoformat()}. "
+            "Observations waiting for embeddings may be missing. Use literal mode to check current text."
+        )
+    if page.truncated:
+        lines.append("More ranked matches exist. Narrow the filters to continue.")
     if page.next_cursor:
         lines.append(f"next_cursor: {page.next_cursor}")
-    return "\n".join(lines) or "No matching observations."
+    return "\n".join(lines)

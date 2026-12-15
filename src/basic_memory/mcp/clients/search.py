@@ -164,7 +164,7 @@ class SearchClient:
         return SearchResponse.model_validate(payload)
 
     async def observations(self, query: ObservationQuery) -> ObservationPage:
-        """Read current facts without a relevance cutoff."""
+        """Read current facts in timeline or relevance order."""
         from basic_memory.mcp.api_calls import call_query
 
         response = await call_query(

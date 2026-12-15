@@ -28,7 +28,10 @@ from basic_memory.deps import (
     SessionMakerDep,
 )
 from basic_memory.repository.metadata_filters import parse_metadata_filters
+from basic_memory.repository.search_repository import create_search_repository
 from basic_memory.repository.search_scope import ProjectScope
+from basic_memory.repository.semantic_errors import SemanticSearchDisabledError
+from basic_memory.repository.semantic_runtime import semantic_runtime_available
 from basic_memory.repository.semantic_index_freshness import semantic_index_current_as_of
 from basic_memory.schemas.search import SearchQuery, SearchResponse, TemporalResultMetadata
 from basic_memory.schemas.observations import ObservationQuery, ObservationPage, TimelineObservation
@@ -239,13 +242,48 @@ async def reindex(
 async def observation_timeline(
     query: ObservationQuery,
     repository: ObservationRepositoryV2ExternalDep,
+    app_config: AppConfigDep,
     temporal_repository: MemoryTimeIndexRepositoryV2ExternalDep,
     session_maker: SessionMakerDep,
 ) -> ObservationPage:
     """List current observations with their recorded date and authored assertions."""
+    scores: dict[int, float | None] = {}
+    cursor = None
+    truncated = False
+    if query.mode != "literal":
+        # Retrieval owns its sessions. Acquire the hydration session only after it returns.
+        with search_error_boundary():
+            if not semantic_runtime_available(app_config):
+                raise SemanticSearchDisabledError(
+                    "Semantic search is unavailable. Use mode='literal' for substring matching."
+                )
+            search = create_search_repository(session_maker, repository.project_id, app_config)
+            hits = await search.ranked_observations(query)
+        scores = {hit.id: hit.score for hit in hits[: query.limit]}
+        if len(hits) > query.limit:
+            next_offset = query.rank_offset + query.limit
+            if next_offset > query.max_rank_offset:
+                truncated = True
+            else:
+                cursor = f"{query.mode}|{next_offset}"
+
     async with db.scoped_session(session_maker) as session:
-        rows = await repository.timeline(session, query)
-        page = rows[: query.limit]
+        current_as_of = None
+        if query.mode == "literal":
+            rows = await repository.timeline(session, query)
+            page = rows[: query.limit]
+            if len(rows) > query.limit:
+                last = page[-1]
+                recorded = ensure_timezone_aware(last.created_at or last.entity.created_at)
+                cursor = f"{recorded.isoformat()}|{last.id}"
+        else:
+            page = await repository.by_rank(session, list(scores))
+            current_as_of = await semantic_index_current_as_of(
+                session_maker,
+                app_config,
+                ProjectScope.single(repository.project_id),
+                session=session,
+            )
         assertions = await temporal_repository.find_for_sources(
             session, [("observation", row.id) for row in page]
         )
@@ -263,12 +301,15 @@ async def observation_timeline(
                 context=row.context,
                 tags=row.tags or [],
                 created_at=ensure_timezone_aware(row.created_at or row.entity.created_at),
+                score=scores.get(row.id),
                 inferred=row.created_at is None or bool(row.created_at_inferred),
                 temporal=by_id.get(row.id, []),
             )
             for row in page
         ]
-        cursor = (
-            f"{items[-1].created_at.isoformat()}|{page[-1].id}" if len(rows) > query.limit else None
+        return ObservationPage(
+            observations=items,
+            next_cursor=cursor,
+            truncated=truncated,
+            semantic_index_current_as_of=current_as_of,
         )
-        return ObservationPage(observations=items, next_cursor=cursor)

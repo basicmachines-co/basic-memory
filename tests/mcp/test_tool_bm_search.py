@@ -14,7 +14,7 @@ from sqlalchemy import text as sql_text
 from basic_memory import db
 
 from basic_memory.index.local_project import LocalProjectIndexRunner
-from basic_memory.mcp.tools import bm_read, bm_search, bm_write
+from basic_memory.mcp.tools import bm_observations, bm_read, bm_search, bm_write
 from basic_memory.mcp.tools.ranked_search import _query_terms
 
 
@@ -615,3 +615,45 @@ async def test_all_projects_search_carries_the_freshness(client, test_project, s
 
     assert datetime.fromisoformat(payload["semantic_index_current_as_of"]) == edited_at
     assert "Semantic results current as of 2026-03-04 05:06 UTC." in text
+
+
+@pytest.mark.asyncio
+async def test_empty_ranked_observation_page_reports_embedding_lag(
+    client, test_project, session_maker
+):
+    project = test_project.name
+    await _seed(project)
+    edited_at = await _hold_every_embedding(session_maker)
+    result = await bm_observations(
+        project=project,
+        query="deploy",
+        categories=["missing"],
+        mode="semantic",
+        output_format="json",
+    )
+    assert isinstance(result, dict)
+    assert result["observations"] == []
+    assert datetime.fromisoformat(result["semantic_index_current_as_of"]) == edited_at
+    text = await bm_observations(
+        project=project, query="deploy", categories=["missing"], mode="hybrid"
+    )
+    assert "No matching observations." in text
+    assert "Semantic results current as of" in text
+    literal = await bm_observations(project=project, query="deploy", output_format="json")
+    assert "semantic_index_current_as_of" not in literal
+
+
+@pytest.mark.asyncio
+async def test_literal_observations_work_without_sqlite_vec(
+    client, test_project, monkeypatch, db_backend
+):
+    if db_backend != "sqlite":
+        pytest.skip("SQLite-only runtime check")
+    from basic_memory.repository import semantic_runtime
+
+    project = test_project.name
+    await _seed(project)
+    monkeypatch.setattr(semantic_runtime, "sqlite_vector_runtime_available", lambda: False)
+    with pytest.raises(ToolError, match="Semantic search is unavailable"):
+        await bm_observations(project=project, query="deploy", mode="semantic")
+    assert "blue-green" in await bm_observations(project=project, query="deploy")
