@@ -102,13 +102,11 @@ async def set_cached_active_project(
     context: Optional[Context],
     active_project: ProjectItem,
 ) -> None:
-    """Persist the active project and known default-project metadata in context."""
+    """Persist the active project in context."""
     if not context:
         return
 
     await context.set_state("active_project", active_project.model_dump())
-    if active_project.is_default:
-        await context.set_state("default_project_name", active_project.name)
 
 
 async def clear_cached_active_project(context: Optional[Context]) -> None:
@@ -117,7 +115,6 @@ async def clear_cached_active_project(context: Optional[Context]) -> None:
         return
 
     await context.set_state("active_project", None)
-    await context.set_state("default_project_name", None)
 
 
 async def get_cached_active_workspace(context: Optional[Context]) -> Optional[WorkspaceInfo]:
@@ -156,17 +153,6 @@ async def clear_cached_active_workspace_for_local_route(
         return
 
     await context.set_state("active_workspace", None)
-
-
-async def get_cached_default_project(context: Optional[Context]) -> Optional[str]:
-    """Return the cached default project name from context when available."""
-    if not context:
-        return None
-
-    cached_default = await context.get_state("default_project_name")
-    if isinstance(cached_default, str):
-        return cached_default
-    return None
 
 
 def workspace_project_index_from_state(raw: object) -> WorkspaceProjectIndex | None:

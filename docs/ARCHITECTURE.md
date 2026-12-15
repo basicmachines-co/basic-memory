@@ -319,10 +319,10 @@ class ProjectResolver:
         self,
         explicit_project: str | None = None,
     ) -> ResolvedProject:
-        """Resolve project using three-tier hierarchy:
-        1. Explicit project parameter
-        2. Default project from config
-        3. Single available project
+        """Resolve project through a linear chain:
+        1. Explicit project parameter (or a pin/constraint)
+        2. The default project configured locally
+        3. Nothing: the call fails with an actionable selection error
         """
 ```
 

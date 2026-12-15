@@ -1330,28 +1330,27 @@ def remove_project(
         # refused the name as taken (#1340).
         # Outcome: the stub goes with the project — persisted before the fallible
         # filesystem cleanups below, so a failed rmtree cannot leave the remote
-        # project deleted and the stub alive. The default project is the one
-        # entry config must keep, so it is only scrubbed of sync state and the
-        # user is told how to retire it. An explicit --local hands the delete to
-        # the local service, which removes the config entry itself.
+        # project deleted and the stub alive. When the stub was the local default,
+        # the preference goes with it and the user is told no default is set now.
+        # An explicit --local hands the delete to the local service, which removes
+        # the config entry itself.
         if (
             not local
             and entry is not None
             and entry_name is not None
             and entry.mode == ProjectMode.CLOUD
         ):
-            if config.default_project == entry_name:
-                entry.local_sync_path = None
-                entry.bisync_initialized = False
-                entry.last_sync = None
-                console.print(
-                    f"[yellow]'{literal(entry_name)}' is still the default project in local config. "
-                    "Choose another with `bm project default <name> --local`, then run "
-                    f"`{command_hint('bm', 'project', 'remove', entry_name, '--local')}` to drop this entry.[/yellow]"
-                )
-            else:
-                del config.projects[entry_name]
+            del config.projects[entry_name]
+            cleared_default = config.default_project == entry_name
+            if cleared_default:
+                config.default_project = None
             config_manager.save_config(config)
+            if cleared_default:
+                console.print(
+                    f"[yellow]No default project is configured now that "
+                    f"'{literal(entry_name)}' is gone. Choose one with "
+                    "`bm project default <name> --local`.[/yellow]"
+                )
 
         # Trigger: a cloud project with a local sync directory.
         # Why: that directory is the user's own copy; deleting it is a separate

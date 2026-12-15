@@ -212,10 +212,9 @@ def config_set(
     config = config_manager.load_config()
 
     # Trigger: the setting is default_project
-    # Why: the model's load-time validator replaces an unknown default with the
-    #      first project so stale config files still load. An explicit `set` must
-    #      not get that silent substitution (#1635). A display name such as
-    #      "My Project" names the same project as its key `my-project`, as in
+    # Why: the value must name a project that exists, so a typo cannot become a
+    #      preference that fails on every later call (#1635). A display name such
+    #      as "My Project" names the same project as its key `my-project`, as in
     #      `bm project default`.
     # Outcome: the value is stored as the canonical config key, or the command
     #          exits nonzero with the known projects and config.json is untouched

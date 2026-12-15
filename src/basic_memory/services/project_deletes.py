@@ -55,37 +55,30 @@ async def load_project_for_delete_acceptance(
     return result.scalars().one_or_none()
 
 
-async def select_replacement_default(
-    session: AsyncSession,
-    *,
-    deleted_project_id: int,
-) -> Project | None:
-    """Pick the active project that should inherit the default flag.
-
-    Deleting the default project can't simply drop the flag: a workspace must
-    always resolve a default for project-less writes. The oldest remaining
-    active project wins so the promotion is deterministic.
-    """
-    result = await session.execute(
-        select(Project)
-        .where(Project.is_active.is_(True), Project.id != deleted_project_id)
-        .order_by(Project.created_at.asc(), Project.id.asc())
-        .limit(1)
-    )
-    return result.scalars().first()
-
-
-async def reactivate_accepted_project(
+async def restore_rejected_project(
     session_maker: async_sessionmaker[AsyncSession],
     *,
     project_id: int,
+    restore_default: bool,
 ) -> None:
-    """Undo a soft delete when the background queue rejects the request."""
+    """Undo a soft delete when the background queue rejects the request.
+
+    The row comes back active. Its `is_default` flag is restored only when the
+    project held it and no other project has claimed it since: a `set_default`
+    that lands while the queue is answering is a deliberate choice and outranks
+    the rejection. No other project row is touched either way.
+    """
     async with session_maker() as session:
         project = await session.get(Project, project_id)
-        if project is None:
+        if project is None:  # pragma: no cover
             return
         project.is_active = True
+        if restore_default:
+            current_default = await session.execute(
+                select(Project.id).where(Project.is_default.is_(True)).limit(1)
+            )
+            if current_default.scalars().first() is None:
+                project.is_default = True
         await session.commit()
 
 
@@ -110,25 +103,11 @@ class ProjectDeleteAcceptanceService:
                     404,
                     f"Project with external_id '{request.project_external_id}' not found",
                 )
-            # A workspace must always resolve a default project for project-less
-            # writes, so the flag can't just vanish on delete. Cloud team
-            # workspaces hide the "set default" control (basic-memory-cloud
-            # #968), which previously left the default project undeletable there.
-            # Promote another active project instead of refusing; only block when
-            # nothing remains to inherit the flag.
-            replacement_default: Project | None = None
-            if project.is_default:
-                replacement_default = await select_replacement_default(
-                    session,
-                    deleted_project_id=project.id,
-                )
-                if replacement_default is None:
-                    raise ProjectDeleteAcceptanceError(
-                        400,
-                        f"Cannot delete '{project.name}' because it is the only "
-                        "project in the workspace.",
-                    )
-
+            # A local default preference can name this project, and deleting it is
+            # allowed: no automatic replacement exists, so `is_default` is simply
+            # dropped with the row it belonged to. No other project is promoted or
+            # otherwise changed.
+            was_default = project.is_default is True
             runtime_request = RuntimeProjectDeleteJobRequest(
                 project_id=project.id,
                 project_external_id=project.external_id,
@@ -144,19 +123,19 @@ class ProjectDeleteAcceptanceService:
                 is_default=project.is_default or False,
             )
             project.is_active = False
-            # Hand the default flag to the promoted project in the same
-            # transaction so exactly one active default always exists.
-            if replacement_default is not None:
+            if was_default:
                 project.is_default = None
-                replacement_default.is_default = True
             await session.commit()
 
         try:
             job_id = await self.job_enqueuer.enqueue_project_delete(runtime_request)
         except Exception:
-            await reactivate_accepted_project(
+            # The rejection puts the project back, including the default flag it
+            # held, without taking a default another request chose meanwhile.
+            await restore_rejected_project(
                 self.session_maker,
                 project_id=runtime_request.project_id,
+                restore_default=was_default,
             )
             raise
 

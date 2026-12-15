@@ -100,7 +100,6 @@ from basic_memory.mcp.workspace_project_index import (
     format_qualified_choices as _format_qualified_choices_impl,
     get_cached_active_project as _get_cached_active_project,
     get_cached_active_workspace as _get_cached_active_workspace,
-    get_cached_default_project as _get_cached_default_project,
     match_workspace_identifier as _match_workspace_identifier_impl,
     resolve_workspace_project_from_index as _resolve_workspace_project_from_index,
     set_cached_active_project as _set_cached_active_project,
@@ -130,29 +129,6 @@ def set_workspace_provider(provider: Callable[[], Awaitable[list[WorkspaceInfo]]
     """Override workspace discovery (for cloud app, testing, etc)."""
     global _workspace_provider
     _workspace_provider = provider
-
-
-async def _resolve_default_project_from_api() -> Optional[str]:
-    """Query the projects API for the default project.
-
-    Used as a fallback when ConfigManager has no local config (cloud mode).
-    """
-    from basic_memory.mcp.async_client import get_client
-
-    try:
-        async with get_client() as client:
-            response = await client.get("/v2/projects/")
-            if response.status_code == 200:
-                project_list = ProjectList.model_validate(response.json())
-                if project_list.default_project:
-                    return project_list.default_project
-                # Fallback: find project with is_default=True
-                for p in project_list.projects:
-                    if p.is_default:
-                        return p.name
-    except Exception:
-        pass
-    return None
 
 
 async def resolve_project_parameter(
@@ -192,31 +168,22 @@ async def resolve_project_parameter(
             return _canonicalize_project_name(pinned, config)
 
         # Trigger: project already resolved earlier in the same MCP request
-        # Why: the active project is request-constant, so re-discovering the
-        #   default project via /v2/projects/ just repeats work
+        # Why: the active project is request-constant, and re-resolving a name the
+        #   user already selected would repeat work on every tool call
         # Outcome: reuse the cached project name as the explicit candidate
         if project is None:
             cached_project = await _get_cached_active_project(context)
             if cached_project is not None:
                 project = cached_project.name
 
-        # Trigger: there is no explicit project after env/context normalization
-        # Why: default-project discovery is only needed as a fallback; doing it
-        #   for explicit requests adds an avoidable /v2/projects/ round-trip
-        # Outcome: skip default lookup when the active project is already known
+        # Trigger: there is no explicit project after env/context normalization.
+        # Why: the only default is the local preference; a cached or API-reported
+        #   is_default flag belongs to another client's state, not this user's.
+        # Outcome: an unconfigured default leaves the resolver with nothing to pick,
+        #   so the call fails with a selection error instead of routing arbitrarily.
         default_project: Optional[str] = None
         if project is None:
-            # ConfigManager reads from the local config file, which doesn't exist in cloud mode.
-            # When it returns None, fall back to querying the projects API for the is_default flag.
             default_project = config.default_project
-
-            if default_project is None:
-                default_project = await _get_cached_default_project(context)
-
-            if default_project is None:
-                default_project = await _resolve_default_project_from_api()
-                if default_project and context:
-                    await context.set_state("default_project_name", default_project)
 
         # Create resolver with configuration and resolve
         resolver = ProjectResolver.from_env(
@@ -827,26 +794,6 @@ async def resolve_workspace_project_identifier(
         return await _resolve_workspace_project_from_index(refreshed, project, context)
 
 
-async def _default_workspace_project_entry(
-    context: Optional[Context] = None,
-) -> WorkspaceProjectEntry | None:
-    """Return the default project from the default cloud workspace, when available."""
-    index = await _ensure_workspace_project_index(context=context)
-    default_workspace = next(
-        (workspace for workspace in index.workspaces if workspace.is_default),
-        None,
-    )
-    if default_workspace is None:
-        return None
-
-    default_entries = [
-        entry
-        for entry in index.entries
-        if entry.workspace.tenant_id == default_workspace.tenant_id and entry.project.is_default
-    ]
-    return default_entries[0] if default_entries else None
-
-
 async def _workspace_metadata_by_tenant_id(
     tenant_id: str,
     context: Optional[Context] = None,
@@ -995,8 +942,9 @@ async def get_active_project(
         if not resolved_project:
             project_names = await get_project_names(client, headers)
             raise ValueError(
-                "No project specified. "
-                "Either set 'default_project' in config, or use 'project' argument.\n"
+                "No project specified and no default project configured. "
+                "Pass a project with 'project=' or '--project', or run "
+                "`bm project default <name>`.\n"
                 f"Available projects: {project_names}"
             )
 
@@ -2243,29 +2191,19 @@ async def get_project_client(
     config = ConfigManager().config
     factory_mode = is_factory_mode()
     explicit_cloud_routing = _explicit_routing() and not _force_local_mode()
-    cloud_default_entry: WorkspaceProjectEntry | None = None
-
-    if (
-        resolved_project is None
-        and not (_explicit_routing() and _force_local_mode())
-        and (
-            factory_mode
-            or explicit_cloud_routing
-            or (not config.projects and has_cloud_credentials(config))
-        )
-    ):
-        cloud_default_entry = await _default_workspace_project_entry(context=context)
-        if cloud_default_entry is not None:
-            resolved_project = cloud_default_entry.project.name
-            await _set_cached_active_workspace(context, cloud_default_entry.workspace)
 
     if not resolved_project:
-        # Fall back to local client to discover projects and raise helpful error
+        # Trigger: the call named no project and no local default is configured.
+        # Why: a workspace default would be an implicit Cloud DB preference the
+        #      boundary must not invent, so the refusal happens here rather than
+        #      routing to an arbitrary candidate.
+        # Outcome: an actionable selection error naming projects to pass explicitly.
         async with get_client() as client:
             project_names = await get_project_names(client)
             raise ValueError(
-                "No project specified. "
-                "Either set 'default_project' in config, or use 'project' argument.\n"
+                "No project specified and no default project configured. "
+                "Pass a project with 'project=' or '--project', or run "
+                "`bm project default <name>`.\n"
                 f"Available projects: {project_names}"
             )
 
@@ -2369,28 +2307,27 @@ async def get_project_client(
             workspace_id = project_entry.workspace_id
             active_ws = await _workspace_metadata_by_tenant_id(workspace_id, context=context)
         else:
-            resolved_entry = cloud_default_entry
-            if resolved_entry is None or not _project_matches_identifier(
-                resolved_entry.project, resolved_project
-            ):
-                try:
-                    resolved_entry = await resolve_workspace_project_identifier(
-                        resolved_project,
-                        context=context,
-                    )
-                except WorkspaceProjectLookupMiss as exc:
-                    # Trigger: a name missing from local config also missed cloud discovery.
-                    # Why: the lookup started from local config, so a list of only cloud
-                    #   projects hides every local project the caller could use (#1809).
-                    # Outcome: keep the cloud diagnostic whole (its project list and any
-                    #   discovery failure) and add the local projects; a hosted
-                    #   (factory) runtime has no local projects, so its message stands.
-                    if factory_mode or explicit_cloud_routing or project_entry is not None:
-                        raise
-                    local_projects = ", ".join(sorted(config.projects)) or "none"
-                    raise WorkspaceProjectLookupMiss(
-                        f"{exc} Local projects: {local_projects}."
-                    ) from exc
+            # The project is resolved explicitly here: there is no workspace
+            # default to fall back on, so a name the caller did not name never
+            # reaches the index as a candidate.
+            try:
+                resolved_entry = await resolve_workspace_project_identifier(
+                    resolved_project,
+                    context=context,
+                )
+            except WorkspaceProjectLookupMiss as exc:
+                # Trigger: a name missing from local config also missed cloud discovery.
+                # Why: the lookup started from local config, so a list of only cloud
+                #   projects hides every local project the caller could use (#1809).
+                # Outcome: keep the cloud diagnostic whole (its project list and any
+                #   discovery failure) and add the local projects; a hosted
+                #   (factory) runtime has no local projects, so its message stands.
+                if factory_mode or explicit_cloud_routing or project_entry is not None:
+                    raise
+                local_projects = ", ".join(sorted(config.projects)) or "none"
+                raise WorkspaceProjectLookupMiss(
+                    f"{exc} Local projects: {local_projects}."
+                ) from exc
             active_ws = resolved_entry.workspace
             workspace_id = active_ws.tenant_id
             project_for_api = resolved_entry.project.name

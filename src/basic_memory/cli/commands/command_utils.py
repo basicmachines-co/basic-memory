@@ -67,10 +67,15 @@ def project_or_default(project: str | None) -> str:
         return project
     default_project = ConfigManager().config.default_project
     # Trigger: no --project and no default project in config.
-    # Why: the bm_* tools have no project fallback of their own in 1.0.
-    # Outcome: a clear error instead of a tool call with no project.
+    # Why: the bm_* tools have no project fallback of their own in 1.0, and the
+    #   local preference is the only default that may be used.
+    # Outcome: a clear error that says how to pick a project.
     if default_project is None:
-        typer.echo("Error: no default project is set; pass --project.", err=True)
+        typer.echo(
+            "Error: no project specified and no default project configured. "
+            "Pass --project, or run `bm project default <name>`.",
+            err=True,
+        )
         raise typer.Exit(1)
     return default_project
 

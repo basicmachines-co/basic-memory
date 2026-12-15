@@ -30,6 +30,8 @@ external id, any of which can be passed as `project` to the other tools.
 
 JSON output has `projects`, `default_project` and `constrained_project`. A server
 started for one project (`BASIC_MEMORY_MCP_PROJECT`) lists only that project.
+`default_project` is the default you configured locally, and it is null when you
+have not set one: no project is chosen for you.
 
 The shell counterpart is `bm project list`.
 

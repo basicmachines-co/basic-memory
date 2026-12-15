@@ -29,8 +29,9 @@ unless `delete_notes=true`; a Cloud project's files are always deleted and can
 be recovered only from a snapshot. This cannot be undone.
 
 The tool is hidden unless the `enable_project_delete` setting is on
-(`BASIC_MEMORY_ENABLE_PROJECT_DELETE=true`). The default project cannot be
-deleted.
+(`BASIC_MEMORY_ENABLE_PROJECT_DELETE=true`). The default project can be deleted
+like any other; no other project inherits the default, so the local default
+preference is cleared once the removal succeeds.
 
 ## PARAMETERS
 

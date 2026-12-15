@@ -30,6 +30,7 @@ from basic_memory.config_models import (
     ProjectMode as ProjectMode,
     _secure_config_dir,
     _secure_config_file,
+    bootstrap_default_project as bootstrap_default_project,
     default_fastembed_cache_dir as default_fastembed_cache_dir,
     resolve_data_dir as resolve_data_dir,
 )
@@ -149,6 +150,11 @@ class ConfigManager:
                 )
 
         config = BasicMemoryConfig()
+        # Trigger: no config file exists yet (a fresh install).
+        # Why: the config no longer seeds a project itself; seeding on load would
+        #      resurrect "main" after a person deletes their last project.
+        # Outcome: a first run gets "main" on disk, with no default project set.
+        bootstrap_default_project(config)
         self.save_config(config)
         return config
 
@@ -204,10 +210,13 @@ class ConfigManager:
             raise ValueError(f"Project '{name}' not found")
 
         config = self.load_config()
-        if project_name == config.default_project:  # pragma: no cover
-            raise ValueError(f"Cannot remove the default project '{name}'")
-
         del config.projects[project_name]
+        # Trigger: the removed project was the local default.
+        # Why: a default naming a project that no longer exists can only fail at
+        #      resolution, so the preference goes with the project it named.
+        # Outcome: the entry and the preference change in the one save below.
+        if config.default_project == project_name:
+            config.default_project = None
         self.save_config(config)
 
     def set_default_project(self, name: str) -> None:
@@ -229,7 +238,7 @@ class ConfigManager:
 
 
 def get_project_config(project_name: Optional[str] = None) -> ProjectConfig:
-    """Get the requested or default project configuration."""
+    """Get the requested project, or the one configured locally as the default."""
     actual_project_name = None
     app_config = ConfigManager().load_config()
 
@@ -245,7 +254,18 @@ def get_project_config(project_name: Optional[str] = None) -> ProjectConfig:
     else:  # pragma: no cover
         actual_project_name = project_name
 
-    assert actual_project_name is not None, "actual_project_name cannot be None"
+    # Trigger: neither a project argument nor a configured default.
+    # Why: nothing is chosen automatically, and a bare assertion would give the
+    #      caller no way to pick a project.
+    # Outcome: an error naming the projects that can be passed and how to set one.
+    if actual_project_name is None:
+        available = ", ".join(sorted(app_config.projects)) or "none configured"
+        raise ValueError(
+            "No project specified and no default project configured. "
+            f"Pass a project name (available: {available}) or run "
+            "`bm project default <name>`."
+        )
+
     project_permalink = generate_permalink(actual_project_name)
     for name, entry in app_config.projects.items():
         if project_permalink == generate_permalink(name):

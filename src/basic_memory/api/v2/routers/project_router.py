@@ -164,6 +164,8 @@ async def list_projects(
         A list of all projects with metadata
     """
     projects = await project_service.list_projects()
+    # The default is a local, opt-in preference: it is null unless the person
+    # configured one, and no project is inferred from a database flag or order.
     default_project = await project_service.get_default_project_name()
 
     project_items = [
@@ -771,7 +773,7 @@ async def delete_project_by_id(
         Response confirming the project was deleted
 
     Raises:
-        HTTPException: 400 if trying to delete default project, 404 if not found
+        HTTPException: 404 if not found
 
     Example:
         DELETE /v2/projects/550e8400-e29b-41d4-a716-446655440000?delete_notes=false
@@ -787,20 +789,6 @@ async def delete_project_by_id(
             raise HTTPException(
                 status_code=404, detail=f"Project with external_id '{project_id}' not found"
             )
-
-        # Check if trying to delete the default project
-        # Use is_default from database, not ConfigManager (which doesn't work in cloud mode)
-        if old_project.is_default:
-            available_projects = await project_service.list_projects()
-            other_projects = [p.name for p in available_projects if p.external_id != project_id]
-            detail = f"Cannot delete default project '{old_project.name}'. "
-            if other_projects:
-                detail += (  # pragma: no cover
-                    f"Set another project as default first. Available: {', '.join(other_projects)}"
-                )
-            else:
-                detail += "This is the only project in your configuration."  # pragma: no cover
-            raise HTTPException(status_code=400, detail=detail)
 
         # Cached reads are answered before a route checks that its project exists,
         # so a deleted project's entries must be retired, not left to their TTL. A
