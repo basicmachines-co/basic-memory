@@ -117,8 +117,9 @@ async def fake_embedding_endpoint(
 
     Parametrize indirectly with a dict of ``max_input_chars`` and ``mode``:
     ``context_length`` (the default) rejects any input longer than the budget the way a
-    real model does, ``bad_request`` returns an unrelated 400, ``rate_limit`` returns a
-    429, and ``ok`` always embeds.
+    real model does, ``bad_request`` returns an unrelated 400, ``dimensions`` returns the
+    400 an OpenAI-compatible endpoint sends for an unsupported ``dimensions`` value,
+    ``rate_limit`` returns a 429, and ``ok`` always embeds.
 
     Constraint: the OpenAI SDK retries 429 and 5xx with backoff, so every error response
     carries ``x-should-retry: false`` and each case stays a single request.
@@ -161,6 +162,17 @@ async def fake_embedding_endpoint(
                 {
                     "error": {
                         "message": "Invalid value for 'encoding_format'",
+                        "type": "invalid_request_error",
+                        "code": "invalid_value",
+                    }
+                },
+            )
+        elif mode == "dimensions":
+            response = json_response(
+                400,
+                {
+                    "error": {
+                        "message": "requested dimensions exceeds the maximum supported value",
                         "type": "invalid_request_error",
                         "code": "invalid_value",
                     }

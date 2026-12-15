@@ -38,15 +38,19 @@ class EmbeddingIdentityProvider(Protocol):
 # Literal markers endpoints use when they reject an input for its length.
 # Kept narrow on purpose: a rejection is classified only after the provider has
 # established that the response was a bad request, so these never stand alone.
+# A bare "exceeds the maximum" is unsafe: parameter and `dimensions` 400s say
+# "requested dimensions exceeds the maximum supported value", which must keep
+# failing loudly instead of being split and retried as an overflow.
 INPUT_LENGTH_REJECTION_MARKERS = (
     "maximum context length",
     "context length",
     "context window",
     "too many tokens",
     "input is too long",
+    "maximum input length",
+    "input length exceeds",
     "reduce the length",
     "prompt is too long",
-    "exceeds the maximum",
 )
 
 

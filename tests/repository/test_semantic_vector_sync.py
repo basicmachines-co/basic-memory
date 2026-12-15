@@ -23,6 +23,7 @@ from basic_memory.repository.search_trace import SearchTraceCollector
 from basic_memory.repository.semantic_chunking import VectorChunkRecord
 from basic_memory.repository.semantic_errors import (
     SemanticEmbeddingInputTooLongError,
+    SemanticEmbeddingIrreducibleInputError,
 )
 from basic_memory.schemas.search import SearchItemType, SearchRetrievalMode
 from basic_memory.temporal import TemporalFilter
@@ -260,6 +261,116 @@ async def test_vector_sync_propagates_prepare_and_threshold_flush_errors(
             progress_callback=None,
             continue_on_error=False,
         )
+
+
+@pytest.mark.asyncio
+async def test_flush_failure_emits_progress_once_for_a_multi_flush_entity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A multi-chunk irreducible entity fails on several flushes but is reported once.
+
+    Its first flush drops the runtime and emits progress; the later flush finds no
+    runtime left, so it must not count the same entity a second time.
+    """
+    repository = _batch_repository(
+        monkeypatch,
+        [
+            _prepared_entity(
+                embedding_jobs=[
+                    _pending_job(row_id=10),
+                    _pending_job(row_id=11),
+                    _pending_job(row_id=12),
+                ]
+            )
+        ],
+    )
+    irreducible = semantic_vector_sync.SemanticEmbeddingIrreducibleInputError(
+        "Embedding provider rejected an input as too long at every split: chunk_row_ids=[10]",
+        chunk_row_ids=[10, 11, 12],
+        entity_ids=[1],
+    )
+    recorded_jobs: list[list[semantic_vector_sync.PendingEmbeddingJob]] = []
+
+    async def record_flush(
+        *,
+        flush_jobs: list[semantic_vector_sync.PendingEmbeddingJob],
+        **_kwargs: Any,
+    ) -> tuple[float, float]:
+        recorded_jobs.append(flush_jobs)
+        raise irreducible
+
+    monkeypatch.setattr(repository, "_flush_embedding_jobs", record_flush)
+    progress: list[int] = []
+
+    result = await semantic_vector_sync.sync_entity_vectors_internal(
+        repository,
+        [1],
+        progress_callback=lambda entity_id, _completed, _total: progress.append(entity_id),
+        continue_on_error=True,
+    )
+
+    # The entity really spanned two flushes, so the second failure met no runtime.
+    assert len(recorded_jobs) == 2
+    assert result.failed_entity_ids == (1,)
+    assert progress == [1]
+
+
+@pytest.mark.asyncio
+async def test_flush_failure_attributes_an_irreducible_input_to_its_entity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The flush's persisted neighbour syncs while only the rejected entity fails."""
+    repository = _batch_repository(
+        monkeypatch,
+        [
+            _prepared_entity(entity_id=1, embedding_jobs=[_pending_job(entity_id=1, row_id=10)]),
+            _prepared_entity(entity_id=2, embedding_jobs=[_pending_job(entity_id=2, row_id=20)]),
+        ],
+        batch_size=2,
+    )
+
+    async def flush(
+        *,
+        flush_jobs: list[semantic_vector_sync.PendingEmbeddingJob],
+        entity_runtime: dict[int, semantic_vector_sync.EntitySyncRuntime],
+        synced_entity_ids: set[int],
+    ) -> tuple[float, float]:
+        # Entity 1's vector persisted inside the flush, exactly as the real flush does.
+        entity_runtime[1].remaining_jobs -= 1
+        synced_entity_ids.add(1)
+        raise semantic_vector_sync.SemanticEmbeddingIrreducibleInputError(
+            "Embedding provider rejected an input as too long at every split: chunk_row_ids=[20]",
+            chunk_row_ids=[20],
+            entity_ids=[2],
+        )
+
+    monkeypatch.setattr(repository, "_flush_embedding_jobs", flush)
+    finalized_with: list[set[int]] = []
+
+    def finalize(
+        *,
+        entity_runtime: dict[int, semantic_vector_sync.EntitySyncRuntime],
+        synced_entity_ids: set[int],
+        deferred_entity_ids: set[int],
+        progress_callback: Any = None,
+    ) -> float:
+        finalized_with.append(set(synced_entity_ids))
+        entity_runtime.pop(1, None)
+        return 0.0
+
+    monkeypatch.setattr(repository, "_finalize_completed_entity_syncs", finalize)
+
+    result = await semantic_vector_sync.sync_entity_vectors_internal(
+        repository,
+        [1, 2],
+        progress_callback=None,
+        continue_on_error=True,
+    )
+
+    # The handler asked the repository to finalize, and only the owning entity failed.
+    assert finalized_with
+    assert result.synced_entity_ids == (1,)
+    assert result.failed_entity_ids == (2,)
 
 
 @pytest.mark.asyncio
@@ -776,11 +887,17 @@ async def test_flush_persists_embeddable_subset_and_reports_irreducible(
     }
     synced_entity_ids: set[int] = set()
 
-    with pytest.raises(SemanticEmbeddingInputTooLongError, match=r"chunk_row_ids=\[20\]"):
+    with pytest.raises(
+        SemanticEmbeddingIrreducibleInputError, match=r"chunk_row_ids=\[20\]"
+    ) as caught:
         await semantic_vector_sync.flush_embedding_jobs(
             repository, jobs, entity_runtime, synced_entity_ids
         )
 
+    # The error names the undeliverable row and only the entity that owns it, so the
+    # caller can fail that entity instead of its flush neighbours.
+    assert caught.value.chunk_row_ids == (20,)
+    assert caught.value.entity_ids == (2,)
     # Only the embeddable subset is written, in input order and with matching vectors.
     assert persisted == [([10, 11], [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]])]
     # The neighbour's entity still completes; the irreducible rows keeps its job pending.

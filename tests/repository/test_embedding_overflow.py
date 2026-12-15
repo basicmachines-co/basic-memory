@@ -107,12 +107,18 @@ async def test_mixed_batch_requests_carry_the_prefix_once_and_split_losslessly(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 120}], indirect=True)
-async def test_irreducible_input_is_none_and_neighbours_still_embed(fake_embedding_endpoint):
+async def test_irreducible_input_is_none_and_neighbours_still_embed(
+    monkeypatch: pytest.MonkeyPatch, fake_embedding_endpoint
+):
     """An input no split can fit is reported, and the rest of the batch is kept."""
+    # Trigger: this test asserts irreducibility, not the split arithmetic.
+    # Why: at the real 32-character floor this chunk halves into parts the endpoint
+    #      accepts, so the input would stop being irreducible. Outcome: the floor is
+    #      raised for this test only and every neighbour still fits the same budget.
+    monkeypatch.setattr(embedding_overflow, "MIN_OVERFLOW_SPLIT_CHARS", 10_000)
     provider = _provider(fake_embedding_endpoint.base_url)
     chunks, _overlong_index = _mixed_batch()
-    # Over the budget and long enough to split once; its two halves still do not fit,
-    # land at the floor, and stay irreducible.
+    # Over the budget, and refused any split by the raised floor above.
     irreducible_chunk = "auth session token detail " * 12 + "login retry budget"
 
     isolated = await embed_texts_isolating_overflow(
@@ -124,8 +130,9 @@ async def test_irreducible_input_is_none_and_neighbours_still_embed(fake_embeddi
     assert isolated.vectors[0] == [1.0, 0.0, 0.0, 0.0]
     assert isolated.vectors[2] == [0.0, 1.0, 0.0, 0.0]
     assert len(isolated.vectors) == 3
-    # Retries stay bounded: one request per bisection node, plus the one split attempt.
-    assert len(fake_embedding_endpoint.requests) == 8
+    # Retries stay bounded: one request per bisection node, and no part request because
+    # the raised floor makes the rejected input irreducible without splitting it.
+    assert len(fake_embedding_endpoint.requests) == 5
 
 
 @pytest.mark.asyncio
@@ -187,16 +194,36 @@ async def test_rate_limit_stays_transient_without_splitting(fake_embedding_endpo
 @pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 10}], indirect=True)
 async def test_split_budget_bounds_a_provider_that_never_fits(monkeypatch, fake_embedding_endpoint):
     """The split budget keeps recovery bounded instead of trying every possible piece."""
-    monkeypatch.setattr(embedding_overflow, "MAX_OVERFLOW_SPLIT_DEPTH", 1)
+    monkeypatch.setattr(embedding_overflow, "MAX_OVERFLOW_SPLIT_REQUESTS", 1)
     provider = _provider(fake_embedding_endpoint.base_url, batch_size=4)
-    text = "auth session token detail " * 48  # 1200 chars: three levels above the floor
+    text = "auth session token detail " * 48  # 1200 chars, far above the floor
 
     isolated = await embed_texts_isolating_overflow(provider, [text])
 
     assert isolated.vectors == (None,)
-    # The rejected input, its one permitted split, then the two parts bisected into the
-    # singles that spend no further split budget.
-    assert len(fake_embedding_endpoint.requests) == 4
+    # The rejected input, then the one permitted split: both parts are refused by the
+    # spent budget, so the tree stops there instead of halving again.
+    assert len(fake_embedding_endpoint.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 10}], indirect=True)
+async def test_impossible_prefix_split_requests_stay_bounded(fake_embedding_endpoint):
+    """A prefix that alone overflows rejects every piece, so only the budget stops it.
+
+    The endpoint budget is smaller than the document prefix, so no input and no part can
+    ever fit, however far the text is split.
+    """
+    provider = _provider(fake_embedding_endpoint.base_url)
+    text = "auth session token detail " * 60
+
+    isolated = await embed_texts_isolating_overflow(provider, [text])
+
+    assert isolated.vectors == (None,)
+    # The rejected input plus exactly one request per unit of the per-input budget.
+    assert len(fake_embedding_endpoint.requests) == 1 + (
+        embedding_overflow.MAX_OVERFLOW_SPLIT_REQUESTS
+    )
 
 
 @pytest.mark.asyncio
@@ -285,9 +312,64 @@ def test_combine_part_vectors_preserves_the_expected_dimension():
         combine_part_vectors([[1.0, 0.0], [0.0, 1.0]], expected_dimensions=3)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 150}], indirect=True)
+async def test_split_recovers_a_200_character_input(fake_embedding_endpoint):
+    """A rejected 200-character input splits into parts that fit and keeps its vector.
+
+    A model charging three tokens per character rejects 200 characters plus the document
+    prefix at 512 tokens, while each 100-character half fits. The 256-character floor this
+    test guards against would have declared the input irreducible without trying.
+    """
+    provider = _provider(fake_embedding_endpoint.base_url)
+    text = "ünïcödé" * 29 + "ü"  # 204 characters, no whitespace to cut on
+
+    isolated = await embed_texts_isolating_overflow(provider, [text])
+
+    vector = isolated.vectors[0]
+    assert vector == [0.0, 0.0, 0.0, 1.0]
+    assert vector is not None
+    assert len(vector) == provider.dimensions
+    # The rejected batch, then both halves in one request: a single split, no bisection.
+    assert len(fake_embedding_endpoint.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fake_embedding_endpoint", [{"mode": "dimensions"}], indirect=True)
+async def test_dimensions_bad_request_propagates_without_splitting(fake_embedding_endpoint):
+    """A `dimensions` 400 says "exceeds the maximum" but is a configuration error.
+
+    Classifying it as an input-length rejection would bisect and split valid inputs and
+    leave their rows pending, hiding a real misconfiguration.
+    """
+    import openai
+
+    provider = _provider(fake_embedding_endpoint.base_url)
+
+    with pytest.raises(openai.BadRequestError):
+        await embed_texts_isolating_overflow(provider, ["auth token rotation", "queue worker"])
+
+    assert len(fake_embedding_endpoint.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("This model's maximum context length is 512 tokens", True),
+        ("input length exceeds the maximum", True),
+        ("requested dimensions exceeds the maximum supported value", False),
+    ],
+)
+def test_input_length_rejection_markers_stay_length_scoped(message: str, expected: bool):
+    """Only length-scoped wording counts; a bare "exceeds the maximum" is a parameter 400."""
+    from basic_memory.repository.embedding_provider import is_input_length_rejection
+
+    assert is_input_length_rejection(ValueError(message)) is expected
+
+
 def test_minimum_split_size_is_a_module_constant():
     """The size floor is a constant, not configuration: the endpoint decides what fits."""
-    assert MIN_OVERFLOW_SPLIT_CHARS == 256
+    assert MIN_OVERFLOW_SPLIT_CHARS == 32
 
 
 @pytest.mark.asyncio

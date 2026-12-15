@@ -1,5 +1,7 @@
 """Typed errors for semantic search configuration and dependency failures."""
 
+from collections.abc import Sequence
+
 
 class SemanticSearchDisabledError(RuntimeError):
     """Raised when vector or hybrid retrieval is requested but semantic search is disabled."""
@@ -38,3 +40,24 @@ class SemanticEmbeddingInputTooLongError(RuntimeError):
     lets isolation act on length rejections alone, so unrelated bad requests keep
     failing loudly.
     """
+
+
+class SemanticEmbeddingIrreducibleInputError(SemanticEmbeddingInputTooLongError):
+    """Raised when an input cannot fit the model however it is partitioned.
+
+    Keeps the ``SemanticEmbeddingInputTooLongError`` contract for existing handlers while
+    naming the manifest rows and the entities that own them: a plain message cannot tell
+    a caller which entity failed, so a flush that persisted its other entities would
+    report those neighbours failed with it.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        chunk_row_ids: Sequence[int],
+        entity_ids: Sequence[int],
+    ) -> None:
+        super().__init__(message)
+        self.chunk_row_ids = tuple(chunk_row_ids)
+        self.entity_ids = tuple(entity_ids)

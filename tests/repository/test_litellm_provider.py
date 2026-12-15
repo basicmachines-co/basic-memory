@@ -818,6 +818,26 @@ async def test_litellm_provider_classifies_input_length_rejection(
 
 
 @pytest.mark.asyncio
+async def test_litellm_provider_does_not_treat_dimensions_rejection_as_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A `dimensions` 400 says "exceeds the maximum" but is not an input-length failure.
+
+    Classifying it as an overflow would split and retry valid inputs and hide a real
+    configuration error behind rows that stay pending.
+    """
+    litellm, calls = _install_litellm_rejection_stub(
+        monkeypatch, "BadRequestError", "requested dimensions exceeds the maximum supported value"
+    )
+    provider = LiteLLMEmbeddingProvider(model_name="openai/text-embedding-3-small", dimensions=3)
+
+    with pytest.raises(litellm.BadRequestError, match="exceeds the maximum supported value"):
+        await provider.embed_documents(["document"])
+
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_litellm_provider_re_raises_unrelated_bad_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

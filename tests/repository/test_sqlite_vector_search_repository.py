@@ -19,6 +19,7 @@ from basic_memory.indexing.embedding_index_planning import (
     run_embedding_index,
 )
 from basic_memory.repository.embedding_provider import EmbeddingProvider
+from basic_memory.repository import embedding_overflow
 from basic_memory.repository.litellm_provider import LiteLLMEmbeddingProvider
 from basic_memory.repository.openai_provider import OpenAIEmbeddingProvider
 from basic_memory.repository.prefixing_provider import PrefixingEmbeddingProvider
@@ -2844,17 +2845,24 @@ async def test_oversized_chunk_splits_and_neighbours_stay_ready_and_searchable(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 120}], indirect=True)
-async def test_irreducible_chunk_stays_pending_and_neighbours_self_heal_next_pass(
+async def test_irreducible_chunk_fails_only_its_entity_and_neighbour_stays_synced(
     search_repository,
     fake_embedding_endpoint,
+    monkeypatch: pytest.MonkeyPatch,
 ):
-    """An input that cannot fit keeps its row pending while its neighbours stay usable.
+    """An input that cannot fit fails its entity alone, not its flush neighbours.
 
-    Both entities are one chunk each, so they share the failing flush and the unchanged
-    failure path names both of them (``affected_entity_ids`` is every entity whose job
-    was in that flush). The neighbour's rows are already ``ready`` and searchable when
-    the flush raises, and a later pass stamps its checksum without rewriting a vector.
+    Both entities are one chunk each, so they share the failing flush: the irreducible
+    input's error must name only entity 3004. The neighbour's vector persisted inside
+    that same flush, so it reports synced, stays searchable, and a later pass stamps its
+    checksum without rewriting the row.
     """
+    # Trigger: this test pins per-entity attribution, not the split arithmetic.
+    # Why: at the real floor this 252-character chunk now halves into parts the endpoint
+    #      accepts, so the input would stop being irreducible and the assertion would
+    #      pass for the wrong reason. Outcome: the split has its own tests, and this one
+    #      reaches the flush rejection deterministically.
+    monkeypatch.setattr(embedding_overflow, "MIN_OVERFLOW_SPLIT_CHARS", 10_000)
     provider = PrefixingEmbeddingProvider(
         OpenAIEmbeddingProvider(
             model_name="text-embedding-3-small",
@@ -2888,14 +2896,23 @@ async def test_irreducible_chunk_stays_pending_and_neighbours_self_heal_next_pas
             entity_id=3004,
             title="Irreducible",
             permalink="specs/irreducible",
-            # One chunk that splits, whose halves still exceed the endpoint's budget.
+            # One chunk, over the endpoint's budget and refused any split.
             content_stems="auth session token detail " * 12,
         )
     )
 
     result = await search_repository.sync_entity_vectors_batch([3003, 3004])
 
-    # The neighbour is embedded and searchable; its row is never rolled back.
+    # Only the input's owning entity is reported failed; its flush neighbour synced.
+    assert result.entities_synced == 1
+    assert result.synced_entity_ids == (3003,)
+    assert result.entities_failed == 1
+    assert result.failed_entity_ids == (3004,)
+    assert result.entities_deferred == 0
+    assert result.sample_errors
+    assert "chunk_row_ids" in result.sample_errors[0]
+
+    # The neighbour is embedded, searchable, and its row is never rolled back.
     published = await _manifest_state(search_repository, 3003)
     assert {row["embedding_status"] for row in published} == {"ready"}
     neighbour_hits = await search_repository.search(
@@ -2904,20 +2921,101 @@ async def test_irreducible_chunk_stays_pending_and_neighbours_self_heal_next_pas
         limit=10,
     )
     assert 3003 in {hit.id for hit in neighbour_hits}
-    # The failure path reports every entity whose job was in the failing flush.
-    assert result.entities_failed == 2
-    assert result.failed_entity_ids == (3003, 3004)
-    assert result.sample_errors
     # The irreducible entity's only row keeps waiting.
     assert {row["embedding_status"] for row in await _manifest_state(search_repository, 3004)} == {
         "pending"
     }
 
-    # Trigger: the neighbour is re-prepared on the next pass because its checksum stamp
-    # was deferred with the failed flush. Why: its rows are already ready, so the pass
-    # writes nothing and only stamps. Outcome: the entity reports synced with its row,
-    # checksum and vector untouched.
+    # Trigger: the neighbour's checksum stamp is deferred to the next pass.
+    # Why: its rows are already ready, so the pass writes nothing and only stamps.
+    # Outcome: the entity reports synced with its row, checksum and vector untouched.
     healed = await search_repository.sync_entity_vectors_batch([3003])
     assert healed.entities_synced == 1
     assert healed.failed_entity_ids == ()
     assert await _manifest_state(search_repository, 3003) == published
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 800}], indirect=True)
+async def test_mid_batch_flush_isolates_the_irreducible_entity(
+    search_repository,
+    fake_embedding_endpoint,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A flush that mixes a neighbour's last chunk with a rejected one fails only its owner.
+
+    The neighbour needs three chunks and the sync batch size is two, so its jobs flush as
+    ``[A1, A2]`` and then ``[A3, B1]``: the second flush persists A3 and raises for B1. The
+    neighbour therefore reaches ``remaining_jobs == 0`` inside the failing flush, and only
+    the flush handler can finalize it.
+    """
+    # Trigger: this test pins mid-batch attribution, not the split arithmetic.
+    # Why: at the real floor the rejected section halves into parts the endpoint accepts.
+    # Outcome: the section stays irreducible and the flush rejection is deterministic.
+    monkeypatch.setattr(embedding_overflow, "MIN_OVERFLOW_SPLIT_CHARS", 10_000)
+    provider = PrefixingEmbeddingProvider(
+        OpenAIEmbeddingProvider(
+            model_name="text-embedding-3-small",
+            dimensions=4,
+            batch_size=8,
+            api_key="test-key",
+            base_url=fake_embedding_endpoint.base_url,
+        ),
+        document_prefix="title: none | text: ",
+    )
+    _enable_semantic_provider(search_repository, provider)
+    await search_repository.init_search_index()
+    search_repository._semantic_min_similarity = 0.0
+    search_repository._semantic_vector_k = 10
+    search_repository._semantic_embedding_sync_batch_size = 2
+    project = search_repository.project_id
+
+    await search_repository.index_item(
+        _entity_row(
+            project_id=project,
+            row_id=3005,
+            entity_id=3005,
+            title="Neighbour",
+            permalink="specs/neighbour-three",
+            content_stems="\n\n".join(
+                [
+                    _vector_chunk_section("Auth"),
+                    _vector_chunk_section("Schema"),
+                    _vector_chunk_section("Queue"),
+                ]
+            ),
+        )
+    )
+    await search_repository.index_item(
+        _entity_row(
+            project_id=project,
+            row_id=3006,
+            entity_id=3006,
+            title="Irreducible",
+            permalink="specs/irreducible-two",
+            # One chunk under the chunker's cap but over the endpoint's budget: the source
+            # text is the title line plus this body, so 32 phrases keep it a single chunk.
+            content_stems="## Irreducible\n" + " ".join(["auth session token detail"] * 32),
+        )
+    )
+    result = await search_repository.sync_entity_vectors_batch([3005, 3006])
+
+    assert result.entities_synced == 1
+    assert result.synced_entity_ids == (3005,)
+    assert result.entities_failed == 1
+    assert result.failed_entity_ids == (3006,)
+    assert result.entities_deferred == 0
+    assert "chunk_row_ids" in result.sample_errors[0]
+    neighbour_rows = await _manifest_state(search_repository, 3005)
+    # Three chunks means the second flush really mixed A3 with the neighbour's B1.
+    assert len(neighbour_rows) == 3
+    assert {row["embedding_status"] for row in neighbour_rows} == {"ready"}
+    assert {row["embedding_status"] for row in await _manifest_state(search_repository, 3006)} == {
+        "pending"
+    }
+    hits = await search_repository.search(
+        search_text="schema",
+        retrieval_mode=SearchRetrievalMode.VECTOR,
+        limit=10,
+    )
+    assert 3005 in {hit.id for hit in hits}

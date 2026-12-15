@@ -11,8 +11,8 @@ no schema and no storage model changes are needed; the parts' vectors collapse b
 the chunk's own vector slot.
 
 Outcome: neighbours embed and become searchable, and only an input that cannot fit at
-any split stays ``pending`` and is reported as a failed entity through the existing
-``continue_on_error`` machinery.
+any split stays ``pending`` with only its owning entity reported failed; the rest of the
+flush goes through the existing ``continue_on_error`` machinery untouched.
 """
 
 from __future__ import annotations
@@ -28,13 +28,15 @@ from basic_memory.repository.embedding_provider import (
 )
 from basic_memory.repository.semantic_errors import SemanticEmbeddingInputTooLongError
 
-# Smallest input a split still cuts. At or below it, halving only produces two pieces
-# the endpoint has no better reason to accept.
-MIN_OVERFLOW_SPLIT_CHARS = 256
-# Retry budget spent by splitting one input, never by bisecting the batch. Bisection
-# narrows the range every level and so finishes on its own; sharing this budget with it
-# would starve the splitter on any flush larger than 2**MAX_OVERFLOW_SPLIT_DEPTH.
-MAX_OVERFLOW_SPLIT_DEPTH = 8
+# Smallest input a split still cuts. Intentionally low: the endpoint decides what fits, and
+# a rejected 200-character input still halves into parts that fit a 512-token model at three
+# tokens per character. A higher floor would strand inputs whose parts do fit.
+MIN_OVERFLOW_SPLIT_CHARS = 32
+# Requests one rejected input may spend on splitting itself, never shared with the batch
+# bisection. Bisection narrows the range every level and finishes on its own; this budget is
+# what keeps an input no split can deliver (a document prefix that alone overflows rejects
+# every piece at every size) from spending one request per halving.
+MAX_OVERFLOW_SPLIT_REQUESTS = 16
 # How far from the exact midpoint a split looks for whitespace to cut on.
 OVERFLOW_SPLIT_WINDOW_CHARS = 32
 
@@ -55,6 +57,13 @@ class _OverflowIsolationCounters:
     """Mutable per-batch counts for the single isolation warning."""
 
     split_operations: int = 0
+
+
+@dataclass(slots=True)
+class _SplitAttempts:
+    """Requests one rejected input has left to spend on its own split tree."""
+
+    remaining: int
 
 
 def split_text_losslessly(text: str) -> tuple[str, str]:
@@ -114,7 +123,7 @@ async def embed_texts_isolating_overflow(
     """
     ordered_texts = list(texts)
     counters = _OverflowIsolationCounters()
-    vectors = await _embed_isolating_overflow(provider, ordered_texts, 0, counters)
+    vectors = await _embed_isolating_overflow(provider, ordered_texts, None, counters)
 
     irreducible_count = sum(1 for vector in vectors if vector is None)
     if counters.split_operations > 0:
@@ -135,14 +144,21 @@ async def embed_texts_isolating_overflow(
 async def _embed_isolating_overflow(
     provider: EmbeddingProvider,
     texts: Sequence[str],
-    split_depth: int,
+    split_attempts: _SplitAttempts | None,
     counters: _OverflowIsolationCounters,
 ) -> list[list[float] | None]:
     """Embed these texts, splitting or bisecting only the inputs a rejection covers."""
+    if split_attempts is not None:
+        # Trigger: this request belongs to one input's split tree, not to the batch.
+        # Why: an input every part of which is rejected would otherwise spend one request
+        #      per halving without limit. Outcome: the tree stops at the per-input budget.
+        if split_attempts.remaining <= 0:
+            return [None] * len(texts)
+        split_attempts.remaining -= 1
     try:
         embedded = await provider.embed_documents(list(texts))
     except SemanticEmbeddingInputTooLongError:
-        return await _reduce_rejected(provider, texts, split_depth, counters)
+        return await _reduce_rejected(provider, texts, split_attempts, counters)
     if len(embedded) != len(texts):
         raise RuntimeError("Embedding provider returned an unexpected number of vectors.")
     return list(embedded)
@@ -151,36 +167,37 @@ async def _embed_isolating_overflow(
 async def _reduce_rejected(
     provider: EmbeddingProvider,
     texts: Sequence[str],
-    split_depth: int,
+    split_attempts: _SplitAttempts | None,
     counters: _OverflowIsolationCounters,
 ) -> list[list[float] | None]:
     """Narrow a rejected request to the inputs that cannot fit, splitting them in two."""
     if len(texts) > 1:
         # Trigger: more than one input shares the rejection, so any of them may be the
         #          over-long one. Why: bisecting retries only the half that rejected and
-        #          narrows the range at every level, so it terminates without spending
-        #          the split budget. Outcome: a flush of any size reaches each rejected
-        #          input as a single, where the splitter can act on it.
+        #          narrows the range at every level, so it terminates on its own and
+        #          never spends a single input's split budget. Outcome: a flush of any
+        #          size reaches each rejected input as a single, where the splitter acts.
         midpoint = len(texts) // 2
-        left = await _embed_isolating_overflow(provider, texts[:midpoint], split_depth, counters)
-        right = await _embed_isolating_overflow(provider, texts[midpoint:], split_depth, counters)
+        left = await _embed_isolating_overflow(provider, texts[:midpoint], split_attempts, counters)
+        right = await _embed_isolating_overflow(
+            provider, texts[midpoint:], split_attempts, counters
+        )
         return left + right
 
     text = texts[0]
-    # Trigger: the input is at or below the smallest piece worth sending, or this input
-    #          has already spent its whole split budget.
+    if split_attempts is None:
+        split_attempts = _SplitAttempts(remaining=MAX_OVERFLOW_SPLIT_REQUESTS)
+    # Trigger: the input is at or below the smallest piece worth sending.
     # Why: rejection of a larger piece does not imply a smaller piece of the same text
-    #      fails, so the floor, not the rejection, is what stops an ordinary split; the
-    #      budget stops a provider that rejects every piece at every size.
+    #      fails, so the endpoint, not this floor, is what stops an ordinary split; the
+    #      per-input request budget stops a provider that rejects every piece.
     # Outcome: the input is reported as irreducible and its manifest row keeps waiting.
-    if len(text) <= MIN_OVERFLOW_SPLIT_CHARS or split_depth >= MAX_OVERFLOW_SPLIT_DEPTH:
+    if len(text) <= MIN_OVERFLOW_SPLIT_CHARS:
         return [None]
 
     counters.split_operations += 1
     head, tail = split_text_losslessly(text)
-    part_vectors = await _embed_isolating_overflow(
-        provider, [head, tail], split_depth + 1, counters
-    )
+    part_vectors = await _embed_isolating_overflow(provider, [head, tail], split_attempts, counters)
     if any(vector is None for vector in part_vectors):
         return [None]
     return [
