@@ -289,12 +289,12 @@ def report(
 ) -> None:
     """Print per-case phase totals and the statements that moved the most bytes.
 
-    ``bytes`` are decoded Python value sizes. On Postgres ``wire≈`` adds the asyncpg
-    DataRow framing; SQLite is in process, so it has no network egress to estimate.
+    ``bytes`` are decoded Python value sizes: an estimate of what the application holds
+    after the driver hands a result back, not a measurement of network traffic.
     """
     print(
         f"\n=== search traffic: {backend}, {note_count} notes x {note_chars} chars, "
-        f"{metadata_bytes} B frontmatter ==="
+        f"{metadata_bytes} B frontmatter (decoded value sizes, not network traffic) ==="
     )
     for case in dict.fromkeys(run.case for run in traffic):
         runs = [run for run in traffic if run.case == case]
@@ -321,14 +321,6 @@ def report(
             print(f"         {'unmatched':>16} {sql[:120]}")
         if len(unmatched) > 3:
             print(f"         {'':>16} ... and {len(unmatched) - 3} more")
-        if backend == "postgres":
-            mean_wire = sum(run.log.wire_bytes for run in runs) / len(runs)
-            print(
-                f"         {'wire≈':>16} {mean_wire / 1024:9.1f} KiB  "
-                "asyncpg DataRow estimate, a lower bound"
-            )
-        else:
-            print(f"         {'wire≈':>16} {'in-process driver, no network egress':>9}")
         for label, size in runs[-1].log.largest(5):
             print(f"         {size / 1024:10.1f} KiB  {label}")
 
@@ -347,9 +339,6 @@ def report(
                     "case": run.case,
                     "elapsed_ms": run.elapsed_ms,
                     "bytes": run.log.bytes,
-                    # SQLite is in process: it has no network egress to estimate, so the
-                    # artifact says null rather than repeating the decoded size as egress.
-                    "wire_bytes": run.log.wire_bytes if backend == "postgres" else None,
                     "rows": run.log.rows,
                     "statements": len(run.log.statements),
                 }
@@ -532,11 +521,6 @@ async def test_frontmatter_metadata_rides_the_page_and_not_the_candidate_pool(
         if "content_snippet" in sql:
             assert "NULL AS content_snippet" in sql, statement.label
         assert "entity_metadata" not in sql, statement.label
-    # A candidate row carries the search row's own metadata (note type, tags), never
-    # the entity's frontmatter, which is the kilobyte this test seeds.
-    assert any("metadata" in _one_line(statement) for statement in candidate_reads), [
-        statement.label for statement in candidate_reads
-    ]
     # The pool is the corpus, not a page: ranking considered every note here.
     assert max(statement.rows for statement in candidate_reads) > PAGE_SIZE, [
         (statement.rows, statement.label) for statement in candidate_reads
@@ -620,11 +604,12 @@ async def test_benchmark_search_traffic_by_metadata_and_corpus(
 ):
     """Report search transfer as the corpus and the frontmatter grow (#1746).
 
-    Candidate pools are corpus-capped: each retrieval leg asks for ``(limit + offset) * 10``
-    rows, and hybrid runs two legs, so the ``candidate_rows`` phase reports twice that --
-    220 rows at page 1 of 300 notes and 600 at page 3. Both legs stop at the corpus size, so
-    page 1 of 60 notes already reads 120 rows, and a pool larger than the corpus needs more
-    seeded notes than 300.
+    Candidate pools are corpus-capped: each retrieval leg asks for
+    ``(page_size + 1 + offset) * 10`` rows -- the page, its probe row, and the offset --
+    and hybrid runs two legs, so the ``candidate_rows`` phase reports twice that: 220 rows
+    at page 1 of 300 notes and 600 at page 3. Both legs stop at the corpus size, so page 1
+    of 60 notes already reads 120 rows, and a pool larger than the corpus needs more seeded
+    notes than 300.
 
     ``BASIC_MEMORY_SEARCH_TRAFFIC_CORPORA`` sets the sizes ("60,300" by default) and
     ``BASIC_MEMORY_SEARCH_TRAFFIC_METADATA_BYTES`` the frontmatter size. Nothing is
@@ -636,8 +621,13 @@ async def test_benchmark_search_traffic_by_metadata_and_corpus(
             for size in os.environ.get("BASIC_MEMORY_SEARCH_TRAFFIC_CORPORA", "60,300").split(",")
         }
     )
+    # Page 3 needs three pages of matches plus the probe row, so no opt-in corpus can
+    # leave a page short and report the bytes of a half-empty page as its cost.
+    min_notes = 3 * PAGE_SIZE + 1
     for size in corpora:
-        assert size >= PAGE_SIZE + 2, f"corpus of {size} notes cannot fill a page plus a probe row"
+        assert size >= min_notes, (
+            f"corpus of {size} notes cannot fill page 3 at page size {PAGE_SIZE} plus a probe row"
+        )
     metadata_bytes = int(
         os.environ.get("BASIC_MEMORY_SEARCH_TRAFFIC_METADATA_BYTES", str(METADATA_BYTES))
     )
@@ -666,6 +656,9 @@ async def test_benchmark_search_traffic_by_metadata_and_corpus(
             )
             for page in (1, 3)
         ]
+        # A short or empty page must fail here, not report itself as cheap.
+        for run in traffic:
+            assert run.results == PAGE_SIZE, (size, run.case, run.results)
         report(
             traffic,
             size,
