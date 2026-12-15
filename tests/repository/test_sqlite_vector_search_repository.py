@@ -47,7 +47,11 @@ from basic_memory.repository.semantic_vector_sync import (
 from basic_memory.repository.sqlite_search_repository import SQLiteSearchRepository
 from basic_memory.repository import sqlite_vec_index as sqlite_vec_index_module
 from basic_memory.repository.semantic_vector_index_factory import build_vector_index_scope
-from basic_memory.repository.sqlite_vec_index import SQLITE_VEC_MAX_K, SQLiteVecIndex
+from basic_memory.repository.sqlite_vec_index import (
+    SQLITE_VEC_MAX_K,
+    SQLiteVecIndex,
+    StoredVectorStorage,
+)
 from basic_memory.schemas.search import SearchItemType, SearchRetrievalMode
 
 
@@ -2750,8 +2754,14 @@ async def test_external_finalize_batches_above_expression_depth_limit(search_rep
 
 async def _vector_storage_snapshot(
     search_repository: SQLiteSearchRepository,
-) -> tuple[str, list[tuple[int, int]], list[tuple[int, str, str]]]:
-    """Read vec storage's declaration, its rows, and each manifest identity/status."""
+    *,
+    partitioned: bool = True,
+) -> tuple[str, list[tuple[int, ...]], list[tuple[int, str, str]]]:
+    """Read vec storage's declaration, its rows, and each manifest identity/status.
+
+    Storage from before the partition-key upgrade has no ``project_id`` column, so its
+    rows are read by ``rowid`` alone.
+    """
     async with db.scoped_session(search_repository.session_maker) as session:
         await search_repository._ensure_sqlite_vec_loaded(session)
         vector_sql = (
@@ -2762,16 +2772,24 @@ async def _vector_storage_snapshot(
                 )
             )
         ).scalar()
-        vectors = [
-            (int(row["rowid"]), int(row["project_id"]))
-            for row in (
+        vector_rows = (
+            (
                 await session.execute(
-                    text("SELECT rowid, project_id FROM search_vector_embeddings ORDER BY rowid")
+                    text(
+                        "SELECT rowid, project_id FROM search_vector_embeddings ORDER BY rowid"
+                        if partitioned
+                        else "SELECT rowid FROM search_vector_embeddings ORDER BY rowid"
+                    )
                 )
             )
             .mappings()
             .all()
-        ]
+        )
+        vectors: list[tuple[int, ...]] = (
+            [(int(row["rowid"]), int(row["project_id"])) for row in vector_rows]
+            if partitioned
+            else [(int(row["rowid"]),) for row in vector_rows]
+        )
         chunks = [
             (int(row["id"]), str(row["chunk_key"]), str(row["embedding_status"]))
             for row in (
@@ -2881,9 +2899,9 @@ async def test_sqlite_vec_initialize_creates_storage_on_a_fresh_database(search_
         VectorIndexScope(namespace="test", embedding_identity="test", dimensions=6),
     )
 
-    assert await fresh.stored_dimensions() is None
+    assert await fresh.stored_storage() is None
     await fresh.initialize()
-    assert await fresh.stored_dimensions() == 6
+    assert await fresh.stored_storage() == StoredVectorStorage(dimensions=6, partitioned=True)
 
     async with db.scoped_session(search_repository.session_maker) as session:
         vector_sql = (
@@ -2993,6 +3011,77 @@ async def test_sqlite_vec_project_rebuild_refuses_to_drop_another_projects_vecto
     assert stored_before[2] == [
         (631, "entity:631:0", "ready"),
         (632, "entity:632:0", "ready"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_vec_legacy_storage_refuses_to_drop_another_projects_vectors(
+    search_repository, project_repository
+):
+    """Pre-#1558 storage has no project_id column, so owners come from the manifest.
+
+    A database last opened before the partition-key upgrade stores
+    ``vec0(embedding float[N], +source_hash text)``. Reading ``project_id`` off that
+    table raised ``no such column: e.project_id``, so the guard's refusal never reached
+    the operator and the project-scoped command died with a traceback on exactly the
+    databases it exists for.
+    """
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("sqlite-vec search behavior is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    await search_repository.init_search_index()
+    index = cast(SQLiteVecIndex, search_repository._semantic_vector_index)
+    own_project = search_repository.project_id
+    neighbour_project = await _seed_neighbour_project(search_repository, project_repository)
+    dimensions = search_repository._vector_dimensions
+
+    # The declaration a pre-partition-key database has on disk.
+    async with db.scoped_session(search_repository.session_maker) as session:
+        await index._ensure_loaded(session)
+        await session.execute(text("DROP TABLE search_vector_embeddings"))
+        await session.execute(
+            text(
+                "CREATE VIRTUAL TABLE search_vector_embeddings USING vec0("
+                f"embedding float[{dimensions}], +source_hash text)"
+            )
+        )
+        await session.commit()
+    await _seed_ready_vectors(
+        search_repository,
+        index,
+        [(661, own_project, "[1,0,0,0]"), (662, neighbour_project, "[0,1,0,0]")],
+        partitioned=False,
+    )
+    # A vector whose manifest row is gone names no owner, so it blocks the rebuild too.
+    async with db.scoped_session(search_repository.session_maker) as session:
+        await session.execute(
+            text(
+                "INSERT INTO search_vector_embeddings (rowid, embedding, source_hash) "
+                "VALUES (669, '[0,0,1,0]', 'unclaimed')"
+            )
+        )
+        await session.commit()
+    stored_before = await _vector_storage_snapshot(search_repository, partitioned=False)
+
+    _enable_semantic(search_repository, WideEmbeddingProvider())
+
+    with pytest.raises(VectorDimensionsMismatchError) as raised:
+        await search_repository.rebuild_mismatched_vector_storage()
+
+    message = str(raised.value)
+    assert "holds 4-dimensional vectors" in message
+    assert "produces 8" in message
+    assert "Neighbour Project" in message
+    assert "an unclaimed vector row" in message
+    assert "Nothing was deleted" in message
+    assert "bm reindex --embeddings --full" in message
+    # Nothing moved: the unpartitioned declaration, all three vectors, both statuses.
+    assert (await _vector_storage_snapshot(search_repository, partitioned=False)) == stored_before
+    assert stored_before[1] == [(661,), (662,), (669,)]
+    assert stored_before[2] == [
+        (661, "entity:661:0", "ready"),
+        (662, "entity:662:0", "ready"),
     ]
 
 

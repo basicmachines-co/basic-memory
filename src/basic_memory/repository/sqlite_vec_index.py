@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from loguru import logger
 from opentelemetry import trace
@@ -59,6 +60,20 @@ def stored_vector_dimensions(vector_sql: str | None) -> int | None:
     return int(match.group(1)) if match else None
 
 
+@dataclass(frozen=True)
+class StoredVectorStorage:
+    """The vec0 table this database currently holds.
+
+    A database last opened before the partition-key upgrade stores
+    ``vec0(embedding float[N], +source_hash text)``: its rows carry no ``project_id``,
+    so their owner has to come from the chunk manifest until
+    ``_partition_existing_storage`` carries them into partitioned storage.
+    """
+
+    dimensions: int
+    partitioned: bool
+
+
 class SQLiteVecIndex:
     """Persist and query semantic vectors in SQLite with sqlite-vec."""
 
@@ -79,8 +94,12 @@ class SQLiteVecIndex:
         """Require the next operation to revalidate lazily created vec storage."""
         self._initialized = False
 
-    async def stored_dimensions(self) -> int | None:
-        """Read the vector size this database's vec0 storage was created with."""
+    async def stored_storage(self) -> StoredVectorStorage | None:
+        """Read the size and row shape this database's vec0 storage was created with.
+
+        ``None`` when there is no storage yet, so a caller can tell "nothing to
+        rebuild" from "storage built for another model".
+        """
         async with db.scoped_session(self._session_maker) as session:
             await self._ensure_loaded(session)
             vector_sql = (
@@ -91,7 +110,15 @@ class SQLiteVecIndex:
                     )
                 )
             ).scalar()
-        return stored_vector_dimensions(None if vector_sql is None else str(vector_sql))
+        if vector_sql is None:
+            return None
+        declaration = str(vector_sql)
+        dimensions = stored_vector_dimensions(declaration)
+        if dimensions is None:
+            return None
+        return StoredVectorStorage(
+            dimensions=dimensions, partitioned="partition key" in declaration
+        )
 
     async def _ensure_loaded(self, session: AsyncSession) -> None:
         try:

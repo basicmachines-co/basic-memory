@@ -39,7 +39,7 @@ from basic_memory.repository.semantic_errors import (
 from basic_memory.repository.semantic_vector_index import SemanticVectorIndex
 from basic_memory.repository.semantic_vector_sync import StagedVectorDeletion
 from basic_memory.repository.semantic_vector_index_factory import build_vector_index_scope
-from basic_memory.repository.sqlite_vec_index import SQLiteVecIndex
+from basic_memory.repository.sqlite_vec_index import SQLiteVecIndex, StoredVectorStorage
 
 
 async def _upgrade_legacy_chunk_manifest(session: AsyncSession) -> None:
@@ -388,23 +388,23 @@ class SQLiteSearchRepository(SearchRepositoryBase):
         #   silently destroy vectors it was never asked to rebuild (#2365).
         # Outcome: nothing is deleted; the caller gets both sizes, the projects that
         #   would lose data, and the commands that actually rebuild.
-        stored_dimensions = await vector_index.stored_dimensions()
+        stored_storage = await vector_index.stored_storage()
         if (
-            stored_dimensions is not None
-            and stored_dimensions != vector_index.scope.dimensions
+            stored_storage is not None
+            and stored_storage.dimensions != vector_index.scope.dimensions
             and not allow_shared_storage_rebuild
         ):
-            other_projects = await self._projects_holding_stored_vectors()
-            if other_projects:
+            other_owners = await self._projects_holding_stored_vectors(stored_storage)
+            if other_owners:
                 raise VectorDimensionsMismatchError(
                     "SQLite vector storage holds "
-                    f"{stored_dimensions}-dimensional vectors, but the configured "
+                    f"{stored_storage.dimensions}-dimensional vectors, but the configured "
                     f"embedding model produces {vector_index.scope.dimensions}. Nothing "
-                    "was deleted: this database's vector table is shared, and these other "
-                    f"projects still hold vectors in it: {', '.join(other_projects)}. "
+                    "was deleted: this database's vector table is shared, and these still "
+                    f"hold vectors in it: {', '.join(other_owners)}. "
                     "Rebuild every project with `bm reindex --embeddings --full` (no "
                     "`--project`), or restore the embedding model that produced "
-                    f"{stored_dimensions}-dimensional vectors."
+                    f"{stored_storage.dimensions}-dimensional vectors."
                 )
         await vector_index.initialize(rebuild_on_dimension_mismatch=True)
         # The chunk manifest still needs its own upgrade after the vec storage moved,
@@ -412,25 +412,38 @@ class SQLiteSearchRepository(SearchRepositoryBase):
         self._vector_tables_initialized = False
         self._semantic_enabled = True
 
-    async def _projects_holding_stored_vectors(self) -> list[str]:
-        """Name every project other than this one that still has a stored vector.
+    async def _projects_holding_stored_vectors(self, storage: StoredVectorStorage) -> list[str]:
+        """Name every owner other than this project that still has a stored vector.
 
-        Reads ``project_id`` off the vec table rather than the manifest join so a
-        vector whose manifest row is gone cannot slip past the rebuild guard. A
-        deliberate rebuild is a one-shot path, so a metadata-only scan with no
+        Partitioned storage carries ``project_id`` on each row. Storage from before the
+        partition-key upgrade carries none, so its rows are attributed through the chunk
+        manifest, joined on ``rowid`` the way ``_partition_existing_storage`` migrates
+        them. Either way the vec table is the source of truth, so a vector whose manifest
+        row is gone is reported as an unclaimed row instead of slipping past the guard.
+        A deliberate rebuild is a one-shot path, so a metadata-only scan with no
         supporting index is fine.
         """
+        if storage.partitioned:
+            owners_sql = (
+                "SELECT DISTINCT COALESCE(p.name, 'project ' || e.project_id) AS name "
+                "FROM search_vector_embeddings AS e "
+                "LEFT JOIN project AS p ON p.id = e.project_id "
+                "WHERE e.project_id != :project_id ORDER BY name"
+            )
+        else:
+            owners_sql = (
+                "SELECT DISTINCT CASE "
+                "WHEN c.project_id IS NULL THEN 'an unclaimed vector row' "
+                "ELSE COALESCE(p.name, 'project ' || c.project_id) END AS name "
+                "FROM search_vector_embeddings AS e "
+                "LEFT JOIN search_vector_chunks AS c ON c.id = e.rowid "
+                "LEFT JOIN project AS p ON p.id = c.project_id "
+                "WHERE c.project_id IS NULL OR c.project_id != :project_id "
+                "ORDER BY name"
+            )
         async with db.scoped_session(self.session_maker) as session:
             await self._ensure_sqlite_vec_loaded(session)
-            result = await session.execute(
-                text(
-                    "SELECT DISTINCT COALESCE(p.name, 'project ' || e.project_id) AS name "
-                    "FROM search_vector_embeddings AS e "
-                    "LEFT JOIN project AS p ON p.id = e.project_id "
-                    "WHERE e.project_id != :project_id ORDER BY name"
-                ),
-                {"project_id": self.project_id},
-            )
+            result = await session.execute(text(owners_sql), {"project_id": self.project_id})
             return [str(name) for name in result.scalars().all()]
 
     @override
