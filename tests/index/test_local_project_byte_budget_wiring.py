@@ -3,6 +3,8 @@
 from dataclasses import dataclass, replace
 from unittest.mock import Mock
 
+import pytest
+
 from basic_memory.config import ConfigManager
 from basic_memory.index.local_dependencies import LocalIndexProjectDependencies
 from basic_memory.index.local_project import (
@@ -57,12 +59,14 @@ def test_runtime_forwards_configured_byte_budget() -> None:
     assert runtime.batch_max_bytes == 1234
 
 
+@pytest.mark.asyncio
 async def test_local_dependencies_carry_the_configured_byte_budget(test_project) -> None:
     dependencies = await LocalProjectIndexRuntimeFactory().dependencies_for_project(test_project)
 
     assert dependencies.index_batch_max_bytes == ConfigManager().config.index_batch_max_bytes
 
 
+@pytest.mark.asyncio
 async def test_local_project_index_bounds_batches_by_the_runtime_byte_budget(
     test_project, project_config
 ) -> None:
