@@ -39,13 +39,14 @@ def _bm(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str
     )
 
 
-def test_fresh_cli_install_can_use_the_bootstrapped_default_project(tmp_path):
-    """The auto-created `main` project must exist in the database, not just config.json.
+def test_fresh_cli_install_has_main_but_no_default_project(tmp_path):
+    """A fresh install bootstraps `main` and picks no default.
 
-    A fresh install seeds `main` into config.json. Only the API/MCP server lifespan
-    used to reconcile that into the projects table, so a CLI-only flow hit
-    "Project not found: 'main'" on every default-project command while
-    `project add main` refused with "already exists" (#1334).
+    `main` must exist in the database, not just config.json: only the API/MCP
+    server lifespan used to reconcile config into the projects table, so a
+    CLI-only flow hit "Project not found: 'main'" while `project add main`
+    refused with "already exists" (#1334). With no default configured, a
+    project-less command now has to say how to choose one.
     """
     home = tmp_path / "home"
     home.mkdir()
@@ -53,6 +54,12 @@ def test_fresh_cli_install_can_use_the_bootstrapped_default_project(tmp_path):
 
     status = _bm(["status"], env)
 
-    assert status.returncode == 0, status.stderr
-    assert "Project not found" not in status.stdout + status.stderr
-    assert "main" in status.stdout
+    assert status.returncode != 0, status.stdout
+    assert "no default project configured" in (status.stdout + status.stderr).lower()
+    assert "bm project default" in status.stdout + status.stderr
+
+    configured = _bm(["status", "--project", "main"], env)
+
+    assert configured.returncode == 0, configured.stderr
+    assert "Project not found" not in configured.stdout + configured.stderr
+    assert "main" in configured.stdout

@@ -72,7 +72,7 @@ def local_main(tmp_path, monkeypatch) -> Path:
     (main_dir / "todo.md").write_text("# todo\n")
 
     config_dir = tmp_path / ".basic-memory"
-    config_dir.mkdir()
+    config_dir.mkdir(exist_ok=True)
     (config_dir / "config.json").write_text(
         json.dumps(
             {

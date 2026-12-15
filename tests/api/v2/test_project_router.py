@@ -84,7 +84,7 @@ async def test_get_project_by_id_not_found(client: AsyncClient, v2_projects_url)
 
 
 @pytest.mark.asyncio
-async def test_add_project_response_reflects_promoted_default(
+async def test_add_project_response_reports_no_default_change(
     client: AsyncClient,
     v2_projects_url,
     app_config,
@@ -93,7 +93,7 @@ async def test_add_project_response_reflects_promoted_default(
     project_repository,
     session_maker,
 ):
-    """Regression #974/#985: POST response should echo persisted default promotion."""
+    """Adding a project neither promotes it nor repoints a config default (#974/#985)."""
     main_home = config_home / "basic-memory"
     main_home.mkdir(parents=True, exist_ok=True)
     qa_path = config_home / "qa-notes"
@@ -118,10 +118,11 @@ async def test_add_project_response_reflects_promoted_default(
     assert response.status_code == 201
     status_response = ProjectStatusResponse.model_validate(response.json())
     assert status_response.status == "success"
-    assert status_response.default is True
+    assert status_response.default is False
     new_project = _project_item(status_response.new_project)
     assert new_project.name == "qa"
-    assert new_project.is_default is True
+    assert new_project.is_default is False
+    assert config_manager.load_config().default_project == "main"
 
 
 @pytest.mark.asyncio
@@ -329,15 +330,37 @@ async def test_delete_project_with_delete_notes_param(
 
 
 @pytest.mark.asyncio
-async def test_delete_default_project_fails(
-    client: AsyncClient, test_project: Project, v2_projects_url
+async def test_delete_default_project_succeeds(
+    client: AsyncClient, test_project: Project, v2_projects_url, config_manager
 ):
-    """Test that deleting the default project returns 400."""
-    # test_project is the default project
+    """Deleting the default project is allowed and leaves no default behind."""
+    assert config_manager.config.default_project == test_project.name
+
     response = await client.delete(f"{v2_projects_url}/{test_project.external_id}")
 
-    assert response.status_code == 400
-    assert "default project" in response.json()["detail"].lower()
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "success"
+    assert body["old_project"]["name"] == test_project.name
+    assert body["new_project"] is None
+    assert config_manager.load_config().default_project is None
+    list_response = await client.get(f"{v2_projects_url}/")
+    assert list_response.json()["default_project"] is None
+
+
+@pytest.mark.asyncio
+async def test_delete_the_last_project_succeeds(
+    client: AsyncClient, test_project: Project, v2_projects_url, config_manager
+):
+    """Removing the only project is allowed: nothing is appointed in its place."""
+    response = await client.delete(f"{v2_projects_url}/{test_project.external_id}")
+
+    assert response.status_code == 200
+    projects_response = await client.get(f"{v2_projects_url}/")
+    body = projects_response.json()
+    assert [p["name"] for p in body["projects"]] == []
+    assert body["default_project"] is None
+    assert config_manager.load_config().default_project is None
 
 
 @pytest.mark.asyncio

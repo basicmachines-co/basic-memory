@@ -506,10 +506,9 @@ async def test_single_project_input_passes_through_unchanged(config_manager, pat
 
 @pytest.mark.asyncio
 async def test_empty_config_passes_through(empty_project_config):
-    """An emptied config still materializes the placeholder 'main' project, so a
-    locally routed session addresses exactly one project and keeps today's
-    default resolution — there is nothing to disambiguate."""
-    assert list(empty_project_config.config.projects) == ["main"]
+    """An emptied config stays empty: nothing is seeded on load any more, so the
+    path has nothing to disambiguate and passes through unchanged."""
+    assert list(empty_project_config.config.projects) == []
 
     route = await resolve_project_path_route("anything/x", project=None, project_id=None)
 

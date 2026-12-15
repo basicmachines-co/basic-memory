@@ -6,7 +6,6 @@ from datetime import UTC, datetime
 import pytest
 import pytest_asyncio
 from basic_memory.services.project_deletes import (
-    ProjectDeleteAcceptanceError,
     ProjectDeleteAcceptanceRequest,
     ProjectDeleteAcceptanceService,
 )
@@ -83,6 +82,30 @@ class FailingProjectDeleteEnqueuer:
         raise RuntimeError("queue unavailable")
 
 
+class DefaultRacingFailingEnqueuer:
+    """Choose a new default, then fail the enqueue, as a concurrent writer would."""
+
+    def __init__(
+        self,
+        *,
+        session_maker: async_sessionmaker[AsyncSession],
+        project_id: int,
+    ) -> None:
+        self._session_maker = session_maker
+        self._project_id = project_id
+
+    async def enqueue_project_delete(
+        self,
+        request: RuntimeProjectDeleteJobRequest,
+    ) -> RuntimeJobId:
+        async with self._session_maker() as session:
+            chosen = await session.get(Project, self._project_id)
+            assert chosen is not None
+            chosen.is_default = True
+            await session.commit()
+        raise RuntimeError("queue unavailable")
+
+
 @pytest.mark.asyncio
 async def test_project_delete_acceptance_soft_deletes_and_queues_runtime_request(
     tenant_session_maker: async_sessionmaker[AsyncSession],
@@ -127,55 +150,12 @@ async def test_project_delete_acceptance_soft_deletes_and_queues_runtime_request
 
 
 @pytest.mark.asyncio
-async def test_project_delete_acceptance_rejects_deleting_the_only_project(
+async def test_project_delete_acceptance_deletes_the_only_project(
     tenant_session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    # The default project can only be deleted when another active project can
-    # inherit the flag. A sole project has no replacement, so the delete is
-    # rejected before any soft delete happens.
+    # A sole project — even the default one — is deletable. No replacement is
+    # appointed, so the accepted delete simply drops the flag with the row.
     project = await create_project(tenant_session_maker, is_default=True)
-    enqueuer = RecordingProjectDeleteEnqueuer()
-    service = ProjectDeleteAcceptanceService(
-        session_maker=tenant_session_maker,
-        job_enqueuer=enqueuer,
-    )
-
-    with pytest.raises(ProjectDeleteAcceptanceError) as exc_info:
-        await service.delete_project(
-            ProjectDeleteAcceptanceRequest(
-                project_external_id="project-main",
-                delete_notes=True,
-            )
-        )
-
-    async with tenant_session_maker() as session:
-        stored_project = await session.get(Project, project.id)
-
-    assert exc_info.value.status_code == 400
-    assert "only project" in exc_info.value.detail
-    assert stored_project is not None
-    assert stored_project.is_active is True
-    assert enqueuer.requests == []
-
-
-@pytest.mark.asyncio
-async def test_project_delete_acceptance_promotes_replacement_default(
-    tenant_session_maker: async_sessionmaker[AsyncSession],
-) -> None:
-    # Deleting the default project hands the flag to another active project so
-    # the workspace always resolves a default for project-less writes.
-    default_project = await create_project(
-        tenant_session_maker,
-        is_default=True,
-        created_at=datetime(2026, 1, 1, tzinfo=UTC),
-    )
-    sibling = await create_project(
-        tenant_session_maker,
-        name="Notes",
-        permalink="notes",
-        external_id="project-notes",
-        created_at=datetime(2026, 2, 1, tzinfo=UTC),
-    )
     enqueuer = RecordingProjectDeleteEnqueuer()
     service = ProjectDeleteAcceptanceService(
         session_maker=tenant_session_maker,
@@ -185,31 +165,33 @@ async def test_project_delete_acceptance_promotes_replacement_default(
     result = await service.delete_project(
         ProjectDeleteAcceptanceRequest(
             project_external_id="project-main",
-            delete_notes=False,
+            delete_notes=True,
         )
     )
 
     async with tenant_session_maker() as session:
-        deleted = await session.get(Project, default_project.id)
-        promoted = await session.get(Project, sibling.id)
+        stored_project = await session.get(Project, project.id)
 
-    assert deleted is not None
-    assert deleted.is_active is False
-    assert not deleted.is_default
-    assert promoted is not None
-    assert promoted.is_default is True
+    assert stored_project is not None
+    assert stored_project.is_active is False
+    assert stored_project.is_default is None
     assert len(enqueuer.requests) == 1
-    # The accepted response still describes the project that was removed.
-    assert result.old_project.external_id == "project-main"
+    assert result.old_project == ProjectItem(
+        id=project.id,
+        external_id="project-main",
+        name="Main",
+        path="basic-memory",
+        is_default=True,
+    )
 
 
 @pytest.mark.asyncio
-async def test_project_delete_acceptance_promotes_oldest_active_project(
+async def test_project_delete_acceptance_changes_no_other_project(
     tenant_session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    # When several projects could inherit the default, the oldest active one
-    # wins so the promotion is deterministic.
-    await create_project(
+    # Deleting a default project promotes nothing: every other row keeps the
+    # flags it had, whatever its age or position.
+    default_project = await create_project(
         tenant_session_maker,
         is_default=True,
         created_at=datetime(2026, 3, 1, tzinfo=UTC),
@@ -241,13 +223,19 @@ async def test_project_delete_acceptance_promotes_oldest_active_project(
     )
 
     async with tenant_session_maker() as session:
-        promoted_older = await session.get(Project, older.id)
-        promoted_newer = await session.get(Project, newer.id)
+        deleted = await session.get(Project, default_project.id)
+        untouched_older = await session.get(Project, older.id)
+        untouched_newer = await session.get(Project, newer.id)
 
-    assert promoted_older is not None
-    assert promoted_older.is_default is True
-    assert promoted_newer is not None
-    assert not promoted_newer.is_default
+    assert deleted is not None
+    assert deleted.is_active is False
+    assert not deleted.is_default
+    assert untouched_older is not None
+    assert untouched_older.is_active is True
+    assert not untouched_older.is_default
+    assert untouched_newer is not None
+    assert untouched_newer.is_active is True
+    assert not untouched_newer.is_default
 
 
 @pytest.mark.asyncio
@@ -273,3 +261,71 @@ async def test_project_delete_acceptance_reactivates_project_when_enqueue_fails(
 
     assert stored_project is not None
     assert stored_project.is_active is True
+
+
+@pytest.mark.asyncio
+async def test_project_delete_acceptance_restores_the_default_flag_on_rejection(
+    tenant_session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    # A rejected delete puts the project back with the default flag it held: the
+    # person asked to delete it, not to lose their default.
+    project = await create_project(tenant_session_maker, is_default=True)
+    service = ProjectDeleteAcceptanceService(
+        session_maker=tenant_session_maker,
+        job_enqueuer=FailingProjectDeleteEnqueuer(),
+    )
+
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        await service.delete_project(
+            ProjectDeleteAcceptanceRequest(
+                project_external_id="project-main",
+                delete_notes=True,
+            )
+        )
+
+    async with tenant_session_maker() as session:
+        stored_project = await session.get(Project, project.id)
+
+    assert stored_project is not None
+    assert stored_project.is_active is True
+    assert stored_project.is_default is True
+
+
+@pytest.mark.asyncio
+async def test_project_delete_rejection_does_not_steal_a_concurrent_default(
+    tenant_session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    # A set_default that lands between the accept and the rejection wins: the
+    # restoring write leaves the newer choice alone.
+    project = await create_project(tenant_session_maker, is_default=True)
+    sibling = await create_project(
+        tenant_session_maker,
+        name="Notes",
+        permalink="notes",
+        external_id="project-notes",
+    )
+    service = ProjectDeleteAcceptanceService(
+        session_maker=tenant_session_maker,
+        job_enqueuer=DefaultRacingFailingEnqueuer(
+            session_maker=tenant_session_maker,
+            project_id=sibling.id,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        await service.delete_project(
+            ProjectDeleteAcceptanceRequest(
+                project_external_id="project-main",
+                delete_notes=True,
+            )
+        )
+
+    async with tenant_session_maker() as session:
+        restored_project = await session.get(Project, project.id)
+        chosen_project = await session.get(Project, sibling.id)
+
+    assert restored_project is not None
+    assert restored_project.is_active is True
+    assert not restored_project.is_default
+    assert chosen_project is not None
+    assert chosen_project.is_default is True

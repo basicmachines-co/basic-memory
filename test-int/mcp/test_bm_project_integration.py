@@ -221,21 +221,19 @@ async def test_delete_project_not_found(mcp_server, app, test_project):
 
 
 @pytest.mark.asyncio
-async def test_delete_current_project_protection(mcp_server, app, test_project):
-    """Test that deleting the current project is prevented."""
+async def test_delete_default_project_allowed(mcp_server, app, test_project):
+    """The default project can be deleted; no project is chosen in its place."""
 
     async with Client(mcp_server) as client:
-        # Try to delete the current project (test-project)
-        with pytest.raises(Exception) as exc_info:
-            await client.call_tool(
-                "bm_project_delete",
-                {"name": "test-project"},
-            )
+        result = await client.call_tool(
+            "bm_project_delete",
+            {"name": "test-project"},
+        )
 
-        # Should show error about deleting current project
-        error_message = str(exc_info.value)
-        assert "Cannot delete default project" in error_message
-        assert "test-project" in error_message
+        assert "test-project" in result.content[0].text  # pyright: ignore [reportAttributeAccessIssue]
+
+        list_result = await client.call_tool("bm_project_list", {})
+        assert "test-project" not in list_result.content[0].text  # pyright: ignore [reportAttributeAccessIssue]
 
 
 @pytest.mark.asyncio

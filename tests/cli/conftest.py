@@ -77,7 +77,33 @@ def isolated_home(tmp_path, monkeypatch) -> Path:
     # Set to tmp_path directly (not tmp_path/basic-memory) so default project
     # home is tmp_path - tests expect to find imported files there
     monkeypatch.setenv("BASIC_MEMORY_HOME", str(tmp_path))
+    # Trigger: CLI tests invoke commands that omit --project.
+    # Why: nothing selects a project automatically any more, so a command with no
+    #   --project needs a configured default. These tests exercise a configured
+    #   install; first-run behavior is covered by tests/cli/test_fresh_install.py.
+    # Outcome: the isolated home starts with `main`, defaulted to locally.
+    _seed_configured_home(tmp_path)
     return tmp_path
+
+
+def _seed_configured_home(home: Path) -> None:
+    """Write the config a person would have after `bm project default main`."""
+    from basic_memory.config import BasicMemoryConfig, ConfigManager, ProjectEntry
+
+    config_file = home / ".basic-memory" / "config.json"
+    if config_file.exists():  # pragma: no cover
+        return
+
+    manager = ConfigManager()
+    manager.config_dir = config_file.parent
+    manager.config_file = config_file
+    manager.config_dir.mkdir(parents=True, exist_ok=True)
+    manager.save_config(
+        BasicMemoryConfig(
+            projects={"main": ProjectEntry(path=str(home))},
+            default_project="main",
+        )
+    )
 
 
 @pytest_asyncio.fixture

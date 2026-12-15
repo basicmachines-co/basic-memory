@@ -487,7 +487,12 @@ async def test_recent_guidance_keeps_the_json_shape(client, test_project, monkey
 
 
 @pytest.mark.asyncio
-async def test_api_refusals_honor_the_output_format(app, test_project):
-    """Deleting the default project is refused by the API; JSON keeps the refusal shape."""
-    with pytest.raises(ToolError, match='"error": "INVALID_ARGUMENTS"'):
-        await bm_project_delete(name=test_project.name, output_format="json")
+async def test_deleting_the_default_project_succeeds_in_json(app, test_project, config_manager):
+    """The default project is deletable; JSON reports the delete and no replacement."""
+    payload = await bm_project_delete(name=test_project.name, output_format="json")
+
+    assert isinstance(payload, dict)
+    assert payload["action"] == "deleted"
+    assert payload["name"] == test_project.name
+    assert payload["external_id"] == test_project.external_id
+    assert config_manager.load_config().default_project is None

@@ -568,10 +568,10 @@ async def test_add_project_with_set_default_false(project_service: ProjectServic
 
 
 @pytest.mark.asyncio
-async def test_add_project_promotes_when_config_default_missing_from_db(
+async def test_add_project_never_changes_the_default(
     config_home, app_config, config_manager, engine_factory
 ):
-    """Regression #974: config default exists only in config, not DB — promote on add."""
+    """Adding a project leaves the default alone, even when config names a missing one."""
     from basic_memory import config as config_module
     from basic_memory.config import ProjectEntry
     from basic_memory.markdown.entity_parser import EntityParser
@@ -588,6 +588,9 @@ async def test_add_project_promotes_when_config_default_missing_from_db(
     qa_path = config_home / "qa-notes"
     qa_path.mkdir(parents=True, exist_ok=True)
 
+    # Drift state from #974: config names a default with no database row. Adding a
+    # project neither repoints the preference nor promotes the new project: there
+    # is no automatic default selection at all.
     fresh_config = app_config.model_copy(
         update={
             "projects": {"main": ProjectEntry(path=str(main_home))},
@@ -609,57 +612,12 @@ async def test_add_project_promotes_when_config_default_missing_from_db(
 
     await service.add_project("qa", str(qa_path), set_default=False)
 
-    assert service.default_project == "qa"
+    assert service.default_project == "main"
     qa_project = await _get_project(service, "qa")
     assert qa_project is not None
-    assert qa_project.is_default is True
+    assert qa_project.is_default is not True
+    assert await _get_default_project(service) is None
     assert await _get_project(service, "main") is None
-
-
-@pytest.mark.asyncio
-async def test_add_project_preserves_existing_db_default(
-    project_service: ProjectService, config_manager: ConfigManager, test_project
-):
-    """The #974 repair must not steal an existing database default.
-
-    Drift state: config's default_project names a project with no database row,
-    but the database still holds a valid default of its own. synchronize_projects
-    resolves this by trusting the database default, so add_project's repair must
-    repoint config at it rather than promoting the just-added project.
-    """
-    config_default = config_manager.default_project
-    assert config_default is not None
-
-    surviving_name = f"test-surviving-default-{os.urandom(4).hex()}"
-    added_name = f"test-no-steal-{os.urandom(4).hex()}"
-    with tempfile.TemporaryDirectory() as temp_dir:
-        surviving_path = str(Path(temp_dir) / "surviving")
-        os.makedirs(surviving_path, exist_ok=True)
-
-        # A normally-added project that then becomes the database default,
-        # while config's default_project still names the fixture project.
-        await project_service.add_project(surviving_name, surviving_path)
-        surviving = await _get_project(project_service, surviving_name)
-        assert surviving is not None
-        await _set_default_project(project_service, surviving.id)
-
-        # Wedge config: its named default loses its database row.
-        await _delete_project(project_service, test_project.id)
-        assert await project_service.get_project(config_default) is None
-
-        added_path = str(Path(temp_dir) / "added")
-        os.makedirs(added_path, exist_ok=True)
-        await project_service.add_project(added_name, added_path)
-
-        # The surviving database default wins: config is repointed at it and
-        # the newly added project is not promoted.
-        assert config_manager.default_project == surviving_name
-        db_default = await _get_default_project(project_service)
-        assert db_default is not None
-        assert db_default.name == surviving_name
-        added = await _get_project(project_service, added_name)
-        assert added is not None
-        assert added.is_default is not True
 
 
 @pytest.mark.asyncio
@@ -694,61 +652,22 @@ async def test_add_project_default_parameter_omitted(project_service: ProjectSer
 
 
 @pytest.mark.asyncio
-async def test_ensure_single_default_project_enforcement_logic(
+async def test_synchronize_projects_does_not_adopt_a_database_default(
     project_service: ProjectService, test_project
 ):
-    """Test that _ensure_single_default_project logic works correctly."""
-    # Test that the method exists and is callable
-    assert hasattr(project_service, "_ensure_single_default_project")
-    assert callable(getattr(project_service, "_ensure_single_default_project"))
+    """A database is_default flag selects nothing: there is no local preference to adopt."""
+    db_project = await _get_project(project_service, test_project.name)
+    assert db_project is not None
+    await _set_default_project(project_service, db_project.id)
 
-    # Call the enforcement method - should work without error
-    async with db.scoped_session(project_service.session_maker) as session:
-        await project_service._ensure_single_default_project(session)
+    config_manager = project_service.config_manager
+    config = config_manager.load_config()
+    config.default_project = None
+    config_manager.save_config(config)
 
-    # Verify there is exactly one default project after enforcement
-    all_projects = await _find_projects(project_service)
-    default_projects = [p for p in all_projects if p.is_default is True]
-    assert len(default_projects) == 1  # Should have exactly one default
+    await project_service.synchronize_projects()
 
-
-@pytest.mark.asyncio
-async def test_synchronize_projects_calls_ensure_single_default(project_service: ProjectService):
-    """Test that synchronize_projects calls _ensure_single_default_project."""
-    test_project_name = f"test-sync-default-{os.urandom(4).hex()}"
-    with tempfile.TemporaryDirectory() as temp_dir:
-        test_root = Path(temp_dir)
-        test_project_path = str(test_root / "test-sync-default")
-
-        # Make sure the test directory exists
-        os.makedirs(test_project_path, exist_ok=True)
-
-        config_manager = ConfigManager()
-        try:
-            # Add project to config only (simulating unsynchronized state)
-            config_manager.add_project(test_project_name, test_project_path)
-
-            # Verify it's in config but not in database
-            assert test_project_name in project_service.projects
-            db_project = await _get_project(project_service, test_project_name)
-            assert db_project is None
-
-            # Call synchronize_projects (this should call _ensure_single_default_project)
-            await project_service.synchronize_projects()
-
-            # Verify project is now in database
-            db_project = await _get_project(project_service, test_project_name)
-            assert db_project is not None
-
-            # Verify default project enforcement was applied
-            all_projects = await _find_projects(project_service)
-            default_projects = [p for p in all_projects if p.is_default is True]
-            assert len(default_projects) <= 1  # Should be exactly 1 or 0
-
-        finally:
-            # Clean up test project
-            if test_project_name in project_service.projects:
-                await project_service.remove_project(test_project_name)
+    assert config_manager.load_config().default_project is None
 
 
 @pytest.mark.asyncio
@@ -1645,115 +1564,37 @@ async def test_remove_project_delete_notes_missing_directory(project_service: Pr
                 pass
 
 
-@pytest.mark.asyncio
-async def test_remove_project_postgres_backend_uses_database_not_config(
-    project_service: ProjectService,
+@pytest.mark.parametrize("backend", [DatabaseBackend.SQLITE, DatabaseBackend.POSTGRES])
+async def test_remove_project_clears_the_local_default(
+    project_service: ProjectService, backend: DatabaseBackend
 ):
-    """Test that in Postgres backend, remove_project only checks database for default status.
+    """The default project is deletable on every backend, and the preference goes with it."""
+    test_project_name = f"test-default-remove-{os.urandom(4).hex()}"
+    test_project_path = f"/tmp/test-default-remove-{os.urandom(8).hex()}"
 
-    Regression test for bug where cloud backend checked config file (stale) instead of
-    database (source of truth) when determining if a project is the default.
-    """
-    test_project_name = f"test-cloud-default-{os.urandom(4).hex()}"
-    test_project_path = f"/tmp/test-cloud-{os.urandom(8).hex()}"
-
-    # Save original backend/default settings
     config = project_service.config_manager.config
     original_backend = config.database_backend
     original_default = config.default_project
 
     try:
-        # Add a test project (not default)
-        await project_service.add_project(test_project_name, test_project_path, set_default=False)
-
-        # Verify project exists and is NOT default in database
-        db_project = await _get_project(project_service, test_project_name)
-        assert db_project is not None
-        assert db_project.is_default is not True  # Should be None or False
-
-        # Simulate stale config: manually set this project as default in config only
-        # (This simulates what happens when config isn't updated after API calls)
-        config.default_project = test_project_name
-
-        # Use Postgres backend semantics (database is source of truth)
-        config.database_backend = DatabaseBackend.POSTGRES
+        config.database_backend = backend
         project_service.config_manager.save_config(config)
+        await project_service.add_project(test_project_name, test_project_path, set_default=True)
+        assert project_service.config_manager.config.default_project == test_project_name
 
-        # In Postgres backend, should be able to remove because database says it's not default
-        # (even though stale config says it is) - this should NOT raise ValueError
+        # Neither the database flag nor the local preference blocks the delete.
         await project_service.remove_project(test_project_name, delete_notes=False)
 
-        # Verify project was removed from database
-        db_project = await _get_project(project_service, test_project_name)
-        assert db_project is None
-
+        assert await _get_project(project_service, test_project_name) is None
+        assert test_project_name not in project_service.projects
+        assert project_service.config_manager.config.default_project is None
+        assert await _get_default_project(project_service) is None
     finally:
-        # Restore original settings
         config = project_service.config_manager.config
         config.database_backend = original_backend
         config.default_project = original_default
         project_service.config_manager.save_config(config)
 
-        # Cleanup from config if test failed partway
-        try:
-            project_service.config_manager.remove_project(test_project_name)
-        except (ValueError, KeyError):
-            pass  # Project may not be in config
-
-
-@pytest.mark.asyncio
-async def test_remove_project_local_mode_checks_both_config_and_database(
-    project_service: ProjectService,
-):
-    """Test that in SQLite backend, remove_project checks both config AND database for default status.
-
-    In SQLite backend, we check both sources to be safe - if either says the project is default,
-    we prevent deletion.
-    """
-    test_project_name = f"test-local-default-{os.urandom(4).hex()}"
-    test_project_path = f"/tmp/test-local-{os.urandom(8).hex()}"
-
-    # Save original settings
-    config = project_service.config_manager.config
-    original_backend = config.database_backend
-    original_default = config.default_project
-
-    try:
-        # Ensure we're in SQLite backend before adding project
-        config.database_backend = DatabaseBackend.SQLITE
-        project_service.config_manager.save_config(config)
-
-        # Add a test project (not default) - this will add to both DB and config in SQLite mode
-        await project_service.add_project(test_project_name, test_project_path, set_default=False)
-
-        # Verify project exists and is NOT default in database
-        db_project = await _get_project(project_service, test_project_name)
-        assert db_project is not None
-        assert db_project.is_default is not True
-
-        # Re-read config to get the updated version (after add_project added the project)
-        config = project_service.config_manager.config
-
-        # Set this project as default in config only (not in DB)
-        config.default_project = test_project_name
-        project_service.config_manager.save_config(config)
-
-        # In SQLite backend, should NOT be able to remove because config says it's default
-        with pytest.raises(ValueError, match="Cannot remove the default project"):
-            await project_service.remove_project(test_project_name, delete_notes=False)
-
-        # Verify project still exists in database
-        db_project = await _get_project(project_service, test_project_name)
-        assert db_project is not None
-
-    finally:
-        # Restore original settings
-        config = project_service.config_manager.config
-        config.database_backend = original_backend
-        config.default_project = original_default
-        project_service.config_manager.save_config(config)
-
-        # Cleanup
         try:
             project_service.config_manager.remove_project(test_project_name)
         except (ValueError, KeyError):
@@ -1761,71 +1602,104 @@ async def test_remove_project_local_mode_checks_both_config_and_database(
 
 
 @pytest.mark.asyncio
-async def test_remove_project_rejects_database_default_in_both_modes(
-    project_service: ProjectService,
+async def test_remove_project_promotes_nothing_when_the_default_goes(
+    project_service: ProjectService, test_project
 ):
-    """Test that remove_project rejects deletion when project is default in database.
-
-    This should be blocked in BOTH cloud mode and local mode.
-    """
+    """Removing a database-flagged default drops only its own row; no project inherits."""
     test_project_name = f"test-db-default-{os.urandom(4).hex()}"
     test_project_path = f"/tmp/test-db-default-{os.urandom(8).hex()}"
 
-    # Save original settings
-    original_backend = project_service.config_manager.config.database_backend
     original_default = project_service.config_manager.config.default_project
 
     try:
-        # Add a test project and set it as default
-        await project_service.add_project(test_project_name, test_project_path, set_default=True)
-
-        # Verify project is default in database
+        await project_service.add_project(test_project_name, test_project_path, set_default=False)
         db_project = await _get_project(project_service, test_project_name)
         assert db_project is not None
-        assert db_project.is_default is True
-
-        # Test in Postgres backend - should reject
+        # An older version or another client flagged it default in the database only.
+        await _set_default_project(project_service, db_project.id)
         config = project_service.config_manager.config
-        config.database_backend = DatabaseBackend.POSTGRES
+        config.default_project = None
         project_service.config_manager.save_config(config)
 
-        with pytest.raises(ValueError, match="Cannot remove the default project"):
-            await project_service.remove_project(test_project_name, delete_notes=False)
+        await project_service.remove_project(test_project_name, delete_notes=False)
 
-        # Test in SQLite backend - should also reject
-        config.database_backend = DatabaseBackend.SQLITE
-        project_service.config_manager.save_config(config)
-
-        with pytest.raises(ValueError, match="Cannot remove the default project"):
-            await project_service.remove_project(test_project_name, delete_notes=False)
-
-        # Verify project still exists in both cases
-        assert test_project_name in project_service.projects
-
+        assert await _get_project(project_service, test_project_name) is None
+        assert project_service.config_manager.config.default_project is None
+        remaining = await _find_projects(project_service)
+        assert [p.name for p in remaining if p.is_default is True] == []
     finally:
-        # Restore original settings
         config = project_service.config_manager.config
-        config.database_backend = original_backend
         config.default_project = original_default
         project_service.config_manager.save_config(config)
 
-        # Set original default back in database so we can clean up
-        if original_default:
-            original_project = await _get_project(project_service, original_default)
-            if original_project:
-                await _set_default_project(project_service, original_project.id)
-
-        # Cleanup test project
         if test_project_name in project_service.projects:
-            try:
-                # Clear default in DB first
-                db_project = await _get_project(project_service, test_project_name)
-                if db_project and db_project.is_default:
-                    # Find another project to make default
-                    pass  # Let the config_manager handle it
-                project_service.config_manager.remove_project(test_project_name)
-            except Exception:
-                pass
+            project_service.config_manager.remove_project(test_project_name)
+
+
+@pytest.mark.asyncio
+async def test_get_project_info_reports_only_the_local_default(
+    project_service: ProjectService, test_project
+):
+    """Project info never presents a database is_default flag as the default."""
+    db_project = await _get_project(project_service, test_project.name)
+    assert db_project is not None
+    await _set_default_project(project_service, db_project.id)
+
+    config = project_service.config_manager.config
+    config.default_project = None
+    project_service.config_manager.save_config(config)
+
+    info = await project_service.get_project_info(test_project.name)
+
+    assert info.default_project is None
+    assert all(not details["is_default"] for details in info.available_projects.values())
+
+
+@pytest.mark.asyncio
+async def test_remove_project_can_remove_the_last_project(
+    project_service: ProjectService, test_project, config_manager
+):
+    """The last project is deletable, and a reload does not resurrect main."""
+    from basic_memory import config as config_module
+
+    await project_service.remove_project(test_project.name, delete_notes=False)
+
+    assert await _find_projects(project_service) == []
+    config = config_manager.load_config()
+    assert config.projects == {}
+    assert config.default_project is None
+
+    # The next command loads config from disk; the bootstrap only runs when no
+    # config file exists, so an emptied config stays empty.
+    config_module._CONFIG_CACHE = None
+    config_module._CONFIG_MTIME = None
+    config_module._CONFIG_SIZE = None
+    reloaded = config_manager.load_config()
+    assert reloaded.projects == {}
+    assert reloaded.default_project is None
+
+
+@pytest.mark.asyncio
+async def test_remove_project_keeps_the_default_when_the_delete_fails(
+    project_service: ProjectService, monkeypatch
+):
+    """A failed row delete leaves the entry and the preference in place."""
+    name = f"test-keep-default-{os.urandom(4).hex()}"
+    path = f"/tmp/test-keep-default-{os.urandom(8).hex()}"
+    await project_service.add_project(name, path, set_default=True)
+
+    async def fail_delete(session, project_id):
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(project_service.repository, "delete", fail_delete)
+
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await project_service.remove_project(name, delete_notes=False)
+
+    config = project_service.config_manager.load_config()
+    assert name in config.projects
+    assert config.default_project == name
+    assert await _get_project(project_service, name) is not None
 
 
 @pytest.mark.asyncio
@@ -1863,9 +1737,30 @@ async def test_synchronize_projects_keeps_a_cloud_default_in_config(
 
     await project_service.synchronize_projects()
 
+    # Reconciliation neither adopts nor replaces the preference.
     assert config_manager.load_config().default_project == "research-cloud"
-    db_default = await _get_default_project(project_service)
-    assert db_default is not None and db_default.name != "research-cloud"
+
+
+@pytest.mark.asyncio
+async def test_synchronize_projects_does_not_write_a_default_to_the_database(
+    project_service: ProjectService,
+):
+    """A local default stays local: reconciliation does not mirror it into the database."""
+    from basic_memory.config import ProjectEntry, ProjectMode
+
+    config_manager = project_service.config_manager
+    config = config_manager.load_config()
+    config.projects["research-cloud"] = ProjectEntry(path="", mode=ProjectMode.CLOUD)
+    config.default_project = "research-cloud"
+    config_manager.save_config(config)
+    before = await _get_default_project(project_service)
+
+    await project_service.synchronize_projects()
+
+    assert config_manager.load_config().default_project == "research-cloud"
+    after = await _get_default_project(project_service)
+    assert (after.name if after else None) == (before.name if before else None)
+    assert after is None or after.name != "research-cloud"
 
 
 @pytest.mark.asyncio

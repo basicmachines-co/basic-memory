@@ -89,14 +89,7 @@ async def test_returns_none_when_no_default_and_no_project(config_manager, monke
 
     monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT", raising=False)
 
-    # Prevent API fallback from returning a project via stale dependency overrides
-    async def _no_api_fallback():
-        return None
-
-    monkeypatch.setattr(
-        "basic_memory.mcp.project_context._resolve_default_project_from_api",
-        _no_api_fallback,
-    )
+    # Only the local config preference can supply a default, so there is none.
     assert await resolve_project_parameter(project=None) is None
 
 
@@ -177,14 +170,7 @@ async def test_returns_none_when_no_default(config_manager, monkeypatch):
 
     monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT", raising=False)
 
-    # Prevent API fallback from returning a project via stale dependency overrides
-    async def _no_api_fallback():
-        return None
-
-    monkeypatch.setattr(
-        "basic_memory.mcp.project_context._resolve_default_project_from_api",
-        _no_api_fallback,
-    )
+    # Only the local config preference can supply a default, so there is none.
     assert await resolve_project_parameter(project=None) is None
 
 
@@ -2232,9 +2218,7 @@ async def test_get_project_client_prefers_project_id_over_project_name(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_resolve_project_parameter_uses_cached_active_project_before_api_default_lookup(
-    config_manager, monkeypatch
-):
+async def test_resolve_project_parameter_uses_cached_active_project(config_manager, monkeypatch):
     from basic_memory.mcp.project_context import resolve_project_parameter
     from basic_memory.schemas.project_info import ProjectItem
 
@@ -2252,46 +2236,55 @@ async def test_resolve_project_parameter_uses_cached_active_project_before_api_d
     )
     await context.set_state("active_project", cached_project.model_dump())
 
-    async def fail_if_called():  # pragma: no cover
-        raise AssertionError("Default project API lookup should not run when project is cached")
-
-    monkeypatch.setattr(
-        "basic_memory.mcp.project_context._resolve_default_project_from_api",
-        fail_if_called,
-    )
-
     resolved = await resolve_project_parameter(project=None, context=ctx(context))
     assert resolved == cached_project.name
 
 
 @pytest.mark.asyncio
-async def test_resolve_project_parameter_caches_api_default_project_name(
+async def test_no_config_default_stays_none_despite_a_cached_database_default(
     config_manager, monkeypatch
 ):
+    """No local preference means no project: a cached is_default choice picks nothing."""
     from basic_memory.mcp.project_context import resolve_project_parameter
 
     config = config_manager.load_config()
     config.default_project = None
     config_manager.save_config(config)
+    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT", raising=False)
 
     context = ContextState()
-    api_calls = {"count": 0}
+    # An earlier version cached the API's default_project here; nothing reads it now.
+    await context.set_state("default_project_name", "legacy-db-default")
 
-    async def fake_default_lookup():
-        api_calls["count"] += 1
-        return "cloud-default"
+    assert await resolve_project_parameter(project=None, context=ctx(context)) is None
 
-    monkeypatch.setattr(
-        "basic_memory.mcp.project_context._resolve_default_project_from_api",
-        fake_default_lookup,
-    )
 
-    first = await resolve_project_parameter(project=None, context=ctx(context))
-    second = await resolve_project_parameter(project=None, context=ctx(context))
+@pytest.mark.asyncio
+async def test_resolve_project_parameter_uses_the_pin_with_no_default(config_manager, monkeypatch):
+    """A pinned session routes to the pin without needing a configured default."""
+    from basic_memory.mcp.project_context import resolve_project_parameter
 
-    assert first == "cloud-default"
-    assert second == "cloud-default"
-    assert api_calls["count"] == 1
+    config = config_manager.load_config()
+    config.default_project = None
+    config_manager.save_config(config)
+    monkeypatch.setenv("BASIC_MEMORY_MCP_PROJECT", "pinned-project")
+
+    assert await resolve_project_parameter(project=None) == "pinned-project"
+
+
+@pytest.mark.asyncio
+async def test_resolve_project_parameter_honors_an_explicit_project_with_no_default(
+    config_manager, monkeypatch
+):
+    """An explicit project needs no default to route."""
+    from basic_memory.mcp.project_context import resolve_project_parameter
+
+    config = config_manager.load_config()
+    config.default_project = None
+    config_manager.save_config(config)
+    monkeypatch.delenv("BASIC_MEMORY_MCP_PROJECT", raising=False)
+
+    assert await resolve_project_parameter(project="explicit-project") == "explicit-project"
 
 
 @pytest.mark.asyncio
