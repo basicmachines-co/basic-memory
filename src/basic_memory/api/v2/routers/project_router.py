@@ -19,7 +19,6 @@ from loguru import logger
 
 from basic_memory import db
 from basic_memory.deps import (
-    AppConfigDep,
     ProjectServiceDep,
     ProjectRepositoryDep,
     ProjectConfigV2ExternalDep,
@@ -550,7 +549,7 @@ async def resolve_project_identifier(
     data: ProjectResolveRequest,
     session: SessionDep,
     project_repository: ProjectRepositoryDep,
-    app_config: AppConfigDep,
+    project_service: ProjectServiceDep,
 ) -> ProjectResolveResponse:
     """Resolve a project identifier (name, permalink, or external_id) to project info.
 
@@ -609,6 +608,13 @@ async def resolve_project_identifier(
             )
         raise HTTPException(status_code=404, detail=detail)
 
+    # Trigger: this answer reports whether the project is the default.
+    # Why: AppConfigDep is the config snapshot the lifespan built once at startup
+    #   and never re-reads, so a `bm project default` run against a live server
+    #   would leave it stale. The service follows config.json through
+    #   ConfigManager's mtime cache and has no database fallback.
+    # Outcome: the answer tracks the on-disk preference inside one process.
+    default_project = await project_service.get_default_project_name()
     return ProjectResolveResponse(
         external_id=project.external_id,
         project_id=project.id,
@@ -616,7 +622,7 @@ async def resolve_project_identifier(
         permalink=generate_permalink(project.name),
         path=normalize_project_path(project.path),
         is_active=project.is_active if hasattr(project, "is_active") else True,
-        is_default=_is_configured_default(project, app_config.default_project),
+        is_default=_is_configured_default(project, default_project),
         resolution_method=resolution_method,
     )
 
@@ -625,7 +631,7 @@ async def resolve_project_identifier(
 async def get_project_by_id(
     session: SessionDep,
     project_repository: ProjectRepositoryDep,
-    app_config: AppConfigDep,
+    project_service: ProjectServiceDep,
     project_id: str = Path(..., description="Project external ID (UUID)"),
 ) -> ProjectItem:
     """Get project by its external ID (UUID).
@@ -653,12 +659,15 @@ async def get_project_by_id(
             status_code=404, detail=f"Project with external_id '{project_id}' not found"
         )
 
+    # Same reason as resolve: the lifespan's config snapshot never re-reads, so the
+    # preference is read here from config.json (mtime-cached, no database fallback).
+    default_project = await project_service.get_default_project_name()
     return ProjectItem(
         id=project.id,
         external_id=project.external_id,
         name=project.name,
         path=normalize_project_path(project.path),
-        is_default=_is_configured_default(project, app_config.default_project),
+        is_default=_is_configured_default(project, default_project),
     )
 
 
@@ -722,12 +731,18 @@ async def update_project_by_id(
                 status_code=404, detail=f"Project with external_id '{project_id}' not found"
             )
 
+        # Read the preference before and after the update: another client can run
+        # `bm project default` between them, and the response must describe the
+        # state on each side. The per-row is_default flag is never echoed — it is
+        # shared state that goes stale, and a PATCH assigns no default.
+        configured_default_before = await project_service.get_default_project_name()
+
         old_project_info = ProjectItem(
             id=old_project.id,
             external_id=old_project.external_id,
             name=old_project.name,
             path=old_project.path,
-            is_default=old_project.is_default or False,
+            is_default=_is_configured_default(old_project, configured_default_before),
         )
 
         # Update using project name (service layer still uses names internally)
@@ -756,17 +771,20 @@ async def update_project_by_id(
                 detail=f"Project with external_id '{project_id}' not found after update",
             )
 
+        configured_default_after = await project_service.get_default_project_name()
+        is_default_now = _is_configured_default(updated_project, configured_default_after)
+
         return ProjectStatusResponse(
             message=f"Project '{updated_project.name}' updated successfully",
             status="success",
-            default=old_project.is_default or False,
+            default=is_default_now,
             old_project=old_project_info,
             new_project=ProjectItem(
                 id=updated_project.id,
                 external_id=updated_project.external_id,
                 name=updated_project.name,
                 path=updated_project.path,
-                is_default=updated_project.is_default or False,
+                is_default=is_default_now,
             ),
         )
     except ValueError as e:  # pragma: no cover
@@ -811,6 +829,11 @@ async def delete_project_by_id(
                 status_code=404, detail=f"Project with external_id '{project_id}' not found"
             )
 
+        # Read the preference before the removal: it is the state the project had,
+        # and remove_project clears a preference naming it only after the delete
+        # commits.
+        configured_default = await project_service.get_default_project_name()
+
         # Cached reads are answered before a route checks that its project exists,
         # so a deleted project's entries must be retired, not left to their TTL. A
         # removal that fails partway retires them too: what it committed is unknown.
@@ -828,6 +851,8 @@ async def delete_project_by_id(
         return ProjectStatusResponse(
             message=f"Project '{old_project.name}' removed successfully",
             status="success",
+            # A delete appoints no replacement default: when it removed the
+            # configured one, the preference is cleared, not reassigned.
             default=False,
             file_delete_status=file_delete_status,
             old_project=ProjectItem(
@@ -835,7 +860,7 @@ async def delete_project_by_id(
                 external_id=old_project.external_id,
                 name=old_project.name,
                 path=old_project.path,
-                is_default=old_project.is_default or False,
+                is_default=_is_configured_default(old_project, configured_default),
             ),
             new_project=None,
         )

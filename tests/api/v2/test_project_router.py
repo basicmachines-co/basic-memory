@@ -53,7 +53,7 @@ async def test_list_projects(client: AsyncClient, test_project: Project, v2_proj
     assert response.status_code == 200
     data = response.json()
 
-    # default_project must be populated from the is_default flag in the database
+    # default_project comes from the local preference, not a database flag
     assert data["default_project"] == test_project.name
 
     project_names = [p["name"] for p in data["projects"]]
@@ -105,7 +105,8 @@ async def test_get_project_by_id(client: AsyncClient, test_project: Project, v2_
     assert project.external_id == test_project.external_id
     assert project.name == test_project.name
     assert project.path == test_project.path
-    assert project.is_default == (test_project.is_default or False)
+    # The local preference names it, not the legacy row flag.
+    assert project.is_default is True
 
 
 @pytest.mark.asyncio
@@ -116,6 +117,79 @@ async def test_get_project_by_id_not_found(client: AsyncClient, v2_projects_url)
 
     assert response.status_code == 404
     assert "not found" in response.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_project_reads_follow_a_preference_changed_under_one_lifespan(
+    client: AsyncClient,
+    test_project: Project,
+    v2_projects_url,
+    project_service,
+    config_manager,
+):
+    """Detail and resolve track config.json while the app stays up.
+
+    One app and one config override serve every request here; only the file
+    changes, which is what `bm project default` does against a live server.
+    """
+    await project_service.add_project("second-project", "/tmp/second-project")
+
+    config = config_manager.load_config()
+    config.default_project = "second-project"
+    config_manager.save_config(config)
+
+    detail = (await client.get(f"{v2_projects_url}/{test_project.external_id}")).json()
+    resolved = (
+        await client.request(
+            "QUERY", f"{v2_projects_url}/resolve", json={"identifier": test_project.name}
+        )
+    ).json()
+
+    assert detail["is_default"] is False
+    assert resolved["is_default"] is False
+
+    config = config_manager.load_config()
+    config.default_project = test_project.name
+    config_manager.save_config(config)
+
+    detail = (await client.get(f"{v2_projects_url}/{test_project.external_id}")).json()
+    resolved = (
+        await client.request(
+            "QUERY", f"{v2_projects_url}/resolve", json={"identifier": test_project.name}
+        )
+    ).json()
+
+    assert detail["is_default"] is True
+    assert resolved["is_default"] is True
+
+
+@pytest.mark.asyncio
+async def test_project_reads_ignore_the_database_default_flag(
+    client: AsyncClient,
+    test_project: Project,
+    v2_projects_url,
+    config_manager,
+    project_repository,
+    session_maker,
+):
+    """A legacy row flag never makes a project the default in a read."""
+    config = config_manager.load_config()
+    config.default_project = None
+    config_manager.save_config(config)
+    await _update_project(project_repository, session_maker, test_project.id, {"is_default": True})
+
+    flagged = await _get_project_by_name(project_repository, session_maker, test_project.name)
+    assert flagged is not None and flagged.is_default is True
+
+    detail = (await client.get(f"{v2_projects_url}/{test_project.external_id}")).json()
+    resolved = (
+        await client.request(
+            "QUERY", f"{v2_projects_url}/resolve", json={"identifier": test_project.name}
+        )
+    ).json()
+
+    assert detail["is_default"] is False
+    assert resolved["is_default"] is False
 
 
 @pytest.mark.asyncio
@@ -333,6 +407,39 @@ async def test_delete_project_by_id(
 
 
 @pytest.mark.asyncio
+async def test_delete_project_response_reports_the_local_preference(
+    client: AsyncClient,
+    test_project: Project,
+    v2_projects_url,
+    project_service,
+    config_manager,
+    project_repository,
+    session_maker,
+):
+    """DELETE reports the configured default at removal time, not the row flag."""
+    await project_service.add_project("to-delete", "/tmp/to-delete")
+    created_project = await _get_project_by_name(project_repository, session_maker, "to-delete")
+    assert created_project is not None
+    await _update_project(
+        project_repository, session_maker, created_project.id, {"is_default": True}
+    )
+
+    flagged = await _get_project_by_name(project_repository, session_maker, "to-delete")
+    assert flagged is not None and flagged.is_default is True
+
+    config = config_manager.load_config()
+    config.default_project = None
+    config_manager.save_config(config)
+
+    response = await client.delete(f"{v2_projects_url}/{created_project.external_id}")
+
+    assert response.status_code == 200
+    status_response = ProjectStatusResponse.model_validate(response.json())
+    assert status_response.default is False
+    assert _project_item(status_response.old_project).is_default is False
+
+
+@pytest.mark.asyncio
 async def test_delete_project_with_delete_notes_param(
     client: AsyncClient,
     test_project: Project,
@@ -386,6 +493,9 @@ async def test_delete_default_project_succeeds(
     assert body["status"] == "success"
     assert body["old_project"]["name"] == test_project.name
     assert body["new_project"] is None
+    # The preference named it before the removal; no replacement is appointed.
+    assert body["default"] is False
+    assert body["old_project"]["is_default"] is True
     assert config_manager.load_config().default_project is None
     list_response = await client.get(f"{v2_projects_url}/")
     assert list_response.json()["default_project"] is None
@@ -587,6 +697,46 @@ async def test_update_project_active_status(
 
 
 @pytest.mark.asyncio
+async def test_update_project_response_reports_the_local_preference(
+    client: AsyncClient,
+    test_project: Project,
+    v2_projects_url,
+    config_manager,
+    project_repository,
+    session_maker,
+):
+    """PATCH reports the configured default, never the shared row flag."""
+    await _update_project(project_repository, session_maker, test_project.id, {"is_default": True})
+    config = config_manager.load_config()
+    config.default_project = None
+    config_manager.save_config(config)
+
+    response = await client.patch(
+        f"{v2_projects_url}/{test_project.external_id}", json={"is_active": True}
+    )
+
+    assert response.status_code == 200
+    status_response = ProjectStatusResponse.model_validate(response.json())
+    assert status_response.default is False
+    assert _project_item(status_response.old_project).is_default is False
+    assert _project_item(status_response.new_project).is_default is False
+
+    config = config_manager.load_config()
+    config.default_project = test_project.name
+    config_manager.save_config(config)
+
+    response = await client.patch(
+        f"{v2_projects_url}/{test_project.external_id}", json={"is_active": True}
+    )
+
+    assert response.status_code == 200
+    status_response = ProjectStatusResponse.model_validate(response.json())
+    assert status_response.default is True
+    assert _project_item(status_response.old_project).is_default is True
+    assert _project_item(status_response.new_project).is_default is True
+
+
+@pytest.mark.asyncio
 async def test_resolve_project_by_name(client: AsyncClient, test_project: Project, v2_projects_url):
     """Test resolving a project by name returns correct project external_id."""
     resolve_data = {"identifier": test_project.name}
@@ -597,7 +747,8 @@ async def test_resolve_project_by_name(client: AsyncClient, test_project: Projec
     assert resolved.external_id == test_project.external_id
     assert resolved.name == test_project.name
     assert resolved.path == test_project.path
-    assert resolved.is_default == (test_project.is_default or False)
+    # The local preference names it, not the legacy row flag.
+    assert resolved.is_default is True
     # Resolution method could be "name" or "permalink" depending on whether name == permalink
     assert resolved.resolution_method in ["name", "permalink"]
 
