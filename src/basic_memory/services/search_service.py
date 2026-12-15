@@ -956,6 +956,13 @@ class SearchService:
         # that reference entity_ids no longer in the entity table
         await self._purge_stale_search_rows()
         if force_full:
+            # Trigger: an operator asked for a full embedding rebuild.
+            # Why: only that explicit request may discard vectors built at another
+            #   dimension; this model cannot query them, and nothing else may drop
+            #   them on a plain reindex or index pass (#2365).
+            # Outcome: mismatched storage is recreated at the configured size, while
+            #   matching storage is untouched and other projects keep their vectors.
+            await self.repository.rebuild_mismatched_vector_storage()
             await self._clear_project_vectors_for_full_reindex()
 
         batch_result = await self.sync_entity_vectors_batch(

@@ -350,6 +350,34 @@ class SQLiteSearchRepository(SearchRepositoryBase):
         self._vector_tables_initialized = True
 
     @override
+    async def rebuild_mismatched_vector_storage(self) -> None:
+        """Recreate sqlite-vec storage when it was built for another embedding size.
+
+        Only the explicit rebuild path calls this. Storage whose dimensions already
+        match is left untouched, so an ordinary full reindex keeps every other
+        project's vectors that share this database.
+        """
+        self._assert_semantic_available()
+        if not hasattr(self, "_semantic_vector_index"):
+            assert self._embedding_provider is not None
+            self._semantic_vector_index = SQLiteVecIndex(
+                self.session_maker,
+                build_vector_index_scope(self._app_config, self._embedding_provider),
+            )
+        vector_index = self._semantic_vector_index
+        # Trigger: a configured extension adapter (e.g. Milvus) owns its own storage.
+        # Why: this backend does not type that storage by the embedding dimension and
+        #   cannot recreate it, so a mismatch there is the adapter's own concern.
+        # Outcome: only sqlite-vec storage is rebuilt; any other adapter is left alone.
+        if not isinstance(vector_index, SQLiteVecIndex):
+            return
+        await vector_index.initialize(rebuild_on_dimension_mismatch=True)
+        # The chunk manifest still needs its own upgrade after the vec storage moved,
+        # so the next _ensure_vector_tables() revalidates both.
+        self._vector_tables_initialized = False
+        self._semantic_enabled = True
+
+    @override
     async def _prepare_vector_session(self, session: AsyncSession) -> None:
         """Load sqlite-vec extension for the session."""
         await self._ensure_sqlite_vec_loaded(session)

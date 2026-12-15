@@ -205,6 +205,10 @@ class SearchRepository(Protocol):
         """Remove adapter vectors that have no current ready manifest row."""
         ...
 
+    async def rebuild_mismatched_vector_storage(self) -> None:
+        """Recreate backend vector storage that was built for another embedding size."""
+        ...
+
     async def sync_entity_vectors_batch(
         self,
         entity_ids: list[int],

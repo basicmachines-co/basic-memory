@@ -9,6 +9,17 @@ class SemanticDependenciesMissingError(RuntimeError):
     """Raised when a semantic search dependency is unavailable or misconfigured."""
 
 
+class VectorDimensionsMismatchError(SemanticDependenciesMissingError):
+    """Raised when stored vectors were built at a size the configured model cannot query.
+
+    Raised instead of deleting or re-embedding them: the stored bytes are still every
+    note's embeddings, and nothing has been deleted when this is raised. It subclasses
+    ``SemanticDependenciesMissingError`` so every boundary that already degrades that
+    family (the startup keyword-only fallback, the API search error boundary, indexing)
+    degrades a mismatch to keyword search instead of crashing or destroying storage.
+    """
+
+
 class SemanticVectorIndexExtensionError(SemanticDependenciesMissingError):
     """Raised when a configured external vector index cannot be loaded safely."""
 

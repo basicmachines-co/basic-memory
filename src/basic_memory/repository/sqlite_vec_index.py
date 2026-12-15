@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Sequence
 
 from loguru import logger
@@ -15,7 +16,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from basic_memory import db
 from basic_memory.models.search import create_sqlite_search_vector_embeddings
 from basic_memory.repository.search_scope import ProjectScope
-from basic_memory.repository.semantic_errors import SemanticDependenciesMissingError
+from basic_memory.repository.semantic_errors import (
+    SemanticDependenciesMissingError,
+    VectorDimensionsMismatchError,
+)
 from basic_memory.repository.semantic_vector_index import (
     VectorAdmission,
     VectorDeletion,
@@ -33,10 +37,26 @@ from basic_memory.repository.semantic_vector_index import (
 
 SQLITE_VEC_MAX_K = 4096
 
+# vec0 declares its storage width in the CREATE VIRTUAL TABLE text that
+# sqlite_master keeps, e.g. ``embedding float[384]``.
+_VECTOR_STORAGE_DIMENSIONS = re.compile(r"float\[(\d+)\]")
+
 
 def similarity_from_distance(distance: float) -> float:
     """Cosine similarity of unit vectors from the L2 distance vec0 reports."""
     return max(0.0, min(1.0, 1.0 - (distance**2) / 2.0))
+
+
+def stored_vector_dimensions(vector_sql: str | None) -> int | None:
+    """Read the vector size a stored sqlite-vec table was created with.
+
+    ``None`` when the table is absent or its declaration names no size, so a caller
+    can tell "no storage yet" from "storage built for another model".
+    """
+    if not vector_sql:
+        return None
+    match = _VECTOR_STORAGE_DIMENSIONS.search(vector_sql)
+    return int(match.group(1)) if match else None
 
 
 class SQLiteVecIndex:
@@ -107,7 +127,13 @@ class SQLiteVecIndex:
             await driver_connection.enable_load_extension(False)
             await session.execute(text("SELECT vec_version()"))
 
-    async def initialize(self) -> None:
+    async def initialize(self, *, rebuild_on_dimension_mismatch: bool = False) -> None:
+        """Create this index's sqlite-vec storage, or validate the existing storage.
+
+        Args:
+            rebuild_on_dimension_mismatch: True only when the caller asked for a
+                deliberate re-embedding. Matching storage is then left alone.
+        """
         if self._initialized:
             return
         async with self._initialize_lock:
@@ -118,23 +144,50 @@ class SQLiteVecIndex:
                 await self._ensure_loaded(session)
                 result = await session.execute(
                     text(
-                        "SELECT sql FROM sqlite_master "
-                        "WHERE type = 'table' AND name = 'search_vector_embeddings'"
+                        "SELECT name, sql FROM sqlite_master WHERE type = 'table' "
+                        "AND name IN ('search_vector_embeddings', 'search_vector_chunks')"
                     )
                 )
-                vector_sql = result.scalar()
+                table_sql = {str(name): str(sql or "") for name, sql in result.all()}
+                vector_sql = table_sql.get("search_vector_embeddings")
                 storage_missing = not vector_sql
-                expected_dimensions = f"float[{self.scope.dimensions}]"
-                dimensions_changed = bool(vector_sql and expected_dimensions not in vector_sql)
-                source_hash_missing = bool(vector_sql and "+source_hash text" not in vector_sql)
-                partitions_missing = bool(vector_sql and "partition key" not in vector_sql)
-                if dimensions_changed or source_hash_missing:
+                stored_dimensions = stored_vector_dimensions(vector_sql)
+                dimensions_changed = (
+                    stored_dimensions is not None and stored_dimensions != self.scope.dimensions
+                )
+                # Storage that cannot answer this model -- built at another size,
+                # missing its source_hash, or not vec0 storage at all -- is recreated.
+                # A deliberate rebuild is the only path that reaches the dimension
+                # case; source_hash and unreadable schemas are ordinary schema changes.
+                storage_unusable = dimensions_changed or (
+                    bool(vector_sql)
+                    and (stored_dimensions is None or "+source_hash text" not in vector_sql)
+                )
+                # Trigger: stored vectors were built at a size this model cannot query.
+                # Why: those bytes are every note's embeddings, and a caller that never
+                #   embeds (a search-only reindex) cannot rebuild them; dropping the
+                #   table used to lose the whole database's vectors (#2365).
+                # Outcome: nothing is written. The caller gets both sizes and the command
+                #   that rebuilds storage deliberately, keyword search keeps working, and
+                #   `self._initialized` stays False so a later call re-checks.
+                if dimensions_changed and not rebuild_on_dimension_mismatch:
+                    raise VectorDimensionsMismatchError(
+                        "SQLite vector storage holds "
+                        f"{stored_dimensions}-dimensional vectors, but the configured "
+                        f"embedding model produces {self.scope.dimensions}. Nothing was "
+                        "deleted. Rebuild the storage at the new size with "
+                        "`bm reindex --embeddings --full` (add `--project <name>` to "
+                        "limit the re-embedding), or restore the embedding model that "
+                        f"produced {stored_dimensions}-dimensional vectors."
+                    )
+                partitions_missing = bool(vector_sql) and "partition key" not in vector_sql
+                if storage_unusable:
                     logger.warning(
                         "SQLite vector storage schema mismatch "
-                        "(expected dimensions={dimensions}, "
-                        "source_hash_missing={source_hash_missing}); recreating storage",
+                        "(expected dimensions={dimensions}, stored dimensions={stored}); "
+                        "recreating storage",
                         dimensions=self.scope.dimensions,
-                        source_hash_missing=source_hash_missing,
+                        stored=stored_dimensions,
                     )
                     await session.execute(text("DROP TABLE IF EXISTS search_vector_embeddings"))
                 elif partitions_missing:
@@ -152,9 +205,10 @@ class SQLiteVecIndex:
                     await self._partition_existing_storage(session)
 
                 await session.execute(create_sqlite_search_vector_embeddings(self.scope.dimensions))
-                # Missing or dimension-rebuilt vec storage has no vectors, so ready
-                # manifests must become pending before incremental sync inspects them.
-                if storage_missing or dimensions_changed or source_hash_missing:
+                # Missing or recreated vec storage has no vectors, so ready manifests
+                # must become pending before incremental sync inspects them. A database
+                # whose chunk manifest does not exist yet has nothing to flag.
+                if "search_vector_chunks" in table_sql and (storage_missing or storage_unusable):
                     await session.execute(
                         text(
                             "UPDATE search_vector_chunks SET embedding_status = 'pending' "

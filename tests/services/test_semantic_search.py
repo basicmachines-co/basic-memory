@@ -421,7 +421,9 @@ async def test_reindex_vectors_force_full_clears_project_vectors_before_resync(
         ),
     )
     purge_stale_rows = AsyncMock()
-    delete_project_vectors = AsyncMock()
+    storage_calls: list[str] = []
+    rebuild_storage = AsyncMock(side_effect=lambda: storage_calls.append("rebuild storage"))
+    delete_project_vectors = AsyncMock(side_effect=lambda: storage_calls.append("clear vectors"))
     sync_batch = AsyncMock(
         return_value=VectorSyncBatchResult(
             entities_total=2,
@@ -433,6 +435,7 @@ async def test_reindex_vectors_force_full_clears_project_vectors_before_resync(
     )
     monkeypatch.setattr(search_service, "_purge_stale_search_rows", purge_stale_rows)
     monkeypatch.setattr(repository, "delete_project_vector_rows", delete_project_vectors)
+    monkeypatch.setattr(repository, "rebuild_mismatched_vector_storage", rebuild_storage)
     reconcile = AsyncMock()
     monkeypatch.setattr(repository, "reconcile_vector_index", reconcile)
     monkeypatch.setattr(search_service, "sync_entity_vectors_batch", sync_batch)
@@ -440,7 +443,11 @@ async def test_reindex_vectors_force_full_clears_project_vectors_before_resync(
     stats = await search_service.reindex_vectors(force_full=True)
 
     purge_stale_rows.assert_awaited_once()
+    rebuild_storage.assert_awaited_once()
     delete_project_vectors.assert_awaited_once()
+    # Mismatched storage is recreated first, so clearing this project's rows lands
+    # in storage the new model can actually write (#2365).
+    assert storage_calls == ["rebuild storage", "clear vectors"]
     sync_batch.assert_awaited_once_with([41, 42], progress_callback=None)
     reconcile.assert_awaited_once()
     assert stats == {
@@ -454,6 +461,47 @@ async def test_reindex_vectors_force_full_clears_project_vectors_before_resync(
         "embedding_model": "FastEmbedEmbeddingProvider:test-model",
         "search_rows_restored": 0,
     }
+
+
+@pytest.mark.asyncio
+async def test_reindex_vectors_incremental_keeps_shared_vector_storage(search_service, monkeypatch):
+    """Only an explicit full rebuild may recreate vector storage (#2365).
+
+    The vec table is shared by every project in the database and an ordinary
+    reindex can rebuild it from its own notes, so it must never drop it.
+    """
+    repository = _sqlite_repo(search_service)
+    repository._semantic_enabled = True
+
+    monkeypatch.setattr(
+        search_service.entity_repository,
+        "find_all",
+        AsyncMock(return_value=[SimpleNamespace(id=43, checksum="c43", entity_metadata={})]),
+    )
+    rebuild_storage = AsyncMock()
+    delete_project_vectors = AsyncMock()
+    monkeypatch.setattr(repository, "rebuild_mismatched_vector_storage", rebuild_storage)
+    monkeypatch.setattr(repository, "delete_project_vector_rows", delete_project_vectors)
+    monkeypatch.setattr(search_service, "_purge_stale_search_rows", AsyncMock())
+    monkeypatch.setattr(
+        search_service,
+        "sync_entity_vectors_batch",
+        AsyncMock(
+            return_value=VectorSyncBatchResult(
+                entities_total=1,
+                entities_synced=1,
+                entities_failed=0,
+                vector_index="sqlite-vec",
+                embedding_model="FastEmbedEmbeddingProvider:test-model",
+            )
+        ),
+    )
+    monkeypatch.setattr(repository, "reconcile_vector_index", AsyncMock())
+
+    await search_service.reindex_vectors()
+
+    rebuild_storage.assert_not_awaited()
+    delete_project_vectors.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -585,6 +633,9 @@ async def test_note_update_does_not_reembed_unchanged_observations_or_relations(
         search_service.file_service,
         session_maker=session_maker,
     )
+    # The shared vec table was created for the fixture's provider. An explicit rebuild
+    # is the only path allowed to recreate it at this provider's size (#2365).
+    await repository.rebuild_mismatched_vector_storage()
     await semantic_service.init_search_index()
 
     def note_content(status_line: str) -> str:

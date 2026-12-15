@@ -1084,3 +1084,121 @@ async def test_reindex_still_refuses_a_configured_cloud_project(app_config, conf
 
     assert exc.value.exit_code == 1
     assert "Project 'research' is a cloud project." in capsys.readouterr().out
+
+
+# --- vector storage survives a search-only reindex (#2365) ---
+
+
+class _NoEmbeddingProvider:
+    """A 384-dimensional provider that fails the test if anything embeds."""
+
+    model_name = "stub-384"
+    dimensions = 384
+
+    async def embed_query(self, text: str) -> list[float]:
+        raise AssertionError("a search-only reindex must not embed a query")
+
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        raise AssertionError("a search-only reindex must not embed documents")
+
+
+@pytest.mark.usefixtures("engine_factory")
+def test_reindex_search_keeps_vectors_built_at_another_dimension(
+    monkeypatch, config_home, config_manager
+):
+    """`bm reindex --search` never embeds, so it must not drop vectors (#2365).
+
+    Startup initializes sqlite-vec storage. Its dimension guard used to recreate the
+    table and flip every manifest row to pending whenever the configured model
+    differed from the stored one, so a database embedded with a 1024-dimensional
+    model lost every vector to a `--search` run under a 384-dimensional model, and
+    a search-only run can never rebuild them.
+    """
+    import sqlite3
+
+    import sqlite_vec
+
+    from basic_memory.cli.commands.command_utils import run_with_cleanup
+    from basic_memory.repository import sqlite_search_repository
+
+    monkeypatch.setattr(
+        sqlite_search_repository,
+        "create_embedding_provider",
+        lambda _config: _NoEmbeddingProvider(),
+    )
+    note = config_home / "vectors.md"
+    note.write_text(
+        "---\ntitle: Vectors\n---\n\n# Vectors\n\nWeights stay put.\n",
+        encoding="utf-8",
+    )
+    # The CLI opens its own sessions against the persistent database, not the
+    # in-memory engine the SQLite fixtures hand out.
+    run_with_cleanup(db.shutdown_db())
+
+    first = runner.invoke(
+        app,
+        ["reindex", "--search", "--project", "test-project"],
+        env={"BASIC_MEMORY_NO_PROMOS": "1"},
+    )
+
+    assert first.exit_code == 0, first.output
+    assert "Full-text search index rebuilt" in first.output
+    database_path = config_manager.config.database_path
+    connection = sqlite3.connect(database_path)
+    connection.enable_load_extension(True)
+    sqlite_vec.load(connection)
+    try:
+        [project_id] = connection.execute("SELECT id FROM project LIMIT 1").fetchone()
+        # A model swap left storage built for 1024-dimensional vectors behind, with a
+        # ready manifest row and its vector, as an embedding pass would have written.
+        chunk_id = 900001
+        connection.execute("DROP TABLE search_vector_embeddings")
+        connection.execute(
+            "CREATE VIRTUAL TABLE search_vector_embeddings USING vec0("
+            "project_id integer partition key, embedding float[1024], +source_hash text)"
+        )
+        connection.execute(
+            "INSERT INTO search_vector_chunks (id, entity_id, project_id, chunk_key, chunk_text, "
+            "source_hash, source_type, source_row_id, chunk_index, entity_fingerprint, "
+            "embedding_model, vector_index, embedding_status) VALUES "
+            "(?, 900001, ?, 'entity:900001:0', 'Vectors', 'embed-hash', 'entity', 900001, 0, "
+            "'fingerprint', 'NoEmbeddingProvider:stub-384', 'sqlite-vec', 'ready')",
+            (chunk_id, project_id),
+        )
+        connection.execute(
+            "INSERT INTO search_vector_embeddings (rowid, project_id, embedding, source_hash) "
+            "VALUES (?, ?, ?, 'embed-hash')",
+            (chunk_id, project_id, "[" + ",".join(["0.1"] * 1024) + "]"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    second = runner.invoke(
+        app,
+        ["reindex", "--search", "--project", "test-project"],
+        env={"BASIC_MEMORY_NO_PROMOS": "1"},
+    )
+
+    assert second.exit_code == 0, second.output
+    assert "Full-text search index rebuilt" in second.output
+    connection = sqlite3.connect(database_path)
+    connection.enable_load_extension(True)
+    sqlite_vec.load(connection)
+    try:
+        vector_sql = connection.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'search_vector_embeddings'"
+        ).fetchone()[0]
+        vector_rows = connection.execute(
+            "SELECT COUNT(*) FROM search_vector_embeddings"
+        ).fetchone()[0]
+        embedding_status = connection.execute(
+            "SELECT embedding_status FROM search_vector_chunks WHERE id = ?", (chunk_id,)
+        ).fetchone()[0]
+    finally:
+        connection.close()
+
+    assert "float[1024]" in vector_sql
+    assert vector_rows == 1
+    assert embedding_status == "ready"

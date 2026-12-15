@@ -598,6 +598,10 @@ def rerank_search_repository(
 
 
 async def _index_two_auth_notes(repo: BackendSearchRepository) -> None:
+    # The shared vector tables belong to the fixture's provider; recreate them at this
+    # repository's dimensions explicitly, since initialization no longer drops them
+    # for a mismatched model (#2365).
+    await repo.rebuild_mismatched_vector_storage()
     await repo.init_search_index()
     await repo.bulk_index_items(
         [

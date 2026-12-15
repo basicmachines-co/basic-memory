@@ -381,6 +381,9 @@ async def test_delete_entity_removes_search_and_vector_state(
         else PgVectorIndex(repository.session_maker, scope)
     )
     repository._vector_tables_initialized = False
+    # An explicit rebuild is the only path allowed to recreate storage at the new
+    # dimensions; startup no longer drops vectors built for another model (#2365).
+    await repository.rebuild_mismatched_vector_storage()
     await search_service.init_search_index()
 
     entity = await entity_service_with_search.create_entity(
