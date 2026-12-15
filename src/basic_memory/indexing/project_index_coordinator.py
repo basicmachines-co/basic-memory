@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol, Self
 
+from basic_memory.indexing.batching import plan_index_batch_ranges
 from basic_memory.indexing.change_planning import ChangeReport
 from basic_memory.indexing.embedding_index_planning import (
     DeferredEmbeddingTargetSource,
@@ -209,14 +210,25 @@ def build_project_index_batch_job_plan(
     request: ProjectIndexRequest,
     observed_files: Sequence[RuntimeObservedIndexFile],
     batch_size: int,
+    batch_max_bytes: int | None = None,
 ) -> ProjectIndexBatchJobPlan:
-    """Build runtime child job requests for one project-index fan-out."""
+    """Build runtime child job requests for one project-index fan-out.
+
+    ``batch_size`` caps the files per batch and ``batch_max_bytes`` caps their
+    observed total; ``None`` keeps the count-only plan older and Cloud callers
+    expect. The caller's file order is preserved, a file whose observed size is
+    unknown costs no bytes, and one file over the budget runs as a batch alone.
+    """
     if batch_size <= 0:
         raise ValueError("batch_size must be greater than zero")
 
+    batch_ranges = plan_index_batch_ranges(
+        [observed_file.size for observed_file in observed_files],
+        max_files=batch_size,
+        max_bytes=batch_max_bytes,
+    )
     batches = tuple(
-        tuple(observed_files[index : index + batch_size])
-        for index in range(0, len(observed_files), batch_size)
+        tuple(observed_files[batch_range.start : batch_range.stop]) for batch_range in batch_ranges
     )
     batch_count = len(batches)
     batch_requests = tuple(
@@ -273,6 +285,7 @@ async def run_project_index_coordinator(
     batch_enqueuer: ProjectIndexBatchEnqueuer,
     fanout_failure_recorder: ProjectIndexFanoutFailureRecorder | None,
     batch_size: int,
+    batch_max_bytes: int | None = None,
     embedding_vector_sync: EmbeddingBatchVectorSync | None = None,
     deferred_embedding_targets: DeferredEmbeddingTargetSource | None = None,
     search_row_repairer: ProjectIndexSearchRowRepairer | None = None,
@@ -312,6 +325,7 @@ async def run_project_index_coordinator(
             force_full=request.force_full,
         ),
         batch_size=batch_size,
+        batch_max_bytes=batch_max_bytes,
     )
     completion = None
     if workflow_starter is not None:

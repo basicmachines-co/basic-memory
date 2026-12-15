@@ -564,6 +564,7 @@ class LocalProjectIndexRuntime:
     search_row_repairer: ProjectIndexSearchRowRepairer | None = None
     index_completion_recorder: ProjectIndexCompletionRecorder | None = None
     batch_size: int = 100
+    batch_max_bytes: int | None = None
     coordinator_job_id: RuntimeJobId | None = None
     read_cache: ReadCacheInvalidator | None = None
 
@@ -869,6 +870,7 @@ class LocalProjectIndexRuntimeFactory:
                 project_id=dependencies.project_id,
             ),
             batch_size=self.batch_size,
+            batch_max_bytes=dependencies.index_batch_max_bytes,
             read_cache=self.read_cache,
         )
 
@@ -1004,6 +1006,7 @@ async def run_local_project_index(
             batch_enqueuer=runtime.batch_enqueuer,
             fanout_failure_recorder=runtime.fanout_failure_recorder,
             batch_size=runtime.batch_size,
+            batch_max_bytes=runtime.batch_max_bytes,
             embedding_vector_sync=runtime.embedding_vector_sync,
             deferred_embedding_targets=runtime.deferred_embedding_targets,
             search_row_repairer=runtime.search_row_repairer,

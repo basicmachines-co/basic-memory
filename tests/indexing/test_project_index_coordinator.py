@@ -202,6 +202,187 @@ def test_project_index_batch_job_plan_builds_runtime_batch_requests() -> None:
     )
 
 
+def batch_plan_request() -> ProjectIndexRequest:
+    return ProjectIndexRequest.from_source(
+        ProjectIndexSource(
+            project_id=42,
+            project_external_id="external-project",
+            project_name="Project Name",
+            project_permalink="project-name",
+            project_path="project",
+            force_full=False,
+            search=True,
+            embeddings=False,
+        )
+    )
+
+
+def plan_summary(
+    plan: ProjectIndexBatchJobPlan,
+) -> tuple[int, int, list[tuple[tuple[str, ...], tuple[RuntimeObservedIndexFile, ...], int, int]]]:
+    """Flatten a plan so count, numbering, paths and observed metadata are all asserted."""
+    return (
+        plan.total_files,
+        plan.batch_count,
+        [
+            (
+                request.file_paths,
+                request.observed_files,
+                request.batch_index,
+                request.batch_count,
+            )
+            for request in plan.batch_requests
+        ],
+    )
+
+
+def test_project_index_batch_job_plan_groups_by_byte_budget() -> None:
+    observed_files = (
+        RuntimeObservedIndexFile(path="notes/a.md", checksum="a", size=10),
+        RuntimeObservedIndexFile(path="notes/b.md", checksum="b", size=10),
+        RuntimeObservedIndexFile(path="notes/c.md", checksum="c", size=10),
+    )
+
+    plan = build_project_index_batch_job_plan(
+        request=batch_plan_request(),
+        observed_files=observed_files,
+        batch_size=10,
+        batch_max_bytes=25,
+    )
+
+    assert plan_summary(plan) == (
+        3,
+        2,
+        [
+            (("notes/a.md", "notes/b.md"), observed_files[:2], 0, 2),
+            (("notes/c.md",), observed_files[2:], 1, 2),
+        ],
+    )
+
+
+def test_project_index_batch_job_plan_fills_an_exact_byte_boundary() -> None:
+    observed_files = (
+        RuntimeObservedIndexFile(path="notes/a.md", checksum="a", size=10),
+        RuntimeObservedIndexFile(path="notes/b.md", checksum="b", size=15),
+        RuntimeObservedIndexFile(path="notes/c.md", checksum="c", size=1),
+    )
+
+    plan = build_project_index_batch_job_plan(
+        request=batch_plan_request(),
+        observed_files=observed_files,
+        batch_size=10,
+        batch_max_bytes=25,
+    )
+
+    assert plan_summary(plan) == (
+        3,
+        2,
+        [
+            (("notes/a.md", "notes/b.md"), observed_files[:2], 0, 2),
+            (("notes/c.md",), observed_files[2:], 1, 2),
+        ],
+    )
+
+
+def test_project_index_batch_job_plan_runs_an_oversized_file_alone() -> None:
+    observed_files = (
+        RuntimeObservedIndexFile(path="notes/a.md", checksum="a", size=10),
+        RuntimeObservedIndexFile(path="notes/b.md", checksum="b", size=100),
+        RuntimeObservedIndexFile(path="notes/c.md", checksum="c", size=10),
+    )
+
+    plan = build_project_index_batch_job_plan(
+        request=batch_plan_request(),
+        observed_files=observed_files,
+        batch_size=10,
+        batch_max_bytes=25,
+    )
+
+    assert plan_summary(plan) == (
+        3,
+        3,
+        [
+            (("notes/a.md",), observed_files[:1], 0, 3),
+            (("notes/b.md",), observed_files[1:2], 1, 3),
+            (("notes/c.md",), observed_files[2:], 2, 3),
+        ],
+    )
+
+
+def test_project_index_batch_job_plan_keeps_unknown_sizes_and_never_drops_files() -> None:
+    observed_files = (
+        RuntimeObservedIndexFile(path="notes/a.md", checksum="a", size=None),
+        RuntimeObservedIndexFile(path="notes/b.md", checksum="b", size=10),
+        RuntimeObservedIndexFile(path="notes/c.md", checksum="c", size=None),
+    )
+
+    plan = build_project_index_batch_job_plan(
+        request=batch_plan_request(),
+        observed_files=observed_files,
+        batch_size=10,
+        batch_max_bytes=25,
+    )
+
+    # An unknown size costs no bytes, so it neither splits a batch nor disappears.
+    assert plan_summary(plan) == (
+        3,
+        1,
+        [
+            (
+                ("notes/a.md", "notes/b.md", "notes/c.md"),
+                observed_files,
+                0,
+                1,
+            ),
+        ],
+    )
+
+
+def test_project_index_batch_job_plan_count_bound_still_applies_under_a_huge_budget() -> None:
+    observed_files = (
+        RuntimeObservedIndexFile(path="notes/a.md", checksum="a", size=10),
+        RuntimeObservedIndexFile(path="notes/b.md", checksum="b", size=10),
+        RuntimeObservedIndexFile(path="notes/c.md", checksum="c", size=10),
+    )
+
+    plan = build_project_index_batch_job_plan(
+        request=batch_plan_request(),
+        observed_files=observed_files,
+        batch_size=2,
+        batch_max_bytes=8 * 1024 * 1024,
+    )
+
+    assert plan_summary(plan) == (
+        3,
+        2,
+        [
+            (("notes/a.md", "notes/b.md"), observed_files[:2], 0, 2),
+            (("notes/c.md",), observed_files[2:], 1, 2),
+        ],
+    )
+
+
+def test_project_index_batch_job_plan_with_no_observed_files_is_empty() -> None:
+    plan = build_project_index_batch_job_plan(
+        request=batch_plan_request(),
+        observed_files=(),
+        batch_size=10,
+        batch_max_bytes=25,
+    )
+
+    assert plan_summary(plan) == (0, 0, [])
+
+
+def test_project_index_batch_job_plan_rejects_a_non_positive_byte_budget() -> None:
+    with pytest.raises(ValueError, match="max_bytes must be greater than zero"):
+        build_project_index_batch_job_plan(
+            request=batch_plan_request(),
+            observed_files=(RuntimeObservedIndexFile(path="notes/a.md", size=10),),
+            batch_size=10,
+            batch_max_bytes=0,
+        )
+
+
 @pytest.mark.asyncio
 async def test_project_index_coordinator_syncs_inline_vector_targets() -> None:
     batch_result = IndexFileBatchJobResult(
