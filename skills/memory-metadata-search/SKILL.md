@@ -114,9 +114,177 @@ against the value and a comparison with null is never true.
 > The leading `$` is optional (`gte` works), but write it for clarity.
 
 Frontmatter fields say when a note was filed or reviewed. To ask what a note
-*claims was true* on a date, use observation qualifiers (see **memory-notes**)
-and `bm_search(valid_at="2026-07-01", project="<project>")` or
-`bm_search(valid_overlaps="[2026-07-01,2026-08-01)", project="<project>")`.
+*claims was true* on a date, read its observations: see 'Notes, facts, and note
+activity' below.
+
+## Notes, facts, and note activity
+
+Four tools answer four different questions:
+
+- `bm_search` — notes ranked by relevance or filtered by frontmatter; a
+  `categories` or date filter returns the matching facts instead.
+- `bm_observations` — current facts, one row per observation.
+- `bm_find` — file discovery with selected frontmatter fields.
+- `bm_recent` / `bm_changes` — which notes changed, not what is true.
+
+`bm_observations` reads the dated qualifiers a note carries (see
+**memory-notes**), so it answers what was true on a date. `bm_search` reads them
+too: a temporal filter, or a `categories` filter, switches its implicit default
+from notes to observation rows.
+
+```python
+bm_search(query="cache layer", valid_at="2026-07-01", project="<project>")
+```
+
+The `query` is what ranks those rows. Without one, `bm_search(valid_at=...)`
+and `bm_search(valid_overlaps=...)` still return the dated facts, but in index
+order with no score. Use `bm_observations` to list them with recorded time,
+authored qualifiers and `next_cursor` paging.
+
+### Facts: `bm_observations`
+
+One row per observation, newest recorded first unless you rank it. The full
+tool surface is in `bm_man(page="bm-observations(3)")`.
+
+**Scope.** Pass `identifier` (one note by external UUID, path, title or
+permalink) or `path` (that folder and its descendants), never both. Narrow with
+`categories` (any exact match, up to 100) and `tags` (all of them, up to 50).
+`project` is the only project scope: there is no `projects` or `all_projects`.
+
+**A row carries** `category`, `content`, `tags`, `created_at` and `inferred`,
+`temporal` (each qualifier's `kind` and `source_text`), `file_path`,
+`permalink` and `entity_external_id` — plus `score` in ranked modes.
+
+Text output prints one line per fact:
+
+```text
+score=0.8123 2026-12-14T14:59:32-06:00 (inferred) [decision] @effective[2026-07-27,) Use Memcached — decisions/Cache.md entity_external_id=<uuid>
+```
+
+`output_format="json"` returns the `ObservationPage`. This is an excerpt of one
+row of `observations`; each row also carries `title`, `file_path`, `permalink`,
+`created_at`, `inferred`, `tags`, `context` and `temporal`. `truncated` and
+`semantic_index_current_as_of` appear only when they apply:
+
+```json
+{
+  "observations": [
+    {
+      "category": "decision",
+      "content": "Use Memcached",
+      "score": 0.8123,
+      "entity_external_id": "<uuid>"
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+#### Literal mode
+
+The default: `query` is a substring match on observation text, and rows come
+back newest recorded first.
+
+```python
+# Decisions recorded in the last seven days
+bm_observations(project="<project>", categories=["decision"], since="7d")
+```
+
+#### Ranked modes
+
+`mode="semantic"` ranks by meaning. `mode="hybrid"` also keeps keyword matches
+that fall under the vector floor. Both need a non-empty `query` and a working
+semantic runtime, and both return a `score`.
+
+```python
+# What we recorded about a topic, ranked by meaning
+bm_observations(
+    project="<project>",
+    query="reducing infrastructure costs",
+    mode="semantic",
+    categories=["decision"],
+    since="30d",
+)
+```
+
+When embeddings lag behind edits, the result adds
+`semantic_index_current_as_of` and the line "Observations waiting for embeddings
+may be missing. Use literal mode to check current text." Without a vector
+runtime, a ranked call errors "Semantic search is unavailable. Use
+mode='literal' for substring matching." `truncated` is not ordinary paging: it
+is set only when the next ranked offset would pass 10,000, so that page is as
+deep as ranked retrieval goes — narrow the filters. Ordinary paging follows
+`next_cursor`.
+
+#### Recorded time and authored validity
+
+Two independent axes, both available in one call.
+
+**Recorded time** is when the fact was stored. `since` (inclusive) and `until`
+(exclusive) take an ISO date or time, or a duration such as `7d`, `24h` or
+`2w`; a bare date starts at midnight UTC, and `since` must precede `until`.
+`inferred`: `true` — shown as `(inferred)` in text — means the recorded time
+came from the note's creation time, as with initial imports.
+
+**Authored validity** is the date written in Markdown: `@effective`,
+`@occurred`, `@due`, `@valid` or `@mentioned`. `valid_at` matches when the
+fact's range contains your date; `valid_overlaps`
+(`"[2026-06-01,2026-08-01)"`) matches when the two ranges share at least one
+day. Choose the qualifier with `time_kind`. Ranges are half-open `[start,end)`:
+`@effective[2026-06-10,2026-07-27)` excludes July 27, while
+`@effective[2026-07-27,)` starts on it. A point date is open-ended, so
+`@occurred:2026-10-14` runs from that day onward rather than for that day
+alone. A one-day event is therefore a closed range,
+`@occurred[2025-11-08,2025-11-09)`, which overlaps November 8 but neither
+November 7 nor November 9. Authored filters never match undated facts.
+
+```python
+# Decisions about the cache policy in effect on the release date
+bm_observations(
+    project="<project>",
+    query="cache policy",
+    mode="hybrid",
+    categories=["decision"],
+    time_kind="effective",
+    valid_at="2026-07-27",
+)
+# `query` only ranks; the authored filters decide which facts qualify. The
+# Redis range ends just before that date, so Memcached comes back and Redis
+# does not.
+
+# Events that happened at some point in 2025. Author them as bounded ranges:
+# a point-dated event is open-ended, so it leaks into every later window.
+bm_observations(
+    project="<project>",
+    time_kind="occurred",
+    valid_overlaps="[2025-01-01,2026-01-01)",
+)
+```
+
+`limit` sets the page size (1–200, default 50). Ask for JSON to page, then pass
+`next_cursor` back as `cursor` with the same filters — only while it is
+non-null, because a null cursor starts again at page 1:
+
+```python
+page = bm_observations(
+    project="<project>", categories=["decision"], since="7d", output_format="json"
+)
+if page["next_cursor"]:
+    bm_observations(
+        project="<project>",
+        categories=["decision"],
+        since="7d",
+        output_format="json",
+        cursor=page["next_cursor"],
+    )
+
+# The whole note behind a fact
+if page["observations"]:
+    bm_read(identifier=page["observations"][0]["entity_external_id"], project="<project>")
+```
+
+Pass `entity_external_id` to `bm_read(identifier=..., project=...)` in the same
+project for the whole note.
 
 ## Using `bm_search` with Metadata
 
@@ -218,3 +386,7 @@ bm_search("OAuth", filters={"status": "in-progress"}, project="<project>")
 - **Omit `query` for filter-only searches.** `bm_search(filters={"status": "active"}, project="<project>")` works without a text query.
 - **Dot notation for nesting.** Access nested YAML structures with dots: `{"schema.version": "2"}` queries the `version` key inside a `schema` object.
 - **Use the same filters for file discovery.** `bm_find(filters={"status": "active"}, fields=["title", "priority"], project="<project>")` returns selected frontmatter values without reading each note.
+- **`bm_search` finds notes, `bm_observations` finds facts.** A `categories` or
+  date filter makes `bm_search` return facts too; ask `bm_observations` when you
+  want the fact list with recorded time, qualifiers and paging.
+- **Recorded time is not authored time.** `since`/`until` are recorded time; `valid_at`/`valid_overlaps` with `time_kind` are authored time. Combine them when the question has both.

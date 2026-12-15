@@ -60,6 +60,18 @@ bm_recent(since="3d", project="<project>")
 bm_search(query="async client refactor", page_size=10, project="<project>")
 ```
 
+**Coming back to what was decided — use `bm_observations`.** Recent notes tell
+you what changed; `bm_observations` tells you what was recorded and what
+applied.
+
+```python
+bm_observations(project="<project>", categories=["decision"], since="14d")
+bm_observations(project="<project>", categories=["decision"], time_kind="effective", valid_at="2026-07-27")  # what applied on a date
+```
+
+Pass an `entity_external_id` from the result to `bm_read` in the same project
+for the note behind the fact.
+
 ### 3. Read the Key Notes
 
 Once you've identified the relevant notes, read them in full:
@@ -129,6 +141,9 @@ Then summarize: the goals, what's completed, what's pending, and any blockers or
 ### Continuing General Work
 
 ```python
+# 0. What was decided in this window
+bm_observations(project="<project>", categories=["decision"], since="3d")
+
 # 1. Check recent activity
 bm_recent(since="3d", project="<project>")
 

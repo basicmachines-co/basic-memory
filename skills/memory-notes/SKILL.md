@@ -110,7 +110,7 @@ A few examples to illustrate the range:
 - **One fact per observation.** Don't pack multiple ideas into one line.
 - **Be specific.** `[decision] Use JWT` is less useful than `[decision] Use JWT with 15-minute expiry for API auth`.
 - **Use tags for cross-cutting concerns.** `[risk] Rate limiting needed #api #security` makes this findable under both topics.
-- **Categories are queryable.** `bm_search(items=["observation"], categories=["decision"], project="<project>")` returns every decision observation across your knowledge base.
+- **Categories are queryable.** `bm_observations(project="<project>", categories=["decision"])` returns a page of decisions, newest recorded first. Ask for them by meaning with `bm_observations(project="<project>", query="...", mode="semantic", categories=["decision"])` when order matters more than recency.
 
 ### When a Claim Holds
 
@@ -118,7 +118,7 @@ An observation can say when it is true. Put a qualifier after the category:
 
 ```
 - [decision] @effective:2026-06-10 The cache layer uses Redis
-- [event] @occurred:2026-10-14 Launch sync moved the date to Thursday
+- [event] @occurred[2026-10-14,2026-10-15) Launch sync moved the date to Thursday
 - [deadline] @due:2026-10-20 Draft ready for review
 - [stage] @valid:2026-10 Series B, about 200 employees
 - [decision] @effective[2026-06-10,2026-10-14) Launch on Friday
@@ -128,7 +128,9 @@ An observation can say when it is true. Put a qualifier after the category:
   event happened), `due` (a commitment), `mentioned` (when it was said), and
   `valid`, the default (`@2026-06-10` means `@valid:2026-06-10`).
 - **Points** cover the span their precision names: `@2026` is that year,
-  `@2026-06` that month, and `@2026-06-10` from that date onward.
+  `@2026-06` that month, and `@2026-06-10` from that date onward, so an event
+  that happened on one day is a closed range such as
+  `@occurred[2025-11-08,2025-11-09)`.
 - **Ranges** use `[start,end)`, and either end can be open: `@effective[2026-06-10,)`.
 - **Dates** are written out. An unquoted date is one token (`@occurred:2026-06-10`).
   Quote anything longer: `@occurred:"June 10, 2026"`. A relative date like
@@ -136,16 +138,20 @@ An observation can say when it is true. Put a qualifier after the category:
 - **When a fact changes**, close the old one's range and start the new one,
   instead of deleting the old one. Both stay searchable by date.
 
-Search by what notes say was true, rather than by when they were edited:
+Read the facts, not just the notes, when you want what was recorded and what
+applied:
 
 ```python
-bm_search(valid_at="2026-07-01", project="<project>")                              # true on that date
-bm_search(time_kind="due", valid_overlaps="[2026-10-14,2026-10-21)", project="<project>")  # due this week
+bm_observations(project="<project>", categories=["decision"], time_kind="effective", valid_at="2026-07-27")
+bm_observations(project="<project>", time_kind="due", valid_overlaps="[2026-10-14,2026-10-21)")
 ```
 
-A valid-time filter returns only dated observations; drop it to search
-everything. Day points run "from that date onward", so a due-date window also
-returns items that are already overdue.
+- **Ranges are half-open.** `[2026-06-10,2026-07-27)` is excluded on July 27;
+  `[2026-07-27,)` starts on it. Ask for the date you mean.
+- **Undated facts never match an authored filter.** Date the fact you want back.
+- **`since`/`until` ask when it was recorded**; `valid_at`/`valid_overlaps` ask
+  when it was true. `bm_search(valid_at=...)` returns those dated facts too; add
+  a `query` to rank them.
 
 ## Relations
 
