@@ -396,17 +396,16 @@ bm_edit(
 )
 ```
 
-A checksum conflict means someone changed the note after you read it. Read it
-again and redo the edit against the new text. `bm_write(overwrite=True, project="<project>")` takes
-`expected_checksum` the same way.
+`bm_write(overwrite=True, project="<project>")` takes `expected_checksum` the same way.
 
 ### Checksum Conflicts Versus Disk Conflicts
 
-A stale `expected_checksum` is a rejected revision: `bm_edit`, `bm_write`, `bm_move` and
-`bm_delete` return `REVISION_CONFLICT` and change nothing. Read the note again with
-`bm_read(output_format="json")`, take the new `checksum`, and redo the edit only if it
-is still what you want. A disk change the guard sees first is refused this way too, and
-nothing is applied.
+A stale `expected_checksum` refuses the requested mutation: `bm_edit`, `bm_write`,
+`bm_move` and `bm_delete` return `REVISION_CONFLICT` and apply nothing. The local
+runtime freshens a note from disk before one of these mutations, so the refusal
+covers this request only: an external edit may already have been imported, so reread
+the file as well as the note. Read it again with `bm_read(output_format="json")`,
+take the new `checksum`, and redo the edit only if it is still what you want.
 
 A successful edit that conflicts with the disk afterwards is different. The accepted
 text is stored and stays readable, and the call can report success, but the file
@@ -450,12 +449,22 @@ old location.
 # so a reader's link breaks even though [[Launch Plan]] still resolves
 ```
 
-Before moving or deleting a note, check the inbound references you know about.
-`bm_context(identifier="memory://<permalink>", project="<project>")` shows notes that
-link to it; a `relations_pending: true` result means a known link has not resolved
-yet, not that there are none. `bm grep "<file-name-or-title>" --project <project>`
-finds notes that mention it in prose or in path text. Both are best-effort: you
-cannot promise to have found every reference.
+Before moving or deleting a note, list the inbound references you know about and note
+the literal paths that will need repair. Change another file only after the move
+succeeds, and only if the user authorized the edit.
+
+```python
+bm_context(identifier="memory://<permalink>", project="<project>", all_time=True)
+```
+
+`bm_context` returns notes that link to this one as related results. `all_time=True` is
+required here: the default `since="7d"` only looks at recent changes and hides older
+references. Related results stay bounded even then — `max_related` defaults to 10 — so
+check `has_more` and page, or raise `max_related`, for a large graph.
+`bm grep "<file-name-or-title>" --project <project>` finds prose and path mentions. A
+`relations_pending: true` result means a known link has not resolved yet, not that
+there are none. Both are best-effort: you cannot promise to have found every
+reference.
 
 ## Best Practices
 

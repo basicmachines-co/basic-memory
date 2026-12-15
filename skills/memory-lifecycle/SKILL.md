@@ -98,11 +98,20 @@ If no match is found, ask for clarification — don't guess.
 
 ### 2. Move the File
 
-Before moving, check the inbound references you know about:
-`bm_context(identifier="memory://<permalink>", project="<project>")` for notes that
-link to it, and `bm grep "<file-name-or-title>" --project <project>` for notes that
-mention it in prose or path text. Fix the literal references you find. This is
-best-effort: do not promise to have found every one.
+List the inbound references you know about first, and note the literal paths that will
+need repair. Change another file only after the move succeeds, and only if the user
+authorized the edit.
+
+```python
+bm_context(identifier="memory://<permalink>", project="<project>", all_time=True)
+```
+
+`all_time=True` is required: the default `since="7d"` hides older references. Related
+results stay bounded (`max_related` defaults to 10), so check `has_more` and page, or
+raise it, for a large graph. `bm grep "<file-name-or-title>" --project <project>` finds
+prose and path mentions. A `relations_pending: true` result means a known link has not
+resolved yet, not that there are none. This is best-effort: do not promise to have
+found every one.
 
 Use `bm_move` to relocate the entity to the appropriate status folder:
 
@@ -209,9 +218,9 @@ Some status changes don't require a folder move — "paused" or "blocked" items 
 - **A constant permalink survives a move by default.** It keeps `[[wiki]]` targets and
   `memory://` URLs working after a `bm_move` unless the project enables
   `update_permalinks_on_move`. It does not rewrite literal references — relative
-  Markdown links in other files, path or name text in frontmatter or metadata — so
-  check the inbound references you know about before moving or deleting, and say you
-  cannot guarantee you found them all.
+  Markdown links in other files, path or name text in frontmatter or metadata — so list
+  the inbound references you know about before moving or deleting, and say you cannot
+  guarantee you found them all.
 - **Be concise in confirmations.** The user knows their system — just report what changed.
 - **Ask when ambiguous.** If multiple entities match or the target folder isn't clear, ask rather than guess.
 - **Batch operations are fine.** If the user says "archive all completed tasks", find them all, confirm the list, then move them in sequence.
