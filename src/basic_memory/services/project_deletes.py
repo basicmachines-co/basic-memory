@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
-from sqlalchemy import or_, select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory.indexing.project_delete_acceptance import ProjectDeleteAcceptedResult
@@ -88,47 +88,50 @@ async def reactivate_accepted_project(
     exactly one active default.
     """
     async with session_maker() as session:
-        # Lock the restored row and every row holding the default flag, in id
-        # order, so the "is our promotion still current?" decision and the writes
-        # below cannot interleave with a concurrent set-default.
-        result = await session.execute(
-            select(Project)
-            .where(or_(Project.id == project_id, Project.is_default.is_(True)))
+        # Lock only the rows this compensation may rewrite, in id order, keyed on
+        # their stable ids. A lock predicate over the mutable default flag is
+        # matched against the snapshot taken before a concurrent writer commits:
+        # the row that writer just made the default is invisible to it, so that
+        # newer choice has to be read by a statement issued once the locks are held.
+        locked_ids = [project_id]
+        if promoted_project_id is not None:
+            locked_ids.append(promoted_project_id)
+        locked_ids.sort()
+
+        locked = await session.execute(
+            select(Project.id)
+            .where(Project.id.in_(locked_ids))
             .order_by(Project.id)
-            .with_for_update(of=Project)
+            .with_for_update()
         )
-        projects = result.scalars().all()
-        project = next((candidate for candidate in projects if candidate.id == project_id), None)
-        if project is None:
+        if project_id not in locked.scalars().all():
             return
 
-        project.is_active = True
-        if promoted_project_id is not None:
-            promoted = next(
-                (candidate for candidate in projects if candidate.id == promoted_project_id),
-                None,
+        # Trigger: another writer committed a different default while the lock
+        # above waited on the promoting project's row.
+        # Why: that row did not satisfy the locking statement's snapshot, so it
+        # was never seen or locked.
+        # Outcome: the newer choice keeps the flag and only is_active is restored.
+        concurrent_default = (
+            await session.execute(
+                select(Project.id)
+                .where(Project.is_default.is_(True), Project.id.not_in(locked_ids))
+                .limit(1)
             )
-            # Trigger: another row already claimed the default flag while the
-            # queue rejected the delete.
-            # Why: that concurrent choice is newer than our promotion, and the old
-            # default must not silently steal the flag back.
-            # Outcome: leave the default flag alone and only re-activate.
-            concurrent_default = next(
-                (
-                    candidate
-                    for candidate in projects
-                    if candidate.is_default is True
-                    and candidate.id not in (project_id, promoted_project_id)
-                ),
-                None,
+        ).first()
+
+        await session.execute(
+            update(Project).where(Project.id == project_id).values(is_active=True)
+        )
+        if promoted_project_id is not None and concurrent_default is None:
+            # Clear before setting, so a UNIQUE(is_default) index never sees two
+            # defaults in one transaction.
+            await session.execute(
+                update(Project).where(Project.id == promoted_project_id).values(is_default=None)
             )
-            if concurrent_default is None:
-                if promoted is not None:
-                    # Clear before setting, so a UNIQUE(is_default) index never
-                    # sees two defaults in one flush.
-                    promoted.is_default = None
-                    await session.flush()
-                project.is_default = True
+            await session.execute(
+                update(Project).where(Project.id == project_id).values(is_default=True)
+            )
         await session.commit()
 
 
