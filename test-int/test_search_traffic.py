@@ -113,6 +113,11 @@ def note_metadata(index: int, *, minimum_bytes: int = METADATA_BYTES) -> dict[st
     return metadata
 
 
+def note_permalink(index: int) -> str:
+    """The permalink ``seed_notes`` gives the note at ``index``."""
+    return f"traffic/note-{index:05d}"
+
+
 async def seed_notes(
     search_service: SearchService,
     count: int,
@@ -129,7 +134,7 @@ async def seed_notes(
     """
     entities: list[Entity] = []
     for index in range(start, start + count):
-        permalink = f"traffic/note-{index:05d}"
+        permalink = note_permalink(index)
         async with db.scoped_session(search_service.session_maker) as session:
             entity = await search_service.entity_repository.create(
                 session,
@@ -342,7 +347,9 @@ def report(
                     "case": run.case,
                     "elapsed_ms": run.elapsed_ms,
                     "bytes": run.log.bytes,
-                    "wire_bytes": run.log.wire_bytes,
+                    # SQLite is in process: it has no network egress to estimate, so the
+                    # artifact says null rather than repeating the decoded size as egress.
+                    "wire_bytes": run.log.wire_bytes if backend == "postgres" else None,
                     "rows": run.log.rows,
                     "statements": len(run.log.statements),
                 }
@@ -561,14 +568,22 @@ async def test_frontmatter_metadata_rides_the_page_and_not_the_candidate_pool(
     # Trigger: the same page, with 1 KiB of frontmatter on every seeded entity.
     # Why: only the derived entity row changes here; the canonical markdown is
     #      untouched, because the bytes measured are the row's own column.
-    # Outcome: the page hydration reads those bytes, and nothing before it does.
+    # Outcome: the page hydration reads exactly the difference for the rows it returned.
+    baseline_bytes = {
+        note_permalink(index): len(json.dumps(entity.entity_metadata))
+        for index, entity in enumerate(entities)
+    }
+    saturated_bytes: dict[str, int] = {}
     async with db.scoped_session(search_service.session_maker) as session:
         for index, entity in enumerate(entities):
+            frontmatter = note_metadata(index, minimum_bytes=METADATA_BYTES)
+            saturated_bytes[note_permalink(index)] = len(json.dumps(frontmatter))
             await search_service.entity_repository.update(
-                session,
-                entity.id,
-                {"entity_metadata": note_metadata(index, minimum_bytes=METADATA_BYTES)},
+                session, entity.id, {"entity_metadata": frontmatter}
             )
+    # The fixture floor is the serialized value, keys included; the seeded notes were
+    # smaller, so expected growth is the difference, never the raw floor.
+    assert min(saturated_bytes.values()) >= METADATA_BYTES, min(saturated_bytes.values())
     after = await search(1, PAGE_SIZE)
     report(
         [after],
@@ -588,7 +603,12 @@ async def test_frontmatter_metadata_rides_the_page_and_not_the_candidate_pool(
     ) - sum(
         statement.bytes for statement in statements_containing(page1.log, "entity.entity_metadata")
     )
-    assert grew >= PAGE_SIZE * METADATA_BYTES, grew
+    # Tied to the notes this page returned, so a different page-1 ranking cannot make
+    # the bound stricter than the frontmatter it hydrates.
+    expected_growth = sum(
+        saturated_bytes[permalink] - baseline_bytes[permalink] for permalink in page1.permalinks
+    )
+    assert grew >= expected_growth, (grew, expected_growth)
 
 
 @pytest.mark.asyncio

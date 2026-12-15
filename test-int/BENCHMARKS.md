@@ -114,7 +114,9 @@ different things:
 - **wire≈** adds the asyncpg `DataRow` framing — a 5-byte message header, a 2-byte column
   count, and a 4-byte length prefix per column — on top of each row's values. It is a *lower
   bound* on network egress: it ignores Parse/Bind/Describe messages and type-specific
-  encodings. SQLite through aiosqlite is in process, so it reports no wire estimate at all.
+  encodings. SQLite through aiosqlite is in process, so it reports no wire estimate at all,
+  and the JSONL artifact records `"wire_bytes": null` for a SQLite run rather than repeating
+  the decoded size as if it were egress.
 
 Every statement is attributed to a phase by the first fragment table entry it matches
 (`PHASE_FRAGMENTS`): `page_text`, `retrieval`, `candidate_rows`, `page_hydration`,
@@ -135,7 +137,9 @@ with vectors, then checks that:
   per returned row, on a deep page too;
 - hydration reads exactly one page of entity rows, and giving those entities 1 KiB of
   frontmatter leaves the `candidate_rows`, `page_text` and `retrieval` bytes identical while
-  the entity-row bytes grow by at least `page_size * 1 KiB`.
+  the entity-row bytes grow by at least the frontmatter difference of the notes that page
+  returned — the bound follows the hydrated rows, so a different page-1 ranking cannot make it
+  stricter than the bytes those rows carry.
 
 A note's frontmatter lives on its entity row; its `search_index` row carries only the note type
 and tags. The test proves that split rather than assuming it.
