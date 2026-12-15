@@ -114,6 +114,20 @@ async def project_external_vector_index_names(
     return frozenset(str(vector_index) for vector_index in result.scalars())
 
 
+async def stale_vector_entity_ids(session: AsyncSession, *, project_id: ProjectId) -> list[int]:
+    """Find manifest owners with no entity in this project, regardless of model."""
+    result = await session.execute(
+        text(
+            "SELECT DISTINCT entity_id FROM search_vector_chunks "
+            "WHERE project_id = :project_id AND entity_id NOT IN ("
+            "SELECT id FROM entity WHERE project_id = :project_id) "
+            "ORDER BY entity_id"
+        ),
+        {"project_id": project_id},
+    )
+    return [int(entity_id) for entity_id in result.scalars().all()]
+
+
 async def delete_project_index_vector_rows(
     session: AsyncSession,
     *,

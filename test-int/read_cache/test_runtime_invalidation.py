@@ -271,6 +271,9 @@ class GenerationObservingProjectIndexBatchStore:
         self.move_generations: list[EntryVersions] = []
         self.delete_generations: list[EntryVersions] = []
 
+    async def delete_stale_vector_rows(self) -> None:
+        raise AssertionError("Watcher events must not sweep project vectors")
+
     async def apply_project_index_move_batch(
         self,
         move_batch: ProjectIndexMoveBatch,

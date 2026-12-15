@@ -19,6 +19,7 @@ from basic_memory import db
 from basic_memory.config import BasicMemoryConfig
 from basic_memory.models.search import SEARCH_INDEX_ROW_KEY_PREDICATE
 from basic_memory.repository import semantic_vector_sync
+from basic_memory.repository.accepted_note_vector_cleanup import stale_vector_entity_ids
 from basic_memory.repository.embedding_provider import (
     EmbeddingProvider,
     embedding_provider_identity,
@@ -1610,16 +1611,7 @@ class SearchRepositoryBase(ABC):
 
         await self._ensure_vector_tables()
         async with db.scoped_session(self.session_maker) as session:
-            result = await session.execute(
-                text(
-                    "SELECT DISTINCT entity_id FROM search_vector_chunks "
-                    "WHERE project_id = :project_id AND entity_id NOT IN ("
-                    "SELECT id FROM entity WHERE project_id = :project_id) "
-                    "ORDER BY entity_id"
-                ),
-                {"project_id": self.project_id},
-            )
-            entity_ids = [int(entity_id) for entity_id in result.scalars().all()]
+            entity_ids = await stale_vector_entity_ids(session, project_id=self.project_id)
 
         for entity_id in entity_ids:
             await self.delete_entity_vector_rows(entity_id)

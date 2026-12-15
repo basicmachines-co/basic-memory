@@ -19,6 +19,7 @@ from basic_memory.indexing.models import IndexFileBatchJobResult
 from basic_memory.indexing.project_index_maintenance import (
     ProjectIndexMaintenanceRunner,
     ProjectIndexMovedEntitySearchRefresher,
+    ProjectIndexVectorMaintenance,
 )
 from basic_memory.indexing.project_index_progress import ProjectIndexCompletion
 from basic_memory.runtime.jobs import (
@@ -311,6 +312,15 @@ async def run_project_index_coordinator(
         deleted_paths=change_report.deleted_files,
         batch_size=batch_size,
     )
+    # A deleted entity has no path for change detection or a later file job.
+    # Sweep once before fan-out, including when the project is now empty (#2373).
+    if (
+        request.force_full
+        and request.embeddings
+        and isinstance(maintenance_runner, ProjectIndexVectorMaintenance)
+    ):
+        await maintenance_runner.delete_stale_vector_rows()
+
     index_request = ProjectIndexRequest(
         project=request.project,
         force_full=request.force_full,
