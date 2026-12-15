@@ -479,11 +479,15 @@ async def test_bm_read_json_results_match_its_description(client, test_project):
 
 
 @pytest.mark.asyncio
-async def test_bm_man_and_bm_delete_titles_say_what_they_reach():
+async def test_tool_titles_say_what_they_reach():
     """A title names the whole reach of the tool, in the metadata a directory reads."""
     tools_by_name = {tool.name: tool for tool in await mcp.list_tools(run_middleware=False)}
 
-    for name, title in (("bm_man", "Read manual"), ("bm_delete", "Delete note or folder")):
+    for name, title in (
+        ("bm_man", "Read manual"),
+        ("bm_delete", "Delete note or folder"),
+        ("bm_move", "Move note or folder"),
+    ):
         tool = tools_by_name[name]
         assert tool.title == title, name
         annotations = tool.to_mcp_tool().annotations

@@ -69,8 +69,11 @@ project itself.
 bm_move(identifier="plans/release-checklist.md", destination="archive/", project="demo")
 # → Moved plans/Release Checklist.md to archive/Release Checklist.md
 
-bm_move(path="archive", destination="old", project="demo")
-# → Moved directory archive to old (1 files)
+bm_move(path="drafts", destination="archive/", project="demo")
+# → Moved directory drafts to archive/drafts (2 files)
+
+bm_move(path="archive/drafts", destination="old", project="demo")
+# → Moved directory archive/drafts to old (2 files)
 
 bm_move(identifier="plans/launch.md", destination="inbox/", project="demo",
         destination_project="research")

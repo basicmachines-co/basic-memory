@@ -33,11 +33,12 @@ from basic_memory.utils import generate_permalink, validate_project_path
 
 @mcp.tool(
     name="bm_move",
-    title="Move note",
+    title="Move note or folder",
     description=(
         "Move or rename a Basic Memory note (`identifier`) or a directory (`path`) within "
-        "its project. `destination` is the new project-relative path; ending it with '/' "
-        "moves into that folder under the current name ('archive/'). A note keeps "
+        "its project. A trailing '/' on `destination` keeps the current name. "
+        "For example, `bm_move(path='drafts', destination='archive/', project='demo')` "
+        "moves the folder and its contents to `archive/drafts`. A note keeps "
         "its file extension ('.markdown' may become '.md'). Pass `expected_checksum` (from "
         "bm_read) to move a note only if it is still the revision you read. "
         "`destination_project` moves into another project: the note is written there as a "
@@ -48,7 +49,7 @@ from basic_memory.utils import generate_permalink, validate_project_path
     ),
     tags={"notes", WRITES_TAG},
     annotations={
-        "title": "Move note",
+        "title": "Move note or folder",
         "readOnlyHint": False,
         # A cross-project move writes a new note (new id, no history, links not
         # rewritten) and deletes the original, which is hard to reverse.
