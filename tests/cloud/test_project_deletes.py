@@ -12,8 +12,10 @@ from basic_memory.services.project_deletes import (
 )
 from basic_memory.models import Base as BasicMemoryBase
 from basic_memory.models import Project
+from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.runtime.jobs import RuntimeJobId, RuntimeProjectDeleteJobRequest
 from basic_memory.schemas.project_info import ProjectItem
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -80,6 +82,34 @@ class FailingProjectDeleteEnqueuer:
         self,
         request: RuntimeProjectDeleteJobRequest,
     ) -> RuntimeJobId:
+        raise RuntimeError("queue unavailable")
+
+
+class DefaultChangingFailingEnqueuer:
+    """A concurrent writer changes the workspace default, then the queue rejects."""
+
+    def __init__(
+        self,
+        session_maker: async_sessionmaker[AsyncSession],
+        *,
+        new_default_project_id: int | None,
+    ) -> None:
+        self.session_maker = session_maker
+        self.new_default_project_id = new_default_project_id
+
+    async def enqueue_project_delete(
+        self,
+        request: RuntimeProjectDeleteJobRequest,
+    ) -> RuntimeJobId:
+        async with self.session_maker() as session:
+            if self.new_default_project_id is None:
+                # Emulate a writer clearing the flag without naming a replacement.
+                for project in (await session.execute(select(Project))).scalars():
+                    project.is_default = None
+            else:
+                # Real default-setter, so the concurrent change is realistic.
+                await ProjectRepository().set_as_default(session, self.new_default_project_id)
+            await session.commit()
         raise RuntimeError("queue unavailable")
 
 
@@ -273,3 +303,157 @@ async def test_project_delete_acceptance_reactivates_project_when_enqueue_fails(
 
     assert stored_project is not None
     assert stored_project.is_active is True
+
+
+@pytest.mark.asyncio
+async def test_project_delete_acceptance_restores_default_when_enqueue_fails(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    # A failed enqueue means the delete did not happen, so the workspace default
+    # must stay on the project the caller tried to delete.
+    default_project = await create_project(
+        session_maker,
+        is_default=True,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    await create_project(
+        session_maker,
+        name="Notes",
+        permalink="notes",
+        external_id="project-notes",
+        created_at=datetime(2026, 2, 1, tzinfo=UTC),
+    )
+    service = ProjectDeleteAcceptanceService(
+        session_maker=session_maker,
+        job_enqueuer=FailingProjectDeleteEnqueuer(),
+    )
+
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        await service.delete_project(
+            ProjectDeleteAcceptanceRequest(
+                project_external_id="project-main",
+                delete_notes=True,
+            )
+        )
+
+    async with session_maker() as session:
+        defaults = (
+            (
+                await session.execute(
+                    select(Project).where(Project.is_default.is_(True), Project.is_active.is_(True))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        restored = await session.get(Project, default_project.id)
+
+    assert restored is not None
+    assert restored.is_active is True
+    assert [project.id for project in defaults] == [default_project.id]
+
+
+@pytest.mark.asyncio
+async def test_project_delete_acceptance_preserves_concurrent_default_when_enqueue_fails(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    # A writer that sets another default while the queue is refusing is newer
+    # than our promotion, so the compensation re-activates without stealing it.
+    main = await create_project(
+        session_maker,
+        is_default=True,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    notes = await create_project(
+        session_maker,
+        name="Notes",
+        permalink="notes",
+        external_id="project-notes",
+        created_at=datetime(2026, 2, 1, tzinfo=UTC),
+    )
+    archive = await create_project(
+        session_maker,
+        name="Archive",
+        permalink="archive",
+        external_id="project-archive",
+        created_at=datetime(2026, 3, 1, tzinfo=UTC),
+    )
+    service = ProjectDeleteAcceptanceService(
+        session_maker=session_maker,
+        job_enqueuer=DefaultChangingFailingEnqueuer(
+            session_maker,
+            new_default_project_id=archive.id,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        await service.delete_project(
+            ProjectDeleteAcceptanceRequest(
+                project_external_id="project-main",
+                delete_notes=True,
+            )
+        )
+
+    async with session_maker() as session:
+        restored_main = await session.get(Project, main.id)
+        promoted_notes = await session.get(Project, notes.id)
+        concurrent_archive = await session.get(Project, archive.id)
+
+    assert restored_main is not None
+    assert restored_main.is_active is True
+    assert restored_main.is_default is not True
+    assert promoted_notes is not None
+    assert promoted_notes.is_default is not True
+    assert concurrent_archive is not None
+    assert concurrent_archive.is_default is True
+
+
+@pytest.mark.asyncio
+async def test_project_delete_acceptance_restores_sole_default_when_enqueue_fails(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    # No row holds the flag after the concurrent clear, so the restored project
+    # takes it back to keep the workspace resolving exactly one active default.
+    default_project = await create_project(
+        session_maker,
+        is_default=True,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+    await create_project(
+        session_maker,
+        name="Notes",
+        permalink="notes",
+        external_id="project-notes",
+        created_at=datetime(2026, 2, 1, tzinfo=UTC),
+    )
+    service = ProjectDeleteAcceptanceService(
+        session_maker=session_maker,
+        job_enqueuer=DefaultChangingFailingEnqueuer(
+            session_maker,
+            new_default_project_id=None,
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        await service.delete_project(
+            ProjectDeleteAcceptanceRequest(
+                project_external_id="project-main",
+                delete_notes=True,
+            )
+        )
+
+    async with session_maker() as session:
+        defaults = (
+            (
+                await session.execute(
+                    select(Project).where(Project.is_default.is_(True), Project.is_active.is_(True))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        restored = await session.get(Project, default_project.id)
+
+    assert restored is not None
+    assert restored.is_active is True
+    assert [project.id for project in defaults] == [default_project.id]

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory.indexing.project_delete_acceptance import ProjectDeleteAcceptedResult
@@ -79,13 +79,56 @@ async def reactivate_accepted_project(
     session_maker: async_sessionmaker[AsyncSession],
     *,
     project_id: int,
+    promoted_project_id: int | None = None,
 ) -> None:
-    """Undo a soft delete when the background queue rejects the request."""
+    """Undo a soft delete when the background queue rejects the request.
+
+    A failed delete must not move the workspace default, so the compensation
+    restores the previous default when the promotion is still current and keeps
+    exactly one active default.
+    """
     async with session_maker() as session:
-        project = await session.get(Project, project_id)
+        # Lock the restored row and every row holding the default flag, in id
+        # order, so the "is our promotion still current?" decision and the writes
+        # below cannot interleave with a concurrent set-default.
+        result = await session.execute(
+            select(Project)
+            .where(or_(Project.id == project_id, Project.is_default.is_(True)))
+            .order_by(Project.id)
+            .with_for_update(of=Project)
+        )
+        projects = result.scalars().all()
+        project = next((candidate for candidate in projects if candidate.id == project_id), None)
         if project is None:
             return
+
         project.is_active = True
+        if promoted_project_id is not None:
+            promoted = next(
+                (candidate for candidate in projects if candidate.id == promoted_project_id),
+                None,
+            )
+            # Trigger: another row already claimed the default flag while the
+            # queue rejected the delete.
+            # Why: that concurrent choice is newer than our promotion, and the old
+            # default must not silently steal the flag back.
+            # Outcome: leave the default flag alone and only re-activate.
+            concurrent_default = next(
+                (
+                    candidate
+                    for candidate in projects
+                    if candidate.is_default is True
+                    and candidate.id not in (project_id, promoted_project_id)
+                ),
+                None,
+            )
+            if concurrent_default is None:
+                if promoted is not None:
+                    # Clear before setting, so a UNIQUE(is_default) index never
+                    # sees two defaults in one flush.
+                    promoted.is_default = None
+                    await session.flush()
+                project.is_default = True
         await session.commit()
 
 
@@ -117,6 +160,7 @@ class ProjectDeleteAcceptanceService:
             # Promote another active project instead of refusing; only block when
             # nothing remains to inherit the flag.
             replacement_default: Project | None = None
+            promoted_project_id: int | None = None
             if project.is_default:
                 replacement_default = await select_replacement_default(
                     session,
@@ -128,6 +172,7 @@ class ProjectDeleteAcceptanceService:
                         f"Cannot delete '{project.name}' because it is the only "
                         "project in the workspace.",
                     )
+                promoted_project_id = replacement_default.id
 
             runtime_request = RuntimeProjectDeleteJobRequest(
                 project_id=project.id,
@@ -147,7 +192,11 @@ class ProjectDeleteAcceptanceService:
             # Hand the default flag to the promoted project in the same
             # transaction so exactly one active default always exists.
             if replacement_default is not None:
+                # Clear the old flag and flush first: a single flush lets the ORM
+                # write the new True before the old NULL, which a UNIQUE(is_default)
+                # index rejects.
                 project.is_default = None
+                await session.flush()
                 replacement_default.is_default = True
             await session.commit()
 
@@ -157,6 +206,7 @@ class ProjectDeleteAcceptanceService:
             await reactivate_accepted_project(
                 self.session_maker,
                 project_id=runtime_request.project_id,
+                promoted_project_id=promoted_project_id,
             )
             raise
 
