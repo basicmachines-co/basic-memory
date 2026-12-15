@@ -103,7 +103,90 @@ pytest test-int/test_search_performance_benchmark.py -v -m benchmark
 
 Guardrails are opt-in. When threshold environment variables are not set, tests only report metrics.
 
-## Benchmark Output
+## Search traffic
+
+`test-int/test_search_traffic.py` measures what a search reads out of the database, in bytes
+and rows, rather than how long it takes (#1746). Both sizes it reports are approximations of
+different things:
+
+- **bytes** are decoded Python value sizes: what the application holds after the driver hands
+  the result back. Budget assertions compare these across runs of one backend.
+- **wire≈** adds the asyncpg `DataRow` framing — a 5-byte message header, a 2-byte column
+  count, and a 4-byte length prefix per column — on top of each row's values. It is a *lower
+  bound* on network egress: it ignores Parse/Bind/Describe messages and type-specific
+  encodings. SQLite through aiosqlite is in process, so it reports no wire estimate at all.
+
+Every statement is attributed to a phase by the first fragment table entry it matches
+(`PHASE_FRAGMENTS`): `page_text`, `retrieval`, `candidate_rows`, `page_hydration`,
+`index_state`, and `other` for anything the table does not recognize. The report prints all of
+them, including `other`, plus the first unmatched statement labels, so a fragment that stops
+matching is visible instead of quietly moving bytes.
+
+### What the ordinary test guards
+
+`test_frontmatter_metadata_rides_the_page_and_not_the_candidate_pool` seeds 60 notes of 3 KB
+with vectors, then checks that:
+
+- page 3 at page size 10 is the same rows as rows 20–30 of a single page of 30, with no
+  duplicates, so deep pages neither drift nor skip;
+- every candidate read projects the search row with `NULL AS content_snippet` (no note text)
+  and never reads `entity.entity_metadata`, while the pool it reads is the whole corpus;
+- one capped snippet is read per returned row and at most `TOP_CHUNKS_PER_RESULT` chunk texts
+  per returned row, on a deep page too;
+- hydration reads exactly one page of entity rows, and giving those entities 1 KiB of
+  frontmatter leaves the `candidate_rows`, `page_text` and `retrieval` bytes identical while
+  the entity-row bytes grow by at least `page_size * 1 KiB`.
+
+A note's frontmatter lives on its entity row; its `search_index` row carries only the note type
+and tags. The test proves that split rather than assuming it.
+
+### Running it
+
+```bash
+# The ordinary test: SQLite (the default backend)
+just fast-test test-int/test_search_traffic.py -m "not benchmark"
+
+# The same test against Postgres through testcontainers
+BASIC_MEMORY_TEST_POSTGRES=1 just fast-test test-int/test_search_traffic.py -m "not benchmark"
+
+# The benchmark: corpus sizes 60 and 300, 1 KiB of frontmatter, pages 1 and 3
+BASIC_MEMORY_SEARCH_TRAFFIC_CORPORA=60,300 \
+BASIC_MEMORY_SEARCH_TRAFFIC_METADATA_BYTES=1024 \
+just fast-test test-int/test_search_traffic.py -m benchmark -s
+
+# JSONL artifacts, one record per case
+BASIC_MEMORY_BENCHMARK_OUTPUT=.benchmarks/search-traffic.jsonl \
+BASIC_MEMORY_SEARCH_TRAFFIC_CORPORA=60,300 \
+just fast-test test-int/test_search_traffic.py -m benchmark -s
+```
+
+`BASIC_MEMORY_SEARCH_TRAFFIC_CORPORA` takes any comma-separated list of note counts and
+defaults to `60,300`; `BASIC_MEMORY_SEARCH_TRAFFIC_METADATA_BYTES` sets the frontmatter size
+and defaults to `1024`. Candidate pools are corpus-capped: retrieval asks for
+`(page_size + offset) * 10` rows, so with 60 notes both pages read the whole corpus, and a
+pool past 300 rows needs at least that many seeded notes. Seeding dominates the run time;
+`BASIC_MEMORY_SEARCH_TRAFFIC_NOTES` still sizes the older all-mode benchmark.
+
+There is no timing gate anywhere in this file: elapsed time is printed and written to the
+artifact, never asserted. Ranking and production behavior are not changed by it.
+
+### Measured on This Branch
+
+Hybrid search, `page_size=10`, 3 KB notes, 1 KiB frontmatter, one query, on Postgres (decoded
+KiB; the asyncpg `wire≈` estimate for the same rows is in the sentence below the table).
+
+| corpus | page | candidate rows | candidate KiB | page_text rows | page_text KiB | hydration KiB | total KiB |
+| -----: | ---: | -------------: | ------------: | -------------: | ------------: | ------------: | --------: |
+|     60 |    1 |            120 |          16.0 |             60 |          66.8 |          12.6 |     108.6 |
+|     60 |    3 |            120 |          16.0 |             60 |          64.2 |          12.8 |     106.2 |
+|    300 |    1 |            220 |          29.6 |             60 |          65.1 |          12.7 |     126.3 |
+|    300 |    3 |            600 |          80.6 |             60 |          60.0 |          12.8 |     194.4 |
+
+Postgres `wire≈` for the same rows: 123.6, 121.2, 150.3 and 252.7 KiB. SQLite reports no wire
+estimate; its decoded totals for the same four cases were 113.7, 112.9, 137.8 and 230.2 KiB,
+with candidate rows of 120, 120, 220 and 600. Text reads stayed page-bounded at 60 rows and
+60–66 KiB in every case; the candidate pool is what grows with the offset.
+
 
 Each benchmark provides detailed metrics including:
 
@@ -124,6 +207,8 @@ Each benchmark provides detailed metrics including:
 - **Optional JSON Artifacts**:
   - One JSON object per benchmark test run when `BASIC_MEMORY_BENCHMARK_OUTPUT` is set
   - Includes benchmark name, UTC timestamp, and metric values
+
+## Benchmark Output
 
 ## Example Output
 
