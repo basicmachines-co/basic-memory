@@ -15,7 +15,7 @@ from basic_memory.schemas import (
     SystemStatus,
 )
 from basic_memory.services.project_service import ProjectService, project_permalink
-from basic_memory.config import ConfigManager, DatabaseBackend
+from basic_memory.config import ConfigManager
 from typing import Any
 
 
@@ -370,19 +370,13 @@ async def test_set_default_project_async(project_service: ProjectService, test_p
             # Set as default
             await project_service.set_default_project(test_project_name)
 
-            # Verify it's set as default in config
+            # Verify it's set as the local preference
             assert project_service.default_project == test_project_name
 
-            # Verify it's set as default in database
+            # The preference is the only default: no database flag is written.
             project = await _get_project(project_service, test_project_name)
             assert project is not None
-            assert project.is_default is True
-
-            # Make sure old default is no longer default
-            if original_default:
-                old_default_project = await _get_project(project_service, original_default)
-                if old_default_project:
-                    assert old_default_project.is_default is not True
+            assert project.is_default is not True
 
         finally:
             # Restore original default (only if it exists in database)
@@ -485,35 +479,22 @@ async def test_add_project_with_set_default_true(project_service: ProjectService
         original_default = project_service.default_project
 
         try:
-            # Get original default project from database
-            original_default_project = (
-                await _get_project(project_service, original_default) if original_default else None
-            )
-
             # Add project with set_default=True
             await project_service.add_project(
                 test_project_name, test_project_path, set_default=True
             )
 
-            # Verify new project is set as default in both config and database
+            # Verify new project is the local preference
             assert project_service.default_project == test_project_name
 
             new_project = await _get_project(project_service, test_project_name)
             assert new_project is not None
-            assert new_project.is_default is True
+            assert new_project.is_default is not True
 
-            # Verify original default is no longer default in database
-            if original_default_project:
-                assert original_default is not None
-                refreshed_original = await _get_project(project_service, original_default)
-                assert refreshed_original is not None
-                assert refreshed_original.is_default is not True
-
-            # Verify only one project has is_default=True
-            all_projects = await _find_projects(project_service)
-            default_projects = [p for p in all_projects if p.is_default is True]
-            assert len(default_projects) == 1
-            assert default_projects[0].name == test_project_name
+            # No row is promoted alongside the preference, and the project under
+            # test never inherits the fixture's legacy flag.
+            refreshed_new = await _get_project(project_service, test_project_name)
+            assert refreshed_new is not None and refreshed_new.is_default is not True
 
         finally:
             # Restore original default (only if it exists in database)
@@ -1564,34 +1545,31 @@ async def test_remove_project_delete_notes_missing_directory(project_service: Pr
                 pass
 
 
-@pytest.mark.parametrize("backend", [DatabaseBackend.SQLITE, DatabaseBackend.POSTGRES])
-async def test_remove_project_clears_the_local_default(
-    project_service: ProjectService, backend: DatabaseBackend
-):
-    """The default project is deletable on every backend, and the preference goes with it."""
+@pytest.mark.asyncio
+async def test_remove_project_clears_the_local_default(project_service: ProjectService):
+    """The default project is deletable, and the preference goes with it.
+
+    The commit that removes the row is the gate: config is edited only after it
+    succeeds, and the CI matrix runs this same test on both backends.
+    """
     test_project_name = f"test-default-remove-{os.urandom(4).hex()}"
     test_project_path = f"/tmp/test-default-remove-{os.urandom(8).hex()}"
 
     config = project_service.config_manager.config
-    original_backend = config.database_backend
     original_default = config.default_project
 
     try:
-        config.database_backend = backend
-        project_service.config_manager.save_config(config)
         await project_service.add_project(test_project_name, test_project_path, set_default=True)
         assert project_service.config_manager.config.default_project == test_project_name
 
-        # Neither the database flag nor the local preference blocks the delete.
+        # Neither a database flag nor the local preference blocks the delete.
         await project_service.remove_project(test_project_name, delete_notes=False)
 
         assert await _get_project(project_service, test_project_name) is None
         assert test_project_name not in project_service.projects
         assert project_service.config_manager.config.default_project is None
-        assert await _get_default_project(project_service) is None
     finally:
         config = project_service.config_manager.config
-        config.database_backend = original_backend
         config.default_project = original_default
         project_service.config_manager.save_config(config)
 
@@ -1700,6 +1678,45 @@ async def test_remove_project_keeps_the_default_when_the_delete_fails(
     assert name in config.projects
     assert config.default_project == name
     assert await _get_project(project_service, name) is not None
+
+
+@pytest.mark.asyncio
+async def test_remove_project_keeps_the_default_when_the_commit_fails(
+    project_service: ProjectService, monkeypatch
+):
+    """A commit that never lands leaves the project and its preference on disk."""
+    name = f"test-commit-fail-{os.urandom(4).hex()}"
+    path = f"/tmp/test-commit-fail-{os.urandom(8).hex()}"
+    await project_service.add_project(name, path, set_default=True)
+
+    real_session_maker = project_service.session_maker
+    opened = 0
+
+    def failing_session_maker():
+        nonlocal opened
+        opened += 1
+        session = real_session_maker()
+        # The delete commits in a scoped session after the first lookup; fail
+        # every later commit so the test pins the ordering, not an unrelated
+        # failure.
+        if opened > 1:
+
+            async def fail_commit() -> None:
+                raise RuntimeError("commit failed")
+
+            # The scoped session only needs a commit that fails; a typed
+            # assignment to the method slot is not what this test is about.
+            setattr(session, "commit", fail_commit)
+        return session
+
+    monkeypatch.setattr(project_service, "session_maker", failing_session_maker)
+
+    with pytest.raises(RuntimeError, match="commit failed"):
+        await project_service.remove_project(name, delete_notes=False)
+
+    config = project_service.config_manager.load_config()
+    assert name in config.projects
+    assert config.default_project == name
 
 
 @pytest.mark.asyncio

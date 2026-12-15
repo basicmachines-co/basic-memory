@@ -192,12 +192,18 @@ async def test_an_ambiguous_title_is_an_ambiguous_refusal(client, test_project):
 
 
 @pytest.mark.asyncio
-async def test_routing_refusals_keep_the_requested_format(client, test_project, second_project):
+async def test_routing_refusals_keep_the_requested_format(
+    client, test_project, second_project, config_manager
+):
     """Routing's own refusals come back in the refusal shape, JSON included.
 
-    With two projects addressable, an omitted-project target that names neither
-    refuses instead of defaulting.
+    With two projects addressable and no local default preference, an
+    omitted-project target that names neither refuses instead of defaulting.
     """
+    config = config_manager.load_config()
+    config.default_project = None
+    config_manager.save_config(config)
+
     with pytest.raises(ToolError) as unqualified:
         async with open_project_target("no-such-folder/a.md", None, None, output_format="json"):
             pass

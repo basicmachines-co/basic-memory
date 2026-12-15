@@ -272,7 +272,7 @@ class ProjectService:
         Args:
             name: The name of the project
             path: The file path to the project directory
-            set_default: Whether to set this project as the default
+            set_default: Whether to record this project as the local default
 
         Raises:
             ValueError: If the project already exists, the name has no permalink,
@@ -385,16 +385,18 @@ class ProjectService:
                 "path": resolved_path,
                 "permalink": sanitized_name,
                 "is_active": True,
-                # Don't set is_default=False to avoid UNIQUE constraint issues
-                # Let it default to NULL, only set to True when explicitly making default
+                # Leave the legacy is_default column NULL: the default is the
+                # local preference in config, and nothing writes this flag.
             }
-            created_project = await self.repository.create(session, project_data)
+            await self.repository.create(session, project_data)
 
-            # If this should be the default project, ensure only one default exists
-            if set_default:
-                await self.repository.set_as_default(session, created_project.id)
-                self.config_manager.set_default_project(name)
-                logger.info(f"Project '{name}' set as default")
+        # The default is the local user's configured preference, not a shared
+        # database flag. Written only after the session above commits, so a
+        # failed add never leaves a preference naming a project that is not there.
+        if set_default:
+            self.config_manager.set_default_project(name)
+            logger.info(f"Project '{name}' set as default")
+
         logger.info(f"Project '{name}' added at {resolved_path}")
         # External edits to the new project are indexed once the watcher attaches it.
         request_watch_reload()
@@ -427,6 +429,7 @@ class ProjectService:
                 raise ValueError(f"Project '{name}' not found")  # pragma: no cover
 
             project_id = project.id
+            project_name = project.name
             project_path = project.path
 
         search_repository = self._project_search_repository(project_id)
@@ -446,20 +449,21 @@ class ProjectService:
             # Remove from database
             await self.repository.delete(session, project_id)
 
-            # Remove from config if it exists there (may not exist in cloud mode).
-            # Trigger: the row delete runs first, the config entry second.
-            # Why: the local entry is the source of truth for reconciliation, so
-            #      clearing it before the database delete would forget the project
-            #      even when that delete failed.
-            # Outcome: the local preference (and its project entry) is cleared only
-            #          after a successful removal.
-            try:
-                self.config_manager.remove_project(name)
-            except ValueError:  # pragma: no cover
-                # Project not in config - that's OK in cloud mode, continue
-                logger.debug(  # pragma: no cover
-                    f"Project '{name}' not found in config, removed from database only"
-                )
+        # Remove from config if it exists there (may not exist in cloud mode).
+        # Trigger: the database delete committed above.
+        # Why: the local entry is the source of truth for reconciliation, so
+        #   clearing it before the commit would forget the project even when that
+        #   delete failed, and editing config from inside the transaction makes
+        #   the on-disk preference depend on an uncommitted outcome.
+        # Outcome: the local preference (and the entry it named) is cleared only
+        #   after a successful removal, by the row's canonical name.
+        try:
+            self.config_manager.remove_project(project_name)
+        except ValueError:  # pragma: no cover
+            # Project not in config - that's OK in cloud mode, continue
+            logger.debug(  # pragma: no cover
+                f"Project '{name}' not found in config, removed from database only"
+            )
 
         logger.info(f"Project '{name}' removed from configuration and database")
 
@@ -484,7 +488,11 @@ class ProjectService:
         return "complete"
 
     async def set_default_project(self, name: str) -> None:
-        """Set the default project in configuration and database.
+        """Record the local default project preference for this user.
+
+        The preference lives in config, which is the single authority for what
+        "default" means: no database flag is written, so one teammate's choice
+        never redirects another's calls.
 
         Args:
             name: The name of the project to set as default
@@ -503,13 +511,11 @@ class ProjectService:
             if not project:
                 raise ValueError(f"Project '{name}' not found")
 
-            # Update database
-            await self.repository.set_as_default(session, project.id)
-
-        # Keep config and database default project in sync for all backends.
+        # Written after the validation session closes, so a rejected name never
+        # reaches disk as a preference.
         self.config_manager.set_default_project(name)
 
-        logger.info(f"Project '{name}' set as default in configuration and database")
+        logger.info(f"Project '{name}' set as the local default")
 
     async def synchronize_projects(self) -> None:  # pragma: no cover
         """Synchronize projects between database and configuration.

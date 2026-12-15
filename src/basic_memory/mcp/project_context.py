@@ -1605,6 +1605,25 @@ async def addressable_projects(
     return tuple(sorted(projects, key=lambda project: project.name))
 
 
+def configured_local_default(config: BasicMemoryConfig) -> Optional[str]:
+    """Return the local user's configured default project, when it is addressable.
+
+    ``default_project`` is a local preference: a name the person who runs this
+    machine wrote with ``bm project default``. It answers a route only for a
+    project this same config still lists, so a missing, blank, stale or invalid
+    preference returns None and redirects nothing. The canonical config key is
+    returned, not whatever spelling the preference happened to use.
+    """
+    preferred = config.default_project
+    if not preferred:
+        return None
+    normalized = generate_permalink(preferred)
+    for name in config.projects:
+        if generate_permalink(name) == normalized:
+            return name
+    return None
+
+
 def _addressable_project_prefixes(projects: tuple[AddressableProject, ...]) -> str:
     """Render addressable projects as copyable '<permalink>/' prefixes."""
     return ", ".join(f"{permalink}/" for permalink in sorted(item.permalink for item in projects))
@@ -2015,7 +2034,11 @@ async def resolve_project_path_route(
        in the mount table rule 3 reads. Both segments must match, so an
        unqualified first segment never reaches another workspace. With no path it
        names that project's root, the same way a bare mount name does.
-    5. Otherwise, when the session addresses more than one project, raise
+    5. Otherwise, in a locally routed session, the user's own configured default
+       preference settles it when it names a project this config lists. A
+       hosted factory session, an explicit ``--cloud`` route, and a missing,
+       blank or stale preference never take this branch.
+    6. Otherwise, when the session addresses more than one project, raise
        UnqualifiedPathRefusedError instead of silently defaulting; a session
        that addresses at most one project keeps today's default resolution.
 
@@ -2115,6 +2138,23 @@ async def resolve_project_path_route(
             stripped=True,
             project_id=mount_project_id,
         )
+
+    # --- Rule 5: the local user's own default preference ---
+    # Trigger: nothing above settled the route and this session is locally
+    #   routed (no injected client factory, no explicit --cloud).
+    # Why: an unqualified call still has to land somewhere, and the only thing
+    #   entitled to answer it is the person running this machine, through the
+    #   preference they wrote locally — never a shared database flag a teammate
+    #   can flip, and never list order. A hosted factory session serves other
+    #   users and has no local preference to speak for them, so it keeps the
+    #   refusal below.
+    # Outcome: the configured project takes the whole path, exactly as an
+    #   explicit selector would (``stripped=False``), so a leading folder stays
+    #   a folder inside that project.
+    if not _session_routes_to_cloud():
+        preferred = configured_local_default(config)
+        if preferred is not None:
+            return ProjectPathRoute(project=preferred, path=path, stripped=False)
 
     # Trigger: no explicit project, no recognized prefix, several addressable projects.
     # Why: the stateless server would otherwise fall back to a default project —

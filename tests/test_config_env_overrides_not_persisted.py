@@ -178,3 +178,26 @@ def test_set_default_project_persists_default_under_env_override(
     written = _read_file(file_manager)
     assert written["default_project"] == "other"
     assert written["log_level"] == "INFO"
+
+
+def test_remove_project_clears_default_under_env_override(
+    file_manager: ConfigManager, config_home: Path, monkeypatch
+):
+    """Removing the configured default clears it on disk despite the env override.
+
+    The preference is cleared with the entry it named, so only `default_project`
+    is exempt from the env-override restore; an unrelated env-overridden setting
+    keeps the value the file had.
+    """
+    file_manager.add_project("other", str(config_home / "other"))
+    file_manager.set_default_project("other")
+    monkeypatch.setenv("BASIC_MEMORY_DEFAULT_PROJECT", "other")
+    monkeypatch.setenv("BASIC_MEMORY_LOG_LEVEL", "DEBUG")
+    _reset_config_cache()
+
+    file_manager.remove_project("other")
+
+    written = _read_file(file_manager)
+    assert written.get("default_project") is None
+    assert "other" not in written["projects"]
+    assert written["log_level"] == "INFO"

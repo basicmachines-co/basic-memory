@@ -64,7 +64,11 @@ def clean_project_env(monkeypatch):
 
 @pytest.fixture
 def multi_project_config(config_manager, tmp_path_factory):
-    """Three local projects, one with a spaced display name for permalink tests."""
+    """Three local projects, one with a spaced display name for permalink tests.
+
+    No local default preference is configured, so unqualified input still has to
+    refuse here; the preference has its own section below.
+    """
     config = config_manager.load_config()
     config.projects["second-project"] = ProjectEntry(
         path=str(tmp_path_factory.mktemp("second-project-config"))
@@ -72,6 +76,7 @@ def multi_project_config(config_manager, tmp_path_factory):
     config.projects["My Research"] = ProjectEntry(
         path=str(tmp_path_factory.mktemp("my-research-config"))
     )
+    config.default_project = None
     config_manager.save_config(config)
     return config_manager
 
@@ -491,14 +496,86 @@ async def test_empty_input_refuses_with_no_project_specified(multi_project_confi
     )
 
 
+# --- the local default preference (rule 5) ---
+
+
+@pytest.fixture
+def second_project_default(multi_project_config):
+    """The multi-project config with 'second-project' as the local preference."""
+    config = multi_project_config.load_config()
+    config.default_project = "second-project"
+    multi_project_config.save_config(config)
+    return multi_project_config
+
+
+@pytest.mark.asyncio
+async def test_unqualified_path_uses_the_local_default_preference(second_project_default):
+    """An omitted project lands in the preference the user wrote locally."""
+    route = await resolve_project_path_route("Plans/Next.md", project=None, project_id=None)
+
+    assert route == ProjectPathRoute(project="second-project", path="Plans/Next.md", stripped=False)
+
+
+@pytest.mark.asyncio
+async def test_mount_prefix_outranks_the_local_default_preference(second_project_default):
+    """A path that names a project still routes there, not to the preference."""
+    route = await resolve_project_path_route("test-project/Next.md", project=None, project_id=None)
+
+    assert route == ProjectPathRoute(project="test-project", path="Next.md", stripped=True)
+
+
+@pytest.mark.asyncio
+async def test_explicit_project_outranks_the_local_default_preference(second_project_default):
+    """An explicit selector settles the route; the whole path stays inside it."""
+    route = await resolve_project_path_route(
+        "test-project/Next.md", project="second-project", project_id=None
+    )
+
+    assert route == ProjectPathRoute(
+        project="second-project", path="test-project/Next.md", stripped=False
+    )
+
+
+@pytest.mark.asyncio
+async def test_stale_local_default_preference_does_not_redirect(multi_project_config):
+    """A preference naming a project this config no longer lists is ignored."""
+    config = multi_project_config.load_config()
+    config.default_project = "Gone"
+    multi_project_config.save_config(config)
+
+    with pytest.raises(UnqualifiedPathRefusedError) as excinfo:
+        await resolve_project_path_route("notes/foo", project=None, project_id=None)
+
+    assert str(excinfo.value) == (
+        "no project 'notes' — active projects: my-research/, second-project/, test-project/"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preference", [None, "", "   "])
+async def test_no_local_default_preference_still_refuses(multi_project_config, preference):
+    """Missing or blank preferences never answer an unqualified call."""
+    config = multi_project_config.load_config()
+    config.default_project = preference
+    multi_project_config.save_config(config)
+
+    with pytest.raises(UnqualifiedPathRefusedError):
+        await resolve_project_path_route("notes/foo", project=None, project_id=None)
+
+
 # --- single-project and empty-config passthrough ---
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["notes/foo", "test/root", "", "some-title"])
 async def test_single_project_input_passes_through_unchanged(config_manager, path):
-    """One configured project keeps today's default resolution; 'test' is not
-    falsely stripped as a prefix of 'test-project' (permalink comparison)."""
+    """One configured project, no preference: nothing to disambiguate, so the
+    path passes through and 'test' is not falsely stripped as a prefix of
+    'test-project' (permalink comparison)."""
+    config = config_manager.load_config()
+    config.default_project = None
+    config_manager.save_config(config)
+
     route = await resolve_project_path_route(path, project=None, project_id=None)
 
     assert route == ProjectPathRoute(project=None, path=path, stripped=False)
@@ -907,6 +984,28 @@ async def test_cloud_workspace_refuses_pathless_route(cloud_session):
         await resolve_project_path_route("", project=None, project_id=None)
 
     assert str(excinfo.value) == ("no project specified — active projects: engineering/, research/")
+
+
+@pytest.mark.asyncio
+async def test_cloud_session_ignores_a_local_default_preference(
+    cloud_session, config_manager, tmp_path_factory
+):
+    """A hosted session serves other users, so a preference written on this
+    machine must never answer its unqualified calls."""
+    cloud_session("research", "engineering")
+
+    config = config_manager.load_config()
+    config.projects = {
+        "Alpha": ProjectEntry(path=str(tmp_path_factory.mktemp("alpha-config"))),
+        "Beta": ProjectEntry(path=str(tmp_path_factory.mktemp("beta-config"))),
+    }
+    config.default_project = "Beta"
+    config_manager.save_config(config)
+
+    with pytest.raises(UnqualifiedPathRefusedError) as excinfo:
+        await resolve_project_path_route("notes/foo", project=None, project_id=None)
+
+    assert str(excinfo.value) == ("no project 'notes' — active projects: engineering/, research/")
 
 
 @pytest.mark.asyncio

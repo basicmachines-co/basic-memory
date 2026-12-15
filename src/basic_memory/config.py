@@ -213,11 +213,14 @@ class ConfigManager:
         del config.projects[project_name]
         # Trigger: the removed project was the local default.
         # Why: a default naming a project that no longer exists can only fail at
-        #      resolution, so the preference goes with the project it named.
+        #      resolution, so the preference goes with the project it named. The
+        #      clear must also reach disk when BASIC_MEMORY_DEFAULT_PROJECT is
+        #      set, so only `default_project` is exempt from the env-override
+        #      restore — every other env-overridden setting stays as the file had it.
         # Outcome: the entry and the preference change in the one save below.
         if config.default_project == project_name:
             config.default_project = None
-        self.save_config(config)
+        self.save_config(config, persist_env_keys={"default_project"})
 
     def set_default_project(self, name: str) -> None:
         project_name, _ = self.get_project(name)

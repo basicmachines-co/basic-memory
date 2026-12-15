@@ -61,6 +61,41 @@ async def test_list_projects(client: AsyncClient, test_project: Project, v2_proj
 
 
 @pytest.mark.asyncio
+async def test_list_projects_derives_is_default_from_the_local_preference(
+    client: AsyncClient,
+    test_project: Project,
+    project_service,
+    config_manager,
+    v2_projects_url,
+):
+    """The preference decides which project reports is_default — never a row flag.
+
+    `test_project` carries a legacy ``is_default`` flag from the seed data, so a
+    response that reported that flag would be wrong the moment no preference is
+    configured.
+    """
+    await project_service.add_project("second-project", "/tmp/second-project")
+
+    config = config_manager.load_config()
+    config.default_project = None
+    config_manager.save_config(config)
+
+    data = (await client.get(f"{v2_projects_url}/")).json()
+
+    assert data["default_project"] is None
+    assert [p["name"] for p in data["projects"] if p["is_default"]] == []
+
+    config = config_manager.load_config()
+    config.default_project = "second-project"
+    config_manager.save_config(config)
+
+    data = (await client.get(f"{v2_projects_url}/")).json()
+
+    assert data["default_project"] == "second-project"
+    assert [p["name"] for p in data["projects"] if p["is_default"]] == ["second-project"]
+
+
+@pytest.mark.asyncio
 async def test_get_project_by_id(client: AsyncClient, test_project: Project, v2_projects_url):
     """Test getting a project by its external_id UUID."""
     response = await client.get(f"{v2_projects_url}/{test_project.external_id}")
@@ -217,14 +252,22 @@ async def test_set_default_project_by_id(
 
 @pytest.mark.asyncio
 async def test_set_default_project_when_none_is_set(
-    client: AsyncClient, test_project: Project, v2_projects_url, project_repository, session_maker
+    client: AsyncClient,
+    test_project: Project,
+    v2_projects_url,
+    project_repository,
+    session_maker,
+    config_manager,
 ):
     """Regression for #975: setting a default must succeed when none is set.
 
     This is the bootstrap/recovery case: `bm project default <name>` is exactly
     the command reached for when no default exists, so the endpoint must not 404.
     """
-    # Clear any existing default so no row has is_default set.
+    # Clear both the local preference and the legacy row flag so nothing is default.
+    config = config_manager.load_config()
+    config.default_project = None
+    config_manager.save_config(config)
     await _update_project(project_repository, session_maker, test_project.id, {"is_default": None})
     assert await _get_default_project(project_repository, session_maker) is None
 
@@ -234,16 +277,16 @@ async def test_set_default_project_when_none_is_set(
     status_response = ProjectStatusResponse.model_validate(response.json())
     assert status_response.status == "success"
     assert status_response.default is True
-    # No previous default existed, so old_project must be None.
+    # No previous preference existed, so old_project must be None.
     assert status_response.old_project is None
     new_project = _project_item(status_response.new_project)
     assert new_project.external_id == test_project.external_id
     assert new_project.is_default is True
 
-    # A follow-up read-back must now return the newly set default.
-    default_project = await _get_default_project(project_repository, session_maker)
-    assert default_project is not None
-    assert default_project.external_id == test_project.external_id
+    # The preference is the default: it is what a follow-up read-back reports,
+    # and no shared database flag was written alongside it.
+    assert config_manager.load_config().default_project == test_project.name
+    assert await _get_default_project(project_repository, session_maker) is None
 
 
 @pytest.mark.asyncio

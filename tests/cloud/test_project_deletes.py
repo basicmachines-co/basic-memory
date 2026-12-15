@@ -153,8 +153,8 @@ async def test_project_delete_acceptance_soft_deletes_and_queues_runtime_request
 async def test_project_delete_acceptance_deletes_the_only_project(
     tenant_session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    # A sole project — even the default one — is deletable. No replacement is
-    # appointed, so the accepted delete simply drops the flag with the row.
+    # A sole project — even the default one — is deletable. The row keeps the
+    # legacy flag it had: the preference lives in config, not here.
     project = await create_project(tenant_session_maker, is_default=True)
     enqueuer = RecordingProjectDeleteEnqueuer()
     service = ProjectDeleteAcceptanceService(
@@ -174,7 +174,7 @@ async def test_project_delete_acceptance_deletes_the_only_project(
 
     assert stored_project is not None
     assert stored_project.is_active is False
-    assert stored_project.is_default is None
+    assert stored_project.is_default is True
     assert len(enqueuer.requests) == 1
     assert result.old_project == ProjectItem(
         id=project.id,
@@ -189,8 +189,8 @@ async def test_project_delete_acceptance_deletes_the_only_project(
 async def test_project_delete_acceptance_changes_no_other_project(
     tenant_session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    # Deleting a default project promotes nothing: every other row keeps the
-    # flags it had, whatever its age or position.
+    # Deleting a default project promotes nothing and clears nothing: every row
+    # keeps the flag it had, whatever its age or position.
     default_project = await create_project(
         tenant_session_maker,
         is_default=True,
@@ -229,7 +229,7 @@ async def test_project_delete_acceptance_changes_no_other_project(
 
     assert deleted is not None
     assert deleted.is_active is False
-    assert not deleted.is_default
+    assert deleted.is_default is True
     assert untouched_older is not None
     assert untouched_older.is_active is True
     assert not untouched_older.is_default
@@ -292,11 +292,12 @@ async def test_project_delete_acceptance_restores_the_default_flag_on_rejection(
 
 
 @pytest.mark.asyncio
-async def test_project_delete_rejection_does_not_steal_a_concurrent_default(
+async def test_project_delete_rejection_never_rewrites_the_legacy_flag(
     tenant_session_maker: async_sessionmaker[AsyncSession],
 ) -> None:
-    # A set_default that lands between the accept and the rejection wins: the
-    # restoring write leaves the newer choice alone.
+    # A set_default that lands between the accept and the rejection is a separate
+    # choice: the restoring write touches only is_active, so neither row's legacy
+    # flag is read or rewritten and the soft-deleted row is active again.
     project = await create_project(tenant_session_maker, is_default=True)
     sibling = await create_project(
         tenant_session_maker,
@@ -326,6 +327,6 @@ async def test_project_delete_rejection_does_not_steal_a_concurrent_default(
 
     assert restored_project is not None
     assert restored_project.is_active is True
-    assert not restored_project.is_default
+    assert restored_project.is_default is True
     assert chosen_project is not None
     assert chosen_project.is_default is True

@@ -19,6 +19,7 @@ from loguru import logger
 
 from basic_memory import db
 from basic_memory.deps import (
+    AppConfigDep,
     ProjectServiceDep,
     ProjectRepositoryDep,
     ProjectConfigV2ExternalDep,
@@ -154,6 +155,19 @@ async def _resolve_project_identifier(
     return None, resolution_method
 
 
+def _is_configured_default(project: Project | ProjectItem, default_project: str | None) -> bool:
+    """Whether this project is the locally configured default.
+
+    The local preference in config is the only authority for "default". A
+    per-row ``is_default`` flag is never consulted: it is shared state that one
+    client could set for every other client on the machine, and it goes stale as
+    soon as the preference changes.
+    """
+    if default_project is None:
+        return False
+    return generate_permalink(project.name) == generate_permalink(default_project)
+
+
 @router.get("/", response_model=ProjectList)
 async def list_projects(
     project_service: ProjectServiceDep,
@@ -174,7 +188,7 @@ async def list_projects(
             external_id=project.external_id,
             name=project.name,
             path=normalize_project_path(project.path),
-            is_default=project.is_default or False,
+            is_default=_is_configured_default(project, default_project),
         )
         for project in projects
     ]
@@ -201,6 +215,7 @@ async def add_project(
     """
     # Check if project already exists before attempting to add
     existing_project = await project_service.get_project(project_data.name)
+    default_project = await project_service.get_default_project_name()
     if existing_project:
         # Project exists - check if paths match for true idempotency
         # Normalize paths for comparison (resolve symlinks, etc.)
@@ -212,13 +227,13 @@ async def add_project(
             return ProjectStatusResponse(  # pyright: ignore [reportCallIssue]
                 message=f"Project '{project_data.name}' already exists",
                 status="success",
-                default=existing_project.is_default or False,
+                default=_is_configured_default(existing_project, default_project),
                 new_project=ProjectItem(
                     id=existing_project.id,
                     external_id=existing_project.external_id,
                     name=existing_project.name,
                     path=existing_project.path,
-                    is_default=existing_project.is_default or False,
+                    is_default=_is_configured_default(existing_project, default_project),
                 ),
             )
         else:
@@ -243,16 +258,20 @@ async def add_project(
         if not new_project:
             raise HTTPException(status_code=500, detail="Failed to retrieve newly created project")
 
+        # Read the preference after the add: the service writes it only once the
+        # database transaction has committed.
+        default_project = await project_service.get_default_project_name()
+
         return ProjectStatusResponse(  # pyright: ignore [reportCallIssue]
             message=f"Project '{new_project.name}' added successfully",
             status="success",
-            default=new_project.is_default or False,
+            default=_is_configured_default(new_project, default_project),
             new_project=ProjectItem(
                 id=new_project.id,
                 external_id=new_project.external_id,
                 name=new_project.name,
                 path=new_project.path,
-                is_default=new_project.is_default or False,
+                is_default=_is_configured_default(new_project, default_project),
             ),
         )
     except ValueError as e:  # pragma: no cover
@@ -531,6 +550,7 @@ async def resolve_project_identifier(
     data: ProjectResolveRequest,
     session: SessionDep,
     project_repository: ProjectRepositoryDep,
+    app_config: AppConfigDep,
 ) -> ProjectResolveResponse:
     """Resolve a project identifier (name, permalink, or external_id) to project info.
 
@@ -596,7 +616,7 @@ async def resolve_project_identifier(
         permalink=generate_permalink(project.name),
         path=normalize_project_path(project.path),
         is_active=project.is_active if hasattr(project, "is_active") else True,
-        is_default=project.is_default or False,
+        is_default=_is_configured_default(project, app_config.default_project),
         resolution_method=resolution_method,
     )
 
@@ -605,6 +625,7 @@ async def resolve_project_identifier(
 async def get_project_by_id(
     session: SessionDep,
     project_repository: ProjectRepositoryDep,
+    app_config: AppConfigDep,
     project_id: str = Path(..., description="Project external ID (UUID)"),
 ) -> ProjectItem:
     """Get project by its external ID (UUID).
@@ -637,7 +658,7 @@ async def get_project_by_id(
         external_id=project.external_id,
         name=project.name,
         path=normalize_project_path(project.path),
-        is_default=project.is_default or False,
+        is_default=_is_configured_default(project, app_config.default_project),
     )
 
 
@@ -847,11 +868,19 @@ async def set_default_project_by_id(
     logger.debug(f"API v2 request: set_default_project_by_id for project_id={project_id}")
 
     try:
-        # Get the old default project from database. It may be absent during
-        # bootstrap/recovery (no default row yet); that is a valid state, not an
-        # error, so we only echo it back when one exists.
+        # The previous default is whatever the local preference names. It may be
+        # absent (no configured preference yet) or stale; a per-row flag left by
+        # an older version is not a choice, so it is never echoed as one.
+        configured_default = await project_service.get_default_project_name()
+
         async with db.scoped_session(session_maker) as session:
-            default_project = await project_repository.get_default_project(session)
+            previous_default = (
+                await project_repository.get_by_permalink(
+                    session, generate_permalink(configured_default)
+                )
+                if configured_default is not None
+                else None
+            )
 
             # Get the new default project by external_id
             new_default_project = await project_repository.get_by_external_id(session, project_id)
@@ -864,19 +893,19 @@ async def set_default_project_by_id(
         async with _retire_project_resolve(read_cache):
             await project_service.set_default_project(new_default_project.name)
 
-        # Trigger: a previous default existed
-        # Why: ProjectStatusResponse.old_project is Optional; the no-default
-        #   bootstrap case must succeed with old_project=None
-        # Outcome: response echoes the prior default only when there was one
+        # Trigger: the previous configured preference named a project
+        # Why: ProjectStatusResponse.old_project is Optional; the no-preference
+        #   case must succeed with old_project=None
+        # Outcome: response echoes the prior default only when one was configured
         old_project = (
             ProjectItem(
-                id=default_project.id,
-                external_id=default_project.external_id,
-                name=default_project.name,
-                path=default_project.path,
+                id=previous_default.id,
+                external_id=previous_default.external_id,
+                name=previous_default.name,
+                path=previous_default.path,
                 is_default=False,
             )
-            if default_project
+            if previous_default
             else None
         )
 

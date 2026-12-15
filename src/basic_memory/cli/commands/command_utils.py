@@ -72,8 +72,8 @@ def project_or_default(project: str | None) -> str:
     # Outcome: a clear error that says how to pick a project.
     if default_project is None:
         typer.echo(
-            "Error: no project specified and no default project configured. "
-            "Pass --project, or run `bm project default <name>`.",
+            "Error: no project given and no default project is set; pass --project, "
+            "or run `bm project default <name>`.",
             err=True,
         )
         raise typer.Exit(1)
