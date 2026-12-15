@@ -21,6 +21,9 @@ from basic_memory.repository.search_repository_base import (
 )
 from basic_memory.repository.search_trace import SearchTraceCollector
 from basic_memory.repository.semantic_chunking import VectorChunkRecord
+from basic_memory.repository.semantic_errors import (
+    SemanticEmbeddingInputTooLongError,
+)
 from basic_memory.schemas.search import SearchItemType, SearchRetrievalMode
 from basic_memory.temporal import TemporalFilter
 
@@ -718,3 +721,69 @@ def test_finalize_completed_entity_syncs_defers_incomplete_entities(
     )
 
     assert deferred_entity_ids == {1}
+
+
+@pytest.mark.asyncio
+async def test_flush_persists_embeddable_subset_and_reports_irreducible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A chunk too long to embed must not cost its neighbours their vectors."""
+    repository = _TestRepository()
+
+    async def embed_documents(texts: list[str]) -> list[list[float]]:
+        if any(text.startswith("irreducible") for text in texts):
+            raise SemanticEmbeddingInputTooLongError("input is too long")
+        return [[1.0, 0.0, 0.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(
+        repository,
+        "_embedding_provider",
+        SimpleNamespace(dimensions=4, embed_documents=embed_documents),
+    )
+    persisted: list[tuple[list[int], list[list[float]]]] = []
+
+    async def persist_embeddings(
+        jobs: Sequence[semantic_vector_sync.PendingEmbeddingJob],
+        embeddings: Sequence[list[float]],
+    ) -> semantic_vector_sync.EmbeddingPersistenceResult:
+        persisted.append(([job.chunk_row_id for job in jobs], list(embeddings)))
+        return semantic_vector_sync.EmbeddingPersistenceResult(
+            persisted_row_ids=frozenset(job.chunk_row_id for job in jobs)
+        )
+
+    monkeypatch.setattr(repository, "_persist_embeddings", persist_embeddings)
+
+    jobs = [
+        _pending_job(entity_id=1, row_id=10, chunk_text="auth chunk"),
+        _pending_job(entity_id=2, row_id=20, chunk_text="irreducible chunk"),
+        _pending_job(entity_id=1, row_id=11, chunk_text="login chunk"),
+    ]
+    entity_runtime = {
+        1: semantic_vector_sync.EntitySyncRuntime(
+            sync_start=0.0,
+            queue_start=0.0,
+            source_rows_count=1,
+            embedding_jobs_count=2,
+            remaining_jobs=2,
+        ),
+        2: semantic_vector_sync.EntitySyncRuntime(
+            sync_start=0.0,
+            queue_start=0.0,
+            source_rows_count=1,
+            embedding_jobs_count=1,
+            remaining_jobs=1,
+        ),
+    }
+    synced_entity_ids: set[int] = set()
+
+    with pytest.raises(SemanticEmbeddingInputTooLongError, match=r"chunk_row_ids=\[20\]"):
+        await semantic_vector_sync.flush_embedding_jobs(
+            repository, jobs, entity_runtime, synced_entity_ids
+        )
+
+    # Only the embeddable subset is written, in input order and with matching vectors.
+    assert persisted == [([10, 11], [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]])]
+    # The neighbour's entity still completes; the irreducible rows keeps its job pending.
+    assert synced_entity_ids == {1}
+    assert entity_runtime[1].remaining_jobs == 0
+    assert entity_runtime[2].remaining_jobs == 1

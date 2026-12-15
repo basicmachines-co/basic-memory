@@ -28,3 +28,13 @@ class RerankTransientError(RuntimeError):
 
 class SemanticEmbeddingTransientError(RuntimeError):
     """Raised when an embedding provider is temporarily unavailable and the call can be retried."""
+
+
+class SemanticEmbeddingInputTooLongError(RuntimeError):
+    """Raised when an embedding provider rejects an input because it is too long.
+
+    Deliberately not transient: retrying the same bytes fails the same way, so the
+    caller must isolate and split the input instead of backing off. The distinct type
+    lets isolation act on length rejections alone, so unrelated bad requests keep
+    failing loudly.
+    """

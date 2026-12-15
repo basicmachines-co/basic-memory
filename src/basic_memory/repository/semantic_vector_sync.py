@@ -13,7 +13,9 @@ from loguru import logger
 from sqlalchemy import text
 
 from basic_memory import db
+from basic_memory.repository.embedding_overflow import embed_texts_isolating_overflow
 from basic_memory.repository.semantic_chunking import VectorChunkRecord
+from basic_memory.repository.semantic_errors import SemanticEmbeddingInputTooLongError
 from basic_memory.runtime.note_object_metadata import NOTE_SOURCE_WIKI_PROJECTOR
 from basic_memory.runtime.vector_sync import (
     VECTOR_SYNC_SAMPLE_ERROR_LIMIT,
@@ -1372,23 +1374,31 @@ async def flush_embedding_jobs(
 
     embed_start = time.perf_counter()
     texts = [job.chunk_text for job in flush_jobs]
-    embeddings = await repository._embedding_provider.embed_documents(texts)
+    isolated = await embed_texts_isolating_overflow(repository._embedding_provider, texts)
     embed_seconds = time.perf_counter() - embed_start
-    if len(embeddings) != len(flush_jobs):
-        raise RuntimeError("Embedding provider returned an unexpected number of vectors.")
+
+    # Trigger: an input was too long for the provider at every split.
+    # Why: its manifest row must keep waiting for a smaller chunk, while the rest of the
+    #      flush is already embeddable and must not be held back by it.
+    # Outcome: only the embeddable jobs are written; the irreducible rows are reported
+    #          to the caller below.
+    embeddable_jobs = [
+        job for job, vector in zip(flush_jobs, isolated.vectors, strict=True) if vector is not None
+    ]
+    embeddable_vectors = [vector for vector in isolated.vectors if vector is not None]
 
     write_start = time.perf_counter()
-    persistence = await repository._persist_embeddings(flush_jobs, embeddings)
+    persistence = await repository._persist_embeddings(embeddable_jobs, embeddable_vectors)
     write_seconds = time.perf_counter() - write_start
 
-    expected_row_ids = {job.chunk_row_id for job in flush_jobs}
+    expected_row_ids = {job.chunk_row_id for job in embeddable_jobs}
     classified_row_ids = persistence.persisted_row_ids | persistence.superseded_row_ids
     if classified_row_ids != expected_row_ids:
         raise RuntimeError("Embedding persistence did not classify every manifest row.")
 
     flush_size = len(flush_jobs)
     entity_job_counts: dict[int, int] = {}
-    for job in flush_jobs:
+    for job in embeddable_jobs:
         entity_job_counts[job.entity_id] = entity_job_counts.get(job.entity_id, 0) + 1
         if job.chunk_row_id in persistence.superseded_row_ids:
             runtime = entity_runtime.get(job.entity_id)
@@ -1408,6 +1418,23 @@ async def flush_embedding_jobs(
 
         if runtime.remaining_jobs <= 0 and runtime.entity_complete and not runtime.superseded:
             synced_entity_ids.add(entity_id)
+
+    irreducible_row_ids = sorted(
+        job.chunk_row_id
+        for job, vector in zip(flush_jobs, isolated.vectors, strict=True)
+        if vector is None
+    )
+    if irreducible_row_ids:
+        # Trigger: these inputs cannot fit the model however they are partitioned.
+        # Why: their rows stay pending, so the flush did not complete and the caller's
+        #      continue_on_error path must report their entities instead of claiming
+        #      success. Neighbours persist first so they keep their vectors.
+        # Outcome: the run records a failed entity plus a sample error, and the next
+        #          index pass retries the pending rows.
+        raise SemanticEmbeddingInputTooLongError(
+            "Embedding provider rejected an input as too long at every split: "
+            f"chunk_row_ids={irreducible_row_ids}"
+        )
 
     return embed_seconds, write_seconds
 

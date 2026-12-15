@@ -17,6 +17,7 @@ from basic_memory.repository.embedding_provider_factory import (
 from basic_memory.repository.litellm_provider import LiteLLMEmbeddingProvider
 from basic_memory.repository.semantic_errors import (
     SemanticDependenciesMissingError,
+    SemanticEmbeddingInputTooLongError,
     SemanticEmbeddingTransientError,
 )
 from typing import Any
@@ -750,3 +751,83 @@ async def test_litellm_provider_duplicate_index_raises_error(monkeypatch):
     provider = LiteLLMEmbeddingProvider(dimensions=3)
     with pytest.raises(RuntimeError, match="duplicate vector indexes"):
         await provider.embed_documents(["a", "b"])
+
+
+def _install_litellm_rejection_stub(
+    monkeypatch: pytest.MonkeyPatch,
+    error_class: str,
+    message: str,
+) -> tuple[Any, list[dict[str, Any]]]:
+    """Install a fake ``litellm`` module whose ``aembedding`` raises one error class.
+
+    litellm ships as an optional extra (``pyproject [project.optional-dependencies].litellm``)
+    that CI does not install, so the real classes are unavailable here and the existing
+    ``importorskip('litellm')`` tests skip. The fake module exposes the names ``_embed``
+    catches, with ``ContextWindowExceededError`` subclassing ``BadRequestError`` as the
+    real SDK does, so the classification stays hermetic instead of mocked at the provider.
+    """
+    calls: list[dict[str, Any]] = []
+
+    class BadRequestError(Exception):
+        pass
+
+    class ContextWindowExceededError(BadRequestError):
+        pass
+
+    classes: dict[str, type[Exception]] = {"BadRequestError": BadRequestError}
+    classes["ContextWindowExceededError"] = ContextWindowExceededError
+    for name in (
+        "Timeout",
+        "APIConnectionError",
+        "RateLimitError",
+        "BadGatewayError",
+        "ServiceUnavailableError",
+        "InternalServerError",
+    ):
+        classes[name] = type(name, (Exception,), {})
+
+    async def aembedding(**kwargs: Any) -> Any:
+        calls.append(kwargs)
+        raise classes[error_class](message)
+
+    module = ModuleType("litellm")
+    for name, exception_class in classes.items():
+        setattr(module, name, exception_class)
+    setattr(module, "aembedding", aembedding)
+    monkeypatch.setitem(sys.modules, "litellm", module)
+    return module, calls
+
+
+@pytest.mark.asyncio
+async def test_litellm_provider_classifies_input_length_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A context-length rejection becomes the typed error the batch isolator splits."""
+    litellm, calls = _install_litellm_rejection_stub(
+        monkeypatch,
+        "ContextWindowExceededError",
+        "This model's maximum context length is 512 tokens",
+    )
+    provider = LiteLLMEmbeddingProvider(model_name="openai/text-embedding-3-small", dimensions=3)
+
+    with pytest.raises(SemanticEmbeddingInputTooLongError, match="too long") as caught:
+        await provider.embed_documents(["long document"])
+
+    assert isinstance(caught.value.__cause__, litellm.ContextWindowExceededError)
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_litellm_provider_re_raises_unrelated_bad_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bad request that is not about length must keep failing as the original error."""
+    litellm, calls = _install_litellm_rejection_stub(
+        monkeypatch, "BadRequestError", "Invalid value for 'dimensions'"
+    )
+    provider = LiteLLMEmbeddingProvider(model_name="openai/text-embedding-3-small", dimensions=3)
+
+    with pytest.raises(litellm.BadRequestError, match="Invalid value"):
+        await provider.embed_documents(["document"])
+
+    assert len(calls) == 1
