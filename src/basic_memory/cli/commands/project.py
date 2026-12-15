@@ -1340,17 +1340,11 @@ def remove_project(
             and entry_name is not None
             and entry.mode == ProjectMode.CLOUD
         ):
-            del config.projects[entry_name]
-            cleared_default = config.default_project == entry_name
-            if cleared_default:
-                config.default_project = None
             # Trigger: the deleted stub may have been the local default.
-            # Why: the preference clear must reach disk even when
-            #   BASIC_MEMORY_DEFAULT_PROJECT overrides it, or the file keeps
-            #   naming a project that no longer exists. Only `default_project`
-            #   is exempt from the env-override restore.
+            # Why: the entry and the preference it named go together, and an
+            #   env override must not reach disk. The rule lives in one place.
             # Outcome: the entry and the preference change in the one save.
-            config_manager.save_config(config, persist_env_keys={"default_project"})
+            cleared_default = config_manager.remove_project(entry_name)
             if cleared_default:
                 console.print(
                     f"[yellow]No default project is configured now that "
