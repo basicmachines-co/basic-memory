@@ -96,8 +96,7 @@ DEFAULT_MAX_MATCHES = 10
     title="Search notes",
     description=(
         "Search a Basic Memory project, ranked by relevance. `query` supports quoted "
-        "phrases, AND/OR/NOT and tag:name. `mode` picks hybrid (the default when semantic "
-        "search is available), text, semantic, title or permalink (globs with *). Narrow "
+        "phrases, AND/OR/NOT and tag:name. Without `mode`, Boolean queries use text search. Narrow "
         "with `filters` (frontmatter), `note_types`, `items` (notes, observations, "
         "relations) and `since`. `lines` returns the matching lines of each hit with that "
         "many lines of context, like grep. `path` limits the search to a folder; "
@@ -127,7 +126,14 @@ async def bm_search(
     mode: Annotated[
         SearchMode | None,
         BeforeValidator(_parse_mode),
-        Field(validation_alias=AliasChoices("mode", "search_type"), description="Search mode."),
+        Field(
+            validation_alias=AliasChoices("mode", "search_type"),
+            description=(
+                "Use `text` for keywords or Boolean expressions, `semantic` for related ideas, "
+                "or `hybrid` to combine keyword and semantic matches. Use `title` for note titles "
+                "or `permalink` for an exact permalink or a pattern like `plans/*`."
+            ),
+        ),
     ] = None,
     filters: Filters = None,
     note_types: Annotated[
