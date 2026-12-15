@@ -12,6 +12,7 @@ from typing import Any, override
 import pytest
 from fastmcp.client.transports import StdioTransport
 from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import Middleware, MiddlewareContext
 from pydantic_ai import Agent, AgentRunResult, RunContext
 from pydantic_ai.capabilities import AbstractCapability, CompactionRequest, CompactionResult
 from pydantic_ai.messages import (
@@ -129,6 +130,45 @@ async def test_referenced_notes_arrive_as_their_own_data(mcp_server, app, test_p
     assert note.reference == reference
     assert "Task spec body" in note.content
     assert "Task spec body" not in (model.instructions[0] or "")
+
+
+class Sessions(Middleware):
+    """Counts the MCP sessions the server opens: each starts with one `server/discover`."""
+
+    def __init__(self) -> None:
+        self.opened = 0
+
+    @override
+    async def on_message(self, context: MiddlewareContext[Any], call_next: Any) -> Any:
+        if context.method == "server/discover":
+            self.opened += 1
+        return await call_next(context)
+
+
+@pytest.mark.asyncio
+async def test_the_reads_before_a_run_share_one_connection(mcp_server, app, test_project):
+    seeding = BasicMemory(server=mcp_server, project=test_project.name)
+    first = await seed(seeding, "First spec", "task", status="active")
+    second = await seed(seeding, "Second spec", "task", status="active")
+    # Path-shaped references also list the projects: the brief's searches, one
+    # bm_project_list and two bm_read before the model is called.
+    memory = BasicMemory(
+        server=mcp_server,
+        project=test_project.name,
+        references=[f"memory://{first}", f"memory://{second}"],
+    )
+    sessions = Sessions()
+    mcp_server.add_middleware(sessions)
+    try:
+        result = await Agent(FunctionModel(recorder()), capabilities=[memory]).run("Start.")
+    finally:
+        mcp_server.middleware.remove(sessions)
+
+    assert len(data_parts(ReferencedNotePart, result.all_messages())) == 2
+    # Each connection costs a discovery round trip to a remote server. The reads
+    # before the run share one, instead of one per call (five here before), and
+    # the run holds its own for the model's tool calls.
+    assert sessions.opened == 2
 
 
 @pytest.mark.asyncio
