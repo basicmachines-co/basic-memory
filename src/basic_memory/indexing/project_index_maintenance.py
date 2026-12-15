@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import override, Protocol
+from itertools import batched
+from typing import override, Protocol, runtime_checkable
 
 from loguru import logger
 from sqlalchemy import RowMapping, bindparam, case, column, delete, select, table, text, update
@@ -24,6 +25,8 @@ from basic_memory.models.knowledge import FILE_PATH_DERIVED_COLUMNS, file_path_c
 from basic_memory.repository.accepted_note_vector_cleanup import (
     ProjectIndexExternalVectorCleaner,
     delete_project_index_vector_rows,
+    project_index_vector_table_names,
+    stale_vector_entity_ids,
 )
 from basic_memory.repository.relation_repository import (
     lock_note_content_before_entity_mutation,
@@ -31,6 +34,13 @@ from basic_memory.repository.relation_repository import (
 from basic_memory.read_cache import ReadCacheInvalidator, invalidate_cache
 from basic_memory.runtime.project_partition import RuntimeProjectNoteOperation
 from basic_memory.runtime.storage import ProjectExternalId, ProjectId
+
+
+@runtime_checkable
+class ProjectIndexVectorMaintenance(Protocol):
+    """Clean up vector manifests that file discovery can no longer reach."""
+
+    async def delete_stale_vector_rows(self) -> None: ...
 
 
 class ProjectIndexMaintenanceRunner(Protocol):
@@ -60,7 +70,7 @@ class ProjectIndexMoveBatchStore(Protocol):
     ) -> ProjectIndexMoveBatchResult: ...
 
 
-class ProjectIndexDeleteBatchStore(Protocol):
+class ProjectIndexDeleteBatchStore(ProjectIndexVectorMaintenance, Protocol):
     """Capability that commits one project-index delete batch."""
 
     async def apply_project_index_delete_batch(
@@ -1170,6 +1180,21 @@ class RepositoryProjectIndexMaintenanceStore:
                 error=str(settle_error),
             )
 
+    async def delete_stale_vector_rows(self) -> None:
+        """Remove vectors for entities deleted before this scan began."""
+        async with db.scoped_session(self.session_maker) as session:
+            if "search_vector_chunks" not in await project_index_vector_table_names(session):
+                return
+            entity_ids = await stale_vector_entity_ids(session, project_id=self.project_id)
+            for batch in batched(entity_ids, 500):
+                await delete_project_index_vector_rows(
+                    session,
+                    project_id=self.project_id,
+                    entity_ids=batch,
+                    external_vector_cleaner=self.external_vector_cleaner,
+                )
+            await session.commit()
+
     async def apply_project_index_delete_batch(
         self,
         delete_batch: ProjectIndexDeleteBatch,
@@ -1347,6 +1372,11 @@ class InvalidatingProjectIndexBatchStore(
     project_external_id: ProjectExternalId
 
     @override
+    async def delete_stale_vector_rows(self) -> None:
+        async with invalidate_cache(self.read_cache, self.project_external_id):
+            await self.delete_store.delete_stale_vector_rows()
+
+    @override
     async def apply_project_index_move_batch(
         self,
         move_batch: ProjectIndexMoveBatch,
@@ -1369,6 +1399,9 @@ class StoreProjectIndexMaintenanceRunner(ProjectIndexMaintenanceRunner):
 
     move_store: ProjectIndexMoveBatchStore
     delete_store: ProjectIndexDeleteBatchStore
+
+    async def delete_stale_vector_rows(self) -> None:
+        await self.delete_store.delete_stale_vector_rows()
 
     @override
     async def run_move_batches(

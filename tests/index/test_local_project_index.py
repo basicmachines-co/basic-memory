@@ -10,7 +10,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import override, Any
 
-from sqlalchemy import Select
+from sqlalchemy import Select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
@@ -2102,6 +2102,80 @@ permalink: concept/entity-c
     }
     assert expected_relation_chunks
     assert stored_relation_chunks == expected_relation_chunks
+
+
+async def test_full_reindex_replaces_live_vectors_and_removes_missing_entities(
+    test_project: Project,
+    project_config,
+    session_maker,
+    config_manager,
+) -> None:
+    """A model switch must reach chunks even when no deleted path remains (#2373)."""
+    factory = LocalProjectIndexRuntimeFactory(batch_size=1)
+    for name in ("live", "gone"):
+        (project_config.home / f"{name}.md").write_text(f"# {name}\n\nBody for {name}.\n")
+
+    async def models() -> set[tuple[int, str]]:
+        async with db.scoped_session(session_maker) as session:
+            rows = await session.execute(
+                text(
+                    "SELECT entity_id, embedding_model FROM search_vector_chunks WHERE project_id = :project"
+                ),
+                {"project": test_project.id},
+            )
+            return set(rows.tuples().all())
+
+    await run_local_project_index_for_project(
+        test_project, runtime_factory=factory, force_full=True
+    )
+    original = await models()
+    assert len(original) == 2
+    async with db.scoped_session(session_maker) as session:
+        gone = await session.scalar(
+            text("SELECT id FROM entity WHERE project_id = :project AND file_path = 'gone.md'"),
+            {"project": test_project.id},
+        )
+        assert gone is not None
+        gone_chunk = await session.scalar(
+            text(
+                "SELECT id FROM search_vector_chunks WHERE project_id = :project AND entity_id = :id"
+            ),
+            {"project": test_project.id, "id": gone},
+        )
+        assert gone_chunk is not None
+        await session.execute(
+            text(
+                "UPDATE search_vector_chunks SET embedding_model = 'old-model' WHERE project_id = :project"
+            ),
+            {"project": test_project.id},
+        )
+        await session.execute(text("DELETE FROM entity WHERE id = :id"), {"id": gone})
+        await session.commit()
+    (project_config.home / "gone.md").unlink()
+
+    async def has_physical_vector() -> bool:
+        async with db.scoped_session(session_maker) as session:
+            if session.get_bind().dialect.name == "sqlite":
+                from basic_memory.repository.project_repository import _load_sqlite_vec_on_session
+
+                assert await _load_sqlite_vec_on_session(session)
+                query = text("SELECT 1 FROM search_vector_embeddings WHERE rowid = :id")
+            else:
+                query = text("SELECT 1 FROM search_vector_embeddings WHERE chunk_id = :id")
+            return await session.scalar(query, {"id": gone_chunk}) is not None
+
+    await run_local_project_index_for_project(
+        test_project, runtime_factory=factory, force_full=True, embeddings=False
+    )
+    await run_local_project_index_for_project(test_project, runtime_factory=factory)
+    assert (gone, "old-model") in await models()
+    assert await has_physical_vector()
+
+    await run_local_project_index_for_project(
+        test_project, runtime_factory=factory, force_full=True
+    )
+    assert await models() == {row for row in original if row[0] != gone}
+    assert not await has_physical_vector()
 
 
 async def test_local_project_index_search_only_reindex_leaves_relation_vectors_unbuilt(
