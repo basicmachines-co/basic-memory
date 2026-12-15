@@ -184,18 +184,49 @@ async def test_rate_limit_stays_transient_without_splitting(fake_embedding_endpo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 200}], indirect=True)
-async def test_bisection_depth_cap_reports_remaining_inputs(monkeypatch, fake_embedding_endpoint):
-    """The depth cap keeps recovery bounded instead of retrying the same batch forever."""
-    monkeypatch.setattr(embedding_overflow, "MAX_OVERFLOW_BISECTION_DEPTH", 1)
+@pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 10}], indirect=True)
+async def test_split_budget_bounds_a_provider_that_never_fits(monkeypatch, fake_embedding_endpoint):
+    """The split budget keeps recovery bounded instead of trying every possible piece."""
+    monkeypatch.setattr(embedding_overflow, "MAX_OVERFLOW_SPLIT_DEPTH", 1)
     provider = _provider(fake_embedding_endpoint.base_url, batch_size=4)
-    chunks = [f"{chunk} {'a' * 600}" for chunk in _mixed_batch()[0][:4]]
+    text = "auth session token detail " * 48  # 1200 chars: three levels above the floor
+
+    isolated = await embed_texts_isolating_overflow(provider, [text])
+
+    assert isolated.vectors == (None,)
+    # The rejected input, its one permitted split, then the two parts bisected into the
+    # singles that spend no further split budget.
+    assert len(fake_embedding_endpoint.requests) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fake_embedding_endpoint", [{"max_input_chars": 800}], indirect=True)
+@pytest.mark.parametrize("flush_size", [200, 512])
+async def test_large_flush_still_reaches_the_splitter(fake_embedding_endpoint, flush_size):
+    """A flush larger than 2**8 must still isolate and split, not give up on the way down.
+
+    Bisection depth grows with the flush, so sharing one depth budget with the splitter
+    would starve it here: the over-long input would come back irreducible and its
+    neighbour at the same leaf would be reported with it.
+    """
+    provider = _provider(fake_embedding_endpoint.base_url, batch_size=64)
+    chunks = [f"queue worker task {index}" for index in range(flush_size)]
+    overlong = "auth session token detail " * 40  # 1080 chars: two parts still fit
+    chunks[0] = overlong
 
     isolated = await embed_texts_isolating_overflow(provider, chunks)
 
-    assert isolated.vectors == (None, None, None, None)
-    # One rejected batch plus its two halves, and nothing further.
-    assert len(fake_embedding_endpoint.requests) == 3
+    vectors = isolated.vectors
+    assert len(vectors) == flush_size
+    assert vectors[0] == [1.0, 0.0, 0.0, 0.0]
+    # The neighbour that shares the failing leaf keeps its own vector.
+    assert vectors[1] == [0.0, 0.0, 1.0, 0.0]
+    assert all(vector is not None for vector in vectors)
+    # The split really happened: both parts were sent, each with the prefix once.
+    head, tail = split_text_losslessly(overlong)
+    recorded = {text for request in fake_embedding_endpoint.requests for text in request}
+    assert DOCUMENT_PREFIX + head in recorded
+    assert DOCUMENT_PREFIX + tail in recorded
 
 
 @pytest.mark.asyncio
