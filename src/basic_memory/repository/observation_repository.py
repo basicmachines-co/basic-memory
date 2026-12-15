@@ -99,7 +99,7 @@ class ObservationRepository(Repository[Observation]):
         return result.scalars().all()
 
     async def find_by_category(self, session: AsyncSession, category: str) -> Sequence[Observation]:
-        """Find observations with a specific context."""
+        """Find observations with a specific category."""
         query = self.select().filter(Observation.category == category)
         result = await self.execute_query(session, query)
         return result.scalars().all()
