@@ -79,6 +79,20 @@ class SQLiteVecIndex:
         """Require the next operation to revalidate lazily created vec storage."""
         self._initialized = False
 
+    async def stored_dimensions(self) -> int | None:
+        """Read the vector size this database's vec0 storage was created with."""
+        async with db.scoped_session(self._session_maker) as session:
+            await self._ensure_loaded(session)
+            vector_sql = (
+                await session.execute(
+                    text(
+                        "SELECT sql FROM sqlite_master WHERE type = 'table' "
+                        "AND name = 'search_vector_embeddings'"
+                    )
+                )
+            ).scalar()
+        return stored_vector_dimensions(None if vector_sql is None else str(vector_sql))
+
     async def _ensure_loaded(self, session: AsyncSession) -> None:
         try:
             await session.execute(text("SELECT vec_version()"))
@@ -176,8 +190,8 @@ class SQLiteVecIndex:
                         f"{stored_dimensions}-dimensional vectors, but the configured "
                         f"embedding model produces {self.scope.dimensions}. Nothing was "
                         "deleted. Rebuild the storage at the new size with "
-                        "`bm reindex --embeddings --full` (add `--project <name>` to "
-                        "limit the re-embedding), or restore the embedding model that "
+                        "`bm reindex --embeddings --full`, which re-embeds every project "
+                        "sharing this database, or restore the embedding model that "
                         f"produced {stored_dimensions}-dimensional vectors."
                     )
                 partitions_missing = bool(vector_sql) and "partition key" not in vector_sql

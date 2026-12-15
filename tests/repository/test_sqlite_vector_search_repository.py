@@ -2881,7 +2881,9 @@ async def test_sqlite_vec_initialize_creates_storage_on_a_fresh_database(search_
         VectorIndexScope(namespace="test", embedding_identity="test", dimensions=6),
     )
 
+    assert await fresh.stored_dimensions() is None
     await fresh.initialize()
+    assert await fresh.stored_dimensions() == 6
 
     async with db.scoped_session(search_repository.session_maker) as session:
         vector_sql = (
@@ -2930,3 +2932,129 @@ async def test_sqlite_vec_explicit_rebuild_recreates_mismatched_storage(search_r
     await search_repository._ensure_vector_tables()
 
     assert await _vector_storage_snapshot(search_repository) == (vector_sql, [], chunks)
+
+
+async def _seed_neighbour_project(repository, project_repository) -> int:
+    """Create a real second project row, as another local project would be."""
+    async with db.scoped_session(repository.session_maker) as session:
+        neighbour = await project_repository.create(
+            session,
+            {
+                "name": "Neighbour Project",
+                "description": "",
+                "path": "/tmp/neighbour",
+                "is_active": True,
+                "is_default": False,
+            },
+        )
+    return neighbour.id
+
+
+@pytest.mark.asyncio
+async def test_sqlite_vec_project_rebuild_refuses_to_drop_another_projects_vectors(
+    search_repository, project_repository
+):
+    """A project-scoped rebuild must not discard a neighbour's vectors (#2365).
+
+    The vec0 table is one table for every project that shares the database, typed by a
+    single vector size. Recreating it at the configured size while another project still
+    holds vectors there deleted them, and a `bm reindex --embeddings --full --project X`
+    run only ever re-embeds X.
+    """
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("sqlite-vec search behavior is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    await search_repository.init_search_index()
+    index = cast(SQLiteVecIndex, search_repository._semantic_vector_index)
+    own_project = search_repository.project_id
+    neighbour_project = await _seed_neighbour_project(search_repository, project_repository)
+    await _seed_ready_vectors(
+        search_repository,
+        index,
+        [(631, own_project, "[1,0,0,0]"), (632, neighbour_project, "[0,1,0,0]")],
+    )
+    stored_before = await _vector_storage_snapshot(search_repository)
+
+    _enable_semantic(search_repository, WideEmbeddingProvider())
+
+    with pytest.raises(VectorDimensionsMismatchError) as raised:
+        await search_repository.rebuild_mismatched_vector_storage()
+
+    message = str(raised.value)
+    assert "holds 4-dimensional vectors" in message
+    assert "produces 8" in message
+    assert "Neighbour Project" in message
+    assert "Nothing was deleted" in message
+    assert "bm reindex --embeddings --full" in message
+    # Nothing moved: same declaration, both projects' vectors, same chunk identities.
+    assert await _vector_storage_snapshot(search_repository) == stored_before
+    assert stored_before[1] == [(631, own_project), (632, neighbour_project)]
+    assert stored_before[2] == [
+        (631, "entity:631:0", "ready"),
+        (632, "entity:632:0", "ready"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_vec_database_wide_rebuild_may_recreate_shared_storage(
+    search_repository, project_repository
+):
+    """A run that re-embeds every project may recreate the shared storage (#2365).
+
+    `bm reindex --embeddings --full` with no `--project` walks every local project, so
+    recreating storage is what it is for: the neighbour's manifest rows become pending
+    work it re-embeds, rather than vectors silently dropped behind its back.
+    """
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("sqlite-vec search behavior is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    await search_repository.init_search_index()
+    index = cast(SQLiteVecIndex, search_repository._semantic_vector_index)
+    own_project = search_repository.project_id
+    neighbour_project = await _seed_neighbour_project(search_repository, project_repository)
+    await _seed_ready_vectors(
+        search_repository,
+        index,
+        [(641, own_project, "[1,0,0,0]"), (642, neighbour_project, "[0,1,0,0]")],
+    )
+
+    _enable_semantic(search_repository, WideEmbeddingProvider())
+    await search_repository.rebuild_mismatched_vector_storage(allow_shared_storage_rebuild=True)
+
+    vector_sql, vectors, chunks = await _vector_storage_snapshot(search_repository)
+    assert "float[8]" in vector_sql
+    assert vectors == []
+    # Both projects are owed a re-embed, so neither silently loses its manifest rows.
+    assert chunks == [
+        (641, "entity:641:0", "pending"),
+        (642, "entity:642:0", "pending"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_vec_scoped_rebuild_recreates_storage_when_no_other_project_holds_vectors(
+    search_repository,
+):
+    """A lone project's own rebuild is deliberate, so it may recreate storage (#2365).
+
+    Nothing else holds vectors in the shared table, so there is no neighbour's data to
+    protect and the project-scoped `--full` rebuild proceeds.
+    """
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("sqlite-vec search behavior is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    await search_repository.init_search_index()
+    index = cast(SQLiteVecIndex, search_repository._semantic_vector_index)
+    project = search_repository.project_id
+    await _seed_ready_vectors(search_repository, index, [(651, project, "[1,0,0,0]")])
+
+    _enable_semantic(search_repository, WideEmbeddingProvider())
+    await search_repository.rebuild_mismatched_vector_storage()
+
+    vector_sql, vectors, chunks = await _vector_storage_snapshot(search_repository)
+    assert "float[8]" in vector_sql
+    assert vectors == []
+    assert chunks == [(651, "entity:651:0", "pending")]

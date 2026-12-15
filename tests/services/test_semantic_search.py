@@ -424,7 +424,9 @@ async def test_reindex_vectors_force_full_clears_project_vectors_before_resync(
     )
     storage_calls: list[str] = []
     purge_stale_rows = AsyncMock(side_effect=lambda: storage_calls.append("purge stale rows"))
-    rebuild_storage = AsyncMock(side_effect=lambda: storage_calls.append("rebuild storage"))
+    rebuild_storage = AsyncMock(
+        side_effect=lambda **_kwargs: storage_calls.append("rebuild storage")
+    )
     delete_project_vectors = AsyncMock(side_effect=lambda: storage_calls.append("clear vectors"))
     sync_batch = AsyncMock(
         return_value=VectorSyncBatchResult(
@@ -445,7 +447,7 @@ async def test_reindex_vectors_force_full_clears_project_vectors_before_resync(
     stats = await search_service.reindex_vectors(force_full=True)
 
     purge_stale_rows.assert_awaited_once()
-    rebuild_storage.assert_awaited_once()
+    rebuild_storage.assert_awaited_once_with(allow_shared_storage_rebuild=False)
     delete_project_vectors.assert_awaited_once()
     # Mismatched storage is recreated before anything reads or clears it: the stale-row
     # sweep opens vector storage, and clearing lands in storage the new model can write

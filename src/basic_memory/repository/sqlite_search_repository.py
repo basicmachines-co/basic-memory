@@ -32,7 +32,10 @@ from basic_memory.repository.search_repository_base import (
     SearchRepositoryBase,
 )
 from basic_memory.repository.sqlite_search_query import SQLiteFts
-from basic_memory.repository.semantic_errors import SemanticDependenciesMissingError
+from basic_memory.repository.semantic_errors import (
+    SemanticDependenciesMissingError,
+    VectorDimensionsMismatchError,
+)
 from basic_memory.repository.semantic_vector_index import SemanticVectorIndex
 from basic_memory.repository.semantic_vector_sync import StagedVectorDeletion
 from basic_memory.repository.semantic_vector_index_factory import build_vector_index_scope
@@ -350,12 +353,19 @@ class SQLiteSearchRepository(SearchRepositoryBase):
         self._vector_tables_initialized = True
 
     @override
-    async def rebuild_mismatched_vector_storage(self) -> None:
+    async def rebuild_mismatched_vector_storage(
+        self, *, allow_shared_storage_rebuild: bool = False
+    ) -> None:
         """Recreate sqlite-vec storage when it was built for another embedding size.
 
         Only the explicit rebuild path calls this. Storage whose dimensions already
         match is left untouched, so an ordinary full reindex keeps every other
         project's vectors that share this database.
+
+        Args:
+            allow_shared_storage_rebuild: True only when this run re-embeds every
+                project in the database, because sqlite-vec storage is one table typed
+                by a single size for every project that shares it.
         """
         self._assert_semantic_available()
         if not hasattr(self, "_semantic_vector_index"):
@@ -371,11 +381,57 @@ class SQLiteSearchRepository(SearchRepositoryBase):
         # Outcome: only sqlite-vec storage is rebuilt; any other adapter is left alone.
         if not isinstance(vector_index, SQLiteVecIndex):
             return
+        # Trigger: storage was built at another size, and this run only re-embeds one
+        #   project while other projects still hold vectors in the shared vec0 table.
+        # Why: recreating storage at the new size drops that one table and flips every
+        #   project's manifest rows to pending, so a project-scoped rebuild would
+        #   silently destroy vectors it was never asked to rebuild (#2365).
+        # Outcome: nothing is deleted; the caller gets both sizes, the projects that
+        #   would lose data, and the commands that actually rebuild.
+        stored_dimensions = await vector_index.stored_dimensions()
+        if (
+            stored_dimensions is not None
+            and stored_dimensions != vector_index.scope.dimensions
+            and not allow_shared_storage_rebuild
+        ):
+            other_projects = await self._projects_holding_stored_vectors()
+            if other_projects:
+                raise VectorDimensionsMismatchError(
+                    "SQLite vector storage holds "
+                    f"{stored_dimensions}-dimensional vectors, but the configured "
+                    f"embedding model produces {vector_index.scope.dimensions}. Nothing "
+                    "was deleted: this database's vector table is shared, and these other "
+                    f"projects still hold vectors in it: {', '.join(other_projects)}. "
+                    "Rebuild every project with `bm reindex --embeddings --full` (no "
+                    "`--project`), or restore the embedding model that produced "
+                    f"{stored_dimensions}-dimensional vectors."
+                )
         await vector_index.initialize(rebuild_on_dimension_mismatch=True)
         # The chunk manifest still needs its own upgrade after the vec storage moved,
         # so the next _ensure_vector_tables() revalidates both.
         self._vector_tables_initialized = False
         self._semantic_enabled = True
+
+    async def _projects_holding_stored_vectors(self) -> list[str]:
+        """Name every project other than this one that still has a stored vector.
+
+        Reads ``project_id`` off the vec table rather than the manifest join so a
+        vector whose manifest row is gone cannot slip past the rebuild guard. A
+        deliberate rebuild is a one-shot path, so a metadata-only scan with no
+        supporting index is fine.
+        """
+        async with db.scoped_session(self.session_maker) as session:
+            await self._ensure_sqlite_vec_loaded(session)
+            result = await session.execute(
+                text(
+                    "SELECT DISTINCT COALESCE(p.name, 'project ' || e.project_id) AS name "
+                    "FROM search_vector_embeddings AS e "
+                    "LEFT JOIN project AS p ON p.id = e.project_id "
+                    "WHERE e.project_id != :project_id ORDER BY name"
+                ),
+                {"project_id": self.project_id},
+            )
+            return [str(name) for name in result.scalars().all()]
 
     @override
     async def _prepare_vector_session(self, session: AsyncSession) -> None:

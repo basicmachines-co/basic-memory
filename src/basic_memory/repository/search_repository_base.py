@@ -1583,13 +1583,18 @@ class SearchRepositoryBase(ABC):
         )
         return True
 
-    async def rebuild_mismatched_vector_storage(self) -> None:
+    async def rebuild_mismatched_vector_storage(
+        self, *, allow_shared_storage_rebuild: bool = False
+    ) -> None:
         """Recreate vector storage whose size no longer matches the embedding model.
 
         Only a backend whose storage is typed by the embedding dimension has anything
         to rebuild: SQLite's vec0 table declares ``float[N]``. pgvector creates its
         columns during the database's own initialization and Milvus owns its
         collections outside the SQL database, so both keep their storage here.
+
+        ``allow_shared_storage_rebuild`` is True only when the run re-embeds every
+        project that shares this database's storage.
         """
         pass
 

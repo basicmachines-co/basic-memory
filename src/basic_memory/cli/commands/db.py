@@ -377,6 +377,7 @@ async def _reindex(
     from basic_memory.repository.search_repository import create_search_repository
     from basic_memory.indexing.models import IndexFileJobStatus
     from basic_memory.repository.search_repository_base import purge_stale_search_index_rows
+    from basic_memory.repository.semantic_errors import VectorDimensionsMismatchError
     from basic_memory.services.initialization import (
         reconcile_projects_with_config,
         recover_project_materializations,
@@ -547,10 +548,30 @@ async def _reindex(
                             completed=embedding_progress.completed,
                         )
 
-                    stats = await search_service.reindex_vectors(
-                        progress_callback=on_progress,
-                        force_full=full,
-                    )
+                    # Trigger: the reindex covers every project, or just one.
+                    # Why: sqlite-vec storage is a single table typed by one vector
+                    #   size for every project in the database, so recreating it at a
+                    #   new size deletes every project's vectors. Only a run that
+                    #   re-embeds them all may consent to that.
+                    # Outcome: an un-scoped `--full` rebuild may recreate the shared
+                    #   storage; a `--project` run must refuse rather than lose another
+                    #   project's vectors.
+                    try:
+                        stats = await search_service.reindex_vectors(
+                            progress_callback=on_progress,
+                            force_full=full,
+                            allow_shared_storage_rebuild=project is None,
+                        )
+                    except VectorDimensionsMismatchError as exc:
+                        # Trigger: a project-scoped full rebuild found shared vector
+                        #   storage built at another size while other projects still
+                        #   hold vectors in it.
+                        # Why: the refusal deleted nothing, so the operator has to
+                        #   choose the database-wide rebuild or the old model.
+                        # Outcome: print the refusal with both sizes and the recovery,
+                        #   and exit 1 instead of a traceback.
+                        console.print(f"  [red]refused[/red] {literal(str(exc))}")
+                        raise typer.Exit(code=1)
                     # Entities still owed chunks are not finished, so the bar stops
                     # short of 100% instead of claiming work it did not do (#1726).
                     progress.update(
