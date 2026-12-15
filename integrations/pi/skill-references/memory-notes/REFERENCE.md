@@ -117,7 +117,7 @@ A few examples to illustrate the range:
 - **One fact per observation.** Don't pack multiple ideas into one line.
 - **Be specific.** `[decision] Use JWT` is less useful than `[decision] Use JWT with 15-minute expiry for API auth`.
 - **Use tags for cross-cutting concerns.** `[risk] Rate limiting needed #api #security` makes this findable under both topics.
-- **Categories are queryable.** `bm_observations(project="<project>", categories=["decision"])` returns every decision fact, newest recorded first. Rank them with `bm_search` instead when you want notes, not facts.
+- **Categories are queryable.** `bm_observations(project="<project>", categories=["decision"])` returns every decision fact, newest recorded first. Rank them by relevance with `bm_search(categories=["decision"], project="<project>")` when order matters more than recency.
 
 ### When a Claim Holds
 
@@ -154,8 +154,9 @@ bm_observations(project="<project>", time_kind="due", valid_overlaps="[2026-10-1
 - **Ranges are half-open.** `[2026-06-10,2026-07-27)` is excluded on July 27;
   `[2026-07-27,)` starts on it. Ask for the date you mean.
 - **Undated facts never match an authored filter.** Date the fact you want back.
-- **`since`/`until` ask when it was recorded**, while `bm_search(valid_at=...)`
-  ranks the notes that carry such facts.
+- **`since`/`until` ask when it was recorded**; `valid_at`/`valid_overlaps` ask
+  when it was true. `bm_search(valid_at=...)` returns those dated facts too,
+  ranked by relevance.
 
 ## Relations
 

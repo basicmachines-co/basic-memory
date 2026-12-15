@@ -121,7 +121,8 @@ activity' below.
 
 Four tools answer four different questions:
 
-- `bm_search` — notes ranked by relevance or filtered by frontmatter.
+- `bm_search` — notes ranked by relevance or filtered by frontmatter; a
+  `categories` or date filter returns the matching facts instead.
 - `bm_observations` — current facts, one row per observation.
 - `bm_find` — file discovery with selected frontmatter fields.
 - `bm_recent` / `bm_changes` — which notes changed, not what is true.
@@ -129,9 +130,11 @@ Four tools answer four different questions:
 `bm_observations` reads the dated qualifiers a note carries (see
 **memory-notes**), so it answers what was true on a date.
 `bm_search(valid_at="2026-07-01", project="<project>")` and
-`bm_search(valid_overlaps="[2026-07-01,2026-08-01)", project="<project>")` still
-rank the *notes* that carry such facts; ask `bm_observations` when you want the
-claim, not the page.
+`bm_search(valid_overlaps="[2026-07-01,2026-08-01)", project="<project>")` also
+return the matching facts — a temporal filter, or a `categories` filter,
+switches `bm_search` from notes to observation rows, ranked by relevance. Use it
+to rank facts against note text in one call; use `bm_observations` to list them
+with recorded time, authored qualifiers and `next_cursor` paging.
 
 ### Facts: `bm_observations`
 
@@ -357,5 +360,7 @@ bm_search("OAuth", filters={"status": "in-progress"}, project="<project>")
 - **Omit `query` for filter-only searches.** `bm_search(filters={"status": "active"}, project="<project>")` works without a text query.
 - **Dot notation for nesting.** Access nested YAML structures with dots: `{"schema.version": "2"}` queries the `version` key inside a `schema` object.
 - **Use the same filters for file discovery.** `bm_find(filters={"status": "active"}, fields=["title", "priority"], project="<project>")` returns selected frontmatter values without reading each note.
-- **`bm_search` finds notes, `bm_observations` finds facts.** Ask the second when you want the claim, not the page.
+- **`bm_search` finds notes, `bm_observations` finds facts.** A `categories` or
+  date filter makes `bm_search` return facts too; ask `bm_observations` when you
+  want the fact list with recorded time, qualifiers and paging.
 - **Recorded time is not authored time.** `since`/`until` are recorded time; `valid_at`/`valid_overlaps` with `time_kind` are authored time. Combine them when the question has both.
