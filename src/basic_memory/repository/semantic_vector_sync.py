@@ -14,6 +14,7 @@ from sqlalchemy import text
 
 from basic_memory import db
 from basic_memory.repository.semantic_chunking import VectorChunkRecord
+from basic_memory.repository.semantic_errors import SemanticEmbeddingInputTooLongError
 from basic_memory.runtime.note_object_metadata import NOTE_SOURCE_WIKI_PROJECTOR
 from basic_memory.runtime.vector_sync import (
     VECTOR_SYNC_SAMPLE_ERROR_LIMIT,
@@ -363,6 +364,58 @@ async def sync_entity_vectors_internal(
         completed_entities += 1
         progress_callback(entity_id, completed_entities, total_entities)
 
+    async def flush(jobs: list[PendingEmbeddingJob]) -> None:
+        try:
+            embed_seconds, write_seconds = await repository._flush_embedding_jobs(
+                flush_jobs=jobs,
+                entity_runtime=entity_runtime,
+                synced_entity_ids=synced_entity_ids,
+            )
+        except Exception as exc:
+            if not continue_on_error:
+                raise
+            # The endpoint rejects a whole request without naming the oversized input.
+            # Only subdivide rejected batches. Each chunk keeps its original text and
+            # hash, and a rejected singleton stays pending for a future reindex.
+            if isinstance(exc, SemanticEmbeddingInputTooLongError):
+                if len(jobs) > 1:
+                    middle = len(jobs) // 2
+                    await flush(jobs[:middle])
+                    await flush(jobs[middle:])
+                    return
+                job = jobs[0]
+                exc = SemanticEmbeddingInputTooLongError(
+                    f"{exc} entity_id={job.entity_id} chunk_row_id={job.chunk_row_id}"
+                )
+
+            batch_counters.record_error(exc)
+            affected = sorted({job.entity_id for job in jobs})
+            failed_entity_ids.update(affected)
+            synced_entity_ids.difference_update(affected)
+            deferred_entity_ids.difference_update(affected)
+            for entity_id in affected:
+                # A note may have rejected chunks in more than one batch.
+                if entity_runtime.pop(entity_id, None) is not None:
+                    emit_progress(entity_id)
+            logger.warning(
+                "Vector batch sync flush failed: project_id={project_id} "
+                "affected_entities={affected} chunk_count={count} error={error}",
+                project_id=repository.project_id,
+                affected=affected,
+                count=len(jobs),
+                error=str(exc),
+            )
+            return
+
+        batch_counters.embed_seconds_total += embed_seconds
+        batch_counters.write_seconds_total += write_seconds
+        batch_counters.queue_wait_seconds_total += repository._finalize_completed_entity_syncs(
+            entity_runtime=entity_runtime,
+            synced_entity_ids=synced_entity_ids,
+            deferred_entity_ids=deferred_entity_ids,
+            progress_callback=emit_progress,
+        )
+
     prepare_window_size = repository._vector_prepare_window_size()
     with logfire.span(
         "basic_memory.vector_sync.batch",
@@ -458,84 +511,10 @@ async def sync_entity_vectors_internal(
                 while len(pending_jobs) >= repository._semantic_embedding_sync_batch_size:
                     flush_jobs = pending_jobs[: repository._semantic_embedding_sync_batch_size]
                     pending_jobs = pending_jobs[repository._semantic_embedding_sync_batch_size :]
-                    try:
-                        embed_seconds, write_seconds = await repository._flush_embedding_jobs(
-                            flush_jobs=flush_jobs,
-                            entity_runtime=entity_runtime,
-                            synced_entity_ids=synced_entity_ids,
-                        )
-                        batch_counters.embed_seconds_total += embed_seconds
-                        batch_counters.write_seconds_total += write_seconds
-                        batch_counters.queue_wait_seconds_total += (
-                            repository._finalize_completed_entity_syncs(
-                                entity_runtime=entity_runtime,
-                                synced_entity_ids=synced_entity_ids,
-                                deferred_entity_ids=deferred_entity_ids,
-                                progress_callback=emit_progress,
-                            )
-                        )
-                    except Exception as exc:
-                        if not continue_on_error:
-                            raise
-                        batch_counters.record_error(exc)
-                        affected_entity_ids = sorted({job.entity_id for job in flush_jobs})
-                        failed_entity_ids.update(affected_entity_ids)
-                        synced_entity_ids.difference_update(affected_entity_ids)
-                        deferred_entity_ids.difference_update(affected_entity_ids)
-                        for failed_entity_id in affected_entity_ids:
-                            entity_runtime.pop(failed_entity_id, None)
-                        logger.warning(
-                            "Vector batch sync flush failed: project_id={project_id} "
-                            "affected_entities={affected_entities} "
-                            "chunk_count={chunk_count} error={error}",
-                            project_id=repository.project_id,
-                            affected_entities=affected_entity_ids,
-                            chunk_count=len(flush_jobs),
-                            error=str(exc),
-                        )
-                        for failed_entity_id in affected_entity_ids:
-                            emit_progress(failed_entity_id)
+                    await flush(flush_jobs)
 
         if pending_jobs:
-            flush_jobs = list(pending_jobs)
-            pending_jobs = []
-            try:
-                embed_seconds, write_seconds = await repository._flush_embedding_jobs(
-                    flush_jobs=flush_jobs,
-                    entity_runtime=entity_runtime,
-                    synced_entity_ids=synced_entity_ids,
-                )
-                batch_counters.embed_seconds_total += embed_seconds
-                batch_counters.write_seconds_total += write_seconds
-                batch_counters.queue_wait_seconds_total += (
-                    repository._finalize_completed_entity_syncs(
-                        entity_runtime=entity_runtime,
-                        synced_entity_ids=synced_entity_ids,
-                        deferred_entity_ids=deferred_entity_ids,
-                        progress_callback=emit_progress,
-                    )
-                )
-            except Exception as exc:
-                if not continue_on_error:
-                    raise
-                batch_counters.record_error(exc)
-                affected_entity_ids = sorted({job.entity_id for job in flush_jobs})
-                failed_entity_ids.update(affected_entity_ids)
-                synced_entity_ids.difference_update(affected_entity_ids)
-                deferred_entity_ids.difference_update(affected_entity_ids)
-                for failed_entity_id in affected_entity_ids:
-                    entity_runtime.pop(failed_entity_id, None)
-                logger.warning(
-                    "Vector batch sync final flush failed: project_id={project_id} "
-                    "affected_entities={affected_entities} chunk_count={chunk_count} "
-                    "error={error}",
-                    project_id=repository.project_id,
-                    affected_entities=affected_entity_ids,
-                    chunk_count=len(flush_jobs),
-                    error=str(exc),
-                )
-                for failed_entity_id in affected_entity_ids:
-                    emit_progress(failed_entity_id)
+            await flush(pending_jobs)
 
         # Trigger: this should never happen after all flushes succeed.
         # Why: remaining jobs mean runtime tracking drifted from queued jobs.

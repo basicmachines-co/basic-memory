@@ -7,9 +7,13 @@ import os
 from typing import Any
 from urllib.parse import urlparse
 
-from basic_memory.repository.embedding_provider import unit_normalized
+from basic_memory.repository.embedding_provider import (
+    is_input_length_rejection,
+    unit_normalized,
+)
 from basic_memory.repository.semantic_errors import (
     SemanticDependenciesMissingError,
+    SemanticEmbeddingInputTooLongError,
     SemanticEmbeddingTransientError,
 )
 
@@ -123,16 +127,19 @@ class OpenAIEmbeddingProvider:
 
         async def embed_batch(batch_index: int, batch: list[str]) -> None:
             async with semaphore:
-                # Trigger: the embedding endpoint is offline, overloaded, or slow.
-                # Why: raw SDK exceptions surface as generic search failures, so
-                #      callers cannot tell a network outage from a bad query.
-                # Outcome: a typed transient error that the API maps to a retryable 503.
-                # APITimeoutError subclasses APIConnectionError; InternalServerError is any 5xx.
+                # Only input limits can be isolated by retrying a smaller batch.
+                # Outages keep the retryable error used by the API.
                 try:
                     response = await client.embeddings.create(
                         model=self.model_name,
                         input=batch,
                     )
+                except openai.BadRequestError as exc:
+                    if not is_input_length_rejection(exc):
+                        raise
+                    raise SemanticEmbeddingInputTooLongError(
+                        f"Embedding input too long for model {self.model_name!r}."
+                    ) from exc
                 except (
                     openai.APIConnectionError,
                     openai.RateLimitError,

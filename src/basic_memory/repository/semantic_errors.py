@@ -39,3 +39,7 @@ class RerankTransientError(RuntimeError):
 
 class SemanticEmbeddingTransientError(RuntimeError):
     """Raised when an embedding provider is temporarily unavailable and the call can be retried."""
+
+
+class SemanticEmbeddingInputTooLongError(RuntimeError):
+    """The embedding endpoint rejected a request because an input exceeded its limit."""

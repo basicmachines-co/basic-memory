@@ -27,6 +27,7 @@ from basic_memory.repository.prefixing_provider import PrefixingEmbeddingProvide
 from basic_memory.repository.semantic_errors import (
     SemanticDependenciesMissingError,
     SemanticEmbeddingTransientError,
+    SemanticEmbeddingInputTooLongError,
 )
 
 
@@ -207,6 +208,18 @@ async def test_openai_provider_classifies_transient_errors(
         await provider.embed_query("offline query")
 
     assert isinstance(caught.value.__cause__, sdk_error)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "embedding_error_endpoint", [(400, "maximum context length is 512 tokens")], indirect=True
+)
+async def test_openai_rejects_overlong_input(embedding_error_endpoint: str):
+    provider = OpenAIEmbeddingProvider(
+        dimensions=3, api_key="test-key", base_url=embedding_error_endpoint
+    )
+    with pytest.raises(SemanticEmbeddingInputTooLongError):
+        await provider.embed_documents(["long document"])
 
 
 @pytest.mark.asyncio

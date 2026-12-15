@@ -1,6 +1,7 @@
 """Shared fixtures for repository-layer tests."""
 
 import asyncio
+import json
 import os
 import socket
 from collections.abc import AsyncIterator, Callable
@@ -37,15 +38,18 @@ def pin_cpu_budget(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
 async def embedding_error_endpoint(request: pytest.FixtureRequest) -> AsyncIterator[str]:
     """Serve one HTTP error status on localhost and yield an OpenAI-style base URL.
 
-    Parametrize indirectly with the status code. The provider SDKs parse the real
-    response and raise their own exception classes, so tests exercise the same
-    classification path a hosted outage would.
+    Parametrize indirectly with a status code or a (status, message) pair.
+    The SDKs parse the real response and raise their own exception classes.
 
     Constraint: the OpenAI SDK retries 429 and 5xx with backoff. The
     ``x-should-retry: false`` header turns that off so each test makes one request.
     """
-    status: int = request.param
-    body = b'{"error": {"message": "embedding endpoint failure", "type": "server_error"}}'
+    status, message = (
+        request.param
+        if isinstance(request.param, tuple)
+        else (request.param, "embedding endpoint failure")
+    )
+    body = json.dumps({"error": {"message": message, "type": "server_error"}}).encode()
 
     async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         await reader.readuntil(b"\r\n\r\n")
