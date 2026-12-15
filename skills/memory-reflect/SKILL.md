@@ -44,9 +44,15 @@ bm_list(path="reflections", sort="title_desc", page_size=1, project="<project>")
 bm_recent(since="2026-10-13", items=["note"], output_format="json", page_size=50, project="<project>")
 # Ask for page=2, 3, ... until has_more is false.
 
+# Facts recorded since the last reflection, newest first
+bm_observations(project="<project>", categories=["decision"], since="2026-10-13")
+
 # Read each changed note in full before judging it
 bm_read(identifier="meetings/2026-10-14-launch-sync", project="<project>")
 ```
+
+`bm_recent` lists the notes that changed; `bm_observations` lists the facts that
+were recorded, including facts in notes nobody edited since.
 
 Timeframes count whole days, so the window can overlap the last reflection.
 Skip notes it lists as `reviewed`, and notes you wrote in an earlier
@@ -88,6 +94,15 @@ bm_context(identifier="memory://projects/launch", project="<project>")
   - [decision] @effective:2026-10-14 Launch moves to Thursday
   - [deadline] @due:2026-10-20 Draft ready for review
   ```
+
+  Before you close a range, ask which fact was in effect on the date the change
+  takes effect, so you close that one:
+
+  ```python
+  bm_observations(project="<project>", categories=["decision"], time_kind="effective", valid_at="<the date the change takes effect>")
+  ```
+
+  The old fact keeps its recorded time; only its authored range stops.
 
 - **A fact changed**: close the old fact's range rather than deleting it, so
   both stay searchable by date. Do this only when the source says what changed

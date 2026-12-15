@@ -110,7 +110,7 @@ A few examples to illustrate the range:
 - **One fact per observation.** Don't pack multiple ideas into one line.
 - **Be specific.** `[decision] Use JWT` is less useful than `[decision] Use JWT with 15-minute expiry for API auth`.
 - **Use tags for cross-cutting concerns.** `[risk] Rate limiting needed #api #security` makes this findable under both topics.
-- **Categories are queryable.** `bm_search(items=["observation"], categories=["decision"], project="<project>")` returns every decision observation across your knowledge base.
+- **Categories are queryable.** `bm_observations(project="<project>", categories=["decision"])` returns every decision fact, newest recorded first. Rank them with `bm_search` instead when you want notes, not facts.
 
 ### When a Claim Holds
 
@@ -136,16 +136,19 @@ An observation can say when it is true. Put a qualifier after the category:
 - **When a fact changes**, close the old one's range and start the new one,
   instead of deleting the old one. Both stay searchable by date.
 
-Search by what notes say was true, rather than by when they were edited:
+Read the facts, not just the notes, when you want what was recorded and what
+applied:
 
 ```python
-bm_search(valid_at="2026-07-01", project="<project>")                              # true on that date
-bm_search(time_kind="due", valid_overlaps="[2026-10-14,2026-10-21)", project="<project>")  # due this week
+bm_observations(project="<project>", categories=["decision"], time_kind="effective", valid_at="2026-07-27")
+bm_observations(project="<project>", time_kind="due", valid_overlaps="[2026-10-14,2026-10-21)")
 ```
 
-A valid-time filter returns only dated observations; drop it to search
-everything. Day points run "from that date onward", so a due-date window also
-returns items that are already overdue.
+- **Ranges are half-open.** `[2026-06-10,2026-07-27)` is excluded on July 27;
+  `[2026-07-27,)` starts on it. Ask for the date you mean.
+- **Undated facts never match an authored filter.** Date the fact you want back.
+- **`since`/`until` ask when it was recorded**, while `bm_search(valid_at=...)`
+  ranks the notes that carry such facts.
 
 ## Relations
 
