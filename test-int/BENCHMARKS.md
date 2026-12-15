@@ -162,10 +162,16 @@ just fast-test test-int/test_search_traffic.py -m benchmark -s
 
 `BASIC_MEMORY_SEARCH_TRAFFIC_CORPORA` takes any comma-separated list of note counts and
 defaults to `60,300`; `BASIC_MEMORY_SEARCH_TRAFFIC_METADATA_BYTES` sets the frontmatter size
-and defaults to `1024`. Candidate pools are corpus-capped: retrieval asks for
-`(page_size + offset) * 10` rows, so with 60 notes both pages read the whole corpus, and a
-pool past 300 rows needs at least that many seeded notes. Seeding dominates the run time;
-`BASIC_MEMORY_SEARCH_TRAFFIC_NOTES` still sizes the older all-mode benchmark.
+and defaults to `1024`. Candidate pools are corpus-capped: each retrieval leg asks for
+`(page_size + offset) * 10` rows, and hybrid runs two legs, so candidate reads report twice
+that -- 220 rows at page 1 of 300 notes and 600 at page 3. Both legs are capped by the corpus,
+so page 1 of 60 notes already reads 120 rows and a larger pool needs more seeded notes.
+Seeding dominates the run time.
+
+`test_benchmark_search_traffic` stays as it was: it sweeps every retrieval mode and both
+queries, plus unfiltered hybrid runs, over `BASIC_MEMORY_SEARCH_TRAFFIC_NOTES` notes of 40 KB
+(`BASIC_MEMORY_SEARCH_TRAFFIC_NOTES=300` by default), so FTS, vector and unfiltered transfer at
+production note sizes keep being reported. `just test-benchmark` runs both benchmarks.
 
 There is no timing gate anywhere in this file: elapsed time is printed and written to the
 artifact, never asserted. Ranking and production behavior are not changed by it.
@@ -187,6 +193,7 @@ estimate; its decoded totals for the same four cases were 113.7, 112.9, 137.8 an
 with candidate rows of 120, 120, 220 and 600. Text reads stayed page-bounded at 60 rows and
 60–66 KiB in every case; the candidate pool is what grows with the offset.
 
+## Benchmark Output
 
 Each benchmark provides detailed metrics including:
 
@@ -207,8 +214,6 @@ Each benchmark provides detailed metrics including:
 - **Optional JSON Artifacts**:
   - One JSON object per benchmark test run when `BASIC_MEMORY_BENCHMARK_OUTPUT` is set
   - Includes benchmark name, UTC timestamp, and metric values
-
-## Benchmark Output
 
 ## Example Output
 

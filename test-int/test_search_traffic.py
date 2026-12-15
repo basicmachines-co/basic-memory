@@ -5,9 +5,12 @@ and search was most of that traffic: production searches moved megabytes because
 carried whole notes through ranking. These tests run real searches through the HTTP
 route over notes the size of large production notes and count what came back.
 
-The budget test runs in the ordinary suite. The benchmark seeds a larger project and
-prints per-mode totals and the statements that returned the most bytes; set
-``BASIC_MEMORY_SEARCH_TRAFFIC_NOTES`` to change its size.
+The budget test runs in the ordinary suite. Two benchmarks seed larger projects:
+``test_benchmark_search_traffic`` sweeps every retrieval mode at production note sizes on
+``BASIC_MEMORY_SEARCH_TRAFFIC_NOTES`` notes, and
+``test_benchmark_search_traffic_by_metadata_and_corpus`` sweeps corpus sizes with
+production-sized frontmatter. Both print per-phase totals and the statements that returned
+the most bytes.
 
 ``test_frontmatter_metadata_rides_the_page_and_not_the_candidate_pool`` answers the
 follow-up question (#1746): with production-sized frontmatter, do deep pages and wide
@@ -597,10 +600,11 @@ async def test_benchmark_search_traffic_by_metadata_and_corpus(
 ):
     """Report search transfer as the corpus and the frontmatter grow (#1746).
 
-    Candidate pools are corpus-capped: retrieval asks for ``(limit + offset) * 10``
-    rows. With 60 notes, page 1 and page 3 both read the whole corpus; with 300 notes,
-    page 1 reads about 110 candidate rows and page 3 reads all 300. A pool past 300
-    rows needs at least that many seeded notes.
+    Candidate pools are corpus-capped: each retrieval leg asks for ``(limit + offset) * 10``
+    rows, and hybrid runs two legs, so the ``candidate_rows`` phase reports twice that --
+    220 rows at page 1 of 300 notes and 600 at page 3. Both legs stop at the corpus size, so
+    page 1 of 60 notes already reads 120 rows, and a pool larger than the corpus needs more
+    seeded notes than 300.
 
     ``BASIC_MEMORY_SEARCH_TRAFFIC_CORPORA`` sets the sizes ("60,300" by default) and
     ``BASIC_MEMORY_SEARCH_TRAFFIC_METADATA_BYTES`` the frontmatter size. Nothing is
@@ -649,3 +653,31 @@ async def test_benchmark_search_traffic_by_metadata_and_corpus(
             note_chars=SWEEP_NOTE_CHARS,
             metadata_bytes=metadata_bytes,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.benchmark
+# Seeding a few hundred 40 KB notes with vectors outlasts the suite's 120 s default.
+@pytest.mark.timeout(1800)
+async def test_benchmark_search_traffic(
+    engine_factory, client: AsyncClient, test_project: Project, search_service, app_config
+):
+    """Report the bytes each retrieval mode reads on a large project."""
+    note_count = int(os.environ.get("BASIC_MEMORY_SEARCH_TRAFFIC_NOTES", "300"))
+    await seed_notes(search_service, note_count)
+    engine, _ = engine_factory
+
+    traffic = [
+        await measure_search(engine, client, test_project, mode, text)
+        for mode in SearchRetrievalMode
+        for text in QUERIES
+    ]
+    # Without filters Postgres takes the approximate HNSW scan instead of ranking the
+    # admitted chunks exactly.
+    traffic += [
+        await measure_search(
+            engine, client, test_project, SearchRetrievalMode.HYBRID, text, filtered=False
+        )
+        for text in QUERIES
+    ]
+    report(traffic, note_count, app_config.database_backend.value)
