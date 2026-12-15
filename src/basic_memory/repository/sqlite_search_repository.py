@@ -32,11 +32,14 @@ from basic_memory.repository.search_repository_base import (
     SearchRepositoryBase,
 )
 from basic_memory.repository.sqlite_search_query import SQLiteFts
-from basic_memory.repository.semantic_errors import SemanticDependenciesMissingError
+from basic_memory.repository.semantic_errors import (
+    SemanticDependenciesMissingError,
+    VectorDimensionsMismatchError,
+)
 from basic_memory.repository.semantic_vector_index import SemanticVectorIndex
 from basic_memory.repository.semantic_vector_sync import StagedVectorDeletion
 from basic_memory.repository.semantic_vector_index_factory import build_vector_index_scope
-from basic_memory.repository.sqlite_vec_index import SQLiteVecIndex
+from basic_memory.repository.sqlite_vec_index import SQLiteVecIndex, StoredVectorStorage
 
 
 async def _upgrade_legacy_chunk_manifest(session: AsyncSession) -> None:
@@ -348,6 +351,100 @@ class SQLiteSearchRepository(SearchRepositoryBase):
 
         logger.debug(f"SQLite vector tables ready (dimensions={self._vector_dimensions})")
         self._vector_tables_initialized = True
+
+    @override
+    async def rebuild_mismatched_vector_storage(
+        self, *, allow_shared_storage_rebuild: bool = False
+    ) -> None:
+        """Recreate sqlite-vec storage when it was built for another embedding size.
+
+        Only the explicit rebuild path calls this. Storage whose dimensions already
+        match is left untouched, so an ordinary full reindex keeps every other
+        project's vectors that share this database.
+
+        Args:
+            allow_shared_storage_rebuild: True only when this run re-embeds every
+                project in the database, because sqlite-vec storage is one table typed
+                by a single size for every project that shares it.
+        """
+        self._assert_semantic_available()
+        if not hasattr(self, "_semantic_vector_index"):
+            assert self._embedding_provider is not None
+            self._semantic_vector_index = SQLiteVecIndex(
+                self.session_maker,
+                build_vector_index_scope(self._app_config, self._embedding_provider),
+            )
+        vector_index = self._semantic_vector_index
+        # Trigger: a configured extension adapter (e.g. Milvus) owns its own storage.
+        # Why: this backend does not type that storage by the embedding dimension and
+        #   cannot recreate it, so a mismatch there is the adapter's own concern.
+        # Outcome: only sqlite-vec storage is rebuilt; any other adapter is left alone.
+        if not isinstance(vector_index, SQLiteVecIndex):
+            return
+        # Trigger: storage was built at another size, and this run only re-embeds one
+        #   project while other projects still hold vectors in the shared vec0 table.
+        # Why: recreating storage at the new size drops that one table and flips every
+        #   project's manifest rows to pending, so a project-scoped rebuild would
+        #   silently destroy vectors it was never asked to rebuild (#2365).
+        # Outcome: nothing is deleted; the caller gets both sizes, the projects that
+        #   would lose data, and the commands that actually rebuild.
+        stored_storage = await vector_index.stored_storage()
+        if (
+            stored_storage is not None
+            and stored_storage.dimensions != vector_index.scope.dimensions
+            and not allow_shared_storage_rebuild
+        ):
+            other_owners = await self._projects_holding_stored_vectors(stored_storage)
+            if other_owners:
+                raise VectorDimensionsMismatchError(
+                    "SQLite vector storage holds "
+                    f"{stored_storage.dimensions}-dimensional vectors, but the configured "
+                    f"embedding model produces {vector_index.scope.dimensions}. Nothing "
+                    "was deleted: this database's vector table is shared, and these still "
+                    f"hold vectors in it: {', '.join(other_owners)}. "
+                    "Rebuild every project with `bm reindex --embeddings --full` (no "
+                    "`--project`), or restore the embedding model that produced "
+                    f"{stored_storage.dimensions}-dimensional vectors."
+                )
+        await vector_index.initialize(rebuild_on_dimension_mismatch=True)
+        # The chunk manifest still needs its own upgrade after the vec storage moved,
+        # so the next _ensure_vector_tables() revalidates both.
+        self._vector_tables_initialized = False
+        self._semantic_enabled = True
+
+    async def _projects_holding_stored_vectors(self, storage: StoredVectorStorage) -> list[str]:
+        """Name every owner other than this project that still has a stored vector.
+
+        Partitioned storage carries ``project_id`` on each row. Storage from before the
+        partition-key upgrade carries none, so its rows are attributed through the chunk
+        manifest, joined on ``rowid`` the way ``_partition_existing_storage`` migrates
+        them. Either way the vec table is the source of truth, so a vector whose manifest
+        row is gone is reported as an unclaimed row instead of slipping past the guard.
+        A deliberate rebuild is a one-shot path, so a metadata-only scan with no
+        supporting index is fine.
+        """
+        if storage.partitioned:
+            owners_sql = (
+                "SELECT DISTINCT COALESCE(p.name, 'project ' || e.project_id) AS name "
+                "FROM search_vector_embeddings AS e "
+                "LEFT JOIN project AS p ON p.id = e.project_id "
+                "WHERE e.project_id != :project_id ORDER BY name"
+            )
+        else:
+            owners_sql = (
+                "SELECT DISTINCT CASE "
+                "WHEN c.project_id IS NULL THEN 'an unclaimed vector row' "
+                "ELSE COALESCE(p.name, 'project ' || c.project_id) END AS name "
+                "FROM search_vector_embeddings AS e "
+                "LEFT JOIN search_vector_chunks AS c ON c.id = e.rowid "
+                "LEFT JOIN project AS p ON p.id = c.project_id "
+                "WHERE c.project_id IS NULL OR c.project_id != :project_id "
+                "ORDER BY name"
+            )
+        async with db.scoped_session(self.session_maker) as session:
+            await self._ensure_sqlite_vec_loaded(session)
+            result = await session.execute(text(owners_sql), {"project_id": self.project_id})
+            return [str(name) for name in result.scalars().all()]
 
     @override
     async def _prepare_vector_session(self, session: AsyncSession) -> None:

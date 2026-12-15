@@ -905,7 +905,11 @@ class SearchService:
         return batch_result
 
     async def reindex_vectors(
-        self, progress_callback=None, force_full: bool = False
+        self,
+        progress_callback=None,
+        force_full: bool = False,
+        *,
+        allow_shared_storage_rebuild: bool = False,
     ) -> dict[str, Any]:
         """Rebuild vector embeddings for all entities.
 
@@ -914,6 +918,9 @@ class SearchService:
                 reporting when an entity reaches a terminal state in this run.
             force_full: When True, clear this project's derived vectors first so every
                 eligible entity re-embeds from scratch.
+            allow_shared_storage_rebuild: True only when this run re-embeds every
+                project in the database, so recreating storage shared with other local
+                projects destroys nothing this run will not rebuild.
 
         Returns:
             dict with counts, sampled errors, and the active vector index/model identity.
@@ -951,6 +958,19 @@ class SearchService:
                 "embedding_model": None,
                 "search_rows_restored": search_rows_restored,
             }
+
+        # Trigger: an operator asked for a full embedding rebuild.
+        # Why: only that explicit request may discard vectors built at another
+        #   dimension; this model cannot query them, and nothing else may drop them on
+        #   a plain reindex or index pass (#2365). It runs before the stale-row sweep
+        #   below, because that sweep reads vector storage and would otherwise fail on
+        #   the very storage the rebuild exists to replace.
+        # Outcome: mismatched storage is recreated at the configured size first, while
+        #   matching storage is untouched and other projects keep their vectors.
+        if force_full:
+            await self.repository.rebuild_mismatched_vector_storage(
+                allow_shared_storage_rebuild=allow_shared_storage_rebuild
+            )
 
         # Clean up stale rows in search_index and search_vector_chunks
         # that reference entity_ids no longer in the entity table

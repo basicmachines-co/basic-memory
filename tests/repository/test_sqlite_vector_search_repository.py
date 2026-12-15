@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, cast
+from typing import Any, cast, override
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -26,7 +26,10 @@ from basic_memory.repository.search_index_row import SearchIndexRow
 from basic_memory.repository import search_reader as search_reader_module
 from basic_memory.repository.search_reader import CandidateWindow, SemanticSearch
 from basic_memory.repository.search_scope import ProjectScope
-from basic_memory.repository.semantic_errors import SemanticVectorIndexExtensionError
+from basic_memory.repository.semantic_errors import (
+    SemanticVectorIndexExtensionError,
+    VectorDimensionsMismatchError,
+)
 from basic_memory.repository.semantic_vector_index import (
     VectorAdmission,
     VectorDeletion,
@@ -44,7 +47,11 @@ from basic_memory.repository.semantic_vector_sync import (
 from basic_memory.repository.sqlite_search_repository import SQLiteSearchRepository
 from basic_memory.repository import sqlite_vec_index as sqlite_vec_index_module
 from basic_memory.repository.semantic_vector_index_factory import build_vector_index_scope
-from basic_memory.repository.sqlite_vec_index import SQLITE_VEC_MAX_K, SQLiteVecIndex
+from basic_memory.repository.sqlite_vec_index import (
+    SQLITE_VEC_MAX_K,
+    SQLiteVecIndex,
+    StoredVectorStorage,
+)
 from basic_memory.schemas.search import SearchItemType, SearchRetrievalMode
 
 
@@ -79,6 +86,21 @@ class StubEmbeddingProviderV2(StubEmbeddingProvider):
     """Same vectors, different model identity to force resync."""
 
     model_name = "stub-v2"
+
+
+class WideEmbeddingProvider(StubEmbeddingProvider):
+    """The same deterministic vectors, padded to eight dimensions."""
+
+    model_name = "stub-wide"
+    dimensions = 8
+
+    @override
+    async def embed_query(self, text: str) -> list[float]:
+        return [*super()._vectorize(text), 0.0, 0.0, 0.0, 0.0]
+
+    @override
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [[*StubEmbeddingProvider._vectorize(text), 0.0, 0.0, 0.0, 0.0] for text in texts]
 
 
 class RecordingVectorIndex:
@@ -2728,3 +2750,400 @@ async def test_external_finalize_batches_above_expression_depth_limit(search_rep
     # Only the row whose generation moved on keeps its manifest row and vector.
     assert await _manifest_status_counts(search_repository, 2210) == {"ready": 1}
     assert list(adapter.records) == [VectorKey(entity_id=2210, chunk_key=expected[0].chunk_key)]
+
+
+async def _vector_storage_snapshot(
+    search_repository: SQLiteSearchRepository,
+    *,
+    partitioned: bool = True,
+) -> tuple[str, list[tuple[int, ...]], list[tuple[int, str, str]]]:
+    """Read vec storage's declaration, its rows, and each manifest identity/status.
+
+    Storage from before the partition-key upgrade has no ``project_id`` column, so its
+    rows are read by ``rowid`` alone.
+    """
+    async with db.scoped_session(search_repository.session_maker) as session:
+        await search_repository._ensure_sqlite_vec_loaded(session)
+        vector_sql = (
+            await session.execute(
+                text(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'search_vector_embeddings'"
+                )
+            )
+        ).scalar()
+        vector_rows = (
+            (
+                await session.execute(
+                    text(
+                        "SELECT rowid, project_id FROM search_vector_embeddings ORDER BY rowid"
+                        if partitioned
+                        else "SELECT rowid FROM search_vector_embeddings ORDER BY rowid"
+                    )
+                )
+            )
+            .mappings()
+            .all()
+        )
+        vectors: list[tuple[int, ...]] = (
+            [(int(row["rowid"]), int(row["project_id"])) for row in vector_rows]
+            if partitioned
+            else [(int(row["rowid"]),) for row in vector_rows]
+        )
+        chunks = [
+            (int(row["id"]), str(row["chunk_key"]), str(row["embedding_status"]))
+            for row in (
+                await session.execute(
+                    text(
+                        "SELECT id, chunk_key, embedding_status FROM search_vector_chunks "
+                        "ORDER BY id"
+                    )
+                )
+            )
+            .mappings()
+            .all()
+        ]
+    return str(vector_sql or ""), vectors, chunks
+
+
+@pytest.mark.asyncio
+async def test_sqlite_vec_dimension_mismatch_preserves_vectors_and_names_both_dimensions(
+    search_repository,
+):
+    """A model swap must cost no vectors: initialization reports it instead (#2365).
+
+    Initializing used to drop vec storage and flip every project's manifest rows to
+    pending whenever the configured dimension differed from the table's. A search-only
+    reindex never embeds anything, so a 1024-dimensional database really did lose every
+    vector to a 384-dimensional model.
+    """
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("sqlite-vec search behavior is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    await search_repository.init_search_index()
+    index = cast(SQLiteVecIndex, search_repository._semantic_vector_index)
+    own_project = search_repository.project_id
+    other_project = own_project + 1
+    await _seed_ready_vectors(
+        search_repository,
+        index,
+        [(601, own_project, "[1,0,0,0]"), (602, other_project, "[0,1,0,0]")],
+    )
+    stored_before = await _vector_storage_snapshot(search_repository)
+    configured = search_repository._vector_dimensions
+    mismatched = SQLiteVecIndex(
+        search_repository.session_maker,
+        VectorIndexScope(namespace="test", embedding_identity="test", dimensions=configured + 4),
+    )
+
+    with pytest.raises(VectorDimensionsMismatchError) as raised:
+        await mismatched.initialize()
+
+    message = str(raised.value)
+    assert f"holds {configured}-dimensional vectors" in message
+    assert f"produces {configured + 4}" in message
+    assert "bm reindex --embeddings --full" in message
+    assert "Nothing was deleted" in message
+    # Nothing moved: same declaration, same vectors, same chunk identities and status.
+    assert await _vector_storage_snapshot(search_repository) == stored_before
+    assert stored_before[1] == [(601, own_project), (602, other_project)]
+    assert stored_before[2] == [
+        (601, "entity:601:0", "ready"),
+        (602, "entity:602:0", "ready"),
+    ]
+    # The failure left initialization unmarked, so a later call re-checks and still refuses.
+    with pytest.raises(VectorDimensionsMismatchError):
+        await mismatched.initialize()
+
+    matches = await index.search(
+        [1.0, 0.0, 0.0, 0.0], limit=5, projects=ProjectScope.single(own_project)
+    )
+    assert [match.key.entity_id for match in matches] == [601]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_vec_matching_dimensions_initialize_is_a_no_op(search_repository):
+    """Validating storage that already matches keeps every ready vector (#2365)."""
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("sqlite-vec search behavior is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    await search_repository.init_search_index()
+    index = cast(SQLiteVecIndex, search_repository._semantic_vector_index)
+    project = search_repository.project_id
+    await _seed_ready_vectors(search_repository, index, [(611, project, "[1,0,0,0]")])
+    stored_before = await _vector_storage_snapshot(search_repository)
+
+    same_dimensions = SQLiteVecIndex(
+        search_repository.session_maker,
+        build_vector_index_scope(search_repository._app_config, StubEmbeddingProvider()),
+    )
+    await same_dimensions.initialize()
+
+    assert await _vector_storage_snapshot(search_repository) == stored_before
+    matches = await same_dimensions.search(
+        [1.0, 0.0, 0.0, 0.0], limit=5, projects=ProjectScope.single(project)
+    )
+    assert [match.key.entity_id for match in matches] == [611]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_vec_initialize_creates_storage_on_a_fresh_database(search_repository):
+    """Storage that does not exist yet is created at the configured size, quietly."""
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("sqlite-vec search behavior is local SQLite-only.")
+
+    fresh = SQLiteVecIndex(
+        search_repository.session_maker,
+        VectorIndexScope(namespace="test", embedding_identity="test", dimensions=6),
+    )
+
+    assert await fresh.stored_storage() is None
+    await fresh.initialize()
+    assert await fresh.stored_storage() == StoredVectorStorage(dimensions=6, partitioned=True)
+
+    async with db.scoped_session(search_repository.session_maker) as session:
+        vector_sql = (
+            await session.execute(
+                text(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'search_vector_embeddings'"
+                )
+            )
+        ).scalar()
+        vector_rows = (
+            await session.execute(text("SELECT COUNT(*) FROM search_vector_embeddings"))
+        ).scalar()
+    assert "float[6]" in str(vector_sql)
+    assert vector_rows == 0
+
+
+@pytest.mark.asyncio
+async def test_sqlite_vec_explicit_rebuild_recreates_mismatched_storage(search_repository):
+    """The deliberate rebuild path recreates storage at the new size (#2365)."""
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("sqlite-vec search behavior is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    await search_repository.init_search_index()
+    index = cast(SQLiteVecIndex, search_repository._semantic_vector_index)
+    project = search_repository.project_id
+    await _seed_ready_vectors(search_repository, index, [(621, project, "[1,0,0,0]")])
+    wider = search_repository._vector_dimensions + 4
+    mismatched = SQLiteVecIndex(
+        search_repository.session_maker,
+        VectorIndexScope(namespace="test", embedding_identity="test", dimensions=wider),
+    )
+
+    await mismatched.initialize(rebuild_on_dimension_mismatch=True)
+
+    vector_sql, vectors, chunks = await _vector_storage_snapshot(search_repository)
+    assert f"float[{wider}]" in vector_sql
+    assert vectors == []
+    # The manifest rows survive as pending work, so the rebuild knows what to re-embed.
+    assert chunks == [(621, "entity:621:0", "pending")]
+
+    # A repository configured for the new size converges on that storage without raising.
+    _enable_semantic(search_repository, WideEmbeddingProvider())
+    await search_repository.rebuild_mismatched_vector_storage()
+    await search_repository._ensure_vector_tables()
+
+    assert await _vector_storage_snapshot(search_repository) == (vector_sql, [], chunks)
+
+
+async def _seed_neighbour_project(repository, project_repository) -> int:
+    """Create a real second project row, as another local project would be."""
+    async with db.scoped_session(repository.session_maker) as session:
+        neighbour = await project_repository.create(
+            session,
+            {
+                "name": "Neighbour Project",
+                "description": "",
+                "path": "/tmp/neighbour",
+                "is_active": True,
+                "is_default": False,
+            },
+        )
+    return neighbour.id
+
+
+@pytest.mark.asyncio
+async def test_sqlite_vec_project_rebuild_refuses_to_drop_another_projects_vectors(
+    search_repository, project_repository
+):
+    """A project-scoped rebuild must not discard a neighbour's vectors (#2365).
+
+    The vec0 table is one table for every project that shares the database, typed by a
+    single vector size. Recreating it at the configured size while another project still
+    holds vectors there deleted them, and a `bm reindex --embeddings --full --project X`
+    run only ever re-embeds X.
+    """
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("sqlite-vec search behavior is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    await search_repository.init_search_index()
+    index = cast(SQLiteVecIndex, search_repository._semantic_vector_index)
+    own_project = search_repository.project_id
+    neighbour_project = await _seed_neighbour_project(search_repository, project_repository)
+    await _seed_ready_vectors(
+        search_repository,
+        index,
+        [(631, own_project, "[1,0,0,0]"), (632, neighbour_project, "[0,1,0,0]")],
+    )
+    stored_before = await _vector_storage_snapshot(search_repository)
+
+    _enable_semantic(search_repository, WideEmbeddingProvider())
+
+    with pytest.raises(VectorDimensionsMismatchError) as raised:
+        await search_repository.rebuild_mismatched_vector_storage()
+
+    message = str(raised.value)
+    assert "holds 4-dimensional vectors" in message
+    assert "produces 8" in message
+    assert "Neighbour Project" in message
+    assert "Nothing was deleted" in message
+    assert "bm reindex --embeddings --full" in message
+    # Nothing moved: same declaration, both projects' vectors, same chunk identities.
+    assert await _vector_storage_snapshot(search_repository) == stored_before
+    assert stored_before[1] == [(631, own_project), (632, neighbour_project)]
+    assert stored_before[2] == [
+        (631, "entity:631:0", "ready"),
+        (632, "entity:632:0", "ready"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_vec_legacy_storage_refuses_to_drop_another_projects_vectors(
+    search_repository, project_repository
+):
+    """Pre-#1558 storage has no project_id column, so owners come from the manifest.
+
+    A database last opened before the partition-key upgrade stores
+    ``vec0(embedding float[N], +source_hash text)``. Reading ``project_id`` off that
+    table raised ``no such column: e.project_id``, so the guard's refusal never reached
+    the operator and the project-scoped command died with a traceback on exactly the
+    databases it exists for.
+    """
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("sqlite-vec search behavior is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    await search_repository.init_search_index()
+    index = cast(SQLiteVecIndex, search_repository._semantic_vector_index)
+    own_project = search_repository.project_id
+    neighbour_project = await _seed_neighbour_project(search_repository, project_repository)
+    dimensions = search_repository._vector_dimensions
+
+    # The declaration a pre-partition-key database has on disk.
+    async with db.scoped_session(search_repository.session_maker) as session:
+        await index._ensure_loaded(session)
+        await session.execute(text("DROP TABLE search_vector_embeddings"))
+        await session.execute(
+            text(
+                "CREATE VIRTUAL TABLE search_vector_embeddings USING vec0("
+                f"embedding float[{dimensions}], +source_hash text)"
+            )
+        )
+        await session.commit()
+    await _seed_ready_vectors(
+        search_repository,
+        index,
+        [(661, own_project, "[1,0,0,0]"), (662, neighbour_project, "[0,1,0,0]")],
+        partitioned=False,
+    )
+    # A vector whose manifest row is gone names no owner, so it blocks the rebuild too.
+    async with db.scoped_session(search_repository.session_maker) as session:
+        await session.execute(
+            text(
+                "INSERT INTO search_vector_embeddings (rowid, embedding, source_hash) "
+                "VALUES (669, '[0,0,1,0]', 'unclaimed')"
+            )
+        )
+        await session.commit()
+    stored_before = await _vector_storage_snapshot(search_repository, partitioned=False)
+
+    _enable_semantic(search_repository, WideEmbeddingProvider())
+
+    with pytest.raises(VectorDimensionsMismatchError) as raised:
+        await search_repository.rebuild_mismatched_vector_storage()
+
+    message = str(raised.value)
+    assert "holds 4-dimensional vectors" in message
+    assert "produces 8" in message
+    assert "Neighbour Project" in message
+    assert "an unclaimed vector row" in message
+    assert "Nothing was deleted" in message
+    assert "bm reindex --embeddings --full" in message
+    # Nothing moved: the unpartitioned declaration, all three vectors, both statuses.
+    assert (await _vector_storage_snapshot(search_repository, partitioned=False)) == stored_before
+    assert stored_before[1] == [(661,), (662,), (669,)]
+    assert stored_before[2] == [
+        (661, "entity:661:0", "ready"),
+        (662, "entity:662:0", "ready"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_vec_database_wide_rebuild_may_recreate_shared_storage(
+    search_repository, project_repository
+):
+    """A run that re-embeds every project may recreate the shared storage (#2365).
+
+    `bm reindex --embeddings --full` with no `--project` walks every local project, so
+    recreating storage is what it is for: the neighbour's manifest rows become pending
+    work it re-embeds, rather than vectors silently dropped behind its back.
+    """
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("sqlite-vec search behavior is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    await search_repository.init_search_index()
+    index = cast(SQLiteVecIndex, search_repository._semantic_vector_index)
+    own_project = search_repository.project_id
+    neighbour_project = await _seed_neighbour_project(search_repository, project_repository)
+    await _seed_ready_vectors(
+        search_repository,
+        index,
+        [(641, own_project, "[1,0,0,0]"), (642, neighbour_project, "[0,1,0,0]")],
+    )
+
+    _enable_semantic(search_repository, WideEmbeddingProvider())
+    await search_repository.rebuild_mismatched_vector_storage(allow_shared_storage_rebuild=True)
+
+    vector_sql, vectors, chunks = await _vector_storage_snapshot(search_repository)
+    assert "float[8]" in vector_sql
+    assert vectors == []
+    # Both projects are owed a re-embed, so neither silently loses its manifest rows.
+    assert chunks == [
+        (641, "entity:641:0", "pending"),
+        (642, "entity:642:0", "pending"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_vec_scoped_rebuild_recreates_storage_when_no_other_project_holds_vectors(
+    search_repository,
+):
+    """A lone project's own rebuild is deliberate, so it may recreate storage (#2365).
+
+    Nothing else holds vectors in the shared table, so there is no neighbour's data to
+    protect and the project-scoped `--full` rebuild proceeds.
+    """
+    if not isinstance(search_repository, SQLiteSearchRepository):
+        pytest.skip("sqlite-vec search behavior is local SQLite-only.")
+
+    _enable_semantic(search_repository)
+    await search_repository.init_search_index()
+    index = cast(SQLiteVecIndex, search_repository._semantic_vector_index)
+    project = search_repository.project_id
+    await _seed_ready_vectors(search_repository, index, [(651, project, "[1,0,0,0]")])
+
+    _enable_semantic(search_repository, WideEmbeddingProvider())
+    await search_repository.rebuild_mismatched_vector_storage()
+
+    vector_sql, vectors, chunks = await _vector_storage_snapshot(search_repository)
+    assert "float[8]" in vector_sql
+    assert vectors == []
+    assert chunks == [(651, "entity:651:0", "pending")]
