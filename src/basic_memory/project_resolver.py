@@ -116,12 +116,24 @@ class ProjectResolver:
         """Resolve project, raising an error if not resolved."""
         result = self.resolve(project)
         if not result.is_resolved:
-            msg = error_message or (
-                "No project specified. Either set 'default_project' in config, "
-                "or provide a 'project' argument."
-            )
+            msg = error_message or no_project_selected_message()
             raise ValueError(msg)
         return result
+
+
+def no_project_selected_message() -> str:
+    """The actionable error for a call that omitted its project and has no default.
+
+    Local config is read only on this failure path, to name the projects the
+    caller could pass. Nothing is inferred from it: the list is an aid to the
+    person choosing, never a candidate the resolver would pick on its own.
+    """
+    available = ", ".join(sorted(name for name, _ in local_config_spellings()))
+    return (
+        "No project specified and no default project configured. Pass a project "
+        f"(available: {available or 'none configured'}) with 'project=' or '--project', "
+        "or run `bm project default <name>`."
+    )
 
 
 def local_config_spellings() -> list[tuple[str, str]]:

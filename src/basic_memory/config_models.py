@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import override, TYPE_CHECKING, Annotated, Any, ClassVar, Dict, Literal, Optional, List
 
 from loguru import logger
-from pydantic import AliasChoices, BaseModel, Field, TypeAdapter, model_validator
+from pydantic import AliasChoices, BaseModel, Field, TypeAdapter, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from basic_memory.config_migrations import (
@@ -234,8 +234,24 @@ class BasicMemoryConfig(BaseSettings):
     )
     default_project: Optional[str] = Field(
         default=None,
-        description="Name of the default project to use. When set, acts as fallback when no project parameter is specified. Set to null to disable automatic project resolution.",
+        description=(
+            "Name of the project to use when a call omits one. Only a value the user "
+            "configured locally is honored; nothing is selected automatically, and null "
+            "means a call without a project fails with a project selection error."
+        ),
     )
+
+    @field_validator("default_project", mode="before")
+    @classmethod
+    def _normalize_blank_default_project(cls, value: Any) -> Any:
+        """Read a blank default as "no default" rather than an unaddressable name."""
+        # Trigger: default_project is an empty or whitespace-only string.
+        # Why: a blank value can never name a project, and leaving it in place would
+        #      surface as a lookup miss instead of an honest "no default configured".
+        # Outcome: blank loads as None; a non-blank stale name is left untouched.
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     # overridden by ~/.basic-memory/config.json
     log_level: str = "INFO"
@@ -1047,7 +1063,11 @@ class BasicMemoryConfig(BaseSettings):
 
     @override
     def model_post_init(self, __context: Any) -> None:
-        """Ensure configuration is valid after initialization."""
+        """Ensure configuration is valid after initialization.
+
+        No default project is ever chosen here: the preference is opt-in and
+        local, so an unconfigured config simply has none.
+        """
         # Skip default-project seeding only for cloud/stateless deployments, where
         # projects are discovered from the database per tenant. See
         # skip_local_initialization for why this is not gated on the Postgres
@@ -1055,27 +1075,6 @@ class BasicMemoryConfig(BaseSettings):
         # (missed BASIC_MEMORY_CLOUD_MODE deployments).
         if self.skip_local_initialization:
             return
-
-        # Trigger: no projects configured (fresh install or empty config)
-        # Why: every config needs at least one project to be functional
-        # Outcome: creates "main" project using BASIC_MEMORY_HOME or ~/basic-memory
-        if not self.projects:
-            self.projects["main"] = ProjectEntry(
-                path=str(Path(os.getenv("BASIC_MEMORY_HOME", Path.home() / "basic-memory")))
-            )
-
-        # Trigger: default_project was not explicitly provided in the input data
-        #          (config file omitted the key, or BasicMemoryConfig() called with no args)
-        # Why: callers like get_project_config() expect a valid project name;
-        #      but explicit None (discovery mode) must be preserved
-        # Outcome: sets default_project to the first available project
-        if "default_project" not in self.model_fields_set:
-            self.default_project = next(iter(self.projects.keys()))
-        # Trigger: default_project was explicitly set but references a non-existent project
-        # Why: project may have been removed or renamed since config was saved
-        # Outcome: corrects to the first available project
-        elif self.default_project is not None and self.default_project not in self.projects:
-            self.default_project = next(iter(self.projects.keys()))
 
     @property
     def app_database_path(self) -> Path:
@@ -1244,3 +1243,20 @@ class BasicMemoryConfig(BaseSettings):
             normalized_embedding_model_name(self.semantic_embedding_model),
             self.semantic_min_similarity,
         )
+
+
+def bootstrap_default_project(config: BasicMemoryConfig) -> None:
+    """Seed the ``main`` project into a config that has no projects at all.
+
+    A first run needs somewhere to write notes, so ``main`` is created from
+    BASIC_MEMORY_HOME (or ``~/basic-memory``). This is deliberately not part of
+    ``model_post_init``: doing it there would resurrect ``main`` on the next load
+    after a person deleted their last project. Only the no-config-file bootstrap
+    in ``ConfigManager.load_config`` seeds it, and the seeded config carries no
+    default project.
+    """
+    if config.projects:
+        return
+    config.projects["main"] = ProjectEntry(
+        path=str(Path(os.getenv("BASIC_MEMORY_HOME", Path.home() / "basic-memory")))
+    )

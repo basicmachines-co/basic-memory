@@ -12,6 +12,12 @@ from basic_memory.mcp.prompts.search import search_prompt
 from basic_memory.mcp.prompts.continue_conversation import continue_conversation
 
 
+@pytest.fixture(autouse=True)
+def configured_default_project(monkeypatch):
+    """Prompts route to the active project; nothing selects one automatically."""
+    monkeypatch.setenv("BASIC_MEMORY_DEFAULT_PROJECT", "test-project")
+
+
 # --- search_prompt ---
 
 

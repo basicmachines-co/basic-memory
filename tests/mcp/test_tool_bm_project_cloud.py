@@ -233,7 +233,9 @@ async def test_list_json_carries_workspace_metadata(hosted):
     result = await bm_project_list(output_format="json")
 
     assert isinstance(result, dict)
-    assert result["default_project"] == "personal-main"
+    # Cloud lists no default: no local preference exists there, and a workspace or
+    # project `is_default` flag is another client's state (no implicit DB default).
+    assert result["default_project"] is None
     by_name = {project["name"]: project for project in result["projects"]}
     assert set(by_name) == {"personal-main", "cloud-proj"}
     assert {

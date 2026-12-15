@@ -48,6 +48,19 @@ def _search_result(*titles: str) -> dict[str, Any]:
 def bm_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "bm-home"
     monkeypatch.setenv("BASIC_MEMORY_CONFIG_DIR", str(home))
+    # A configured install names its default explicitly; nothing is selected for it.
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "main").mkdir(exist_ok=True)
+    (home / "config.json").write_text(
+        json.dumps(
+            {
+                "env": "dev",
+                "projects": {"main": {"path": str(home / "main")}},
+                "default_project": "main",
+            }
+        ),
+        encoding="utf-8",
+    )
     return home
 
 

@@ -44,7 +44,15 @@ def test_chatgpt_import_visits_each_mapping_key_once(tmp_path: Path, cycle: str)
     # event loop or leaving an import worker running after the regression fails.
     result = subprocess.run(
         [sys.executable, "-m", "basic_memory.cli.main", "import", "chatgpt", str(export)],
-        env={**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)},
+        env={
+            **os.environ,
+            "HOME": str(tmp_path),
+            "USERPROFILE": str(tmp_path),
+            # The isolated HOME has no config.json, so bootstrap seeds 'main' with
+            # no local default preference. The importer needs one to pick a
+            # project; supply it explicitly here.
+            "BASIC_MEMORY_DEFAULT_PROJECT": "main",
+        },
         capture_output=True,
         text=True,
         # Output is UTF-8; Windows would decode it with the cp1252 locale codec.

@@ -64,7 +64,7 @@ async def test_initialize_database_raises_on_invalid_postgres_config(
 
 
 @pytest.mark.asyncio
-async def test_reconcile_projects_with_config_creates_projects_and_default(
+async def test_reconcile_projects_with_config_creates_projects_without_a_db_default(
     app_config: BasicMemoryConfig, config_manager, config_home
 ):
     await db.shutdown_db()
@@ -102,9 +102,9 @@ async def test_reconcile_projects_with_config_creates_projects_and_default(
             names = {p.name for p in active}
             assert names.issuperset({"proj-a", "proj-b"})
 
-            default = await repo.get_default_project(session)
-            assert default is not None
-            assert default.name == "proj-b"
+            # The default is a local preference: reconciliation creates the
+            # projects but never mirrors the preference into the database.
+            assert await repo.get_default_project(session) is None
     finally:
         await db.shutdown_db()
 

@@ -71,7 +71,10 @@ def test_session_start_never_imports_the_mcp_tool_stack(tmp_path: Path) -> None:
         "import asyncio, sys, time\n"
         "from basic_memory.cli.commands import hook\n"
         "from basic_memory.config import ConfigManager\n"
-        "project = ConfigManager().config.default_project\n"
+        # The probe names its project: nothing selects one automatically, and a
+        # fresh home's bootstrapped `main` is what a person would pass.
+        "ConfigManager().load_config()\n"
+        "project = 'main'\n"
         "started = time.perf_counter()\n"
         "result = asyncio.run(hook._search_notes(project=project, note_types=['decision']))\n"
         "print(f'search took {time.perf_counter() - started:.2f}s', file=sys.stderr)\n"

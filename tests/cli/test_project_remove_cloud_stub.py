@@ -105,6 +105,55 @@ def test_removing_a_cloud_project_drops_its_local_routing_entry(runner, config_f
     assert "main" in projects, "unrelated entries must survive"
 
 
+def test_removing_the_default_cloud_project_clears_the_default(
+    tmp_path, monkeypatch, runner, cloud_delete
+):
+    """The stub is the local default: the entry and the preference both go, together."""
+    config_file = _write_config(
+        tmp_path,
+        monkeypatch,
+        {
+            "main": {"path": str(tmp_path / "main"), "mode": "local"},
+            "openclaw-demo": {"path": "", "mode": "cloud", "workspace_id": "team-drew"},
+        },
+    )
+    config = json.loads(config_file.read_text())
+    config["default_project"] = "openclaw-demo"
+    config_file.write_text(json.dumps(config, indent=2))
+    # The shared CLI fixture sets an env default; this test is about the file's
+    # own preference, and an env override is not persisted on save.
+    monkeypatch.delenv("BASIC_MEMORY_DEFAULT_PROJECT", raising=False)
+
+    result = runner.invoke(app, ["project", "remove", "openclaw-demo", "--yes"])
+
+    assert result.exit_code == 0, result.stdout
+    stored = json.loads(config_file.read_text())
+    assert "openclaw-demo" not in stored["projects"]
+    assert "main" in stored["projects"]
+    assert stored["default_project"] is None
+    assert "No default project is configured" in _flat(result.stdout)
+
+
+def test_removing_a_cloud_stub_keeps_the_stored_default_under_an_env_default(
+    monkeypatch, runner, config_file, cloud_delete
+):
+    """#2368: the env names the stub, but the file's default is `main`, so `main` stays."""
+    from basic_memory import config as config_module
+
+    monkeypatch.setenv("BASIC_MEMORY_DEFAULT_PROJECT", "openclaw-demo")
+    config_module._CONFIG_CACHE = None
+    config_module._CONFIG_MTIME = None
+    config_module._CONFIG_SIZE = None
+
+    result = runner.invoke(app, ["project", "remove", "openclaw-demo", "--yes"])
+
+    assert result.exit_code == 0, result.stdout
+    stored = json.loads(config_file.read_text())
+    assert "openclaw-demo" not in stored["projects"]
+    assert stored["default_project"] == "main"
+    assert "No default project is configured" not in _flat(result.stdout)
+
+
 def test_permalink_form_of_the_name_still_finds_the_entry(
     tmp_path, monkeypatch, runner, cloud_delete
 ):

@@ -32,6 +32,9 @@ def test_bm_schema_validate_exits_cleanly(tmp_path):
         BASIC_MEMORY_HOME=str(home / "basic-memory"),
         BASIC_MEMORY_CONFIG_DIR=str(home / ".basic-memory"),
         BASIC_MEMORY_NO_PROMOS="1",
+        # The command works in one project, and nothing selects one automatically:
+        # the env override is the explicit local default for this profile.
+        BASIC_MEMORY_DEFAULT_PROJECT="main",
     )
     result = subprocess.run(
         ["uv", "run", "bm", "schema", "validate", "--json", "--local"],

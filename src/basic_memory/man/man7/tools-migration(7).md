@@ -112,9 +112,9 @@ JSON result with `--json`.
 | `bm tail` | removed; use `bm tool recent` |
 | `--plain`, Rich tables, JSON when piped | removed; text result by default, `--json` for JSON |
 | `--project-id UUID` | `--project UUID` |
-| no `--project` with several projects: refused | the configured default project |
+| no `--project` with several projects: refused | the configured default project, or a selection error when none is configured |
 | `<project>/path` routes to that project by itself | pass `--project <project>`; the whole path is inside it, so drop the prefix: a leading folder is a folder, even one named like the project |
-| `bm ls /` lists the projects | lists the default project's root; `bm project list` lists projects |
+| `bm ls /` lists the projects | lists the named or default project's root; `bm project list` lists projects |
 | `bm cat --lines` with `--no-frontmatter` counts body lines | `--lines` always counts the whole file, frontmatter included; `--frontmatter` applies to whole-note reads |
 | `bm head --frontmatter/--no-frontmatter` | removed; `head` reads lines 1-N of the file |
 | `bm grep -C/--context-lines N` | `bm grep -C/--lines N` |

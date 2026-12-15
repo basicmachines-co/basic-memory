@@ -71,6 +71,37 @@ class TestProjectResolver:
         with pytest.raises(ValueError, match="No project specified"):
             resolver.require_project()
 
+    def test_require_project_without_a_default_is_actionable(self, config_manager):
+        """The refusal names the projects to pass and how to configure a default."""
+        config = config_manager.load_config()
+        config.default_project = None
+        config.projects = {}
+        config_manager.save_config(config)
+
+        resolver = ProjectResolver(default_project=None)
+
+        with pytest.raises(ValueError) as exc_info:
+            resolver.require_project()
+
+        message = str(exc_info.value)
+        assert "no default project configured" in message
+        assert "bm project default" in message
+        assert "none configured" in message
+
+    def test_require_project_lists_the_local_projects(self, config_manager):
+        """A refusal names the projects already configured, so a caller can just pass one."""
+        config = config_manager.load_config()
+        config.default_project = None
+        config.projects = {"alpha": ProjectEntry(path="/tmp/alpha")}
+        config_manager.save_config(config)
+
+        resolver = ProjectResolver(default_project=None)
+
+        with pytest.raises(ValueError) as exc_info:
+            resolver.require_project()
+
+        assert "alpha" in str(exc_info.value)
+
     def test_require_project_custom_error_message(self):
         """require_project uses custom error message."""
         resolver = ProjectResolver(default_project=None)

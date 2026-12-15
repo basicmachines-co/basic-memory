@@ -418,6 +418,6 @@ basic-memory project info my-project --cloud
 Key behaviors:
 - The local MCP server (`basic-memory mcp`) automatically uses local routing
 - This allows simultaneous use of local Claude Desktop and cloud-based clients
-- Some commands (like `project default`, `project move`) require `--local` in cloud mode since they modify local configuration
+- Some commands (like `project move`) require `--local` in cloud mode since they modify local configuration
 - Environment variable `BASIC_MEMORY_FORCE_LOCAL=true` forces local routing globally
 - Per-project cloud routing via API key works independently of global cloud mode

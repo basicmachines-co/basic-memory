@@ -197,21 +197,14 @@ class ProjectService:
         """
         return self.config_manager.default_project
 
-    async def get_default_project_name(self) -> str:
-        """Get the default project name, falling back to the database.
+    async def get_default_project_name(self) -> str | None:
+        """Get the locally configured default project name, if any.
 
-        ConfigManager reads from the local config file, which doesn't exist
-        in cloud mode. When it returns None, fall back to the is_default
-        flag stored in the database.
+        Only the local preference counts. There is deliberately no database
+        fallback: an `is_default` flag left by an older version or another
+        client must not select a project behind the user's back.
         """
-        default = self.config_manager.default_project
-        if default is not None:
-            return default
-        async with db.scoped_session(self.session_maker) as session:
-            db_default = await self.repository.get_default_project(session)
-        if db_default is not None:
-            return db_default.name
-        raise ValueError("No default project configured")
+        return self.config_manager.default_project
 
     @property
     def current_project(self) -> Optional[str]:
@@ -279,7 +272,7 @@ class ProjectService:
         Args:
             name: The name of the project
             path: The file path to the project directory
-            set_default: Whether to set this project as the default
+            set_default: Whether to record this project as the local default
 
         Raises:
             ValueError: If the project already exists, the name has no permalink,
@@ -392,51 +385,17 @@ class ProjectService:
                 "path": resolved_path,
                 "permalink": sanitized_name,
                 "is_active": True,
-                # Don't set is_default=False to avoid UNIQUE constraint issues
-                # Let it default to NULL, only set to True when explicitly making default
+                # Leave the legacy is_default column NULL: the default is the
+                # local preference in config, and nothing writes this flag.
             }
-            created_project = await self.repository.create(session, project_data)
+            await self.repository.create(session, project_data)
 
-            # If this should be the default project, ensure only one default exists
-            if set_default:
-                await self.repository.set_as_default(session, created_project.id)
-                self.config_manager.set_default_project(name)
-                logger.info(f"Project '{name}' set as default")
-            else:
-                config_default = self.config_manager.default_project
-                if config_default is not None:
-                    db_default_project = await self.repository.get_by_name(session, config_default)
-                    if db_default_project is None:
-                        # Trigger: config names a default project that has no database row
-                        #      (the fresh-config wedge from issue #974).
-                        # Why: synchronize_projects treats an existing database default as
-                        #      authoritative, so a surviving default must win over promoting
-                        #      the just-added project. set_default_project raises for names
-                        #      absent from config — and reconciliation deletes such rows —
-                        #      so a database default unknown to config cannot be repointed to.
-                        # Outcome: config is repointed at a usable database default when one
-                        #      exists; otherwise the added project becomes the default.
-                        db_default = await self.repository.get_default_project(session)
-                        if (
-                            db_default is not None
-                            and self.config_manager.get_project(db_default.name)[0] is not None
-                        ):
-                            self.config_manager.set_default_project(db_default.name)
-                            logger.info(
-                                "Repointed config default from missing '%s' at existing "
-                                "database default '%s'",
-                                config_default,
-                                db_default.name,
-                            )
-                        else:
-                            await self.repository.set_as_default(session, created_project.id)
-                            self.config_manager.set_default_project(name)
-                            logger.info(
-                                "Promoted project '%s' to default because configured default '%s' "
-                                "is missing from database",
-                                name,
-                                config_default,
-                            )
+        # The default is the local user's configured preference, not a shared
+        # database flag. Written only after the session above commits, so a
+        # failed add never leaves a preference naming a project that is not there.
+        if set_default:
+            self.config_manager.set_default_project(name)
+            logger.info(f"Project '{name}' set as default")
 
         logger.info(f"Project '{name}' added at {resolved_path}")
         # External edits to the new project are indexed once the watcher attaches it.
@@ -456,7 +415,7 @@ class ProjectService:
             "complete" when the directory is gone, "failed" when it remains.
 
         Raises:
-            ValueError: If the project doesn't exist or is the default project
+            ValueError: If the project doesn't exist
         """
         if not self.repository:  # pragma: no cover
             raise ValueError("Repository is required for remove_project")
@@ -470,16 +429,8 @@ class ProjectService:
                 raise ValueError(f"Project '{name}' not found")  # pragma: no cover
 
             project_id = project.id
+            project_name = project.name
             project_path = project.path
-
-            # Check if project is default
-            # In cloud mode: database is source of truth
-            # In local mode: also check config file
-            is_default = project.is_default
-            if self.config_manager.config.database_backend != DatabaseBackend.POSTGRES:
-                is_default = is_default or name == self.config_manager.config.default_project
-            if is_default:
-                raise ValueError(f"Cannot remove the default project '{name}'")  # pragma: no cover
 
         search_repository = self._project_search_repository(project_id)
 
@@ -495,17 +446,24 @@ class ProjectService:
                 session=session,
             )
 
-            # Remove from config if it exists there (may not exist in cloud mode)
-            try:
-                self.config_manager.remove_project(name)
-            except ValueError:  # pragma: no cover
-                # Project not in config - that's OK in cloud mode, continue with database deletion
-                logger.debug(  # pragma: no cover
-                    f"Project '{name}' not found in config, removing from database only"
-                )
-
             # Remove from database
             await self.repository.delete(session, project_id)
+
+        # Remove from config if it exists there (may not exist in cloud mode).
+        # Trigger: the database delete committed above.
+        # Why: the local entry is the source of truth for reconciliation, so
+        #   clearing it before the commit would forget the project even when that
+        #   delete failed, and editing config from inside the transaction makes
+        #   the on-disk preference depend on an uncommitted outcome.
+        # Outcome: the local preference (and the entry it named) is cleared only
+        #   after a successful removal, by the row's canonical name.
+        try:
+            self.config_manager.remove_project(project_name)
+        except ValueError:  # pragma: no cover
+            # Project not in config - that's OK in cloud mode, continue
+            logger.debug(  # pragma: no cover
+                f"Project '{name}' not found in config, removed from database only"
+            )
 
         logger.info(f"Project '{name}' removed from configuration and database")
 
@@ -530,7 +488,11 @@ class ProjectService:
         return "complete"
 
     async def set_default_project(self, name: str) -> None:
-        """Set the default project in configuration and database.
+        """Record the local default project preference for this user.
+
+        The preference lives in config, which is the single authority for what
+        "default" means: no database flag is written, so one teammate's choice
+        never redirects another's calls.
 
         Args:
             name: The name of the project to set as default
@@ -549,58 +511,11 @@ class ProjectService:
             if not project:
                 raise ValueError(f"Project '{name}' not found")
 
-            # Update database
-            await self.repository.set_as_default(session, project.id)
-
-        # Keep config and database default project in sync for all backends.
+        # Written after the validation session closes, so a rejected name never
+        # reaches disk as a preference.
         self.config_manager.set_default_project(name)
 
-        logger.info(f"Project '{name}' set as default in configuration and database")
-
-    async def _ensure_single_default_project(self, session: AsyncSession) -> None:
-        """Ensure only one project has is_default=True.
-
-        This method validates the database state and fixes any issues where
-        multiple projects might have is_default=True or no project is marked as default.
-        """
-        if not self.repository:
-            raise ValueError(
-                "Repository is required for _ensure_single_default_project"
-            )  # pragma: no cover
-
-        # Get all projects with is_default=True
-        db_projects = await self.repository.find_all(session)
-        default_projects = [p for p in db_projects if p.is_default is True]
-
-        if len(default_projects) > 1:  # pragma: no cover
-            # Multiple defaults found - fix by keeping the first one and clearing others
-            # This is defensive code that should rarely execute due to business logic enforcement
-            logger.warning(  # pragma: no cover
-                f"Found {len(default_projects)} projects with is_default=True, fixing..."
-            )
-            keep_default = default_projects[0]  # pragma: no cover
-
-            # Clear all defaults first, then set only the first one as default
-            await self.repository.set_as_default(session, keep_default.id)  # pragma: no cover
-
-            logger.info(
-                f"Fixed default project conflicts, kept '{keep_default.name}' as default"
-            )  # pragma: no cover
-
-        elif len(default_projects) == 0:  # pragma: no cover
-            # No default project - set the config default as default
-            # This is defensive code for edge cases where no default exists
-            config_default = self.config_manager.default_project  # pragma: no cover
-            config_project = (
-                await self.repository.get_by_name(session, config_default)
-                if config_default
-                else None
-            )  # pragma: no cover
-            if config_project:  # pragma: no cover
-                await self.repository.set_as_default(session, config_project.id)  # pragma: no cover
-                logger.info(
-                    f"Set '{config_default}' as default project (was missing)"
-                )  # pragma: no cover
+        logger.info(f"Project '{name}' set as the local default")
 
     async def synchronize_projects(self) -> None:  # pragma: no cover
         """Synchronize projects between database and configuration.
@@ -627,9 +542,8 @@ class ProjectService:
             if normalized_name != name:
                 logger.info(f"Normalizing project name in config: '{name}' -> '{normalized_name}'")
                 config_updated = True
-                # The default must follow its key: config validation resets a
-                # default that no longer matches a project key to the first
-                # project, which would silently replace a cloud default.
+                # The default must follow its key; a config naming the pre-normalized
+                # spelling would otherwise address a project config no longer has.
                 if config.default_project == name:
                     config.default_project = normalized_name
 
@@ -693,33 +607,6 @@ class ProjectService:
                         session=session,
                     )
                     await self.repository.delete(session, project.id)
-
-            # Ensure database default project state is consistent
-            await self._ensure_single_default_project(session)
-
-            # Make sure default project is synchronized between config and database
-            db_default = await self.repository.get_default_project(session)
-            config_default = self.config_manager.default_project
-            config_default_entry = (
-                config_project_names.get(config_default) if config_default else None
-            )
-
-            # Trigger: the configured default is cloud-only (no local sync copy).
-            # Why: it has no local row by design, so the database default is only
-            #      the local fallback and must not overwrite the user's choice.
-            # Outcome: config keeps the cloud default; the DB default stays local.
-            if config_default_entry is not None and _is_cloud_only(config_default_entry):
-                pass
-            elif db_default and db_default.name != config_default:
-                # Update config to match DB default
-                logger.info(f"Updating default project in config to '{db_default.name}'")
-                self.config_manager.set_default_project(db_default.name)
-            elif not db_default and config_default:
-                # Update DB to match config default (if the project exists)
-                project = await self.repository.get_by_name(session, config_default)
-                if project:
-                    logger.info(f"Updating default project in database to '{config_default}'")
-                    await self.repository.set_as_default(session, project.id)
 
         logger.info("Project synchronization complete")
 
@@ -839,18 +726,6 @@ class ProjectService:
                 await self.repository.update(session, project.id, project)
                 logger.info(f"Set active status for project '{name}' to {is_active}")
 
-            # If project was made inactive and it was the default, we need to pick a new default
-            if is_active is False and project.is_default:
-                # Find another active project
-                active_projects = await self.repository.get_active_projects(session)
-                if active_projects:
-                    new_default = active_projects[0]
-                    await self.repository.set_as_default(session, new_default.id)
-                    self.config_manager.set_default_project(new_default.name)
-                    logger.info(
-                        f"Changed default project to '{new_default.name}' as '{name}' was deactivated"
-                    )
-
     async def get_project_info(self, project_name: Optional[str] = None) -> ProjectInfoResponse:
         """Get comprehensive information about the specified Basic Memory project.
 
@@ -902,11 +777,6 @@ class ProjectService:
 
         # Get default project info
         default_project = self.config_manager.default_project
-        if default_project is None:
-            for project in db_projects:
-                if project.is_default:
-                    default_project = project.name
-                    break
 
         # Convert config projects to include database info
         enhanced_projects = {}
@@ -933,7 +803,7 @@ class ProjectService:
                 "path": active_db_project.path,
                 "active": active_db_project.is_active,
                 "id": active_db_project.id,
-                "is_default": bool(active_db_project.is_default),
+                "is_default": (active_db_project.name == default_project),
                 "permalink": active_db_project.permalink,
             }
 

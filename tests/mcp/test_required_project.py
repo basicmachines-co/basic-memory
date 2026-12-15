@@ -3,6 +3,7 @@
 import ast
 import importlib
 import re
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -11,6 +12,8 @@ from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 
 from basic_memory.mcp import tools
+from basic_memory.mcp.note_targets import open_project_target
+from basic_memory.mcp.project_context import ProjectPathRoute
 from basic_memory.mcp.refusals import Refusal
 
 SCOPED_TOOLS = {
@@ -82,6 +85,60 @@ async def test_discovery_and_bundled_manual_need_no_project(client, test_project
     assert test_project.name in {project["name"] for project in projects["projects"]}
     manual = await tools.bm_man(page="bm-read(3)")
     assert "bm_read" in str(manual)
+
+
+@pytest.mark.asyncio
+async def test_omitted_project_lands_in_the_local_default_preference(
+    client, test_project, second_project, config_manager
+):
+    """An omitted project follows the preference the person configured locally,
+    all the way to a real note on disk."""
+    config = config_manager.load_config()
+    config.default_project = second_project.name
+    config_manager.save_config(config)
+
+    async with open_project_target("notes/plan.md", None, None) as target:
+        assert target.project.name == second_project.name
+        assert target.route == ProjectPathRoute(
+            project=second_project.name, path="notes/plan.md", stripped=False
+        )
+
+    await tools.bm_write(
+        identifier="notes/plan.md",
+        content="Written in the preferred project",
+        project=second_project.name,
+    )
+
+    preferred_note = Path(second_project.path) / "notes" / "plan.md"
+    assert "Written in the preferred project" in preferred_note.read_text(encoding="utf-8")
+    assert not (Path(test_project.path) / "notes" / "plan.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_explicit_project_keeps_the_preferred_prefix_as_a_folder(
+    client, test_project, second_project, config_manager
+):
+    """A supplied project still settles the route: the preference never strips a
+    prefix, and the whole path stays inside the selected project."""
+    config = config_manager.load_config()
+    config.default_project = second_project.name
+    config_manager.save_config(config)
+
+    identifier = f"{second_project.name}/notes/plan.md"
+    async with open_project_target(identifier, test_project.name, None) as target:
+        assert target.project.name == test_project.name
+        assert target.route == ProjectPathRoute(
+            project=test_project.name, path=identifier, stripped=False
+        )
+
+    await tools.bm_write(
+        identifier=identifier,
+        content="Folder named after the preference",
+        project=test_project.name,
+    )
+    written = await tools.bm_read(identifier, project=test_project.name)
+
+    assert "Folder named after the preference" in str(written)
 
 
 @pytest.mark.asyncio

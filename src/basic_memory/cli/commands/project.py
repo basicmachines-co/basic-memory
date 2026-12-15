@@ -1330,28 +1330,27 @@ def remove_project(
         # refused the name as taken (#1340).
         # Outcome: the stub goes with the project — persisted before the fallible
         # filesystem cleanups below, so a failed rmtree cannot leave the remote
-        # project deleted and the stub alive. The default project is the one
-        # entry config must keep, so it is only scrubbed of sync state and the
-        # user is told how to retire it. An explicit --local hands the delete to
-        # the local service, which removes the config entry itself.
+        # project deleted and the stub alive. When the stub was the local default,
+        # the preference goes with it and the user is told no default is set now.
+        # An explicit --local hands the delete to the local service, which removes
+        # the config entry itself.
         if (
             not local
             and entry is not None
             and entry_name is not None
             and entry.mode == ProjectMode.CLOUD
         ):
-            if config.default_project == entry_name:
-                entry.local_sync_path = None
-                entry.bisync_initialized = False
-                entry.last_sync = None
+            # Trigger: the deleted stub may have been the local default.
+            # Why: the entry and the preference it named go together, and an
+            #   env override must not reach disk. The rule lives in one place.
+            # Outcome: the entry and the preference change in the one save.
+            cleared_default = config_manager.remove_project(entry_name)
+            if cleared_default:
                 console.print(
-                    f"[yellow]'{literal(entry_name)}' is still the default project in local config. "
-                    "Choose another with `bm project default <name> --local`, then run "
-                    f"`{command_hint('bm', 'project', 'remove', entry_name, '--local')}` to drop this entry.[/yellow]"
+                    f"[yellow]No default project is configured now that "
+                    f"'{literal(entry_name)}' is gone. Choose one with "
+                    "`bm project default <name> --local`.[/yellow]"
                 )
-            else:
-                del config.projects[entry_name]
-            config_manager.save_config(config)
 
         # Trigger: a cloud project with a local sync directory.
         # Why: that directory is the user's own copy; deleting it is a separate
@@ -1421,38 +1420,38 @@ def _cloud_file_delete_message(
 def set_default_project(
     name: str = typer.Argument(..., help="Name of the project to set as CLI default"),
     local: bool = typer.Option(
-        False, "--local", help="Force local API routing (required in cloud mode)"
+        False,
+        "--local",
+        help="Accepted for compatibility; the default project is always local",
     ),
 ) -> None:
-    """Set the default project used as fallback when no project is specified.
+    """Set the local default project used when no project is specified.
 
-    In cloud mode, use --local to modify the local configuration.
+    The default is a local preference written to this machine's config.json. It
+    is never sent to the API — a Cloud default is the Cloud service's own choice,
+    not this one — so the command behaves the same in local and cloud mode.
+
+    --local is still accepted so existing scripts and muscle memory keep working;
+    the write is local either way.
     """
-
-    async def _set_default():
-        # Resolve workspace so cloud-only projects auto-route without flags
-        config = ConfigManager().config
-        entry = config.projects.get(name)
-        ws = None
-        if entry and entry.workspace_id:
-            ws = entry.workspace_id
-        elif config.default_workspace:
-            ws = config.default_workspace
-
-        async with get_client(project_name=name, workspace=ws) as client:
-            project_client = ProjectClient(client)
-            # Convert name to permalink for efficient resolution
-            project_permalink = generate_permalink(name)
-            target_project = await project_client.resolve_project(project_permalink)
-            return await project_client.set_default(target_project.external_id)
-
-    try:
-        with force_routing(local=local):
-            result = run_with_cleanup(_set_default())
-        console.print(f"[green]{literal(result.message)}[/green]")
-    except Exception as e:
-        console.print(f"[red]Error setting default project: {literal(str(e))}[/red]")
+    # Trigger: the name must already be configured on this machine.
+    # Why: the preference is what an unqualified call falls back to, so pointing
+    #   it at a project this config does not list would only fail at resolution.
+    # Outcome: the canonical config key is stored, or the user is told how to
+    #   configure the project first.
+    config_manager = ConfigManager()
+    configured_name, _ = config_manager.get_project(name)
+    if configured_name is None:
+        configured = ", ".join(sorted(config_manager.config.projects)) or "none"
+        console.print(
+            f"[red]Error: project {literal(name)} is not configured on this machine. "
+            f"Configured projects: {literal(configured)}. "
+            "Add it with `bm project add <name> <path>`.[/red]"
+        )
         raise typer.Exit(1)
+
+    config_manager.set_default_project(configured_name)
+    console.print(f"[green]{literal(configured_name)} is now the local default project.[/green]")
 
 
 @project_app.command("move")
