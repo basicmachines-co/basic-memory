@@ -117,7 +117,7 @@ A few examples to illustrate the range:
 - **One fact per observation.** Don't pack multiple ideas into one line.
 - **Be specific.** `[decision] Use JWT` is less useful than `[decision] Use JWT with 15-minute expiry for API auth`.
 - **Use tags for cross-cutting concerns.** `[risk] Rate limiting needed #api #security` makes this findable under both topics.
-- **Categories are queryable.** `bm_observations(project="<project>", categories=["decision"])` returns every decision fact, newest recorded first. Ask for them by meaning with `bm_observations(project="<project>", query="...", mode="semantic", categories=["decision"])` when order matters more than recency.
+- **Categories are queryable.** `bm_observations(project="<project>", categories=["decision"])` returns a page of decisions, newest recorded first. Ask for them by meaning with `bm_observations(project="<project>", query="...", mode="semantic", categories=["decision"])` when order matters more than recency.
 
 ### When a Claim Holds
 
@@ -125,7 +125,7 @@ An observation can say when it is true. Put a qualifier after the category:
 
 ```
 - [decision] @effective:2026-06-10 The cache layer uses Redis
-- [event] @occurred:2026-10-14 Launch sync moved the date to Thursday
+- [event] @occurred[2026-10-14,2026-10-15) Launch sync moved the date to Thursday
 - [deadline] @due:2026-10-20 Draft ready for review
 - [stage] @valid:2026-10 Series B, about 200 employees
 - [decision] @effective[2026-06-10,2026-10-14) Launch on Friday
@@ -135,7 +135,9 @@ An observation can say when it is true. Put a qualifier after the category:
   event happened), `due` (a commitment), `mentioned` (when it was said), and
   `valid`, the default (`@2026-06-10` means `@valid:2026-06-10`).
 - **Points** cover the span their precision names: `@2026` is that year,
-  `@2026-06` that month, and `@2026-06-10` from that date onward.
+  `@2026-06` that month, and `@2026-06-10` from that date onward, so an event
+  that happened on one day is a closed range such as
+  `@occurred[2025-11-08,2025-11-09)`.
 - **Ranges** use `[start,end)`, and either end can be open: `@effective[2026-06-10,)`.
 - **Dates** are written out. An unquoted date is one token (`@occurred:2026-06-10`).
   Quote anything longer: `@occurred:"June 10, 2026"`. A relative date like

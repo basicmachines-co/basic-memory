@@ -161,12 +161,21 @@ Text output prints one line per fact:
 score=0.8123 2026-12-14T14:59:32-06:00 (inferred) [decision] @effective[2026-07-27,) Use Memcached — decisions/Cache.md entity_external_id=<uuid>
 ```
 
-`output_format="json"` returns the `ObservationPage`; `truncated` and
+`output_format="json"` returns the `ObservationPage`. This is an excerpt of one
+row of `observations`; each row also carries `title`, `file_path`, `permalink`,
+`created_at`, `inferred`, `tags`, `context` and `temporal`. `truncated` and
 `semantic_index_current_as_of` appear only when they apply:
 
 ```json
 {
-  "observations": [{"category": "decision", "content": "Use Memcached", "score": 0.8123}],
+  "observations": [
+    {
+      "category": "decision",
+      "content": "Use Memcached",
+      "score": 0.8123,
+      "entity_external_id": "<uuid>"
+    }
+  ],
   "next_cursor": null
 }
 ```
@@ -202,9 +211,10 @@ When embeddings lag behind edits, the result adds
 `semantic_index_current_as_of` and the line "Observations waiting for embeddings
 may be missing. Use literal mode to check current text." Without a vector
 runtime, a ranked call errors "Semantic search is unavailable. Use
-mode='literal' for substring matching." `truncated` means more ranked matches
-exist than one page can hold — narrow the filters; ranked paging stops at
-10,000 hits.
+mode='literal' for substring matching." `truncated` is not ordinary paging: it
+is set only when the next ranked offset would pass 10,000, so that page is as
+deep as ranked retrieval goes — narrow the filters. Ordinary paging follows
+`next_cursor`.
 
 #### Recorded time and authored validity
 
@@ -217,25 +227,33 @@ Two independent axes, both available in one call.
 came from the note's creation time, as with initial imports.
 
 **Authored validity** is the date written in Markdown: `@effective`,
-`@occurred`, `@due`, `@valid` or `@mentioned`. Filter it with `valid_at`
-(containment) or `valid_overlaps` (`"[2026-06-01,2026-08-01)"`), and choose the
-qualifier with `time_kind`. Ranges are half-open `[start,end)`:
+`@occurred`, `@due`, `@valid` or `@mentioned`. `valid_at` matches when the
+fact's range contains your date; `valid_overlaps`
+(`"[2026-06-01,2026-08-01)"`) matches when the two ranges share at least one
+day. Choose the qualifier with `time_kind`. Ranges are half-open `[start,end)`:
 `@effective[2026-06-10,2026-07-27)` excludes July 27, while
-`@effective[2026-07-27,)` starts on it. Authored filters never match undated
-facts.
+`@effective[2026-07-27,)` starts on it. A point date is open-ended, so
+`@occurred:2026-10-14` runs from that day onward rather than for that day
+alone. A one-day event is therefore a closed range,
+`@occurred[2025-11-08,2025-11-09)`, which overlaps November 8 but neither
+November 7 nor November 9. Authored filters never match undated facts.
 
 ```python
-# Decisions in effect on the release date
+# Decisions about the cache policy in effect on the release date
 bm_observations(
     project="<project>",
+    query="cache policy",
+    mode="hybrid",
     categories=["decision"],
     time_kind="effective",
     valid_at="2026-07-27",
 )
-# The Redis decision's range ends just before that date, so Memcached comes
-# back and Redis does not.
+# `query` only ranks; the authored filters decide which facts qualify. The
+# Redis range ends just before that date, so Memcached comes back and Redis
+# does not.
 
-# Events that happened at some point in 2025
+# Events that happened at some point in 2025. Author them as bounded ranges:
+# a point-dated event is open-ended, so it leaks into every later window.
 bm_observations(
     project="<project>",
     time_kind="occurred",
@@ -244,22 +262,25 @@ bm_observations(
 ```
 
 `limit` sets the page size (1–200, default 50). Ask for JSON to page, then pass
-`next_cursor` back as `cursor` with the same filters:
+`next_cursor` back as `cursor` with the same filters — only while it is
+non-null, because a null cursor starts again at page 1:
 
 ```python
 page = bm_observations(
     project="<project>", categories=["decision"], since="7d", output_format="json"
 )
-bm_observations(
-    project="<project>",
-    categories=["decision"],
-    since="7d",
-    output_format="json",
-    cursor=page["next_cursor"],
-)
+if page["next_cursor"]:
+    bm_observations(
+        project="<project>",
+        categories=["decision"],
+        since="7d",
+        output_format="json",
+        cursor=page["next_cursor"],
+    )
 
 # The whole note behind a fact
-bm_read(identifier=page["observations"][0]["entity_external_id"], project="<project>")
+if page["observations"]:
+    bm_read(identifier=page["observations"][0]["entity_external_id"], project="<project>")
 ```
 
 Pass `entity_external_id` to `bm_read(identifier=..., project=...)` in the same
