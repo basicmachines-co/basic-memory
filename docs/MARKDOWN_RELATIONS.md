@@ -26,9 +26,12 @@ Started.md]]` and `[[./same.md]]` resolve relative to the note and only to that
 exact file. Other wikilinks keep their title, permalink, and alias resolution.
 
 External URLs, `mailto:` and `file:` links, fragment-only links, paths that escape
-the project, images, and links inside code do not create relations. Ordinary
-Markdown links always create `links_to` edges; typed relation syntax continues to
-use wikilinks. Notes with `bm_parse_semantics: false` remain graph-silent.
+the project, images, and links inside code do not create relations. Wikilinks count
+as fragment-only when their body starts with `#`: `[[#Heading]]`, `[[#^block-id]]`
+and their aliased spellings (`[[#Heading|read this]]`) reference a heading or block
+in the same note and point at no other note. Ordinary Markdown links always create
+`links_to` edges; typed relation syntax continues to use wikilinks. Notes with
+`bm_parse_semantics: false` remain graph-silent.
 
 The authored Markdown is preserved. Existing notes gain these relations on their
 next edit or reindex. This supports interoperable Markdown navigation; it does not
