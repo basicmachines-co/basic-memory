@@ -103,6 +103,101 @@ pytest test-int/test_search_performance_benchmark.py -v -m benchmark
 
 Guardrails are opt-in. When threshold environment variables are not set, tests only report metrics.
 
+## Search traffic
+
+`test-int/test_search_traffic.py` measures what a search reads out of the database, in bytes
+and rows, rather than how long it takes (#1746). Its **bytes** are decoded Python value sizes:
+an estimate of what the application holds after the driver hands a result back. They are not
+network traffic or egress, and budget assertions compare them across runs of one backend.
+
+Every statement is attributed to a phase by the first fragment table entry it matches
+(`PHASE_FRAGMENTS`): `page_text`, `retrieval`, `candidate_rows`, `page_hydration`,
+`index_state`, and `other` for anything the table does not recognize. The report prints all of
+them, including `other`, plus the first unmatched statement labels, so a fragment that stops
+matching is visible instead of quietly moving bytes.
+
+### What the ordinary test guards
+
+`test_frontmatter_metadata_rides_the_page_and_not_the_candidate_pool` seeds 60 notes of 3 KB
+with vectors, then checks that:
+
+- page 3 at page size 10 is the same rows as rows 20–30 of a single page of 30, with no
+  duplicates, so deep pages neither drift nor skip;
+- every candidate read selects only the search row: it never reads `entity.entity_metadata`,
+  keeps `NULL AS content_snippet` when it mentions the snippet column (no note text), and the
+  pool it reads is the whole corpus — so adding 1 KiB of frontmatter to every note leaves the
+  `candidate_rows`, `page_text` and `retrieval` bytes identical;
+- one capped snippet is read per returned row and at most `TOP_CHUNKS_PER_RESULT` chunk texts
+  per returned row, on a deep page too;
+- hydration reads exactly one page of entity rows, and giving those entities 1 KiB of
+  frontmatter leaves the `candidate_rows`, `page_text` and `retrieval` bytes identical while
+  the entity-row bytes grow by at least the frontmatter difference of the notes that page
+  returned — the bound follows the hydrated rows, so a different page-1 ranking cannot make it
+  stricter than the bytes those rows carry.
+
+A note's frontmatter lives on its entity row; its `search_index` row carries only the note type
+and tags. The A/B byte comparison above, not the SQL text, is what proves that split.
+
+### Running it
+
+```bash
+# The ordinary test: SQLite (the default backend)
+just fast-test test-int/test_search_traffic.py -m "not benchmark"
+
+# The same test against Postgres through testcontainers
+BASIC_MEMORY_TEST_POSTGRES=1 just fast-test test-int/test_search_traffic.py -m "not benchmark"
+
+# The benchmark: corpus sizes 60 and 300, 1 KiB of frontmatter, pages 1 and 3
+BASIC_MEMORY_SEARCH_TRAFFIC_CORPORA=60,300 \
+BASIC_MEMORY_SEARCH_TRAFFIC_METADATA_BYTES=1024 \
+just fast-test test-int/test_search_traffic.py -m benchmark -s
+
+# JSONL artifacts, one record per case
+BASIC_MEMORY_BENCHMARK_OUTPUT=.benchmarks/search-traffic.jsonl \
+BASIC_MEMORY_SEARCH_TRAFFIC_CORPORA=60,300 \
+just fast-test test-int/test_search_traffic.py -m benchmark -s
+
+# A larger opt-in run: seeding dominates, so give it more corpus and more frontmatter
+BASIC_MEMORY_SEARCH_TRAFFIC_CORPORA=60,300,1000 \
+BASIC_MEMORY_SEARCH_TRAFFIC_METADATA_BYTES=1024 \
+just fast-test test-int/test_search_traffic.py -m benchmark -k metadata_and_corpus -s
+```
+
+`BASIC_MEMORY_SEARCH_TRAFFIC_CORPORA` takes any comma-separated list of note counts and
+defaults to `60,300`; it needs at least `3 * page_size + 1` notes so page 3 is full, and a
+short page fails the test instead of reporting itself as cheap. Each measured page must return
+`page_size` results; `BASIC_MEMORY_SEARCH_TRAFFIC_METADATA_BYTES` sets the frontmatter size and
+defaults to `1024`. Candidate pools are corpus-capped: each retrieval leg asks for
+`(page_size + 1 + offset) * 10` rows, and hybrid runs two legs, so candidate reads report twice
+that -- 220 rows at page 1 of 300 notes and 600 at page 3. Both legs are capped by the corpus,
+so page 1 of 60 notes already reads 120 rows and a larger pool needs more seeded notes.
+Seeding dominates the run time.
+
+`test_benchmark_search_traffic` stays as it was: it sweeps every retrieval mode and both
+queries, plus unfiltered hybrid runs, over `BASIC_MEMORY_SEARCH_TRAFFIC_NOTES` notes of 40 KB
+(`BASIC_MEMORY_SEARCH_TRAFFIC_NOTES=300` by default), so FTS, vector and unfiltered transfer at
+production note sizes keep being reported. `just test-benchmark` runs both benchmarks.
+
+There is no timing gate anywhere in this file: elapsed time is printed and written to the
+artifact, never asserted. Ranking and production behavior are not changed by it.
+
+### Measured on This Branch
+
+Hybrid search, `page_size=10`, 3 KB notes, 1 KiB frontmatter, one query, on Postgres 16. Every
+figure is a decoded value size — an estimate of what the application holds, not network egress.
+Every measured page returned 10 results.
+
+| corpus | page | candidate rows | candidate KiB | page_text rows | page_text KiB | hydration KiB | total KiB |
+| -----: | ---: | -------------: | ------------: | -------------: | ------------: | ------------: | --------: |
+|     60 |    1 |            120 |          16.0 |             60 |          66.8 |          12.6 |     108.6 |
+|     60 |    3 |            120 |          16.0 |             60 |          64.2 |          12.8 |     106.2 |
+|    300 |    1 |            220 |          29.6 |             60 |          65.1 |          12.7 |     126.3 |
+|    300 |    3 |            600 |          80.6 |             60 |          60.0 |          12.8 |     194.4 |
+
+SQLite's decoded totals for the same four cases were 113.7, 112.9, 137.8 and 230.2 KiB, with
+candidate rows of 120, 120, 220 and 600. Text reads stayed page-bounded at 60 rows and 60–66 KiB
+in every case; the candidate pool is what grows with the offset.
+
 ## Benchmark Output
 
 Each benchmark provides detailed metrics including:
