@@ -464,10 +464,10 @@ succeeds, and only if the user authorized the edit.
 bm_context(identifier="memory://<permalink>", project="<project>", all_time=True)
 ```
 
-`bm_context` returns notes that link to this one as related results. `all_time=True` is
-required here: the default `since="7d"` only looks at recent changes and hides older
-references. Related results stay bounded even then — `max_related` defaults to 10 — so
-check `has_more` and page, or raise `max_related`, for a large graph.
+`bm_context` returns notes that link to this one as related results. Use `all_time=True`
+to include links older than seven days. Related results are capped at 10 by default.
+Raise `max_related` (up to 100) for a wider check. `has_more` and `page` apply only to
+the starting notes.
 `bm grep "<file-name-or-title>" --project <project>` finds prose and path mentions. A
 `relations_pending: true` result means a known link has not resolved yet, not that
 there are none. Both are best-effort: you cannot promise to have found every

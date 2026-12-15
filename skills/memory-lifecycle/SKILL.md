@@ -106,9 +106,9 @@ authorized the edit.
 bm_context(identifier="memory://<permalink>", project="<project>", all_time=True)
 ```
 
-`all_time=True` is required: the default `since="7d"` hides older references. Related
-results stay bounded (`max_related` defaults to 10), so check `has_more` and page, or
-raise it, for a large graph. `bm grep "<file-name-or-title>" --project <project>` finds
+Use `all_time=True` to include links older than seven days. Related results are capped at
+10 by default. Raise `max_related` (up to 100) for a wider check. `has_more` and `page`
+apply only to the starting notes. `bm grep "<file-name-or-title>" --project <project>` finds
 prose and path mentions. A `relations_pending: true` result means a known link has not
 resolved yet, not that there are none. This is best-effort: do not promise to have
 found every one.
