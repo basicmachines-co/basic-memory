@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
+from typing import override
 from unittest.mock import AsyncMock
 
 import pytest
@@ -1086,20 +1087,99 @@ async def test_reindex_still_refuses_a_configured_cloud_project(app_config, conf
     assert "Project 'research' is a cloud project." in capsys.readouterr().out
 
 
-# --- vector storage survives a search-only reindex (#2365) ---
+# --- vector storage built for another model survives a reindex (#2365) ---
 
 
-class _NoEmbeddingProvider:
-    """A 384-dimensional provider that fails the test if anything embeds."""
+class _EmbeddingProvider:
+    """A 384-dimensional stub: embeds locally and never loads a model."""
 
     model_name = "stub-384"
     dimensions = 384
 
     async def embed_query(self, text: str) -> list[float]:
-        raise AssertionError("a search-only reindex must not embed a query")
+        return [0.1] * self.dimensions
 
     async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        return [[0.1] * self.dimensions for _ in texts]
+
+
+class _NoEmbeddingProvider(_EmbeddingProvider):
+    """The same provider, failing the test if anything embeds."""
+
+    @override
+    async def embed_query(self, text: str) -> list[float]:
+        raise AssertionError("a search-only reindex must not embed a query")
+
+    @override
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
         raise AssertionError("a search-only reindex must not embed documents")
+
+
+def _write_note(config_home) -> None:
+    (config_home / "vectors.md").write_text(
+        "---\ntitle: Vectors\n---\n\n# Vectors\n\nWeights stay put.\n",
+        encoding="utf-8",
+    )
+
+
+def _open_vector_database(database_path):
+    import sqlite3
+
+    import sqlite_vec
+
+    connection = sqlite3.connect(database_path)
+    connection.enable_load_extension(True)
+    sqlite_vec.load(connection)
+    return connection
+
+
+def _store_vectors_at_dimension(config_manager, dimensions: int) -> None:
+    """Rewrite vec storage at ``dimensions``, as a model swap leaves it behind."""
+    connection = _open_vector_database(config_manager.config.database_path)
+    try:
+        [project_id] = connection.execute("SELECT id FROM project LIMIT 1").fetchone()
+        connection.execute("DROP TABLE search_vector_embeddings")
+        connection.execute(
+            "CREATE VIRTUAL TABLE search_vector_embeddings USING vec0("
+            f"project_id integer partition key, embedding float[{dimensions}], +source_hash text)"
+        )
+        # A ready manifest row and its vector, as an embedding pass would have written.
+        connection.execute(
+            "INSERT INTO search_vector_chunks (id, entity_id, project_id, chunk_key, chunk_text, "
+            "source_hash, source_type, source_row_id, chunk_index, entity_fingerprint, "
+            "embedding_model, vector_index, embedding_status) VALUES "
+            "(900001, 900001, ?, 'entity:900001:0', 'Vectors', 'embed-hash', 'entity', 900001, 0, "
+            "'fingerprint', 'stub-384', 'sqlite-vec', 'ready')",
+            (project_id,),
+        )
+        connection.execute(
+            "INSERT INTO search_vector_embeddings (rowid, project_id, embedding, source_hash) "
+            "VALUES (900001, ?, ?, 'embed-hash')",
+            (project_id, "[" + ",".join(["0.1"] * dimensions) + "]"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _read_vector_storage(config_manager) -> tuple[str, int, int, int]:
+    """Read the stored declaration, its row count, and ready/pending manifest counts."""
+    connection = _open_vector_database(config_manager.config.database_path)
+    try:
+        vector_sql = connection.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'search_vector_embeddings'"
+        ).fetchone()[0]
+        vector_rows = connection.execute(
+            "SELECT COUNT(*) FROM search_vector_embeddings"
+        ).fetchone()[0]
+        manifest = connection.execute(
+            "SELECT embedding_status, COUNT(*) FROM search_vector_chunks GROUP BY embedding_status"
+        ).fetchall()
+    finally:
+        connection.close()
+    by_status = {str(status): int(count) for status, count in manifest}
+    return str(vector_sql), int(vector_rows), by_status.get("ready", 0), by_status.get("pending", 0)
 
 
 @pytest.mark.usefixtures("engine_factory")
@@ -1114,10 +1194,6 @@ def test_reindex_search_keeps_vectors_built_at_another_dimension(
     model lost every vector to a `--search` run under a 384-dimensional model, and
     a search-only run can never rebuild them.
     """
-    import sqlite3
-
-    import sqlite_vec
-
     from basic_memory.cli.commands.command_utils import run_with_cleanup
     from basic_memory.repository import sqlite_search_repository
 
@@ -1126,11 +1202,7 @@ def test_reindex_search_keeps_vectors_built_at_another_dimension(
         "create_embedding_provider",
         lambda _config: _NoEmbeddingProvider(),
     )
-    note = config_home / "vectors.md"
-    note.write_text(
-        "---\ntitle: Vectors\n---\n\n# Vectors\n\nWeights stay put.\n",
-        encoding="utf-8",
-    )
+    _write_note(config_home)
     # The CLI opens its own sessions against the persistent database, not the
     # in-memory engine the SQLite fixtures hand out.
     run_with_cleanup(db.shutdown_db())
@@ -1143,36 +1215,7 @@ def test_reindex_search_keeps_vectors_built_at_another_dimension(
 
     assert first.exit_code == 0, first.output
     assert "Full-text search index rebuilt" in first.output
-    database_path = config_manager.config.database_path
-    connection = sqlite3.connect(database_path)
-    connection.enable_load_extension(True)
-    sqlite_vec.load(connection)
-    try:
-        [project_id] = connection.execute("SELECT id FROM project LIMIT 1").fetchone()
-        # A model swap left storage built for 1024-dimensional vectors behind, with a
-        # ready manifest row and its vector, as an embedding pass would have written.
-        chunk_id = 900001
-        connection.execute("DROP TABLE search_vector_embeddings")
-        connection.execute(
-            "CREATE VIRTUAL TABLE search_vector_embeddings USING vec0("
-            "project_id integer partition key, embedding float[1024], +source_hash text)"
-        )
-        connection.execute(
-            "INSERT INTO search_vector_chunks (id, entity_id, project_id, chunk_key, chunk_text, "
-            "source_hash, source_type, source_row_id, chunk_index, entity_fingerprint, "
-            "embedding_model, vector_index, embedding_status) VALUES "
-            "(?, 900001, ?, 'entity:900001:0', 'Vectors', 'embed-hash', 'entity', 900001, 0, "
-            "'fingerprint', 'NoEmbeddingProvider:stub-384', 'sqlite-vec', 'ready')",
-            (chunk_id, project_id),
-        )
-        connection.execute(
-            "INSERT INTO search_vector_embeddings (rowid, project_id, embedding, source_hash) "
-            "VALUES (?, ?, ?, 'embed-hash')",
-            (chunk_id, project_id, "[" + ",".join(["0.1"] * 1024) + "]"),
-        )
-        connection.commit()
-    finally:
-        connection.close()
+    _store_vectors_at_dimension(config_manager, 1024)
 
     second = runner.invoke(
         app,
@@ -1182,23 +1225,50 @@ def test_reindex_search_keeps_vectors_built_at_another_dimension(
 
     assert second.exit_code == 0, second.output
     assert "Full-text search index rebuilt" in second.output
-    connection = sqlite3.connect(database_path)
-    connection.enable_load_extension(True)
-    sqlite_vec.load(connection)
-    try:
-        vector_sql = connection.execute(
-            "SELECT sql FROM sqlite_master "
-            "WHERE type = 'table' AND name = 'search_vector_embeddings'"
-        ).fetchone()[0]
-        vector_rows = connection.execute(
-            "SELECT COUNT(*) FROM search_vector_embeddings"
-        ).fetchone()[0]
-        embedding_status = connection.execute(
-            "SELECT embedding_status FROM search_vector_chunks WHERE id = ?", (chunk_id,)
-        ).fetchone()[0]
-    finally:
-        connection.close()
-
+    vector_sql, vector_rows, ready, pending = _read_vector_storage(config_manager)
     assert "float[1024]" in vector_sql
     assert vector_rows == 1
-    assert embedding_status == "ready"
+    assert (ready, pending) == (1, 0)
+
+
+@pytest.mark.usefixtures("engine_factory")
+def test_reindex_embeddings_full_rebuilds_storage_built_at_another_dimension(
+    monkeypatch, config_home, config_manager
+):
+    """The documented recovery command must rebuild mismatched storage (#2365).
+
+    `VectorDimensionsMismatchError` names `bm reindex --embeddings --full` as the
+    remedy. The stale-row sweep that a full reindex runs first opens vector storage,
+    so the rebuild has to happen before that sweep, not after it.
+    """
+    from basic_memory.cli.commands.command_utils import run_with_cleanup
+    from basic_memory.repository import sqlite_search_repository
+
+    monkeypatch.setattr(
+        sqlite_search_repository,
+        "create_embedding_provider",
+        lambda _config: _EmbeddingProvider(),
+    )
+    _write_note(config_home)
+    run_with_cleanup(db.shutdown_db())
+
+    first = runner.invoke(
+        app,
+        ["reindex", "--search", "--project", "test-project"],
+        env={"BASIC_MEMORY_NO_PROMOS": "1"},
+    )
+    assert first.exit_code == 0, first.output
+    _store_vectors_at_dimension(config_manager, 1024)
+
+    reembed = runner.invoke(
+        app,
+        ["reindex", "--embeddings", "--full", "--project", "test-project"],
+        env={"BASIC_MEMORY_NO_PROMOS": "1"},
+    )
+
+    assert reembed.exit_code == 0, reembed.output
+    vector_sql, vector_rows, ready, pending = _read_vector_storage(config_manager)
+    assert "float[384]" in vector_sql
+    assert vector_rows >= 1
+    assert ready >= 1
+    assert pending == 0

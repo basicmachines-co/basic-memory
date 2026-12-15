@@ -15,7 +15,9 @@ from basic_memory.repository.semantic_errors import (
     SemanticDependenciesMissingError,
     SemanticSearchDisabledError,
 )
+from basic_memory.repository.semantic_vector_index import VectorIndexScope
 from basic_memory.repository.sqlite_search_repository import SQLiteSearchRepository
+from basic_memory.repository.sqlite_vec_index import SQLiteVecIndex
 from basic_memory.schemas.search import SearchItemType, SearchQuery, SearchRetrievalMode
 
 
@@ -420,8 +422,8 @@ async def test_reindex_vectors_force_full_clears_project_vectors_before_resync(
             ]
         ),
     )
-    purge_stale_rows = AsyncMock()
     storage_calls: list[str] = []
+    purge_stale_rows = AsyncMock(side_effect=lambda: storage_calls.append("purge stale rows"))
     rebuild_storage = AsyncMock(side_effect=lambda: storage_calls.append("rebuild storage"))
     delete_project_vectors = AsyncMock(side_effect=lambda: storage_calls.append("clear vectors"))
     sync_batch = AsyncMock(
@@ -445,9 +447,10 @@ async def test_reindex_vectors_force_full_clears_project_vectors_before_resync(
     purge_stale_rows.assert_awaited_once()
     rebuild_storage.assert_awaited_once()
     delete_project_vectors.assert_awaited_once()
-    # Mismatched storage is recreated first, so clearing this project's rows lands
-    # in storage the new model can actually write (#2365).
-    assert storage_calls == ["rebuild storage", "clear vectors"]
+    # Mismatched storage is recreated before anything reads or clears it: the stale-row
+    # sweep opens vector storage, and clearing lands in storage the new model can write
+    # (#2365).
+    assert storage_calls == ["rebuild storage", "purge stale rows", "clear vectors"]
     sync_batch.assert_awaited_once_with([41, 42], progress_callback=None)
     reconcile.assert_awaited_once()
     assert stats == {
@@ -716,3 +719,66 @@ async def test_note_update_does_not_reembed_unchanged_observations_or_relations(
         )
     )
     assert any(result.entity_id == entity.id for result in results)
+
+
+@pytest.mark.asyncio
+async def test_force_full_reindex_recreates_mismatched_storage_before_purging(
+    search_service, monkeypatch
+):
+    """The documented recovery command works on storage built for another model (#2365).
+
+    The stale-row sweep runs `delete_stale_vector_rows()`, which opens vector storage
+    through `_ensure_vector_tables()`. With the rebuild wired after it, that sweep
+    raised `VectorDimensionsMismatchError` on exactly the storage
+    `bm reindex --embeddings --full` exists to replace, so the recovery command failed
+    instead of rebuilding.
+    """
+    repository = _sqlite_repo(search_service)
+    repository._semantic_enabled = True
+    configured = repository._vector_dimensions
+    await repository.init_search_index()
+    # A database embedded by a bigger model: storage one size up from this one.
+    wider = SQLiteVecIndex(
+        repository.session_maker,
+        VectorIndexScope(namespace="test", embedding_identity="test", dimensions=configured * 2),
+    )
+    await wider.initialize(rebuild_on_dimension_mismatch=True)
+    # A new process opens a repository that has not validated storage yet, so the
+    # rebuild has to re-read the declaration the test just rewrote.
+    repository._semantic_vector_index = SQLiteVecIndex(
+        repository.session_maker,
+        VectorIndexScope(
+            namespace="test",
+            embedding_identity=repository._embedding_model_key(),
+            dimensions=configured,
+        ),
+    )
+    repository._vector_tables_initialized = False
+
+    sync_batch = AsyncMock(
+        return_value=VectorSyncBatchResult(
+            entities_total=1,
+            entities_synced=1,
+            entities_failed=0,
+            vector_index="sqlite-vec",
+            embedding_model="FastEmbedEmbeddingProvider:test-model",
+        )
+    )
+    monkeypatch.setattr(search_service, "sync_entity_vectors_batch", sync_batch)
+    monkeypatch.setattr(repository, "reconcile_vector_index", AsyncMock())
+
+    # No purge mock: the real stale-row sweep must survive the mismatched storage.
+    stats = await search_service.reindex_vectors(force_full=True)
+
+    async with db.scoped_session(repository.session_maker) as session:
+        vector_sql = (
+            await session.execute(
+                text(
+                    "SELECT sql FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'search_vector_embeddings'"
+                )
+            )
+        ).scalar()
+    assert f"float[{configured}]" in str(vector_sql)
+    assert stats["vector_index"] == "sqlite-vec"
+    sync_batch.assert_awaited_once()
