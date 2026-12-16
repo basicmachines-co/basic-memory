@@ -408,6 +408,7 @@ class SearchRepositoryBase(ABC):
         candidate_keys: Sequence[SearchIndexKey] | None = None,
         display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
+        exclude_projector_owned: bool = False,
     ) -> List[SearchIndexRow]:
         """Search this repository's project.
 
@@ -430,6 +431,7 @@ class SearchRepositoryBase(ABC):
             temporal=temporal,
             retrieval_mode=retrieval_mode,
             min_similarity=min_similarity,
+            exclude_projector_owned=exclude_projector_owned,
         )
         reader = await self._reader_for(query)
         return await reader.search(

@@ -39,6 +39,7 @@ async def recent_activity_page(
     project_id: str | None,
     output_format: Literal["text", "json"],
     context: Context | None,
+    include_system: bool = False,
 ) -> str | RecentRows:
     """Recent activity as text, or as rows with paging for JSON callers.
 
@@ -58,6 +59,9 @@ async def recent_activity_page(
         "timeframe": timeframe,
         "type": [item_type.value for item_type in item_types],
     }
+    # Sent only when asked for, so a server that predates the flag still answers.
+    if include_system:
+        params["include_system"] = True
 
     async with get_project_client(project, context=context, project_id=project_id) as (
         client,

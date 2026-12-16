@@ -34,6 +34,8 @@ class PreparedSearchQuery:
     retrieval_mode: SearchRetrievalMode = SearchRetrievalMode.FTS
     min_similarity: float | None = None
     observation_filter: ObservationQuery | None = None
+    # Leave the wiki projector's own index.md and log.md out (bm_recent's default).
+    exclude_projector_owned: bool = False
 
     @property
     def filter_kinds(self) -> list[str]:
@@ -54,6 +56,7 @@ class PreparedSearchQuery:
             "file_path_prefix": self.file_path_prefix,
             "temporal": self.temporal,
             "observation_filter": self.observation_filter,
+            "exclude_projector_owned": self.exclude_projector_owned,
         }
         return sorted(name for name, value in present.items() if value)
 

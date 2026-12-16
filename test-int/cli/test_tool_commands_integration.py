@@ -91,6 +91,33 @@ def test_recent_uses_the_default_project(app, test_project, config_manager) -> N
     assert "recent.md" in recent.stdout
 
 
+def test_recent_include_system_lists_the_projector_index(app, test_project, config_manager) -> None:
+    (Path(test_project.path) / "index.md").write_text(
+        "---\n"
+        "title: index\n"
+        "generated:\n"
+        "  by: Basic Memory Wiki Projector\n"
+        "bm:\n"
+        "  profile: wiki/1\n"
+        "---\n\n"
+        "# Index\n"
+    )
+    indexed = CliRunner().invoke(cli_app, ["reindex", "--search", "-p", test_project.name])
+    assert indexed.exit_code == 0, indexed.output
+
+    default = CliRunner().invoke(
+        cli_app, ["tool", "recent", "--project", test_project.name, "--json"]
+    )
+    shown = CliRunner().invoke(
+        cli_app, ["tool", "recent", "--include-system", "--project", test_project.name, "--json"]
+    )
+
+    assert default.exit_code == 0, default.output
+    assert shown.exit_code == 0, shown.output
+    assert "index.md" not in default.stdout
+    assert "index.md" in shown.stdout
+
+
 def test_read_json_returns_image_content_as_an_object(app, test_project, config_manager) -> None:
     # A valid 1x1 PNG; indexing decodes images, so the bytes must be a real image.
     png = base64.b64decode(
