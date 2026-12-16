@@ -13,8 +13,7 @@ import {
   type BmClient,
   describeNoteError,
   describeToolError,
-  NoteAlreadyExistsError,
-  NoteRevisionConflictError,
+  readToolRefusal,
 } from "../bm-client.ts"
 import { log } from "../logger.ts"
 import { BM_TOOL_CONTRACT, type BmToolSpec } from "./contract.generated.ts"
@@ -73,50 +72,52 @@ export function buildToolArgs(
   return args
 }
 
-/** The failure text and details for one refused call. */
+/**
+ * The failure text and details for one refused call.
+ *
+ * Core answers a refused call with a JSON refusal (`{error, message, try_instead}`),
+ * so the recovery hint the server wrote is the hint the agent should read; the
+ * plugin only adds what a refused write needs in words when the server named no
+ * next call.
+ */
 export function bmToolErrorResponse(
   name: string,
   err: unknown,
 ): BmToolResponse {
-  if (err instanceof NoteAlreadyExistsError) {
+  const refusal = readToolRefusal(err)
+  const reason = describeNoteError(err)
+
+  if (refusal?.code === "ALREADY_EXISTS") {
     const text = [
-      err.message,
-      "",
-      "Use bm_search to locate the note, then bm_read to inspect its current content and checksum.",
-      "Use bm_edit for incremental changes, or bm_write with overwrite=true and expected_checksum to replace the revision you read.",
-    ].join("\n")
+      `${name} failed: ${reason}`,
+      refusal.tryInstead ?? "",
+      "Use bm_edit for an incremental change, or bm_write with overwrite=true and expected_checksum to replace the revision you read.",
+    ].filter(Boolean)
     return {
-      content: [{ type: "text", text }],
-      details: { permalink: err.permalink, error: "note_already_exists" },
+      content: [{ type: "text", text: text.join("\n\n") }],
+      details: { error: "note_already_exists" },
     }
   }
 
-  if (err instanceof NoteRevisionConflictError) {
-    const current = err.currentChecksum
-      ? `Its current checksum is ${err.currentChecksum}.`
-      : "Read the note to obtain its current checksum."
+  if (refusal?.code === "REVISION_CONFLICT") {
     const text = [
-      `Note revision conflict: ${err.message} ${current}`,
-      "",
+      `${name} failed: ${reason}`,
+      refusal.tryInstead ?? "",
       "Read the note again, confirm it should still be replaced, then retry with the new checksum as expected_checksum.",
-    ].join("\n")
+    ].filter(Boolean)
     return {
-      content: [{ type: "text", text }],
-      details: {
-        permalink: err.permalink,
-        current_checksum: err.currentChecksum,
-        error: "note_revision_conflict",
-      },
+      content: [{ type: "text", text: text.join("\n\n") }],
+      details: { error: "note_revision_conflict" },
     }
   }
 
   // Every other failure reports the server's own reason, and says plainly when
   // the note is missing: an agent that only sees "not found" hunts the wrong
-  // problem.
+  // problem. A refusal's suggested call is part of that reason.
+  const text = [`${name} failed: ${reason}`]
+  if (refusal?.tryInstead) text.push(`Try: ${refusal.tryInstead}`)
   return {
-    content: [
-      { type: "text", text: `${name} failed: ${describeNoteError(err)}` },
-    ],
+    content: [{ type: "text", text: text.join("\n\n") }],
     details: { error: `${name}_failed`, reason: describeToolError(err) },
   }
 }

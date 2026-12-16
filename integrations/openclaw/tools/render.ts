@@ -44,6 +44,40 @@ function preview(text: string): string {
 
 // --- Search ---
 
+/**
+ * The matching lines of a `lines` search.
+ *
+ * A lines hit carries `windows` (each with its own `content`) and match counts
+ * instead of the note body, so without this every hit would preview as nothing.
+ */
+function linesPreview(row: Record<string, unknown>): string | null {
+  const windows = recordsOf(row.windows)
+  if (windows === null || windows.length === 0) return null
+
+  const blocks = windows.map((window) => {
+    const content = asString(window.content) ?? ""
+    const start =
+      typeof window.start_line === "number" ? window.start_line : null
+    const end = typeof window.end_line === "number" ? window.end_line : null
+    const label =
+      start !== null && end !== null ? `   lines ${start}-${end}:\n` : ""
+    const lines = content
+      .split("\n")
+      .filter((line) => line.trim().length > 0)
+      .map((line) => `     ${line}`)
+      .join("\n")
+    return `${label}${lines}`
+  })
+
+  const matchCount =
+    typeof row.match_count === "number" ? row.match_count : null
+  const heading =
+    matchCount !== null
+      ? `   ${matchCount} matching line${matchCount === 1 ? "" : "s"}`
+      : "   matching lines"
+  return [heading, ...blocks].join("\n")
+}
+
 function searchText(payload: Record<string, unknown>): string {
   const results = recordsOf(payload.results)
   if (results === null) return prettyJson(payload)
@@ -62,7 +96,9 @@ function searchText(payload: Record<string, unknown>): string {
         typeof result.score === "number"
           ? ` (score ${result.score.toFixed(2)})`
           : ""
-      return `${index + 1}. **${result.title}**${score}\n   ${preview(searchResultText(result))}`
+      const body =
+        linesPreview(row) ?? `   ${preview(searchResultText(result))}`
+      return `${index + 1}. **${result.title}**${score}\n${body}`
     })
     .join("\n\n")
 
@@ -235,7 +271,13 @@ function pagedHeading(
 /** The next page's request, so a bounded page never looks like the whole set. */
 function nextPageHint(payload: Record<string, unknown>, noun: string): string {
   if (payload.has_more !== true) return ""
-  const page = typeof payload.page === "number" ? payload.page : 1
+  // bm_search names the page `current_page`; the listing tools call it `page`.
+  const page =
+    typeof payload.current_page === "number"
+      ? payload.current_page
+      : typeof payload.page === "number"
+        ? payload.page
+        : 1
   return `\n\nMore ${noun} are available: pass page=${page + 1} to see the next page.`
 }
 

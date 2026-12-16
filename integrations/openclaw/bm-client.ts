@@ -318,6 +318,33 @@ export function isNoteNotFoundError(err: unknown): boolean {
   )
 }
 
+export interface ToolRefusal {
+  /** The server's refusal code, e.g. NOT_FOUND or ALREADY_EXISTS. */
+  code: string
+  message: string
+  /** The call the server suggests instead, when it named one. */
+  tryInstead: string | null
+}
+
+/**
+ * The refusal a `bm_*` tool sent back, when the failure came from one.
+ *
+ * The server renders a refusal as a JSON payload (`{error, message, try_instead}`),
+ * which is the only place the recovery hint lives.
+ */
+export function readToolRefusal(err: unknown): ToolRefusal | null {
+  if (!(err instanceof BmToolError)) return null
+  const payload = parseRefusalPayload(err.toolMessage)
+  if (!payload) return null
+  const code = asString(payload.error)
+  if (!code) return null
+  return {
+    code,
+    message: asString(payload.message) ?? "",
+    tryInstead: asString(payload.try_instead),
+  }
+}
+
 export type ConversationCaptureStatus = "committed" | "duplicate"
 
 function conversationDate(date: Date): string {

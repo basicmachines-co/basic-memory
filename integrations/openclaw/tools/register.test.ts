@@ -5,12 +5,7 @@
 
 import { describe, expect, it, jest } from "bun:test"
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry"
-import {
-  type BmClient,
-  BmToolError,
-  NoteAlreadyExistsError,
-  NoteRevisionConflictError,
-} from "../bm-client.ts"
+import { type BmClient, BmToolError } from "../bm-client.ts"
 import { BM_TOOL_CONTRACT } from "./contract.generated.ts"
 import { buildToolArgs, executeBmTool, registerBmTools } from "./register.ts"
 
@@ -202,42 +197,50 @@ describe("tool failures", () => {
   })
 
   it("keeps the write hints for an existing note", async () => {
-    const callBmTool = jest
-      .fn()
-      .mockRejectedValue(new NoteAlreadyExistsError("exists", "notes/a"))
+    // A refusal is what callBmTool throws; the plugin reads the server's own
+    // recovery hint from it.
+    const callBmTool = jest.fn().mockRejectedValue(
+      new BmToolError(
+        "bm_write",
+        JSON.stringify({
+          error: "ALREADY_EXISTS",
+          message: "A note already exists at 'd/X.md'. Nothing was written.",
+          try_instead: 'bm_read(identifier="d/X")',
+        }),
+      ),
+    )
     const result = (await executeBmTool(
       fakeClient(callBmTool),
       specNamed("bm_write"),
-      {
-        title: "a",
-        content: "x",
-      },
+      { title: "X", directory: "d", content: "x", overwrite: false },
     )) as { content: Array<{ text: string }>; details: Record<string, unknown> }
 
+    expect(result.content[0].text).toContain('bm_read(identifier="d/X")')
     expect(result.content[0].text).toContain("bm_edit")
     expect(result.content[0].text).toContain("expected_checksum")
     expect(result.details.error).toBe("note_already_exists")
   })
 
   it("keeps the revision-conflict hints", async () => {
-    const callBmTool = jest
-      .fn()
-      .mockRejectedValue(
-        new NoteRevisionConflictError("conflict", "notes/a", "abc"),
-      )
+    const callBmTool = jest.fn().mockRejectedValue(
+      new BmToolError(
+        "bm_edit",
+        JSON.stringify({
+          error: "REVISION_CONFLICT",
+          message: "Note changed since checksum abc was captured",
+          try_instead: 'bm_read(identifier="notes/a")',
+        }),
+      ),
+    )
     const result = (await executeBmTool(
       fakeClient(callBmTool),
       specNamed("bm_edit"),
-      {
-        identifier: "notes/a",
-        command: "append",
-        content: "x",
-      },
+      { identifier: "notes/a", command: "append", content: "x" },
     )) as { content: Array<{ text: string }>; details: Record<string, unknown> }
 
-    expect(result.content[0].text).toContain("abc")
+    expect(result.content[0].text).toContain("checksum")
+    expect(result.content[0].text).toContain('bm_read(identifier="notes/a")')
     expect(result.details.error).toBe("note_revision_conflict")
-    expect(result.details.current_checksum).toBe("abc")
   })
 
   it("names the tool that failed for any other error", async () => {

@@ -246,6 +246,74 @@ bm_move(identifier="projects/api-redesign", destination="archive/projects")
 bm_move(identifier="notes/meeting-notes", destination="meetings")
 ```
 
+### `bm_list`
+**Purpose**: List one folder of a project — the browsing counterpart to `bm_search`
+**When to use**: When the user asks what is in a folder, when you need the file names a skill should update, or before organizing notes
+**Returns**: The folder's entries with their type and path, plus the page window, so a bounded page says it is one
+
+**Examples**:
+```
+# What is at the root of the project?
+bm_list(path="/")
+
+# The notes under tasks/, 20 at a time
+bm_list(path="tasks", page_size=20)
+
+# Only the markdown under meetings/
+bm_list(path="meetings", glob="*.md", sort="title_asc")
+```
+
+### `bm_find`
+**Purpose**: Find notes by file name or by frontmatter fields
+**When to use**: When you know a name fragment, or need notes by a metadata value (`status`, `priority`, `due`) rather than by text
+**Returns**: Matching notes with the requested fields
+
+**Examples**:
+```
+# Every note whose file name mentions a weekly review
+bm_find(name="*weekly-review*")
+
+# Tasks still marked active, returning just the fields you need
+bm_find(filters={"type": "Task", "status": "active"}, fields=["title", "status"])
+
+# Notes due this month
+bm_find(filters={"due": {"$between": ["2026-01-01", "2026-01-31"]}})
+```
+
+### `bm_observations`
+**Purpose**: Search the observation graph itself — the `- [category] fact` lines inside notes
+**When to use**: When the user asks what was decided or learned, or when you need the facts a note recorded rather than the whole note
+**Returns**: Observations with their category, content, source file and score; a truncated page carries the `cursor` that reads on
+
+**Examples**:
+```
+# Every recorded decision mentioning the launch
+bm_observations(query="launch", categories=["decision"])
+
+# The facts one note holds
+bm_observations(identifier="projects/api-redesign")
+
+# The next page, using the cursor the previous result gave you
+bm_observations(query="launch", cursor="eyJvZmZzZXQiOjUwfQ")
+```
+
+### `bm_recent`
+**Purpose**: See what changed lately — notes, observations and relations
+**When to use**: When resuming work, or when the user asks what moved since a given time
+**Returns**: Changed rows with their title, path and timestamp, newest first
+
+**Examples**:
+```
+# Everything that changed in the last day
+bm_recent(since="1d")
+
+# Only observations and relations from the last week
+bm_recent(since="7d", items=["observation", "relation"])
+
+# Include generated system notes
+bm_recent(since="2d", include_system=true)
+```
+
 ### `bm_context`
 **Purpose**: Navigate the knowledge graph through semantic connections
 **When to use**: To explore related concepts, find connected information, or build comprehensive understanding

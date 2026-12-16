@@ -98,8 +98,10 @@ describe("BM tool contract", () => {
     }
     for (const retired of RETIRED_TOOLS) {
       // A retired name may appear only as prose about the migration, never as a
-      // call: `name(` or a quoted tool name next to the other tools.
-      expect(source.includes(`${retired}(`)).toBe(false)
+      // call. The boundary matters: `bm_find(` contains `find(`.
+      expect(new RegExp(`(?<![A-Za-z0-9_])${retired}\\(`).test(source)).toBe(
+        false,
+      )
     }
   })
 

@@ -6,6 +6,42 @@
 import { describe, expect, it } from "bun:test"
 import { renderBmToolResult } from "./render.ts"
 
+describe("bm_search", () => {
+  it("reads current_page when it names the next page", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [{ title: "a", content: "body", score: 0.5 }],
+      current_page: 2,
+      has_more: true,
+    })
+    expect(text).toContain("pass page=3")
+  })
+
+  it("previews the matching lines of a lines search", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [
+        {
+          title: "a",
+          file_path: "notes/a.md",
+          match_count: 2,
+          windows: [
+            {
+              start_line: 12,
+              end_line: 13,
+              match_lines: [12],
+              content: "the freeze window\nstated in the plan",
+            },
+          ],
+        },
+      ],
+      current_page: 1,
+      has_more: false,
+    })
+    expect(text).toContain("2 matching lines")
+    expect(text).toContain("lines 12-13:")
+    expect(text).toContain("stated in the plan")
+  })
+})
+
 describe("bm_list", () => {
   it("says how many entries exist beyond the page", () => {
     const text = renderBmToolResult("bm_list", {
