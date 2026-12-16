@@ -182,6 +182,7 @@ lock-in either way — flip between them when your needs change.
 | [Claude Desktop](#claude-desktop) | stdio/https | macOS / Windows / Linux |
 | [Claude Code](#claude-code) | stdio/https | `claude mcp add` |
 | [Codex](#codex-cli) | stdio/https | OpenAI's coding agent |
+| [Antigravity](#antigravity) | stdio/https | `agy mcp add` (CLI or app) |
 | [Cursor](#cursor) | stdio/https | `.cursor/mcp.json` |
 | [VS Code](#vs-code) | stdio/https | Native MCP support |
 | [ChatGPT](#chatgpt) | https | Custom GPT actions (`search` / `fetch`) |
@@ -292,7 +293,8 @@ https://github.com/user-attachments/assets/a55d8238-8dd0-454a-be4c-8860dbbd0ddc
 ## Connect your AI client
 
 If you went the [Cloud](#get-started) route, the web app walks you through
-client connect. The snippets below are for local installs.
+client connect. The snippets below start from a local install and show the
+hosted server where a client can use it instead.
 
 ### Claude Desktop
 
@@ -312,7 +314,7 @@ Edit `~/Library/Application Support/Claude/claude_desktop_config.json`:
 Restart Claude Desktop. Notes live in `~/basic-memory` by default.
 
 <details>
-<summary><b>Claude Code, Codex CLI, Cursor, VS Code, ChatGPT, Obsidian</b></summary>
+<summary><b>Claude Code, Codex CLI, Antigravity, Cursor, VS Code, ChatGPT, Obsidian</b></summary>
 
 ### Claude Code
 
@@ -349,6 +351,50 @@ projects the server can access. Codex still requires approval for tools that
 advertise a destructive annotation, including Basic Memory's writes, edits, and
 deletes. If you installed the Basic Memory Codex plugin, use its
 [plugin-scoped configuration](plugins/codex/README.md#mcp-approvals) instead.
+
+### Antigravity
+
+Google Antigravity's CLI (`agy`) and app share one global config,
+`~/.gemini/config/mcp_config.json`. Add one server, not both — the local and
+hosted entries are alternatives:
+
+```bash
+# Local install
+agy mcp add basic-memory uvx basic-memory mcp
+
+# Hosted (Basic Memory Cloud)
+agy mcp add --type http basic-memory-cloud https://cloud.basicmemory.com/mcp
+```
+
+The server names are just labels, so picking one command is the whole choice.
+
+In the Antigravity app, open **MCP Servers** in **Customizations**; in the IDE
+use the agent panel's **…** → **MCP Servers** → **Manage MCP Servers** →
+**View raw config**. Either way you edit this same global file. Merge into
+`mcpServers` without replacing the entries already there:
+
+```json
+{
+  "mcpServers": {
+    "basic-memory": {
+      "command": "uvx",
+      "args": ["basic-memory", "mcp"]
+    }
+  }
+}
+```
+
+The hosted entry uses `"url": "https://cloud.basicmemory.com/mcp"` in place of
+`command` and `args`.
+
+Hosted connections use browser OAuth on first connect; that was verified in the
+`agy` CLI, while the app flow and non-macOS platforms are untested here. Point
+Antigravity at the `/mcp` endpoint rather than `/sse`, which Antigravity does
+not support.
+
+The [Antigravity MCP guide](https://antigravity.google/docs/mcp) documents the
+full schema. To check the connection, ask Antigravity to list your Basic Memory
+projects (`bm_project_list`).
 
 ### Cursor
 
