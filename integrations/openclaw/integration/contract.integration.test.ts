@@ -232,15 +232,15 @@ if (!RUN_INTEGRATION) {
       expect(sliced.details.error).toBeUndefined()
       expect(sliced.content[0].text).toMatch(/Lines 1-2 of \d+/)
 
+      // One token is a 4-character budget, so the server really truncates and
+      // the continuation it computed has to reach the text.
       const cut = await call("bm_read", {
         identifier: "integration/contract-round-trip",
-        max_tokens: 20,
+        max_tokens: 1,
       })
       expect(cut.details.error).toBeUndefined()
-      if (cut.details.truncated === true) {
-        expect(cut.content[0].text).toContain("start_line=")
-        expect(cut.content[0].text).toContain("Continue with start_line=")
-      }
+      expect(cut.details.truncated).toBe(true)
+      expect(cut.content[0].text).toContain("Continue with start_line=")
     })
 
     it("describes an image read instead of dropping it", async () => {

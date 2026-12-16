@@ -119,6 +119,44 @@ describe("bm_observations", () => {
   })
 })
 
+describe("bm_project_list", () => {
+  it("names the workspace a project belongs to", () => {
+    const text = renderBmToolResult("bm_project_list", {
+      projects: [
+        {
+          name: "p",
+          path: "/p",
+          workspace_name: "my-org",
+          workspace_slug: "my-org",
+          workspace_type: "team",
+        },
+      ],
+    })
+    expect(text).toContain("Workspace: my-org [team]")
+  })
+
+  it("shows a slug that differs from its display name", () => {
+    const text = renderBmToolResult("bm_project_list", {
+      projects: [
+        {
+          name: "p",
+          path: "/p",
+          workspace_name: "My Org",
+          workspace_slug: "my-org",
+        },
+      ],
+    })
+    expect(text).toContain("Workspace: My Org (my-org)")
+  })
+
+  it("leaves the workspace line out for a local project", () => {
+    const text = renderBmToolResult("bm_project_list", {
+      projects: [{ name: "p", path: "/p" }],
+    })
+    expect(text).not.toContain("Workspace:")
+  })
+})
+
 describe("note tools", () => {
   it("keeps the checksum with the body", () => {
     expect(
@@ -144,17 +182,22 @@ describe("note tools", () => {
   })
 
   it("names the line a token-budgeted read continues from", () => {
+    // A max_tokens cut carries has_more as well; only continue_line names the
+    // line the server actually stopped at, so it wins over the paging range.
     const text = renderBmToolResult("bm_read", {
       content: "cut body",
       start_line: 1,
       end_line: 40,
       total_lines: 212,
-      has_more: false,
+      has_more: true,
+      next_start_line: 41,
+      next_end_line: 80,
       truncated: true,
       continue_line: 38,
     })
     expect(text).toContain("Lines 1-40 of 212")
     expect(text).toContain("Continue with start_line=38.")
+    expect(text).not.toContain("start_line=41")
   })
 
   it("renders a named section", () => {

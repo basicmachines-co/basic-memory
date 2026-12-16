@@ -126,10 +126,12 @@ export function summarizeToolArgs(
  *
  * Core answers a refused call with a JSON refusal (`{error, message, try_instead}`),
  * so the recovery hint the server wrote is the hint the agent should read; the
- * plugin only adds what a refused write needs in words when the server named no
- * next call. The details are the same structured refusal a typed `writeNote`
- * raises, so an agent can branch on `note_already_exists`/`note_revision_conflict`
- * instead of a generic failure.
+ * plugin only adds what a refused write or edit needs in words when the server
+ * named no next call. A write's details are the same structured refusal a typed
+ * `writeNote` raises, so an agent can branch on `note_already_exists` /
+ * `note_revision_conflict` instead of a generic failure. Every other refusal —
+ * a move onto an occupied path, a missing note, an invalid argument — keeps the
+ * server's own reason and suggested call.
  */
 export function bmToolErrorResponse(
   name: string,
@@ -141,7 +143,12 @@ export function bmToolErrorResponse(
   const title = typeof params.title === "string" ? params.title : name
   const mapped = writeRefusal(err, title)
 
-  if (mapped instanceof NoteAlreadyExistsError) {
+  // Trigger: bm_write was refused because the note already exists.
+  // Why: only the write has an overwrite/expected_checksum repair; bm_move
+  //   returns ALREADY_EXISTS for an occupied destination, where that advice
+  //   would replace the file the caller was moving onto.
+  // Outcome: the write-specific details and hint stay on bm_write.
+  if (name === "bm_write" && mapped instanceof NoteAlreadyExistsError) {
     const text = [
       `${name} failed: ${reason}`,
       refusal?.tryInstead ?? "",
@@ -157,7 +164,11 @@ export function bmToolErrorResponse(
     }
   }
 
-  if (mapped instanceof NoteRevisionConflictError) {
+  // A stale expected_checksum is a conflict for both tools that carry one.
+  if (
+    (name === "bm_write" || name === "bm_edit") &&
+    mapped instanceof NoteRevisionConflictError
+  ) {
     const text = [
       `${name} failed: ${reason}`,
       refusal?.tryInstead ?? "",

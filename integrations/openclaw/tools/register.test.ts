@@ -413,6 +413,35 @@ describe("tool failures", () => {
     }
   })
 
+  it("keeps a move onto an occupied path a move failure", async () => {
+    // bm_move answers ALREADY_EXISTS for an occupied destination; the write
+    // repair (overwrite the file) would replace what the caller is moving onto.
+    const callBmTool = jest.fn().mockRejectedValue(
+      new BmToolError(
+        "bm_move",
+        JSON.stringify({
+          error: "ALREADY_EXISTS",
+          message:
+            "Destination 'archive/b.md' already exists. Nothing was moved.",
+          try_instead: 'bm_read(identifier="archive/b", output_format="json")',
+        }),
+      ),
+    )
+    const result = (await executeBmTool(
+      fakeClient(callBmTool),
+      specNamed("bm_move"),
+      { identifier: "notes/a", destination: "archive/b.md" },
+    )) as { content: Array<{ text: string }>; details: Record<string, unknown> }
+
+    expect(result.details.error).toBe("bm_move_failed")
+    expect(result.content[0].text).toContain("Nothing was moved.")
+    expect(result.content[0].text).toContain(
+      'Try: bm_read(identifier="archive/b", output_format="json")',
+    )
+    expect(result.content[0].text).not.toContain("overwrite=true")
+    expect(result.content[0].text).not.toContain("bm_edit")
+  })
+
   it("names the tool that failed for any other error", async () => {
     const callBmTool = jest
       .fn()

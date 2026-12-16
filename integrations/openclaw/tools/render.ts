@@ -135,6 +135,16 @@ function readWindow(payload: Record<string, unknown>): string {
  * `details` where the model never looks.
  */
 function readContinuation(payload: Record<string, unknown>): string {
+  // A token-budgeted cut also sets has_more, but only continue_line says where
+  // the server stopped mid-slice, so it is checked before the paging range.
+  const continueLine =
+    typeof payload.continue_line === "number" ? payload.continue_line : null
+  if (payload.truncated === true || continueLine !== null) {
+    return continueLine !== null
+      ? `Continue with start_line=${continueLine}.`
+      : "More content follows: read on with a larger max_tokens."
+  }
+
   if (payload.has_more === true) {
     const next =
       typeof payload.next_start_line === "number"
@@ -149,14 +159,6 @@ function readContinuation(payload: Record<string, unknown>): string {
     }
   }
 
-  const continueLine =
-    typeof payload.continue_line === "number" ? payload.continue_line : null
-  if (continueLine !== null) {
-    return `Continue with start_line=${continueLine}.`
-  }
-  if (payload.truncated === true) {
-    return "More content follows: read on with a larger max_tokens."
-  }
   return ""
 }
 
@@ -437,6 +439,19 @@ function normalizeProject(project: ProjectListResult) {
   }
 }
 
+function workspaceLine(
+  project: ReturnType<typeof normalizeProject>,
+): string | null {
+  if (!project.workspace_name && !project.workspace_slug) return null
+  const name = project.workspace_name ?? project.workspace_slug ?? ""
+  const slug =
+    project.workspace_slug && project.workspace_slug !== name
+      ? ` (${project.workspace_slug})`
+      : ""
+  const type = project.workspace_type ? ` [${project.workspace_type}]` : ""
+  return `   Workspace: ${name}${slug}${type}`
+}
+
 function projectListText(payload: Record<string, unknown>): string {
   const projects = recordsOf(payload.projects)
   if (projects === null) return prettyJson(payload)
@@ -458,6 +473,10 @@ function projectListText(payload: Record<string, unknown>): string {
         project.qualified_name
           ? `   Qualified Name: ${project.qualified_name}`
           : null,
+        // The workspace is how a cloud project is told apart from a local one,
+        // and the old client-side workspace filter is gone: a caller that
+        // wants one workspace has to see this to filter it itself.
+        workspaceLine(project),
       ]
       return lines.filter((line) => line !== null).join("\n")
     })
