@@ -11,17 +11,19 @@
 import { describe, expect, it } from "bun:test"
 import { existsSync, readdirSync, readFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
+import { OPENCLAW_OMITTED_SKILLS } from "../scripts/fetch-skills.ts"
 import { BM_TOOL_CONTRACT } from "./contract.generated.ts"
 
 const PACKAGE_DIR = resolve(dirname(import.meta.path), "..")
 const SKILLS_DIR = resolve(PACKAGE_DIR, "skills")
 const MANIFEST_FILE = resolve(SKILLS_DIR, "manifest.json")
 
-// Core tools the plugin deliberately does not register (see README): admin
-// project tools, the manual, the graph view, and the change journal.
-// Skills packaged for every host but not listed for OpenClaw: memory-agents
-// needs the Cloud agent tools, memory-doctor needs a `bm` shell.
-const OMITTED_SKILLS = new Set(["memory-agents", "memory-doctor"])
+/**
+ * Skills packaged for every host but not listed for OpenClaw: memory-agents
+ * needs the Cloud agent tools, memory-doctor needs a `bm` shell. The fetch step
+ * drops them, so the copied skills, the manifest and the slash commands agree.
+ */
+const OMITTED_SKILLS = OPENCLAW_OMITTED_SKILLS
 
 const PLUGIN_OMITS = new Set([
   "bm_project_create",
@@ -198,14 +200,18 @@ describe("bundled skills match the tool contract", () => {
         existsSync(resolve(SKILLS_DIR, name, "SKILL.md")),
       )
       const manifest = readManifest().map((entry) => entry.dir)
-
-      // The packaged copies and the manifest describe the same set of skills.
-      expect([...manifest].sort()).toEqual([...onDisk].sort())
-      // And the plugin ships all of them except the two OpenClaw cannot run
-      // (Cloud-only agent tools, and the `bm` CLI that memory-doctor needs).
-      expect([...shippedSkills()].sort()).toEqual(
-        onDisk.filter((dir) => !OMITTED_SKILLS.has(dir)).sort(),
+      const plugin = JSON.parse(
+        readFileSync(resolve(PACKAGE_DIR, "openclaw.plugin.json"), "utf-8"),
+      ) as { skills: string[] }
+      const declared = plugin.skills.map((entry) =>
+        entry.replace("skills/", ""),
       )
+
+      // One inventory: the packaged copies, the manifest and the plugin's own
+      // list name the same skills, and none of them names an omitted one.
+      expect([...manifest].sort()).toEqual([...onDisk].sort())
+      expect([...declared].sort()).toEqual([...onDisk].sort())
+      expect(onDisk.filter((dir) => OMITTED_SKILLS.has(dir))).toEqual([])
       expect(shippedSkills()).toHaveLength(17)
     },
   )

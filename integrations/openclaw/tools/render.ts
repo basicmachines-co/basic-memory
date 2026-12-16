@@ -98,7 +98,15 @@ function searchText(payload: Record<string, unknown>): string {
           : ""
       const body =
         linesPreview(row) ?? `   ${preview(searchResultText(result))}`
-      return `${index + 1}. **${result.title}**${score}\n${body}`
+      // A multi-project search merges hits from every project, so the same
+      // title can arrive twice; the path and owning project are how the agent
+      // tells them apart and reads the one it picked.
+      const project = asString(row.project)
+      const where = [result.file_path, project ? `project ${project}` : null]
+        .filter((part): part is string => typeof part === "string" && !!part)
+        .join(" — ")
+      const location = where ? `\n   ${where}` : ""
+      return `${index + 1}. **${result.title}**${score}\n${body}${location}`
     })
     .join("\n\n")
 
@@ -108,13 +116,87 @@ function searchText(payload: Record<string, unknown>): string {
 
 // --- Notes ---
 
+/** The slice coordinates a sliced read reports, when it reports them. */
+function readWindow(payload: Record<string, unknown>): string {
+  const start =
+    typeof payload.start_line === "number" ? payload.start_line : null
+  const end = typeof payload.end_line === "number" ? payload.end_line : null
+  const total =
+    typeof payload.total_lines === "number" ? payload.total_lines : null
+  if (start === null || end === null || total === null) return ""
+  return `Lines ${start}-${end} of ${total} (document, including frontmatter)`
+}
+
+/**
+ * Where a sliced or token-budgeted read continues.
+ *
+ * A partial body without this reads as the whole note, so the agent stops
+ * early; the server already computed the next range, it just travels in
+ * `details` where the model never looks.
+ */
+function readContinuation(payload: Record<string, unknown>): string {
+  if (payload.has_more === true) {
+    const next =
+      typeof payload.next_start_line === "number"
+        ? payload.next_start_line
+        : null
+    const nextEnd =
+      typeof payload.next_end_line === "number" ? payload.next_end_line : null
+    if (next !== null) {
+      return nextEnd !== null
+        ? `More: read on with start_line=${next} (to ${nextEnd}).`
+        : `More: read on with start_line=${next}.`
+    }
+  }
+
+  const continueLine =
+    typeof payload.continue_line === "number" ? payload.continue_line : null
+  if (continueLine !== null) {
+    return `Continue with start_line=${continueLine}.`
+  }
+  if (payload.truncated === true) {
+    return "More content follows: read on with a larger max_tokens."
+  }
+  return ""
+}
+
+/** The projected fields of a metadata-only read (`include_content: false`). */
+function metadataOnlyText(payload: Record<string, unknown>): string {
+  const fields = ["title", "permalink", "file_path", "checksum", "updated_at"]
+  const lines: string[] = []
+  for (const field of fields) {
+    const value = asString(payload[field])
+    if (value) lines.push(`${field}: ${value}`)
+  }
+  return lines.join("\n")
+}
+
 function readText(payload: Record<string, unknown>): string {
   const content = asString(payload.content)
-  if (content === null) return prettyJson(payload)
+  if (content === null) {
+    // A metadata-only read has no body to show; its projected fields are the
+    // whole answer, and JSON would bury them.
+    const fields = metadataOnlyText(payload)
+    return fields || prettyJson(payload)
+  }
+
+  const parts: string[] = []
+  const header = [
+    asString(payload.section) ? `Section: ${asString(payload.section)}` : "",
+    readWindow(payload),
+  ].filter(Boolean)
+  if (header.length > 0) parts.push(header.join("\n"))
+  parts.push(content)
+
   // The checksum identifies the revision just read; the model sees only
   // `content`, so it has to travel in the text to reach a guarded write.
   const checksum = asString(payload.checksum)
-  return checksum ? `${content}\n\nChecksum: ${checksum}` : content
+  if (checksum) parts.push(`Checksum: ${checksum}`)
+
+  const continuation = readContinuation(payload)
+  if (continuation) parts.push(continuation)
+
+  return parts.join("\n\n")
 }
 
 function writeText(payload: Record<string, unknown>): string {
@@ -415,6 +497,101 @@ function schemaValidateText(payload: Record<string, unknown>): string {
   return lines.join("\n")
 }
 
+/** One drift field per line: name, source, how many notes carry it. */
+function driftFields(rows: Record<string, unknown>[] | null): string {
+  if (rows === null || rows.length === 0) return "  (none)"
+  return rows
+    .map((row) => {
+      const name = asString(row.name) ?? "(unnamed)"
+      const source = asString(row.source)
+      const count = typeof row.count === "number" ? row.count : null
+      const total = typeof row.total === "number" ? row.total : null
+      const percentage =
+        typeof row.percentage === "number"
+          ? ` (${row.percentage.toFixed(0)}%)`
+          : ""
+      const seen = count !== null && total !== null ? `, ${count}/${total}` : ""
+      return `  - ${name}${source ? ` [${source}]` : ""}${seen}${percentage}`
+    })
+    .join("\n")
+}
+
+function schemaInferText(payload: Record<string, unknown>): string {
+  // A refusal is the server's own message, as for bm_schema_validate.
+  const error = asString(payload.error)
+  if (error) return error
+
+  const lines: string[] = []
+  const noteType = asString(payload.note_type)
+  if (noteType) lines.push(`**Type:** ${noteType}`)
+  if (typeof payload.notes_analyzed === "number") {
+    lines.push(`**Notes analyzed:** ${payload.notes_analyzed}`)
+  }
+
+  const names = (value: unknown): string[] =>
+    Array.isArray(value)
+      ? value.filter((name): name is string => typeof name === "string")
+      : []
+  const required = names(payload.suggested_required)
+  const optional = names(payload.suggested_optional)
+  lines.push(`**Suggested required:** ${required.join(", ") || "(none)"}`)
+  lines.push(`**Suggested optional:** ${optional.join(", ") || "(none)"}`)
+
+  const frequencies = recordsOf(payload.field_frequencies)
+  if (frequencies !== null && frequencies.length > 0) {
+    lines.push("", "**Field frequencies:**", driftFields(frequencies))
+  }
+
+  const excluded = names(payload.excluded)
+  if (excluded.length > 0) {
+    lines.push("", `**Excluded (below threshold):** ${excluded.join(", ")}`)
+  }
+
+  if (isRecord(payload.suggested_schema)) {
+    const suggested = JSON.stringify(payload.suggested_schema, null, 2)
+    if (suggested !== "{}") lines.push("", "**Suggested schema:**", suggested)
+  }
+
+  return lines.join("\n")
+}
+
+function schemaDiffText(payload: Record<string, unknown>): string {
+  const error = asString(payload.error)
+  if (error) return error
+
+  const lines: string[] = []
+  const noteType = asString(payload.note_type)
+  if (noteType) lines.push(`**Type:** ${noteType}`)
+  lines.push(
+    `**Schema found:** ${payload.schema_found === true ? "yes" : "no"}`,
+  )
+  if (typeof payload.notes_compared === "number") {
+    lines.push(`**Notes compared:** ${payload.notes_compared}`)
+  }
+
+  lines.push("", "**New fields:**", driftFields(recordsOf(payload.new_fields)))
+  lines.push(
+    "",
+    "**Dropped fields:**",
+    driftFields(recordsOf(payload.dropped_fields)),
+  )
+
+  const cardinality = Array.isArray(payload.cardinality_changes)
+    ? payload.cardinality_changes.filter(
+        (change): change is string => typeof change === "string",
+      )
+    : []
+  lines.push(
+    "",
+    "**Cardinality changes:**",
+    cardinality.length > 0
+      ? cardinality.map((change) => `  - ${change}`).join("\n")
+      : "  (none)",
+  )
+
+  return lines.join("\n")
+}
+
 // --- Rendering ---
 
 const RENDERERS: Record<string, (payload: Record<string, unknown>) => string> =
@@ -432,6 +609,8 @@ const RENDERERS: Record<string, (payload: Record<string, unknown>) => string> =
     bm_recent: recentText,
     bm_project_list: projectListText,
     bm_schema_validate: schemaValidateText,
+    bm_schema_infer: schemaInferText,
+    bm_schema_diff: schemaDiffText,
   }
 
 export function renderBmToolResult(name: string, payload: unknown): string {

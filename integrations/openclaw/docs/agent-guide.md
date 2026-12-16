@@ -8,7 +8,7 @@ This plugin provides sophisticated knowledge management through Basic Memory's k
 
 ## Cross-Project Operations
 
-All content tools (`bm_search`, `bm_read`, `bm_write`, `bm_edit`, `bm_delete`, `bm_move`, `bm_context`, `bm_schema_validate`, `bm_schema_infer`, `bm_schema_diff`) accept an optional `project` parameter to operate on a different project than the default. Use this when the user needs to work across multiple knowledge bases.
+All content tools (`bm_search`, `bm_read`, `bm_write`, `bm_edit`, `bm_delete`, `bm_move`, `bm_list`, `bm_observations`, `bm_recent`, `bm_find`, `bm_context`, `bm_schema_validate`, `bm_schema_infer`, `bm_schema_diff`) accept an optional `project` parameter to operate on a different project than the configured default. The configured project is what a call without `project` uses; the plugin fills it in. Use this when the user needs to work across multiple knowledge bases.
 
 ```
 # Search in a different project
@@ -72,7 +72,7 @@ bm_search(query="API endpoints", project="backend-docs")
 ### `bm_read`
 **Purpose**: Read full content of specific notes
 **When to use**: When search results show relevant notes that need detailed reading, or when you have a specific note identifier
-**Returns**: Complete note content with metadata, followed by the note's checksum (pass it as `bm_write`'s `expected_checksum` to replace only the revision you read)
+**Returns**: Note content with metadata, followed by the note's checksum (pass it as `bm_write`'s `expected_checksum` to replace only the revision you read). A sliced read (`section`, `start_line`/`end_line`, `max_tokens`) also says which lines it covers (`Lines 1-40 of 212`) and where to continue (`start_line=41`). An image or document comes back as a line naming its type and file, not as bytes.
 
 **Examples**:
 ```

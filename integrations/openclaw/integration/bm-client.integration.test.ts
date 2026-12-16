@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test"
 import { execFile } from "node:child_process"
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises"
+import { existsSync } from "node:fs"
+import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -251,7 +252,7 @@ if (!RUN_INTEGRATION) {
     })
 
     it("round-trips Memory Quest fields through the OpenClaw tools", async () => {
-      const { client, projectName } = getHarness()
+      const { client, projectName, projectPath } = getHarness()
       type ToolResult = {
         content: Array<{ type: "text"; text: string }>
         details: Record<string, any>
@@ -330,7 +331,12 @@ if (!RUN_INTEGRATION) {
       expect(typeof checksum).toBe("string")
       expect(read.content[0].text).toContain(`Checksum: ${checksum}`)
 
-      // A stale checksum is refused and nothing is replaced.
+      // A stale checksum is refused with the structured conflict, and the
+      // note's bytes are left exactly as they were.
+      const notePath = resolve(projectPath, created.details.file_path as string)
+      await waitForFile(notePath, true)
+      const bytesBefore = await readFile(notePath, "utf-8")
+
       const stale = await call("bm_write", {
         ...writeArgs,
         content: "Stale replacement.",
@@ -338,12 +344,26 @@ if (!RUN_INTEGRATION) {
         expected_checksum: "0".repeat(64),
       })
       // The server refuses a stale checksum itself; the plugin forwards that
-      // refusal rather than pre-checking the revision.
-      expect(stale.details.error).toBe("bm_write_failed")
+      // refusal as the structured conflict the typed writeNote raises.
+      expect(stale.details.error).toBe("note_revision_conflict")
+      expect(stale.details.current_checksum).toBe(checksum)
       expect(stale.content[0].text.toLowerCase()).toContain("checksum")
+      await waitForFile(notePath, true)
+      expect(await readFile(notePath, "utf-8")).toBe(bytesBefore)
       expect((await readBack()).content[0].text).toContain(
         "Memory Master body.",
       )
+
+      // A different body with overwrite=false is a real duplicate, not the
+      // unchanged no-op above, and leaves the file alone too.
+      const duplicate = await call("bm_write", {
+        ...writeArgs,
+        content: "A different body.",
+      })
+      expect(duplicate.details.error).toBe("note_already_exists")
+      expect(duplicate.content[0].text).toContain("bm_edit")
+      await waitForFile(notePath, true)
+      expect(await readFile(notePath, "utf-8")).toBe(bytesBefore)
 
       // The checksum that was read guards a successful replacement.
       const replaced = await call("bm_write", {
@@ -442,16 +462,21 @@ if (!RUN_INTEGRATION) {
       expect(validated).toMatch(/- \*\*Bob\*\* — valid\n {2}- warning: /)
       expect(validated).not.toContain("undefined")
 
-      // bm_schema_infer and bm_schema_diff have no curated text: the server's
-      // JSON is the rendering.
+      // bm_schema_infer and bm_schema_diff are reports, not JSON dumps: an
+      // agent has to read the suggested fields and the drift from the text.
       const inferred = await text("bm_schema_infer", { note_type: "contact" })
-      expect(inferred).toContain('"note_type": "contact"')
-      expect(inferred).toContain('"suggested_schema"')
+      expect(inferred).toContain("**Type:** contact")
+      expect(inferred).toContain("**Notes analyzed:** 2")
+      expect(inferred).toContain("**Suggested required:**")
+      expect(inferred).toContain("name")
+      expect(inferred).not.toContain('"note_type"')
       expect(inferred).not.toContain("undefined")
 
       const drift = await text("bm_schema_diff", { note_type: "contact" })
-      expect(drift).toContain('"note_type": "contact"')
+      expect(drift).toContain("**Type:** contact")
+      expect(drift).toContain("**Schema found:** yes")
       expect(drift).toContain("fax")
+      expect(drift).not.toContain('"note_type"')
       expect(drift).not.toContain("undefined")
     })
 
@@ -460,6 +485,62 @@ if (!RUN_INTEGRATION) {
       const projects = await client.listProjects()
       expect(projects.some((project) => project.name === projectName)).toBe(
         true,
+      )
+    })
+
+    // The host validates arguments before execute runs, so a required
+    // `project` used to reject every call that meant to use the configured
+    // project. The registered schema makes it optional, and the routing it
+    // enables is only real if a live write lands in the right folder.
+    it("routes a call without project to the configured project", async () => {
+      const { client, projectName, projectPath, workspaceDir, env } =
+        getHarness()
+      const secondName = `${projectName}-second`
+      const secondPath = join(workspaceDir, "memory-second")
+      await mkdir(secondPath, { recursive: true })
+      await execFileAsync(BM_BIN, ["project", "add", secondName, secondPath], {
+        env,
+        timeout: 30_000,
+      })
+
+      const tools = new Map<
+        string,
+        (
+          id: string,
+          params: Record<string, unknown>,
+        ) => Promise<{ content: Array<{ text: string }>; details: any }>
+      >()
+      const api = {
+        registerTool: (tool: { name: string; execute: any }) => {
+          tools.set(tool.name, tool.execute)
+        },
+      } as unknown as OpenClawPluginApi
+      registerBmTools(api, client)
+      const call = async (name: string, params: Record<string, unknown>) => {
+        const execute = tools.get(name)
+        if (!execute) throw new Error(`tool ${name} was not registered`)
+        return execute("integration", params)
+      }
+
+      const routed = await call("bm_write", {
+        title: "Default Routed",
+        content: "Landed in the configured project.",
+        directory: "routing",
+      })
+      expect(routed.details.error).toBeUndefined()
+      await waitForFile(resolve(projectPath, routed.details.file_path), true)
+
+      const explicit = await call("bm_write", {
+        title: "Explicit Routed",
+        content: "Landed in the second project.",
+        directory: "routing",
+        // Named project: the plugin fills nothing in and the server routes it.
+        project: secondName,
+      })
+      expect(explicit.details.error).toBeUndefined()
+      await waitForFile(resolve(secondPath, explicit.details.file_path), true)
+      expect(existsSync(resolve(projectPath, explicit.details.file_path))).toBe(
+        false,
       )
     })
 

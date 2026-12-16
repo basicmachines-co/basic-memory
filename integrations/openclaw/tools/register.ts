@@ -13,13 +13,24 @@ import {
   type BmClient,
   describeNoteError,
   describeToolError,
+  NoteAlreadyExistsError,
+  NoteRevisionConflictError,
   readToolRefusal,
+  writeRefusal,
 } from "../bm-client.ts"
 import { log } from "../logger.ts"
 import { BM_TOOL_CONTRACT, type BmToolSpec } from "./contract.generated.ts"
 import { renderBmToolResult } from "./render.ts"
 
 const DEFAULT_OUTPUT_FORMAT = "json"
+
+// Long enough to identify a call from a debug line, short enough that a note
+// body never lands in a log.
+const ARG_PREVIEW_CHARS = 80
+
+// Note bodies, edits and queries are the user's own content; their length is
+// all a debug line needs to say.
+const OPAQUE_ARGS = new Set(["content", "text", "body", "query"])
 
 interface ToolContent {
   type: "text"
@@ -73,41 +84,93 @@ export function buildToolArgs(
 }
 
 /**
+ * The schema the host validates a call against.
+ *
+ * Trigger: the contract declares `project` required, as Core's one-project tools do.
+ * Why: the host validates arguments before `execute` runs, so a required
+ *   `project` rejects every call that means to use the configured default and
+ *   `buildToolArgs` never gets to fill it in.
+ * Outcome: `project` stays declared and reachable, but optional. The contract
+ *   is cloned, never edited, so it still matches the server's own schema.
+ */
+export function registrationSchema(spec: BmToolSpec): Record<string, unknown> {
+  const schema = structuredClone(spec.inputSchema) as Record<string, unknown>
+  if (Array.isArray(schema.required)) {
+    schema.required = schema.required.filter((name) => name !== "project")
+  }
+  return schema
+}
+
+/**
+ * A debug-safe summary of one call's arguments.
+ *
+ * A log line is written whether or not anyone reads it, so a long value — and
+ * any note body or query — is reported by its length instead of its content.
+ */
+export function summarizeToolArgs(
+  args: Record<string, unknown>,
+): Record<string, unknown> {
+  const summary: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(args)) {
+    summary[key] =
+      typeof value === "string" &&
+      (OPAQUE_ARGS.has(key) || value.length > ARG_PREVIEW_CHARS)
+        ? `<${value.length} chars>`
+        : value
+  }
+  return summary
+}
+
+/**
  * The failure text and details for one refused call.
  *
  * Core answers a refused call with a JSON refusal (`{error, message, try_instead}`),
  * so the recovery hint the server wrote is the hint the agent should read; the
  * plugin only adds what a refused write needs in words when the server named no
- * next call.
+ * next call. The details are the same structured refusal a typed `writeNote`
+ * raises, so an agent can branch on `note_already_exists`/`note_revision_conflict`
+ * instead of a generic failure.
  */
 export function bmToolErrorResponse(
   name: string,
   err: unknown,
+  params: Record<string, unknown> = {},
 ): BmToolResponse {
   const refusal = readToolRefusal(err)
   const reason = describeNoteError(err)
+  const title = typeof params.title === "string" ? params.title : name
+  const mapped = writeRefusal(err, title)
 
-  if (refusal?.code === "ALREADY_EXISTS") {
+  if (mapped instanceof NoteAlreadyExistsError) {
     const text = [
       `${name} failed: ${reason}`,
-      refusal.tryInstead ?? "",
+      refusal?.tryInstead ?? "",
       "Use bm_edit for an incremental change, or bm_write with overwrite=true and expected_checksum to replace the revision you read.",
     ].filter(Boolean)
     return {
       content: [{ type: "text", text: text.join("\n\n") }],
-      details: { error: "note_already_exists" },
+      details: {
+        error: "note_already_exists",
+        message: mapped.message,
+        permalink: mapped.permalink,
+      },
     }
   }
 
-  if (refusal?.code === "REVISION_CONFLICT") {
+  if (mapped instanceof NoteRevisionConflictError) {
     const text = [
       `${name} failed: ${reason}`,
-      refusal.tryInstead ?? "",
+      refusal?.tryInstead ?? "",
       "Read the note again, confirm it should still be replaced, then retry with the new checksum as expected_checksum.",
     ].filter(Boolean)
     return {
       content: [{ type: "text", text: text.join("\n\n") }],
-      details: { error: "note_revision_conflict" },
+      details: {
+        error: "note_revision_conflict",
+        message: mapped.message,
+        permalink: mapped.permalink,
+        current_checksum: mapped.currentChecksum,
+      },
     }
   }
 
@@ -129,7 +192,7 @@ export async function executeBmTool(
   params: Record<string, unknown>,
 ): Promise<BmToolResponse> {
   const args = buildToolArgs(spec, params, client.getProject())
-  log.debug(`${spec.name}: ${JSON.stringify(args)}`)
+  log.debug(`${spec.name}: ${JSON.stringify(summarizeToolArgs(args))}`)
 
   try {
     const payload = await client.callBmTool(spec.name, args)
@@ -139,7 +202,7 @@ export async function executeBmTool(
     }
   } catch (err) {
     log.error(`${spec.name} failed`, err)
-    return bmToolErrorResponse(spec.name, err)
+    return bmToolErrorResponse(spec.name, err, params)
   }
 }
 
@@ -154,8 +217,10 @@ export function registerBmTools(
         label: spec.title ?? spec.name,
         description: spec.description,
         // The contract is the server's JSON Schema; Type.Unsafe hands it over
-        // without a second, hand-written schema to drift from it.
-        parameters: Type.Unsafe(spec.inputSchema),
+        // without a second, hand-written schema to drift from it. The host
+        // gets the same schema minus a required `project`, which the plugin
+        // fills from its config.
+        parameters: Type.Unsafe(registrationSchema(spec)),
         async execute(_toolCallId: string, params: Record<string, unknown>) {
           return executeBmTool(client, spec, params)
         },

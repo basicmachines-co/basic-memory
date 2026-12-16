@@ -297,6 +297,50 @@ function extractTextFromContent(content: unknown): string {
   return textBlocks.join("\n").trim()
 }
 
+/**
+ * A readable line for each non-text MCP content block, or null when there is none.
+ *
+ * bm_read answers an image or a document with a content block and no structured
+ * payload: the bytes live in `data`/`resource`, so the plugin names what came
+ * back (and, when the server sent them, the file path and checksum) instead of
+ * reporting success as a missing payload.
+ */
+export function describeContentBlocks(content: unknown): string | null {
+  if (!Array.isArray(content)) return null
+
+  const lines: string[] = []
+  for (const block of content) {
+    if (!isRecord(block)) continue
+
+    if (block.type === "image") {
+      const mimeType = asString(block.mimeType) ?? "unknown type"
+      const data = asString(block.data) ?? ""
+      const meta = isRecord(block._meta) ? block._meta : {}
+      const details = ["file_path", "checksum"]
+        .map((key) => {
+          const value = asString(meta[key])
+          return value === null ? null : `${key}: ${value}`
+        })
+        .filter((detail): detail is string => detail !== null)
+      const suffix = details.length > 0 ? ` ${details.join(", ")}` : ""
+      lines.push(`[image ${mimeType}, ${data.length} base64 chars]${suffix}`)
+      continue
+    }
+
+    if (block.type === "resource" && isRecord(block.resource)) {
+      const resource = block.resource
+      const mimeType = asString(resource.mimeType) ?? "unknown type"
+      const uri = asString(resource.uri) ?? "(no uri)"
+      const text = asString(resource.text)
+      const blob = asString(resource.blob)
+      const body = text ?? `${(blob ?? "").length} base64 chars`
+      lines.push(`[resource ${mimeType} ${uri}] ${body}`)
+    }
+  }
+
+  return lines.length > 0 ? lines.join("\n") : null
+}
+
 function isRecoverableConnectionError(err: unknown): boolean {
   const msg = getErrorMessage(err).toLowerCase()
   return (
@@ -373,6 +417,53 @@ function parseRefusalPayload(text: string): Record<string, unknown> | null {
     return null
   }
   return isRecord(parsed) && typeof parsed.error === "string" ? parsed : null
+}
+
+/**
+ * The checksum Core names inside a revision-conflict message.
+ *
+ * The 1.0 refusal payload carries no checksum field, only the sentence
+ * "'<address>' changed since you read it (current checksum <hex>)." — so the
+ * current revision is read from that phrase, and null when it is absent.
+ */
+export function checksumFromMessage(message: string | null): string | null {
+  if (!message) return null
+  return message.match(/current checksum ([0-9a-f]{8,})/i)?.[1] ?? null
+}
+
+/**
+ * The typed error for a refused note change, or null for any other failure.
+ *
+ * Shared by the typed `writeNote` and by tools/register.ts, so a registered
+ * call and an internal write report the same note_already_exists and
+ * note_revision_conflict details.
+ */
+export function writeRefusal(
+  err: unknown,
+  title: string,
+): NoteAlreadyExistsError | NoteRevisionConflictError | null {
+  const refusal =
+    err instanceof BmToolError ? parseRefusalPayload(err.toolMessage) : null
+
+  if (refusal?.error === "ALREADY_EXISTS") {
+    return new NoteAlreadyExistsError(
+      asString(refusal.title) ?? title,
+      asString(refusal.permalink) ?? "",
+      asString(refusal.message) ?? undefined,
+    )
+  }
+
+  if (refusal?.error === "REVISION_CONFLICT") {
+    const message = asString(refusal.message)
+    return new NoteRevisionConflictError(
+      asString(refusal.title) ?? title,
+      asString(refusal.permalink),
+      asString(refusal.currentChecksum) ?? checksumFromMessage(message),
+      message ?? undefined,
+    )
+  }
+
+  return null
 }
 
 /**
@@ -845,16 +936,41 @@ export class BmClient {
   ): Promise<unknown> {
     const result = await this.callToolRaw(name, args)
 
-    if (!isRecord(result) || result.structuredContent === undefined) {
-      throw new Error(`BM MCP tool ${name} returned no structured payload`)
+    if (!isRecord(result)) {
+      throw new Error(`BM MCP tool ${name} returned no payload`)
     }
 
-    const structuredPayload = result.structuredContent
-    if (isRecord(structuredPayload) && structuredPayload.result !== undefined) {
-      return structuredPayload.result
+    // Trigger: the tool answered with a structured payload (the JSON format the
+    // plugin asks for).
+    // Why: every typed caller reads that shape; the text block beside it is the
+    //   same JSON rendered for humans, so it must not win.
+    // Outcome: the payload is returned, unwrapped from FastMCP's `result`.
+    if (result.structuredContent !== undefined) {
+      const structuredPayload = result.structuredContent
+      if (
+        isRecord(structuredPayload) &&
+        structuredPayload.result !== undefined
+      ) {
+        return structuredPayload.result
+      }
+
+      return structuredPayload
     }
 
-    return structuredPayload
+    // Trigger: no structured payload — a caller asked for output_format "text",
+    //   or bm_read returned an image or document, which Core gives no output
+    //   schema.
+    // Why: Core returns those results only in MCP `content`; throwing here
+    //   reported a successful read as a missing payload.
+    // Outcome: the server's text reaches the caller, or a line naming the
+    //   binary blocks when there is no text.
+    const text = extractTextFromContent(result.content)
+    if (text) return text
+
+    const described = describeContentBlocks(result.content)
+    if (described) return described
+
+    throw new Error(`BM MCP tool ${name} returned no payload`)
   }
 
   // Project names match case-insensitively in BM, so "Test-Project" routes
@@ -1030,23 +1146,8 @@ export class BmClient {
     try {
       payload = await this.callBmTool("bm_write", args)
     } catch (err) {
-      const refusal =
-        err instanceof BmToolError ? parseRefusalPayload(err.toolMessage) : null
-      if (refusal?.error === "ALREADY_EXISTS") {
-        throw new NoteAlreadyExistsError(
-          asString(refusal.title) ?? title,
-          asString(refusal.permalink) ?? "",
-          asString(refusal.message) ?? undefined,
-        )
-      }
-      if (refusal?.error === "REVISION_CONFLICT") {
-        throw new NoteRevisionConflictError(
-          asString(refusal.title) ?? title,
-          asString(refusal.permalink),
-          asString(refusal.currentChecksum),
-          asString(refusal.message) ?? undefined,
-        )
-      }
+      const mapped = writeRefusal(err, title)
+      if (mapped) throw mapped
       throw err
     }
 

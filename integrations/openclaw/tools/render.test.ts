@@ -40,6 +40,22 @@ describe("bm_search", () => {
     expect(text).toContain("lines 12-13:")
     expect(text).toContain("stated in the plan")
   })
+
+  it("names the project and path of a hit from another project", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [
+        {
+          title: "a",
+          content: "body",
+          file_path: "notes/a.md",
+          project: "research",
+        },
+      ],
+      current_page: 1,
+      has_more: false,
+    })
+    expect(text).toContain("notes/a.md — project research")
+  })
 })
 
 describe("bm_list", () => {
@@ -110,6 +126,61 @@ describe("note tools", () => {
     ).toBe("body\n\nChecksum: abc")
   })
 
+  it("names the lines of a sliced read and where it continues", () => {
+    const text = renderBmToolResult("bm_read", {
+      content: "line one\nline two",
+      checksum: "abc",
+      start_line: 1,
+      end_line: 2,
+      total_lines: 9,
+      has_more: true,
+      next_start_line: 3,
+      next_end_line: 4,
+    })
+    expect(text).toContain("Lines 1-2 of 9 (document, including frontmatter)")
+    expect(text).toContain("line one\nline two")
+    expect(text).toContain("Checksum: abc")
+    expect(text).toContain("More: read on with start_line=3 (to 4).")
+  })
+
+  it("names the line a token-budgeted read continues from", () => {
+    const text = renderBmToolResult("bm_read", {
+      content: "cut body",
+      start_line: 1,
+      end_line: 40,
+      total_lines: 212,
+      has_more: false,
+      truncated: true,
+      continue_line: 38,
+    })
+    expect(text).toContain("Lines 1-40 of 212")
+    expect(text).toContain("Continue with start_line=38.")
+  })
+
+  it("renders a named section", () => {
+    const text = renderBmToolResult("bm_read", {
+      content: "section body",
+      section: "Decisions",
+    })
+    expect(text).toContain("Section: Decisions")
+  })
+
+  it("renders the fields of a metadata-only read", () => {
+    const text = renderBmToolResult("bm_read", {
+      content: null,
+      title: "a",
+      permalink: "notes/a",
+      file_path: "notes/a.md",
+      checksum: "abc",
+      updated_at: "2026-01-01T00:00:00Z",
+    })
+    expect(text).toContain("title: a")
+    expect(text).toContain("permalink: notes/a")
+    expect(text).toContain("file_path: notes/a.md")
+    expect(text).toContain("checksum: abc")
+    expect(text).toContain("updated_at: 2026-01-01T00:00:00Z")
+  })
+
   it("renders both of bm_move's outcomes", () => {
     expect(
       renderBmToolResult("bm_move", {
@@ -138,10 +209,69 @@ describe("note tools", () => {
 
   it("passes a text-format result through unchanged", () => {
     expect(renderBmToolResult("bm_read", "plain body")).toBe("plain body")
+    expect(
+      renderBmToolResult("bm_read", "[image image/png, 4 base64 chars]"),
+    ).toBe("[image image/png, 4 base64 chars]")
+  })
+
+  it("renders the schema reports instead of raw json", () => {
+    const inferred = renderBmToolResult("bm_schema_infer", {
+      note_type: "contact",
+      notes_analyzed: 2,
+      suggested_required: ["name"],
+      suggested_optional: ["fax"],
+      suggested_schema: { name: "string" },
+      field_frequencies: [
+        {
+          name: "name",
+          source: "observation",
+          count: 2,
+          total: 2,
+          percentage: 100,
+        },
+      ],
+      excluded: ["fax"],
+    })
+    expect(inferred).toContain("**Type:** contact")
+    expect(inferred).toContain("**Notes analyzed:** 2")
+    expect(inferred).toContain("**Suggested required:** name")
+    expect(inferred).toContain("**Suggested optional:** fax")
+    expect(inferred).toContain("  - name [observation], 2/2 (100%)")
+    expect(inferred).toContain("**Excluded (below threshold):** fax")
+    expect(inferred).not.toContain('"note_type"')
+
+    const drift = renderBmToolResult("bm_schema_diff", {
+      note_type: "contact",
+      schema_found: true,
+      notes_compared: 2,
+      new_fields: [
+        {
+          name: "fax",
+          source: "observation",
+          count: 2,
+          total: 2,
+          percentage: 100,
+        },
+      ],
+      dropped_fields: [],
+      cardinality_changes: ["name may repeat"],
+    })
+    expect(drift).toContain("**Type:** contact")
+    expect(drift).toContain("**Schema found:** yes")
+    expect(drift).toContain("**Notes compared:** 2")
+    expect(drift).toContain("  - fax [observation], 2/2 (100%)")
+    expect(drift).toContain("  - name may repeat")
+
+    // A refusal stays the server's own message.
+    expect(
+      renderBmToolResult("bm_schema_infer", {
+        error: "no schema for that type",
+      }),
+    ).toBe("no schema for that type")
   })
 
   it("falls back to json for tools without curated text", () => {
-    const text = renderBmToolResult("bm_schema_infer", {
+    const text = renderBmToolResult("bm_project_info", {
       note_type: "contact",
       suggested_schema: {},
     })

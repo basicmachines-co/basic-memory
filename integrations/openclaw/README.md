@@ -169,7 +169,9 @@ The plugin keeps a long-lived Basic Memory process running over standard I/O. No
 
 The plugin registers the Basic Memory tool set: the tools and arguments are the server's own, taken from a `bm mcp` `tools/list` and committed as `tools/contract.generated.ts`. Regenerate it with `just fetch-contract` when Basic Memory adds or changes a tool.
 
-All tools accept an optional `project` parameter; when you name no scope the plugin fills in the configured default project. A multi-project search uses `projects` or `all_projects` instead, and `bm_search` with no argument at all searches the default project.
+Every tool that declares `project` takes it as optional: the plugin's configured project is the default, and the schema the host validates drops only `project` from the server's `required` list (the committed contract keeps it, so drift against the server still shows). A multi-project search uses `projects` or `all_projects` instead. `bm_search` is not a bare "default project" search: with no `query` it still needs one of `filters`, `note_types`, `items`, `categories` or `since`, and is otherwise refused with `INVALID_ARGUMENTS: Nothing to search for`.
+
+A call that asks for `output_format: "text"` is forwarded straight through and its text is what the agent reads. `bm_read` prefixes a sliced result with its line window (`Lines 1-40 of 212`) and with the `start_line=` that continues it, so a partial read never looks like the whole note.
 
 | Tool | Description |
 |------|-------------|

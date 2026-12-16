@@ -8,7 +8,7 @@
 
 import { afterAll, beforeAll, describe, expect, it } from "bun:test"
 import { execFile } from "node:child_process"
-import { mkdir, mkdtemp, rm } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -24,19 +24,29 @@ const RUN_INTEGRATION = process.env.BM_INTEGRATION === "1"
 const BM_BIN = resolveCommand(process.env.BM_BIN ?? "./scripts/bm-local.sh")
 const execFileAsync = promisify(execFile)
 
+// A 1x1 PNG: enough to be a real image block, small enough to inline.
+const PIXEL_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+)
+
 function resolveCommand(command: string): string {
   if (command.startsWith("~/")) return join(homedir(), command.slice(2))
   if (command.includes("/")) return resolve(command)
   return command
 }
 
-type ToolHandler = (
-  id: string,
-  params: Record<string, unknown>,
-) => Promise<{
-  content: Array<{ text: string }>
-  details: Record<string, unknown>
-}>
+interface RegisteredTool {
+  name: string
+  parameters: { required?: string[]; properties?: Record<string, unknown> }
+  execute: (
+    id: string,
+    params: Record<string, unknown>,
+  ) => Promise<{
+    content: Array<{ text: string }>
+    details: Record<string, unknown>
+  }>
+}
 
 if (!RUN_INTEGRATION) {
   describe("contract integration", () => {
@@ -49,21 +59,23 @@ if (!RUN_INTEGRATION) {
     let client: BmClient
     let rootDir: string
     let projectName: string
-    let tools: Map<string, ToolHandler>
+    let projectPath: string
+    let env: Record<string, string>
+    let tools: Map<string, RegisteredTool>
 
     beforeAll(async () => {
       const workspaceDir = await mkdtemp(
         join(tmpdir(), "openclaw-bm-contract-"),
       )
       rootDir = workspaceDir
-      const projectPath = join(workspaceDir, "memory")
+      projectPath = join(workspaceDir, "memory")
       const homeDir = join(workspaceDir, "home")
       projectName = `openclaw-contract-${Date.now().toString(36)}`
 
       await mkdir(projectPath, { recursive: true })
       await mkdir(homeDir, { recursive: true })
 
-      const env: Record<string, string> = {}
+      env = {}
       for (const [key, value] of Object.entries(process.env)) {
         if (typeof value === "string") env[key] = value
       }
@@ -89,8 +101,8 @@ if (!RUN_INTEGRATION) {
 
       tools = new Map()
       const api = {
-        registerTool: (tool: { name: string; execute: ToolHandler }) => {
-          tools.set(tool.name, tool.execute)
+        registerTool: (tool: RegisteredTool) => {
+          tools.set(tool.name, tool)
         },
       } as unknown as OpenClawPluginApi
       registerBmTools(api, client)
@@ -102,9 +114,9 @@ if (!RUN_INTEGRATION) {
     })
 
     async function call(name: string, params: Record<string, unknown>) {
-      const execute = tools.get(name)
-      if (!execute) throw new Error(`${name} was not registered`)
-      return execute("integration", params)
+      const tool = tools.get(name)
+      if (!tool) throw new Error(`${name} was not registered`)
+      return tool.execute("integration", params)
     }
 
     it("serves every contract tool with the contracted arguments", async () => {
@@ -128,6 +140,25 @@ if (!RUN_INTEGRATION) {
         }
       } finally {
         await raw.close()
+      }
+    })
+
+    it("registers project as optional and every other requirement as the server has it", () => {
+      for (const spec of BM_TOOL_CONTRACT) {
+        const registered = tools.get(spec.name)
+        expect(registered).toBeDefined()
+        const upstream = (spec.inputSchema.required ?? []) as string[]
+        expect(registered?.parameters.required ?? []).toEqual(
+          upstream.filter((name) => name !== "project"),
+        )
+        // The schema still declares the argument, so a caller can name a project.
+        const properties = (spec.inputSchema.properties ?? {}) as Record<
+          string,
+          unknown
+        >
+        if ("project" in properties) {
+          expect(registered?.parameters.properties).toHaveProperty("project")
+        }
       }
     })
 
@@ -178,6 +209,70 @@ if (!RUN_INTEGRATION) {
 
       const found = await call("bm_find", { name: "*contract*" })
       expect(found.details.error).toBeUndefined()
+    })
+
+    it("forwards a text-format read of a real note", async () => {
+      const read = await call("bm_read", {
+        identifier: "integration/contract-round-trip",
+        output_format: "text",
+      })
+      expect(read.details.error).toBeUndefined()
+      expect(read.content[0].text).toContain("Contract Round Trip")
+      expect(read.content[0].text).toContain(
+        "Body written by the integration test.",
+      )
+    })
+
+    it("names the window and the continuation of a sliced read", async () => {
+      const sliced = await call("bm_read", {
+        identifier: "integration/contract-round-trip",
+        start_line: 1,
+        end_line: 2,
+      })
+      expect(sliced.details.error).toBeUndefined()
+      expect(sliced.content[0].text).toMatch(/Lines 1-2 of \d+/)
+
+      const cut = await call("bm_read", {
+        identifier: "integration/contract-round-trip",
+        max_tokens: 20,
+      })
+      expect(cut.details.error).toBeUndefined()
+      if (cut.details.truncated === true) {
+        expect(cut.content[0].text).toContain("start_line=")
+        expect(cut.content[0].text).toContain("Continue with start_line=")
+      }
+    })
+
+    it("describes an image read instead of dropping it", async () => {
+      await mkdir(join(projectPath, "attachments"), { recursive: true })
+      await writeFile(join(projectPath, "attachments", "pixel.png"), PIXEL_PNG)
+      await execFileAsync(BM_BIN, ["project", "index", projectName], {
+        env,
+        timeout: 60_000,
+      })
+
+      const deadline = Date.now() + 15_000
+      let found = await call("bm_find", { name: "*pixel*" })
+      while (
+        found.details.error === undefined &&
+        ((found.details.results as unknown[]) ?? []).length === 0 &&
+        Date.now() < deadline
+      ) {
+        await delay(250)
+        found = await call("bm_find", { name: "*pixel*" })
+      }
+      expect(found.details.error).toBeUndefined()
+
+      const read = await call("bm_read", {
+        identifier: "attachments/pixel.png",
+      })
+      expect(read.details.error).toBeUndefined()
+      // BM sniffs the image type, so assert the block names an image and the
+      // file, not a particular mime type.
+      expect(read.content[0].text).toMatch(
+        /\[image image\/[a-z]+, \d+ base64 chars\]/,
+      )
+      expect(read.content[0].text).toContain("file_path: attachments/pixel.png")
     })
   })
 }

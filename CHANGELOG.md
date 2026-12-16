@@ -39,7 +39,25 @@ filter, so the plugin's old client-side one is gone; read `workspace_name` /
 The bundled skills grow from 13 to 17: `memory-capture`, `memory-continue`,
 `memory-curate` and `memory-quest` now ship with the plugin, because the tools
 they call are registered. `memory-agents` (Cloud-only agent tools) and
-`memory-doctor` (needs a `bm` shell) stay out.
+`memory-doctor` (needs a `bm` shell) stay out, and are now dropped when the
+skills are packaged, so the copied skills, the manifest and the slash commands
+all list the same 17.
+
+What an agent sees at call time also changes with the contract:
+
+- `project` is optional on every tool that declares it. The plugin's configured
+  project is the default; the registered schema drops only `project` from the
+  server's `required` list, so the host no longer rejects a call that means to
+  use the configured project.
+- `output_format: "text"` is forwarded as asked, and text results — including
+  the image and document blocks `bm_read` returns — reach the agent instead of
+  failing as a missing structured payload.
+- A refused write keeps its structured details: `note_already_exists` and
+  `note_revision_conflict` with the server's message and current checksum,
+  instead of a generic `bm_write_failed`.
+- A sliced `bm_read` carries its line window and its `start_line=` continuation
+  in the text, and a `lines` search shows the matching lines and each hit's
+  project.
 
 ### Ask when you learned something and when it happened
 
