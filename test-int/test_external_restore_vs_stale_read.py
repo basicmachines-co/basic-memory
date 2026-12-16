@@ -7,10 +7,10 @@ result come out of that sequence, and this module keeps them apart.
 
 Intended behaviour:
 
-- A local restore of A's exact bytes is real storage state. The authoritative
-  re-read confirms it, so indexing accepts it as a new revision with exactly one
-  storage journal entry, and stays put under a full project scan and a second
-  index of the same file.
+- A deliberate restore of A's exact bytes after B settled is real storage state.
+  The authoritative re-read confirms it, so indexing accepts it as a new
+  revision with exactly one storage journal entry, and stays put under a full
+  project scan and a second index of the same file.
 - A delayed observation of A while storage holds B is a stale read. The
   authoritative re-read returns B, so the accepted revision stays synced: no
   revision, no journal row, no relabeling, and the note reads as healthy.
@@ -21,13 +21,21 @@ Intended behaviour:
 
 Observed limitations, measured rather than wished for:
 
-- A lagging or competing observation during the pending materialization window
-  leaves no status, error or journal trace: the planner defers, stamping only
-  when storage was last observed. This is #2130's fourth case, unimplemented.
-- The startup recovery sweep re-drives the pending accepted version and
-  overwrites a restored file, and the restored bytes survive nowhere. The sweep
-  does refuse a genuinely competing edit; a later index of that edit is still
-  deferred, so the edit is not accepted either.
+- An observation that lands in the pending materialization window, while the
+  row still expects the pre-write file, is a lagging *pre-write* read (here A),
+  not a deliberate restore of it. Its checksum matches the pending row's
+  ``file_checksum``, so the planner books the observation time
+  (``file_updated_at``) and defers the semantic decision: no version, checksum,
+  write status, error, entity row, search row or journal entry moves. Nothing a
+  caller reads reports the split. This is #2130's fourth case, unimplemented.
+- The startup recovery sweep re-drives the pending accepted version and writes
+  it over whatever bytes the file holds now. Both halves of that arrangement are
+  made by hand, so what it shows is an overwrite of the arranged pre-write
+  bytes, not evidence about someone's deliberate restore: a restore performed
+  after B settled leaves a different row (B ``synced``) and takes the
+  accepted-new-version path above. The sweep does refuse a genuinely competing
+  edit; a later index of that edit is still deferred, so the edit is not
+  accepted either.
 
 Every assertion reads caller-visible persisted state: the ``note_content`` row,
 the project change journal, the bytes on disk, the API payload and the health
@@ -43,6 +51,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 from httpx import AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -74,6 +83,7 @@ from basic_memory.services.search_service import SearchService
 
 type SessionMaker = async_sessionmaker[AsyncSession]
 type JournalRow = tuple[str, int | None, str]
+type SnapshotRuntime = IndexBatchRuntime[Entity, IndexInputFile]
 
 NOTE_TITLE = "External Restore"
 A_BODY = "# External Restore\n\nAccepted and materialized revision A.\n"
@@ -96,7 +106,11 @@ def session_maker(engine_factory: tuple[AsyncEngine, SessionMaker]) -> SessionMa
 def file_service(test_project: Project, app_config: BasicMemoryConfig) -> FileService:
     """Storage over the test project, the same shape the local index routes use."""
     home = Path(test_project.path)
-    return FileService(home, MarkdownProcessor(EntityParser(home)), app_config=app_config)
+    return FileService(
+        home,
+        MarkdownProcessor(EntityParser(home), app_config=app_config),
+        app_config=app_config,
+    )
 
 
 # --- Accepted state helpers ---
@@ -118,6 +132,15 @@ async def note_content_state(
         )
     assert note_content is not None
     return note_content
+
+
+async def persisted_note(
+    session_maker: SessionMaker,
+    project: Project,
+    entity_id: int,
+) -> PersistedNote:
+    """Read the caller-visible state of one note from its current row."""
+    return PersistedNote.of(await note_content_state(session_maker, project, entity_id))
 
 
 async def journal_rows(session_maker: SessionMaker, project: Project) -> list[JournalRow]:
@@ -182,7 +205,8 @@ class AcceptedRevisions:
     journal_before: list[JournalRow]
 
 
-async def accepted_a_then_b(
+@pytest_asyncio.fixture
+async def revisions(
     client: AsyncClient,
     test_project: Project,
     session_maker: SessionMaker,
@@ -211,14 +235,25 @@ async def accepted_a_then_b(
     )
 
 
-async def mark_pending_restore(
+@pytest.fixture
+def note_file(revisions: AcceptedRevisions, test_project: Project) -> Path:
+    """The note's absolute path in the project's local storage."""
+    return Path(test_project.path) / revisions.file_path
+
+
+async def interrupt_b_materialization(
     session_maker: SessionMaker,
     revisions: AcceptedRevisions,
 ) -> None:
-    """Leave the row as an interrupted materialization of B leaves it.
+    """Leave the row where an interrupted materialization of B leaves it.
 
-    B is accepted, and A's bytes are still the last file this note wrote: the
-    pending window a lagging restore has to survive.
+    B is accepted and its write was never published, so the row still names A as
+    the file version it expects to find (``file_version``/``file_checksum``) and
+    is ``pending``. This is the pre-write state, not a restored one: no storage
+    write happened here, and a caller rewrites the file to A's bytes only
+    because B's materialization really did reach disk first. Both halves are
+    arranged by hand, so the fixture says nothing about who wrote the bytes or
+    why, and it cannot represent a deliberate restore after B settled.
     """
     async with db.scoped_session(session_maker) as session:
         await session.execute(
@@ -239,9 +274,9 @@ async def mark_pending_restore(
 class PersistedNote:
     """The accepted state of one note_content row that a caller can observe.
 
-    The file observation time is left out: an observation that changes nothing
-    else still stamps when storage was last looked at, and each test asserts
-    that timestamp where it carries meaning.
+    The file observation time is left out: an observation stamps when storage
+    was last looked at, and each test asserts that timestamp where it carries
+    meaning.
     """
 
     db_version: int
@@ -281,9 +316,9 @@ def build_stale_scan_runtime(
     app_config: BasicMemoryConfig,
     search_service: SearchService,
     session_maker: SessionMaker,
-    project_home: Path,
+    file_service: FileService,
     authoritative_reader: bool,
-) -> IndexBatchRuntime[Entity, IndexInputFile]:
+) -> SnapshotRuntime:
     """Compose the product's batch index runtime over a scan snapshot.
 
     ``file_reader=None`` is what makes the delivered snapshot the content the
@@ -297,12 +332,7 @@ def build_stale_scan_runtime(
     entity_repository = EntityRepository(project_id=test_project.id)
     observation_repository = ObservationRepository(project_id=test_project.id)
     relation_repository = RelationRepository(project_id=test_project.id)
-    entity_parser = EntityParser(project_home)
-    file_service = FileService(
-        project_home,
-        MarkdownProcessor(entity_parser, app_config=app_config),
-        app_config=app_config,
-    )
+    entity_parser = EntityParser(file_service.base_path)
     entity_service = EntityService(
         entity_parser=entity_parser,
         entity_repository=entity_repository,
@@ -336,8 +366,49 @@ def build_stale_scan_runtime(
     return runtime
 
 
+@pytest_asyncio.fixture
+async def local_runtime(
+    test_project: Project,
+    app_config: BasicMemoryConfig,
+    search_service: SearchService,
+    session_maker: SessionMaker,
+    file_service: FileService,
+) -> SnapshotRuntime:
+    """Indexing runtime whose promotion guard confirms bytes by re-reading local storage."""
+    return build_stale_scan_runtime(
+        test_project=test_project,
+        app_config=app_config,
+        search_service=search_service,
+        session_maker=session_maker,
+        file_service=file_service,
+        authoritative_reader=True,
+    )
+
+
+@pytest_asyncio.fixture
+async def snapshot_runtime(
+    test_project: Project,
+    app_config: BasicMemoryConfig,
+    search_service: SearchService,
+    session_maker: SessionMaker,
+    file_service: FileService,
+) -> SnapshotRuntime:
+    """Indexing runtime that indexes the delivered snapshot with no storage re-read.
+
+    That is what an object-storage/event delivery gives the reconciler.
+    """
+    return build_stale_scan_runtime(
+        test_project=test_project,
+        app_config=app_config,
+        search_service=search_service,
+        session_maker=session_maker,
+        file_service=file_service,
+        authoritative_reader=False,
+    )
+
+
 async def index_snapshot(
-    runtime: IndexBatchRuntime[Entity, IndexInputFile],
+    runtime: SnapshotRuntime,
     file_path: str,
     content: bytes,
     *,
@@ -390,17 +461,22 @@ async def test_local_restore_of_accepted_bytes_is_accepted_as_a_new_version(
     client: AsyncClient,
     test_project: Project,
     session_maker: SessionMaker,
+    revisions: AcceptedRevisions,
+    note_file: Path,
 ) -> None:
-    """A restore of A's exact bytes is current storage state, so it is a new revision."""
-    revisions = await accepted_a_then_b(client, test_project, session_maker)
+    """A deliberate restore of A's exact bytes after B settled is current storage.
+
+    The row is ``synced`` at B when the restore starts. That is what separates
+    this case from the pending-window observation below, where the row still
+    expects the pre-write file and no new revision can be accepted.
+    """
     # Without these the module would be measuring a fresh edit over B, not a
     # restore of bytes an accepted version already owns.
     assert revisions.a_checksum == await checksum(revisions.a_bytes)
     assert revisions.b_checksum == await checksum(revisions.b_bytes)
     assert revisions.a_version < revisions.b_version
 
-    disk_path = Path(test_project.path) / revisions.file_path
-    disk_path.write_bytes(revisions.a_bytes)
+    note_file.write_bytes(revisions.a_bytes)
     restored_checksum = await checksum(revisions.a_bytes)
 
     response = await client.post(
@@ -409,9 +485,7 @@ async def test_local_restore_of_accepted_bytes_is_accepted_as_a_new_version(
     )
     assert response.status_code == 200, response.text
 
-    restored = PersistedNote.of(
-        await note_content_state(session_maker, test_project, revisions.entity_id)
-    )
+    restored = await persisted_note(session_maker, test_project, revisions.entity_id)
     assert restored.db_version == revisions.b_version + 1
     assert restored.markdown_content == revisions.a_bytes.decode("utf-8")
     assert restored.db_checksum == restored_checksum
@@ -419,7 +493,7 @@ async def test_local_restore_of_accepted_bytes_is_accepted_as_a_new_version(
     assert restored.file_checksum == restored_checksum
     assert restored.file_write_status == "synced"
     assert restored.last_materialization_error is None
-    assert disk_path.read_bytes() == revisions.a_bytes
+    assert note_file.read_bytes() == revisions.a_bytes
     journal_after_restore = [
         *revisions.journal_before,
         ("updated", revisions.b_version + 1, ACCEPTED_STORAGE_CHANGE_SOURCE),
@@ -428,13 +502,11 @@ async def test_local_restore_of_accepted_bytes_is_accepted_as_a_new_version(
 
     async def assert_unchanged() -> None:
         """The restore is already the accepted revision; nothing may advance again."""
-        row = PersistedNote.of(
-            await note_content_state(session_maker, test_project, revisions.entity_id)
-        )
+        row = await persisted_note(session_maker, test_project, revisions.entity_id)
         assert row == restored
         assert row.file_write_status == "synced"
         assert await journal_rows(session_maker, test_project) == journal_after_restore
-        assert disk_path.read_bytes() == revisions.a_bytes
+        assert note_file.read_bytes() == revisions.a_bytes
 
     await ProjectClient(client).index(
         test_project.external_id,
@@ -456,25 +528,16 @@ async def test_a_delayed_superseded_observation_keeps_the_accepted_version_synce
     client: AsyncClient,
     test_project: Project,
     session_maker: SessionMaker,
-    app_config: BasicMemoryConfig,
-    search_service: SearchService,
+    revisions: AcceptedRevisions,
+    note_file: Path,
+    local_runtime: SnapshotRuntime,
 ) -> None:
     """A snapshot of A while the file holds B re-reads as B, so B stays synced."""
-    revisions = await accepted_a_then_b(client, test_project, session_maker)
-    disk_path = Path(test_project.path) / revisions.file_path
-    assert disk_path.read_bytes() == revisions.b_bytes
+    assert note_file.read_bytes() == revisions.b_bytes
     before_row = await note_content_state(session_maker, test_project, revisions.entity_id)
 
-    runtime = build_stale_scan_runtime(
-        test_project=test_project,
-        app_config=app_config,
-        search_service=search_service,
-        session_maker=session_maker,
-        project_home=Path(test_project.path),
-        authoritative_reader=True,
-    )
     await index_snapshot(
-        runtime,
+        local_runtime,
         revisions.file_path,
         revisions.a_bytes,
         observed_at=STALE_OBSERVED_AT,
@@ -487,7 +550,7 @@ async def test_a_delayed_superseded_observation_keeps_the_accepted_version_synce
     assert after.file_write_status == "synced"
     assert after.last_materialization_error is None
     assert await journal_rows(session_maker, test_project) == revisions.journal_before
-    assert disk_path.read_bytes() == revisions.b_bytes
+    assert note_file.read_bytes() == revisions.b_bytes
 
     payload = await note_payload(client, test_project, revisions.external_id)
     assert payload["file_write_status"] == "synced"
@@ -500,39 +563,28 @@ async def test_without_confirmation_the_same_delayed_observation_is_not_trusted(
     client: AsyncClient,
     test_project: Project,
     session_maker: SessionMaker,
-    app_config: BasicMemoryConfig,
-    search_service: SearchService,
+    revisions: AcceptedRevisions,
+    note_file: Path,
+    snapshot_runtime: SnapshotRuntime,
 ) -> None:
     """The negative control: identical bytes and disk, no reader to confirm them."""
-    revisions = await accepted_a_then_b(client, test_project, session_maker)
-    disk_path = Path(test_project.path) / revisions.file_path
-    assert disk_path.read_bytes() == revisions.b_bytes
+    assert note_file.read_bytes() == revisions.b_bytes
 
-    runtime = build_stale_scan_runtime(
-        test_project=test_project,
-        app_config=app_config,
-        search_service=search_service,
-        session_maker=session_maker,
-        project_home=Path(test_project.path),
-        authoritative_reader=False,
-    )
     await index_snapshot(
-        runtime,
+        snapshot_runtime,
         revisions.file_path,
         revisions.a_bytes,
         observed_at=STALE_OBSERVED_AT,
     )
 
-    observed = PersistedNote.of(
-        await note_content_state(session_maker, test_project, revisions.entity_id)
-    )
+    observed = await persisted_note(session_maker, test_project, revisions.entity_id)
     assert observed.db_version == revisions.b_version
     assert observed.markdown_content == revisions.b_bytes.decode("utf-8")
     assert observed.file_write_status == "external_change_detected"
     assert observed.file_checksum == await checksum(revisions.a_bytes)
     assert observed.last_materialization_error == older_accepted_version_error(revisions)
     assert await journal_rows(session_maker, test_project) == revisions.journal_before
-    assert disk_path.read_bytes() == revisions.b_bytes
+    assert note_file.read_bytes() == revisions.b_bytes
 
 
 @pytest.mark.asyncio
@@ -540,8 +592,9 @@ async def test_without_an_authoritative_reader_the_accepted_version_survives_and
     client: AsyncClient,
     test_project: Project,
     session_maker: SessionMaker,
-    app_config: BasicMemoryConfig,
-    search_service: SearchService,
+    revisions: AcceptedRevisions,
+    note_file: Path,
+    snapshot_runtime: SnapshotRuntime,
 ) -> None:
     """Object storage serves A while the database accepts B: B survives, visibly split.
 
@@ -550,28 +603,16 @@ async def test_without_an_authoritative_reader_the_accepted_version_survives_and
     object-storage file service; that mapping is unit-tested, so it is not
     reproduced with a second ``FileService`` here.
     """
-    revisions = await accepted_a_then_b(client, test_project, session_maker)
-    disk_path = Path(test_project.path) / revisions.file_path
-    disk_path.write_bytes(revisions.a_bytes)
+    note_file.write_bytes(revisions.a_bytes)
 
-    runtime = build_stale_scan_runtime(
-        test_project=test_project,
-        app_config=app_config,
-        search_service=search_service,
-        session_maker=session_maker,
-        project_home=Path(test_project.path),
-        authoritative_reader=False,
-    )
     await index_snapshot(
-        runtime,
+        snapshot_runtime,
         revisions.file_path,
         revisions.a_bytes,
         observed_at=STALE_OBSERVED_AT,
     )
 
-    observed = PersistedNote.of(
-        await note_content_state(session_maker, test_project, revisions.entity_id)
-    )
+    observed = await persisted_note(session_maker, test_project, revisions.entity_id)
     assert observed.db_version == revisions.b_version
     assert observed.markdown_content == revisions.b_bytes.decode("utf-8")
     assert observed.file_version == revisions.b_version
@@ -579,7 +620,7 @@ async def test_without_an_authoritative_reader_the_accepted_version_survives_and
     assert observed.file_checksum == await checksum(revisions.a_bytes)
     assert observed.last_materialization_error == older_accepted_version_error(revisions)
     assert await journal_rows(session_maker, test_project) == revisions.journal_before
-    assert disk_path.read_bytes() == revisions.a_bytes
+    assert note_file.read_bytes() == revisions.a_bytes
 
     payload = await note_payload(client, test_project, revisions.external_id)
     assert payload["file_write_status"] == "external_change_detected"
@@ -596,35 +637,31 @@ async def test_without_an_authoritative_reader_the_accepted_version_survives_and
 
 
 @pytest.mark.asyncio
-async def test_a_lagging_restore_is_deferred_while_the_accepted_version_is_pending(
+async def test_an_observation_of_the_pre_write_bytes_while_b_is_pending_only_stamps_the_observation_time(
     client: AsyncClient,
     test_project: Project,
     session_maker: SessionMaker,
-    app_config: BasicMemoryConfig,
-    search_service: SearchService,
+    revisions: AcceptedRevisions,
+    note_file: Path,
+    local_runtime: SnapshotRuntime,
 ) -> None:
-    """Observed limitation: a competing observation in the pending window is silent.
+    """Observed limitation: the pending window books the observation and defers.
 
-    B is accepted and pending, and A's bytes are on disk. The observation changes
-    nothing and records nothing, so a person cannot tell from the note that the
-    two disagree. This is #2130's fourth case, unimplemented.
+    B is accepted and pending, and the observation re-delivers A's bytes, which
+    match the pending row's expected ``file_checksum``. That selects the
+    planner's bookkeeping plan (``NoteContentFileObserved``), whose only write is
+    ``file_updated_at``; reconciliation then returns deferred, so no entity or
+    search write follows either. Nothing else a caller reads changes, so a person
+    cannot tell from the note that storage and the database disagree. This is a
+    lagging observation of the pre-write bytes, not the deliberate-restore case:
+    that one needs B settled first (see the accepted-new-version test above).
     """
-    revisions = await accepted_a_then_b(client, test_project, session_maker)
-    await mark_pending_restore(session_maker, revisions)
-    disk_path = Path(test_project.path) / revisions.file_path
-    disk_path.write_bytes(revisions.a_bytes)
+    await interrupt_b_materialization(session_maker, revisions)
+    note_file.write_bytes(revisions.a_bytes)
     before_row = await note_content_state(session_maker, test_project, revisions.entity_id)
 
-    runtime = build_stale_scan_runtime(
-        test_project=test_project,
-        app_config=app_config,
-        search_service=search_service,
-        session_maker=session_maker,
-        project_home=Path(test_project.path),
-        authoritative_reader=True,
-    )
     await index_snapshot(
-        runtime,
+        local_runtime,
         revisions.file_path,
         revisions.a_bytes,
         observed_at=STALE_OBSERVED_AT,
@@ -634,52 +671,43 @@ async def test_a_lagging_restore_is_deferred_while_the_accepted_version_is_pendi
     assert PersistedNote.of(after_row) == PersistedNote.of(before_row)
     assert after_row.file_write_status == "pending"
     assert after_row.file_version == revisions.a_version
-    # The deferral records when storage was looked at, and nothing else.
+    # The only recorded effect: when storage was last observed.
     assert stored_instant(after_row.file_updated_at) == STALE_OBSERVED_AT
     assert after_row.last_materialization_error is None
     assert await journal_rows(session_maker, test_project) == revisions.journal_before
 
 
 @pytest.mark.asyncio
-async def test_the_recovery_sweep_redrives_a_pending_version_over_a_restored_file(
+async def test_the_recovery_sweep_redrives_a_pending_version_over_the_pre_write_file(
     client: AsyncClient,
     test_project: Project,
     session_maker: SessionMaker,
-    app_config: BasicMemoryConfig,
-    search_service: SearchService,
+    revisions: AcceptedRevisions,
+    note_file: Path,
+    local_runtime: SnapshotRuntime,
     file_service: FileService,
 ) -> None:
-    """Observed limitation: the sweep overwrites a restored file and keeps nothing.
+    """Observed limitation: the sweep writes the pending version over the file.
 
-    Steps: B is accepted and pending, A's bytes are restored on disk, an
-    observation of A changes nothing, and the startup recovery sweep re-drives
-    B's pending write. The pending row's ``file_checksum`` still names A, so the
-    preflight expects a file holding A and the restored bytes match exactly that
-    expectation: the restore is indistinguishable from the pre-write file and is
-    a permitted overwrite. The file becomes B again and the restored bytes are
-    kept nowhere. The accepted version is never rolled back and the restore
-    journals no new version, which is all this test pins as invariant.
+    Steps: B is accepted and pending, the file holds A's bytes (the pre-write
+    bytes), an observation of them books its timestamp and defers, and the
+    startup recovery sweep re-drives B's pending write. The pending row's
+    ``file_checksum`` still names A, so the preflight expects a file holding A
+    and the bytes match that expectation exactly: a permitted overwrite. The file
+    becomes B again and those bytes are then in no accepted row. Both halves here
+    are arranged, so this records an overwrite of arranged pre-write bytes, not
+    permanent loss of a deliberate restore.
     """
-    revisions = await accepted_a_then_b(client, test_project, session_maker)
-    await mark_pending_restore(session_maker, revisions)
-    disk_path = Path(test_project.path) / revisions.file_path
-    disk_path.write_bytes(revisions.a_bytes)
+    await interrupt_b_materialization(session_maker, revisions)
+    note_file.write_bytes(revisions.a_bytes)
 
-    runtime = build_stale_scan_runtime(
-        test_project=test_project,
-        app_config=app_config,
-        search_service=search_service,
-        session_maker=session_maker,
-        project_home=Path(test_project.path),
-        authoritative_reader=True,
-    )
     await index_snapshot(
-        runtime,
+        local_runtime,
         revisions.file_path,
         revisions.a_bytes,
         observed_at=STALE_OBSERVED_AT,
     )
-    assert disk_path.read_bytes() == revisions.a_bytes
+    assert note_file.read_bytes() == revisions.a_bytes
 
     summary = await recover_stuck_materializations(
         session_maker=session_maker,
@@ -689,9 +717,7 @@ async def test_the_recovery_sweep_redrives_a_pending_version_over_a_restored_fil
 
     assert summary.attempted == 1
     assert summary.written == 1
-    recovered = PersistedNote.of(
-        await note_content_state(session_maker, test_project, revisions.entity_id)
-    )
+    recovered = await persisted_note(session_maker, test_project, revisions.entity_id)
     assert recovered.db_version == revisions.b_version
     assert recovered.file_version == revisions.b_version
     assert recovered.file_write_status == "synced"
@@ -700,10 +726,9 @@ async def test_the_recovery_sweep_redrives_a_pending_version_over_a_restored_fil
     assert recovered.last_materialization_error is None
     assert await journal_rows(session_maker, test_project) == revisions.journal_before
 
-    # The restore is gone: the file holds B, the accepted row holds B, and the
-    # journal records B's acceptance only. It stores checksums, not content, so
-    # the restored bytes cannot be recovered from it either.
-    assert disk_path.read_bytes() == revisions.b_bytes
+    # The file holds B, the accepted row holds B, and the journal records B's
+    # acceptance only.
+    assert note_file.read_bytes() == revisions.b_bytes
     assert recovered.markdown_content == revisions.b_bytes.decode("utf-8")
 
 
@@ -712,8 +737,9 @@ async def test_the_recovery_sweep_refuses_a_competing_edit_instead_of_overwritin
     client: AsyncClient,
     test_project: Project,
     session_maker: SessionMaker,
-    app_config: BasicMemoryConfig,
-    search_service: SearchService,
+    revisions: AcceptedRevisions,
+    note_file: Path,
+    local_runtime: SnapshotRuntime,
     file_service: FileService,
 ) -> None:
     """A file neither the accepted nor the expected previous version owns is kept.
@@ -722,25 +748,19 @@ async def test_the_recovery_sweep_refuses_a_competing_edit_instead_of_overwritin
     either: the row keeps deferring, so the competing edit stays visible as a
     split instead of becoming a revision.
     """
-    revisions = await accepted_a_then_b(client, test_project, session_maker)
-    await mark_pending_restore(session_maker, revisions)
-    disk_path = Path(test_project.path) / revisions.file_path
+    await interrupt_b_materialization(session_maker, revisions)
     c_bytes = revisions.b_bytes.replace(b"Accepted and materialized revision B.\n", C_EDIT)
     assert c_bytes != revisions.b_bytes
-    disk_path.write_bytes(c_bytes)
+    note_file.write_bytes(c_bytes)
+    before_row = await note_content_state(session_maker, test_project, revisions.entity_id)
 
-    runtime = build_stale_scan_runtime(
-        test_project=test_project,
-        app_config=app_config,
-        search_service=search_service,
-        session_maker=session_maker,
-        project_home=Path(test_project.path),
-        authoritative_reader=True,
-    )
-    await index_snapshot(runtime, revisions.file_path, c_bytes, observed_at=STALE_OBSERVED_AT)
-    deferred = PersistedNote.of(
-        await note_content_state(session_maker, test_project, revisions.entity_id)
-    )
+    await index_snapshot(local_runtime, revisions.file_path, c_bytes, observed_at=STALE_OBSERVED_AT)
+    after_row = await note_content_state(session_maker, test_project, revisions.entity_id)
+    # The contrast with the pre-write A case above: C matches neither the
+    # accepted checksum nor the expected previous checksum, so the planner
+    # defers before writing anything and the observation time is not stamped.
+    assert stored_instant(after_row.file_updated_at) == stored_instant(before_row.file_updated_at)
+    deferred = PersistedNote.of(after_row)
     assert deferred.file_write_status == "pending"
 
     summary = await recover_stuck_materializations(
@@ -751,9 +771,7 @@ async def test_the_recovery_sweep_refuses_a_competing_edit_instead_of_overwritin
 
     assert summary.attempted == 1
     assert summary.written == 0
-    refused = PersistedNote.of(
-        await note_content_state(session_maker, test_project, revisions.entity_id)
-    )
+    refused = await persisted_note(session_maker, test_project, revisions.entity_id)
     assert refused.db_version == revisions.b_version
     assert refused.markdown_content == revisions.b_bytes.decode("utf-8")
     assert refused.file_write_status == "external_change_detected"
@@ -762,7 +780,7 @@ async def test_the_recovery_sweep_refuses_a_competing_edit_instead_of_overwritin
     assert refused.last_materialization_error.startswith(
         f"Refusing to overwrite unexpected file at {revisions.file_path}"
     )
-    assert disk_path.read_bytes() == c_bytes
+    assert note_file.read_bytes() == c_bytes
 
     # The measured follow-up: a later index of C does not accept it either.
     response = await client.post(
@@ -770,10 +788,8 @@ async def test_the_recovery_sweep_refuses_a_competing_edit_instead_of_overwritin
         json={"file_path": revisions.file_path},
     )
     assert response.status_code == 200, response.text
-    still_refused = PersistedNote.of(
-        await note_content_state(session_maker, test_project, revisions.entity_id)
-    )
+    still_refused = await persisted_note(session_maker, test_project, revisions.entity_id)
     assert still_refused == refused
     assert still_refused.file_version == revisions.a_version
     assert await journal_rows(session_maker, test_project) == revisions.journal_before
-    assert disk_path.read_bytes() == c_bytes
+    assert note_file.read_bytes() == c_bytes
