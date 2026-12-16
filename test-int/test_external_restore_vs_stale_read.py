@@ -22,8 +22,8 @@ Intended behaviour:
 Observed limitations, measured rather than wished for:
 
 - A lagging or competing observation during the pending materialization window
-  leaves no trace at all: the planner defers silently, which is #2130's fourth
-  case and is not implemented.
+  leaves no status, error or journal trace: the planner defers, stamping only
+  when storage was last observed. This is #2130's fourth case, unimplemented.
 - The startup recovery sweep re-drives the pending accepted version and
   overwrites a restored file, and the restored bytes survive nowhere. The sweep
   does refuse a genuinely competing edit; a later index of that edit is still
@@ -653,11 +653,12 @@ async def test_the_recovery_sweep_redrives_a_pending_version_over_a_restored_fil
 
     Steps: B is accepted and pending, A's bytes are restored on disk, an
     observation of A changes nothing, and the startup recovery sweep re-drives
-    B's pending write. The sweep holds B's accepted checksum as the expected
-    previous file state, so the restored A is a permitted overwrite: the file
-    becomes B again and the restored bytes are kept nowhere. The accepted
-    version is never rolled back and the restore journals no new version, which
-    is all this test pins as invariant.
+    B's pending write. The pending row's ``file_checksum`` still names A, so the
+    preflight expects a file holding A and the restored bytes match exactly that
+    expectation: the restore is indistinguishable from the pre-write file and is
+    a permitted overwrite. The file becomes B again and the restored bytes are
+    kept nowhere. The accepted version is never rolled back and the restore
+    journals no new version, which is all this test pins as invariant.
     """
     revisions = await accepted_a_then_b(client, test_project, session_maker)
     await mark_pending_restore(session_maker, revisions)
