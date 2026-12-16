@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-import { BmCommandError, bmCommandParts, projectArgs, runBm, runBmJson } from "./bm-cli.ts";
+import { BmCommandError, projectArgs, runBm, runBmJson } from "./bm-cli.ts";
 import { parseConfig, resolveConfigPath, type BasicMemoryPiConfig } from "./config.ts";
 import { registerNoteBrowser } from "./note-browser.ts";
 import { buildCaptureDraft, captureTurns, extractSessionTurns } from "./session.ts";
@@ -19,8 +19,6 @@ interface SearchResponse {
   }>;
 }
 
-const MCP_RUNTIME_REGISTER_EVENT = "pi-mcp-adapter:runtime-register:v1";
-const MCP_RUNTIME_REGISTER_VERSION = 1;
 const ENTRY_TYPE = "basic-memory-pi";
 const SETUP_GUIDANCE = [
   "# Basic Memory",
@@ -185,51 +183,6 @@ export function recallFenceFor(content: string): string {
   return "`".repeat(Math.max(3, longestRun + 1));
 }
 
-function registerBasicMemoryMcp(
-  pi: ExtensionAPI,
-  cfg: BasicMemoryPiConfig,
-  ctx: ExtensionContext,
-): { dispose(): Promise<void> } | undefined {
-  const bm = bmCommandParts(cfg);
-  const request: {
-    version: 1;
-    name: string;
-    definition: { command: string; args: string[]; lifecycle: "lazy"; requestTimeoutMs: number };
-    result?: { ok: true; registration: { dispose(): Promise<void> } } | { ok: false; error: Error };
-  } = {
-    version: MCP_RUNTIME_REGISTER_VERSION,
-    name: cfg.mcpServerName,
-    definition: {
-      command: bm.command,
-      args: [
-        ...bm.argsPrefix,
-        "mcp",
-        "--transport",
-        "stdio",
-        ...(cfg.project ? ["--project", cfg.project] : []),
-      ],
-      lifecycle: "lazy",
-      requestTimeoutMs: 30_000,
-    },
-  };
-
-  pi.events.emit(MCP_RUNTIME_REGISTER_EVENT, request);
-  if (!request.result) {
-    notify(
-      ctx,
-      "Basic Memory MCP mode requires pi-mcp-adapter. Install with: pi install npm:pi-mcp-adapter",
-      "warning",
-    );
-    return;
-  }
-  if (!request.result.ok) {
-    notify(ctx, `Basic Memory MCP registration failed: ${request.result.error.message}`, "error");
-    return;
-  }
-  notify(ctx, `Basic Memory MCP server registered as ${cfg.mcpServerName}`, "info");
-  return request.result.registration;
-}
-
 async function buildRecall(
   cfg: BasicMemoryPiConfig,
   query: string | undefined,
@@ -330,8 +283,6 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
   registerNoteBrowser(pi);
   let cfg: BasicMemoryPiConfig = parseConfig();
   let configError: string | undefined;
-  let mcpRegistration: { dispose(): Promise<void> } | undefined;
-  let mcpRegistrationKey: string | undefined;
   let recalledThisSession = false;
 
   function requireValidConfig(): void {
@@ -349,55 +300,14 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
   async function refreshConfig(ctx: ExtensionContext): Promise<void> {
     try {
       cfg = await loadConfig(ctx.cwd);
-      configError = cfg.transport === "mcp" && cfg.projectId
-        ? "Basic Memory MCP mode does not support projectId; "
-          + 'set "project" to the project name instead.'
-        : undefined;
+      configError = undefined;
     } catch (error) {
       configError = `Basic Memory config error: ${formatError(error)}`;
       cfg = parseConfig({ autoRecall: false, autoCapture: false });
     }
-    try {
-      await reconcileMcpRegistration(ctx);
-    } catch (error) {
-      configError = `Basic Memory MCP registration error: ${formatError(error)}`;
-      cfg = parseConfig({ autoRecall: false, autoCapture: false });
-    }
-  }
-
-  async function disposeCurrentMcp(): Promise<void> {
-    const current = mcpRegistration;
-    if (!current) return;
-    await current.dispose();
-    if (mcpRegistration === current) {
-      mcpRegistration = undefined;
-      mcpRegistrationKey = undefined;
-    }
-  }
-
-  async function reconcileMcpRegistration(ctx: ExtensionContext): Promise<void> {
-    if (configError || cfg.transport !== "mcp" || !canUseProjectAutomatically()) {
-      await disposeCurrentMcp();
-      return;
-    }
-
-    const nextKey = JSON.stringify({
-      server: cfg.mcpServerName,
-      command: cfg.bmCommand ?? [cfg.bmPath],
-      project: cfg.project,
-    });
-    if (mcpRegistration && mcpRegistrationKey === nextKey) return;
-    await disposeCurrentMcp();
-    mcpRegistration = registerBasicMemoryMcp(pi, cfg, ctx);
-    mcpRegistrationKey = mcpRegistration ? nextKey : undefined;
   }
 
   pi.on("session_start", async (_event, ctx) => {
-    try {
-      await disposeCurrentMcp();
-    } catch (error) {
-      notify(ctx, `Basic Memory MCP cleanup failed: ${formatError(error)}`, "warning");
-    }
     recalledThisSession = false;
     await refreshConfig(ctx);
 
@@ -405,18 +315,6 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
       notify(ctx, configError, "error");
       return;
     }
-
-    if (cfg.transport === "mcp" && !canUseProjectAutomatically()) {
-      notify(
-        ctx,
-        "Basic Memory MCP mode requires an explicit project mapping and BASIC_MEMORY_PI_TRUST_WORKSPACE=1.",
-        "warning",
-      );
-    }
-  });
-
-  pi.on("session_shutdown", async () => {
-    await disposeCurrentMcp();
   });
 
   pi.on("before_agent_start", async (event, ctx) => {

@@ -32,6 +32,16 @@ test("trusted mapping reports effective settings and respects project ID precede
   assert.doesNotMatch(status, /blocked|To enable workspace automation/);
 });
 
+test("an explicit cli transport reports the same status as an omitted transport", () => {
+  for (const trusted of [false, true]) {
+    const explicit = formatStatus(parseConfig({ transport: "cli", project: "research" }), trusted);
+    const omitted = formatStatus(parseConfig({ project: "research" }), trusted);
+    assert.equal(explicit, omitted);
+    assert.match(explicit, /^transport: cli$/m);
+    assert.match(explicit, /project: research/);
+  }
+});
+
 test("explicitly disabled automation stays off regardless of trust", () => {
   const status = formatStatus(parseConfig({ autoRecall: false, autoCapture: false, useHookFlow: false }), false);
   assert.match(status, /auto recall: off \(configured\)/);

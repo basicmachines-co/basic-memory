@@ -30,7 +30,6 @@ Run `/skill:basic-memory-pi-setup` to list reachable projects, choose where to s
 
 ```json
 {
-  "transport": "cli",
   "project": "main",
   "captureFolder": "pi/sessions",
   "useHookFlow": true,
@@ -41,7 +40,7 @@ Run `/skill:basic-memory-pi-setup` to list reachable projects, choose where to s
 
 Keys:
 
-- `transport`: `cli` (default) or `mcp` (legacy adapter mode). This setting does not control Pi's native MCP servers.
+- `transport`: retired. Omit it; CLI is the default. A `"mcp"` value is rejected with migration guidance, and it never controlled Pi's native MCP servers.
 - `bmPath`: path to the Basic Memory CLI, default `bm`.
 - `bmCommand`: optional argv array that overrides `bmPath` when the CLI needs a wrapper or prefix.
 - `project` / `projectId`: explicit Basic Memory routing. `projectId` wins when set.
@@ -51,7 +50,6 @@ Keys:
 - `autoRecall`: inject one bounded recall before the first agent turn, default `true`; requires `BASIC_MEMORY_PI_TRUST_WORKSPACE=1` before using workspace project mappings automatically.
 - `autoCapture`: capture after eligible settled turns and, with `useHookFlow: true`, before compaction. Defaults to `true`; requires `BASIC_MEMORY_PI_TRUST_WORKSPACE=1` before using workspace project mappings automatically.
 - `captureMinChars`: minimum session text before auto-capture, default `80`.
-- `mcpServerName`: runtime MCP server name in MCP mode, default `basic-memory`.
 
 The extension never changes the user's global Basic Memory default project.
 
@@ -83,7 +81,7 @@ For regular memory work, connect Basic Memory through Pi's built-in MCP support.
 pi mcp add basic-memory-cloud --local --url https://cloud.basicmemory.com/mcp --exposure deferred
 ```
 
-In a trusted Pi project, `/reload` to load the server and run `/mcp login basic-memory-cloud` if prompted. Keep `transport: "cli"` in `.pi/basic-memory.json` for the existing checkpoint commands and hooks. Native MCP works alongside `useHookFlow`, `autoRecall`, and `autoCapture`, but those settings still use `bm` and its own project routing and credentials. Pass the selected project explicitly when calling native MCP tools for Pi session notes.
+In a trusted Pi project, `/reload` to load the server and run `/mcp login basic-memory-cloud` if prompted. Omit `transport` in `.pi/basic-memory.json` for the existing checkpoint commands and hooks. Native MCP works alongside `useHookFlow`, `autoRecall`, and `autoCapture`, but those settings still use `bm` and its own project routing and credentials. Pass the selected project explicitly when calling native MCP tools for Pi session notes.
 
 ### Browse and edit notes in Pi
 
@@ -115,24 +113,25 @@ On a server that exposes `bm_graph`, run `/bm_open Personal/pi --graph`, choose 
 
 Use `hjkl` to pan, `+`/`-` to zoom, `f` to fit, `/` to find a node, and `Tab` to move through nodes. Enter opens the selected note; going back restores your graph selection and camera. Use `i` for the relation inspector and `g` inside the graph to switch scope. Nodes are assembled from indexed paths and resolved edges; the graph tool never fetches note bodies. Older Basic Memory MCP servers need an update before they can supply the full project graph.
 
-## Legacy adapter mode
+## Upgrade from the retired MCP adapter
 
-The extension's `transport: "mcp"` uses `pi-mcp-adapter` for runtime registration. The adapter replaces Pi's native MCP support, so don't install it if you're using built-in MCP.
+This is a breaking change: Basic Memory for Pi no longer supports `pi-mcp-adapter`. The extension's runtime MCP registration, its adapter event listener, and the `transport: "mcp"` and `mcpServerName` settings are gone. A config that still sets them fails with migration guidance; the extension changes nothing on disk and does not switch your credentials or project for you. Omitted `transport` and `transport: "cli"` keep working.
 
-```bash
-pi install npm:pi-mcp-adapter
-```
+To upgrade:
 
-Then set:
+1. Remove the `pi-mcp-adapter` package from Pi's package settings.
+2. Add Basic Memory to Pi's native MCP, for example a project-local Cloud connection or a local stdio server:
 
-```json
-{
-  "transport": "mcp",
-  "project": "my-project"
-}
-```
+   ```bash
+   pi mcp add basic-memory-cloud --local --url https://cloud.basicmemory.com/mcp --exposure deferred
+   pi mcp add basic-memory --local --exposure deferred -- bm mcp
+   ```
 
-On `session_start`, the extension registers a session-scoped Basic Memory MCP server through the adapter's public runtime registration event. MCP mode requires an explicit project mapping and `BASIC_MEMORY_PI_TRUST_WORKSPACE=1` so model-facing tools cannot fall through to an unrelated global default project. `useHookFlow` also works in this mode; it still runs `bm hook`, not MCP calls. If the adapter is not installed, Pi remains usable and the extension reports the missing dependency.
+3. Delete `transport` (and `mcpServerName`) from `.pi/basic-memory.json`.
+
+If you need the adapter, stay on your current release; older package versions keep the adapter mode.
+
+The lifecycle flows still run `bm` over the CLI and need it on Pi's PATH: `bm hook --harness pi`, `bm tool search` and `bm tool write` behind auto recall, auto capture, `/bm-recall`, `/bm-capture`, `bm_recall` and `bm_capture`. Note browsing and editing use Pi's native MCP connection instead, so no adapter is involved there.
 
 ## Basic Memory skills
 
@@ -153,7 +152,6 @@ Maintainers refresh the bundled references with `npm run fetch-skills`; package 
 | --- | --- | --- |
 | Pi | 0.85.1 (checkpoints), 1.8.0 (note browser) | Browsing and editing use Pi's native MCP and terminal UI. |
 | Basic Memory CLI | package-matched release | Requires `bm hook --harness pi` for default lifecycle automation; set `useHookFlow: false` to use direct `bm tool write`, `bm tool read`, and `bm tool search` JSON/plain modes. |
-| pi-mcp-adapter | 2.32.1 | Required only for `transport: "mcp"`; runtime registration API verified. |
 | Node.js | 22.19.0 | Matches the installed Pi package engine floor used by maintainer checks. |
 
 ## Maintainer test and package checks
