@@ -1,47 +1,25 @@
-"""SQL that leaves the wiki projector's own files out of a search.
+"""Exclude generated pages using the same filename and stamps as is_projector_document.
 
-The wiki projector rewrites ``index.md`` and ``log.md`` after every accepted change.
-Recent activity is ordered by edit time, so in a project with little real writing
-those two files fill the list and make the project look busy when no note changed.
-
-A file is the projector's when the same three facts hold that
-``local_wiki_projection._is_projector_owned`` checks on disk: its name is one of
-the reserved filenames, its frontmatter says the projector generated it, and it
-carries the projector's profile. Matching on the name alone would also hide a note
-a person called ``index.md``, which must keep showing up.
-
-Only the ``entity`` table holds the frontmatter (``search_index.metadata`` keeps the
-note type and nothing else), so the rule resolves each search row through its owning
-entity. As in ``note_type_filters``, the subquery is non-correlated: a correlated
-``EXISTS`` beside an FTS5 ``MATCH`` is refused by SQLite. The name test uses
-``SUBSTR``/``LENGTH`` because both engines spell them the same way and both compare
-case-sensitively, the way the projector's own check does.
+The owning entity holds the frontmatter for all of its search rows, including
+observations and relations. Keep the subquery independent of the outer FTS5 scan.
 """
 
-from __future__ import annotations
-
-from typing import Any
-
+from basic_memory.repository.search_scope import ProjectScope
 from basic_memory.runtime.wiki_projector_identity import (
     RESERVED_WIKI_FILENAMES,
     WIKI_PROFILE,
     WIKI_PROJECTOR_NAME,
 )
-from basic_memory.repository.search_scope import ProjectScope
 
-SEARCH_TABLE = "search_index"
-
-# The alias the owning note carries inside the subquery.
 _OWNER = "projector_owner"
 
-# Each dialect's expressions for the two frontmatter fields the projector writes.
 SQLITE_PROJECTOR_GENERATED_BY = f"json_extract({_OWNER}.entity_metadata, '$.generated.by')"
 SQLITE_PROJECTOR_PROFILE = f"json_extract({_OWNER}.entity_metadata, '$.bm.profile')"
 POSTGRES_PROJECTOR_GENERATED_BY = f"({_OWNER}.entity_metadata::jsonb -> 'generated' ->> 'by')"
 POSTGRES_PROJECTOR_PROFILE = f"({_OWNER}.entity_metadata::jsonb -> 'bm' ->> 'profile')"
 
 
-def _reserved_name_condition(params: dict[str, Any]) -> str:
+def _reserved_name_condition(params: dict[str, object]) -> str:
     """The file is a reserved filename at the project root or in any folder."""
     alternatives: list[str] = []
     for index, filename in enumerate(sorted(RESERVED_WIKI_FILENAMES)):
@@ -50,7 +28,7 @@ def _reserved_name_condition(params: dict[str, Any]) -> str:
         params[exact] = filename
         params[suffix] = f"/{filename}"
         alternatives.append(f"{_OWNER}.file_path = :{exact}")
-        # The last len(filename) + 1 characters, the slash included.
+        # A case-sensitive suffix with a slash keeps my-index.md and Index.md visible.
         alternatives.append(
             f"SUBSTR({_OWNER}.file_path, LENGTH({_OWNER}.file_path) - {len(filename)}) = :{suffix}"
         )
@@ -58,28 +36,23 @@ def _reserved_name_condition(params: dict[str, Any]) -> str:
 
 
 def build_projector_owned_exclusion(
-    params: dict[str, Any],
+    params: dict[str, object],
     *,
     scope: ProjectScope,
     generated_by_value: str,
     profile_value: str,
 ) -> str:
-    """Build the WHERE-clause fragment that drops rows of projector-owned files.
-
-    Every row of such a file goes, not only its entity row: an observation or a
-    relation the projector wrote is churn of the same kind. Binds are added to
-    ``params`` in place, and the owner is restricted to ``scope`` like every other
-    subquery in the search statement.
-    """
+    """Bind the ownership stamps and limit the lookup to the requested projects."""
     params["projector_name"] = WIKI_PROJECTOR_NAME
     params["projector_profile"] = WIKI_PROFILE
     owner_scope = scope.predicate(f"{_OWNER}.project_id", params)
-    return (
-        f"({SEARCH_TABLE}.project_id, {SEARCH_TABLE}.entity_id) NOT IN (\n"
-        f"  SELECT {_OWNER}.project_id, {_OWNER}.id\n"
-        f"    FROM entity AS {_OWNER}\n"
-        f"   WHERE {owner_scope}\n"
-        f"     AND {_reserved_name_condition(params)}\n"
-        f"     AND {generated_by_value} = :projector_name\n"
-        f"     AND {profile_value} = :projector_profile)"
-    )
+    # Entity IDs are non-null primary keys across projects. With a composite
+    # NOT IN, SQLite scans the excluded pairs for each unmatched user note.
+    return f"""search_index.entity_id NOT IN (
+        SELECT {_OWNER}.id
+        FROM entity AS {_OWNER}
+        WHERE {owner_scope}
+          AND {_reserved_name_condition(params)}
+          AND {generated_by_value} = :projector_name
+          AND {profile_value} = :projector_profile
+    )"""
