@@ -73,9 +73,9 @@ bm cloud push --name "name"
 All plugin tools accept an optional `project` parameter to operate on a different project:
 
 ```
-search_notes(query="authentication", project="other-project")
-read_note(identifier="notes/api-design", project="docs")
-write_note(title="New Note", content="...", folder="notes", project="research")
+bm_search(query="authentication", project="other-project")
+bm_read(identifier="notes/api-design", project="docs")
+bm_write(title="New Note", content="...", directory="notes", project="research")
 ```
 
 ## Workspace Support
@@ -85,7 +85,7 @@ Workspaces group projects by owner (personal or organization):
 ```
 list_workspaces()
 
-list_memory_projects(workspace="my-org")
+bm_project_list(workspace="my-org")
 ```
 
 ## Auto-Recall

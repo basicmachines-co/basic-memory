@@ -7,12 +7,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { promisify } from "node:util"
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry"
 import { BmClient } from "../bm-client.ts"
-import { registerProjectListTool } from "../tools/list-memory-projects.ts"
-import { registerReadTool } from "../tools/read-note.ts"
-import { registerSchemaDiffTool } from "../tools/schema-diff.ts"
-import { registerSchemaInferTool } from "../tools/schema-infer.ts"
-import { registerSchemaValidateTool } from "../tools/schema-validate.ts"
-import { registerWriteTool } from "../tools/write-note.ts"
+import { registerBmTools } from "../tools/register.ts"
 
 const RUN_INTEGRATION = process.env.BM_INTEGRATION === "1"
 const BM_BIN = resolveCommand(process.env.BM_BIN ?? "./scripts/bm-local.sh")
@@ -270,9 +265,7 @@ if (!RUN_INTEGRATION) {
           tools.set(tool.name, tool.execute)
         },
       } as unknown as OpenClawPluginApi
-      registerProjectListTool(api, client)
-      registerWriteTool(api, client)
-      registerReadTool(api, client)
+      registerBmTools(api, client)
       const call = (name: string, params: Record<string, unknown>) => {
         const execute = tools.get(name)
         if (!execute) throw new Error(`tool ${name} was not registered`)
@@ -280,7 +273,7 @@ if (!RUN_INTEGRATION) {
       }
 
       // list_memory_projects keeps the routing fields the skill selects on.
-      const listed = await call("list_memory_projects", {})
+      const listed = await call("bm_project_list", {})
       const project = listed.details.projects.find(
         (item: { name: string }) => item.name === projectName,
       )
@@ -292,9 +285,9 @@ if (!RUN_INTEGRATION) {
       const writeArgs = {
         title: "Memory Master",
         content: "Memory Master body.",
-        folder: "memory-quest",
+        directory: "memory-quest",
         note_type: "memory_master",
-        project_id: project.external_id,
+        project: project.external_id,
         metadata: {
           memory_quest_code: "MQ-TEST-0000-0001",
           memory_quest_guidance: "active",
@@ -302,20 +295,20 @@ if (!RUN_INTEGRATION) {
         overwrite: false,
       }
 
-      // Files materialize asynchronously; the accepted note (what read_note
+      // Files materialize asynchronously; the accepted note (what bm_read
       // returns) is the canonical state these assertions check.
       const readBack = () =>
-        call("read_note", {
+        call("bm_read", {
           identifier: "memory-quest/memory-master",
-          project_id: project.external_id,
+          project: project.external_id,
           include_frontmatter: true,
         })
 
-      const created = await call("write_note", writeArgs)
+      const created = await call("bm_write", writeArgs)
       expect(created.details.error).toBeUndefined()
 
       // overwrite=false refuses a second write instead of replacing the note.
-      const refused = await call("write_note", writeArgs)
+      const refused = await call("bm_write", writeArgs)
       expect(refused.details.error).toBe("note_already_exists")
       // Since #1838 the agent sees bm_write's own refusal text, not the
       // plugin's fallback message.
@@ -323,7 +316,7 @@ if (!RUN_INTEGRATION) {
         "A note already exists at 'memory-quest/Memory Master.md'. Nothing was written.",
       )
 
-      // read_note by project_id surfaces the metadata as frontmatter and the
+      // bm_read by project surfaces the metadata as frontmatter and the
       // checksum that guards a replacement.
       const read = await readBack()
       expect(read.details.frontmatter).toMatchObject({
@@ -340,7 +333,7 @@ if (!RUN_INTEGRATION) {
       expect(read.content[0].text).toContain(`Checksum: ${checksum}`)
 
       // A stale checksum is refused and nothing is replaced.
-      const stale = await call("write_note", {
+      const stale = await call("bm_write", {
         ...writeArgs,
         content: "Stale replacement.",
         overwrite: true,
@@ -353,7 +346,7 @@ if (!RUN_INTEGRATION) {
       )
 
       // The checksum that was read guards a successful replacement.
-      const replaced = await call("write_note", {
+      const replaced = await call("bm_write", {
         ...writeArgs,
         content: "Replaced body.",
         metadata: {
@@ -390,9 +383,7 @@ if (!RUN_INTEGRATION) {
           tools.set(tool.name, tool.execute)
         },
       } as unknown as OpenClawPluginApi
-      registerSchemaValidateTool(api, client)
-      registerSchemaInferTool(api, client)
-      registerSchemaDiffTool(api, client)
+      registerBmTools(api, client)
       const text = async (name: string, params: Record<string, unknown>) => {
         const execute = tools.get(name)
         if (!execute) throw new Error(`tool ${name} was not registered`)
@@ -442,18 +433,20 @@ if (!RUN_INTEGRATION) {
         ]),
       )
 
-      const validated = await text("schema_validate", { noteType: "contact" })
+      const validated = await text("bm_schema_validate", {
+        note_type: "contact",
+      })
       expect(validated).toContain("**Type:** contact")
       expect(validated).toMatch(/- \*\*Ada\*\* — valid/)
       // Warn mode: a missing required field is a warning, and the note passes.
       expect(validated).toMatch(/- \*\*Bob\*\* — valid\n {2}- warning: /)
       expect(validated).not.toContain("undefined")
 
-      const inferred = await text("schema_infer", { noteType: "contact" })
+      const inferred = await text("bm_schema_infer", { note_type: "contact" })
       expect(inferred).toContain("**Type:** contact")
       expect(inferred).not.toContain("undefined")
 
-      const drift = await text("schema_diff", { noteType: "contact" })
+      const drift = await text("bm_schema_diff", { note_type: "contact" })
       expect(drift).toContain("**Type:** contact")
       expect(drift).toContain("- **fax** (")
       expect(drift).not.toContain("undefined")

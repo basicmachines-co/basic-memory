@@ -2,7 +2,7 @@
 
 This document explains how `openclaw-basic-memory` manages short-term memory, long-term memory, and active tasks during normal agent usage.
 
-> **Superseded on OpenClaw 2026.10 and later.** The combined `memory_search` described below no longer runs. OpenClaw's bundled Memory Core plugin owns the `memory_search` and `memory_get` tool names, so this plugin now registers an OpenClaw memory capability instead (`memory/basic-memory-capability.ts`). Agents search Basic Memory with `search_notes` and read notes with `read_note`; see the README's "Memory search" section. The note and task conventions below still apply.
+> **Superseded on OpenClaw 2026.10 and later.** The combined `memory_search` described below no longer runs. OpenClaw's bundled Memory Core plugin owns the `memory_search` and `memory_get` tool names, so this plugin now registers an OpenClaw memory capability instead (`memory/basic-memory-capability.ts`). Agents search Basic Memory with `bm_search` and read notes with `bm_read`; see the README's "Memory search" section. The note and task conventions below still apply.
 
 ## Mental Model
 
@@ -18,20 +18,20 @@ The plugin composes memory from three places:
 
 ## End-to-End Flow
 
-1. Agent/user writes notes with `write_note` (or manually edits markdown files).
+1. Agent/user writes notes with `bm_write` (or manually edits markdown files).
 2. The MCP session monitors file changes and indexes them automatically.
 3. Updated notes become searchable in the knowledge graph.
 4. Agent calls `memory_search`:
    - searches `MEMORY.md` for matching lines with context
    - queries BM graph for top knowledge results
    - resolves active tasks (graph query first, filesystem fallback)
-5. Agent calls `memory_get` or `read_note` for full note content.
-6. Agent updates notes/tasks via `edit_note`.
+5. Agent calls `memory_get` or `bm_read` for full note content.
+6. Agent updates notes/tasks via `bm_edit`.
 7. Completed tasks are excluded from active task results when `status: done`.
 
 ```mermaid
 flowchart TD
-    A["Agent/User updates notes (write_note, edit_note, markdown files)"] --> B["MCP session monitors file changes"]
+    A["Agent/User updates notes (bm_write, bm_edit, markdown files)"] --> B["MCP session monitors file changes"]
     B --> C["Basic Memory index refresh"]
     C --> D["Agent calls memory_search(query)"]
 
@@ -47,7 +47,7 @@ flowchart TD
     F --> H
     G3 --> H
 
-    H --> I["Agent drills into result (memory_get or read_note)"]
+    H --> I["Agent drills into result (memory_get or bm_read)"]
     I --> J["Agent updates task state (current_step, checkboxes, status)"]
     J --> D
 ```
@@ -103,9 +103,9 @@ This fallback behavior keeps tasks discoverable even if the graph index is stale
 ### Create a task
 
 ```
-write_note(
+bm_write(
   title="migrate-auth-routes",
-  folder="tasks",
+  directory="tasks",
   note_type="Task",
   tags=["auth", "migration"],
   metadata={"status": "active", "current_step": 1},
@@ -123,7 +123,7 @@ Starting auth route migration.
 Update the plan and its frontmatter state together:
 
 ```
-edit_note(
+bm_edit(
   identifier="tasks/migrate-auth-routes",
   operation="replace_section",
   section="## Plan",
@@ -139,7 +139,7 @@ edit_note(
 Record the outcome while setting the structured status field:
 
 ```
-edit_note(
+bm_edit(
   identifier="tasks/migrate-auth-routes",
   operation="append",
   metadata={"status": "done"},

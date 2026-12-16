@@ -1,6 +1,49 @@
+---
+permalink: main/changelog
+title: CHANGELOG
+type: note
+---
+
 # CHANGELOG
 
 ## Unreleased
+
+### OpenClaw plugin speaks the 1.0 tool names
+
+The OpenClaw plugin (`@basicmemory/openclaw-basic-memory` 2.0.0) registers the
+Basic Memory tool set instead of its own pre-1.0 wrappers. The tool names and
+arguments are now the server's: the plugin generates `tools/contract.generated.ts`
+from a real `bm mcp` `tools/list` (`just fetch-contract`), registers those 15
+tools, and forwards each call unchanged. There are no aliases, so a prompt or
+skill that calls an old name gets "tool not found" rather than a silent
+translation.
+
+| Before | After | Argument change |
+|--------|-------|-----------------|
+| `search_notes` | `bm_search` | `query` is optional; `project_id` → `project` |
+| `read_note` | `bm_read` | `include_frontmatter` now defaults to `true` |
+| `write_note` | `bm_write` | `folder` → `directory`, `project_id` → `project` |
+| `edit_note` | `bm_edit` | `operation` → `command`; adds `expected_checksum`, `replace_subsections`, `set_metadata` |
+| `delete_note` | `bm_delete` | — |
+| `move_note` | `bm_move` | `newFolder` → `destination` |
+| `build_context` | `bm_context` | `url` → `identifier`; adds `since`, `all_time`, `max_related`, `compact` |
+| `list_memory_projects` | `bm_project_list` | — |
+| `schema_validate` | `bm_schema_validate` | `noteType` → `note_type` |
+| `schema_infer` | `bm_schema_infer` | `noteType` → `note_type` |
+| `schema_diff` | `bm_schema_diff` | `noteType` → `note_type` |
+| `recent_activity` | `bm_recent` | — (was only reachable through the skills) |
+| `list_directory` | `bm_list` | `path`, `depth`, `glob` |
+| — | `bm_find`, `bm_observations` | new |
+
+`list_workspaces` stays as the plugin's one non-`bm_` tool: it lists the
+workspaces represented by `bm_project_list`, since Basic Memory has no
+workspace-listing tool of its own. `bm_project_create`, `bm_project_delete`,
+`bm_man`, `bm_graph` and `bm_changes` are not registered.
+
+The bundled skills grow from 13 to 17: `memory-capture`, `memory-continue`,
+`memory-curate` and `memory-quest` now ship with the plugin, because the tools
+they call are registered. `memory-agents` (Cloud-only agent tools) and
+`memory-doctor` (needs a `bm` shell) stay out.
 
 ### Ask when you learned something and when it happened
 

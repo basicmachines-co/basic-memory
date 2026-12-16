@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { Client } from "@modelcontextprotocol/sdk/client"
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { log } from "./logger.ts"
+import { BM_TOOL_CONTRACT } from "./tools/contract.generated.ts"
 
 const DEFAULT_RETRY_DELAYS_MS = [500, 1000, 2000]
 
@@ -68,21 +69,7 @@ export class BmToolError extends Error {
   }
 }
 
-const REQUIRED_TOOLS = [
-  "bm_search",
-  "bm_read",
-  "bm_write",
-  "bm_edit",
-  "bm_context",
-  "bm_project_list",
-  "bm_project_create",
-  "bm_recent",
-  "bm_delete",
-  "bm_move",
-  "bm_schema_validate",
-  "bm_schema_infer",
-  "bm_schema_diff",
-]
+const REQUIRED_TOOLS = BM_TOOL_CONTRACT.map((spec) => spec.name)
 
 export interface SearchResult {
   title: string
@@ -127,6 +114,15 @@ interface ReadNoteOptions {
   projectId?: string
 }
 
+interface BuildContextOptions {
+  /** Authored-time window for related results; the server's own default when set. */
+  since?: string
+  /** Look past the recent-changes window. Defaults to true. */
+  allTime?: boolean
+  maxRelated?: number
+  compact?: boolean
+}
+
 interface WriteNoteOptions {
   metadata?: Record<string, unknown>
   tags?: string[] | string
@@ -137,8 +133,8 @@ interface WriteNoteOptions {
   expectedChecksum?: string
 }
 
-// bm_edit commands the plugin exposes. set_metadata is left out: edit_note
-// already merges `metadata` alongside any other operation.
+// bm_edit commands the plugin exposes. `set_metadata` merges `metadata` alone;
+// every other command carries the content it changes.
 export type EditOperation =
   | "append"
   | "prepend"
@@ -146,12 +142,17 @@ export type EditOperation =
   | "replace_section"
   | "insert_before_section"
   | "insert_after_section"
+  | "set_metadata"
 
 interface EditNoteOptions {
   find_text?: string
   section?: string
   expected_replacements?: number
   metadata?: Record<string, unknown>
+  /** Replace only while the note is still this revision. */
+  expected_checksum?: string
+  /** Replace a section's subsections with it; default true. */
+  replace_subsections?: boolean
 }
 
 export interface ContextResult {
@@ -670,7 +671,7 @@ export class BmClient {
     try {
       await client.connect(transport)
       const tools = await client.listTools()
-      this.assertRequiredTools(tools.tools.map((tool) => tool.name))
+      this.assertContract(tools.tools)
 
       log.info(
         `connected to BM MCP stdio (project=${this.project}, pid=${transport.pid ?? "unknown"})`,
@@ -688,13 +689,45 @@ export class BmClient {
     }
   }
 
-  private assertRequiredTools(toolNames: string[]): void {
-    const available = new Set(toolNames)
+  /**
+   * The server must serve every tool the plugin registers; a schema that drifted
+   * from the committed contract only warns.
+   *
+   * Trigger: a live `inputSchema` names different properties than the contract.
+   * Why: npm users run this plugin against other bm versions, so failing startup
+   *   on a shape change would break working setups. A missing tool, though, is
+   *   a tool the plugin advertises and cannot call.
+   * Outcome: registration carries on; `just fetch-contract` refreshes the
+   *   contract, and the warning names it.
+   */
+  private assertContract(
+    tools: Array<{ name: string; inputSchema?: unknown }>,
+  ): void {
+    const available = new Map(tools.map((tool) => [tool.name, tool]))
     const missing = REQUIRED_TOOLS.filter((name) => !available.has(name))
     if (missing.length > 0) {
       throw new Error(
         `BM MCP server missing required tools: ${missing.join(", ")}`,
       )
+    }
+
+    for (const spec of BM_TOOL_CONTRACT) {
+      const live = available.get(spec.name)?.inputSchema
+      if (!isRecord(live) || !isRecord(live.properties)) continue
+      const contracted = isRecord(spec.inputSchema.properties)
+        ? Object.keys(spec.inputSchema.properties)
+        : []
+      const liveProperties = Object.keys(live.properties)
+      const drifted =
+        contracted.length !== liveProperties.length ||
+        contracted.some((name) => !liveProperties.includes(name))
+      if (drifted) {
+        log.warn(
+          `bm ${spec.name} advertises different arguments than the committed contract ` +
+            `(contract: ${contracted.join(", ")}; server: ${liveProperties.join(", ")}); ` +
+            "run `just fetch-contract` to refresh it",
+        )
+      }
     }
   }
 
@@ -763,7 +796,7 @@ export class BmClient {
     throw new Error(`BM MCP unavailable: ${getErrorMessage(lastErr)}`)
   }
 
-  private async callTool(
+  async callBmTool(
     name: string,
     args: Record<string, unknown>,
   ): Promise<unknown> {
@@ -898,7 +931,7 @@ export class BmClient {
         item === "entity" ? "note" : item,
       )
 
-    const payload = await this.callTool("bm_search", args)
+    const payload = await this.callBmTool("bm_search", args)
 
     if (!isRecord(payload) || !Array.isArray(payload.results)) {
       throw new Error("invalid bm_search response")
@@ -914,12 +947,12 @@ export class BmClient {
   ): Promise<NoteResult> {
     const args: Record<string, unknown> = {
       identifier,
-      include_frontmatter: options.includeFrontmatter === true,
+      include_frontmatter: options.includeFrontmatter ?? true,
       output_format: "json",
       ...this.routing(project, options.projectId),
     }
 
-    const payload = await this.callTool("bm_read", args)
+    const payload = await this.callBmTool("bm_read", args)
 
     if (!isRecord(payload)) {
       throw new Error("invalid bm_read response")
@@ -968,7 +1001,7 @@ export class BmClient {
 
     let payload: unknown
     try {
-      payload = await this.callTool("bm_write", args)
+      payload = await this.callBmTool("bm_write", args)
     } catch (err) {
       const refusal =
         err instanceof BmToolError ? parseRefusalPayload(err.toolMessage) : null
@@ -1016,18 +1049,27 @@ export class BmClient {
   }
 
   async buildContext(
-    url: string,
+    identifier: string,
     depth = 1,
     project?: string,
+    options: BuildContextOptions = {},
   ): Promise<ContextResult> {
     const args: Record<string, unknown> = {
-      identifier: url,
+      identifier,
       depth,
       output_format: "json",
       project: this.routedProject(project),
+      // Trigger: the plugin's own context building passes no window.
+      // Why: bm_context now defaults to recent changes only, which would
+      //   silently drop the older notes the plugin used to return.
+      // Outcome: all time unless the caller asks for a window.
+      all_time: options.allTime ?? true,
     }
+    if (options.since !== undefined) args.since = options.since
+    if (options.maxRelated !== undefined) args.max_related = options.maxRelated
+    if (options.compact !== undefined) args.compact = options.compact
 
-    const payload = await this.callTool("bm_context", args)
+    const payload = await this.callBmTool("bm_context", args)
 
     if (!isRecord(payload) || !Array.isArray(payload.results)) {
       throw new Error("invalid bm_context response")
@@ -1046,7 +1088,7 @@ export class BmClient {
       project: this.routedProject(project),
     }
 
-    const payload = await this.callTool("bm_recent", args)
+    const payload = await this.callBmTool("bm_recent", args)
 
     if (isRecord(payload) && Array.isArray(payload.results)) {
       return payload.results as RecentResult[]
@@ -1065,17 +1107,23 @@ export class BmClient {
     const args: Record<string, unknown> = {
       identifier,
       command: operation,
-      content,
       output_format: "json",
       project: this.routedProject(project),
     }
+    // bm_edit's non-metadata commands carry the text they change; a metadata
+    // merge carries only the merged fields.
+    if (operation !== "set_metadata") args.content = content
     if (options.find_text) args.find_text = options.find_text
     if (options.section) args.section = options.section
     if (options.expected_replacements != null)
       args.expected_replacements = options.expected_replacements
+    if (options.expected_checksum !== undefined)
+      args.expected_checksum = options.expected_checksum
+    if (options.replace_subsections !== undefined)
+      args.replace_subsections = options.replace_subsections
     if (options.metadata !== undefined) args.metadata = options.metadata
 
-    const payload = await this.callTool("bm_edit", args)
+    const payload = await this.callBmTool("bm_edit", args)
 
     if (!isRecord(payload)) {
       throw new Error("invalid bm_edit response")
@@ -1101,14 +1149,14 @@ export class BmClient {
   async deleteNote(
     identifier: string,
     project?: string,
-  ): Promise<{ title: string; permalink: string; file_path: string }> {
+  ): Promise<{ title: string; file_path: string }> {
     const args: Record<string, unknown> = {
       identifier,
       output_format: "json",
       project: this.routedProject(project),
     }
 
-    const payload = await this.callTool("bm_delete", args)
+    const payload = await this.callBmTool("bm_delete", args)
 
     if (!isRecord(payload)) {
       throw new Error("invalid bm_delete response")
@@ -1118,11 +1166,16 @@ export class BmClient {
       throw new Error(`bm_delete did not delete "${identifier}"`)
     }
 
-    return {
-      title: asString(payload.title) ?? identifier,
-      permalink: asString(payload.permalink) ?? identifier,
-      file_path: asString(payload.file_path) ?? identifier,
+    // bm_delete reports the deleted note's title and path; nothing else names
+    // the removed note, since its permalink no longer resolves.
+    const title = asString(payload.title)
+    const filePath = asString(payload.file_path)
+
+    if (!title || !filePath) {
+      throw new Error("invalid bm_delete payload")
     }
+
+    return { title, file_path: filePath }
   }
 
   async moveNote(
@@ -1137,7 +1190,7 @@ export class BmClient {
       project: this.routedProject(project),
     }
 
-    const payload = await this.callTool("bm_move", args)
+    const payload = await this.callBmTool("bm_move", args)
 
     if (!isRecord(payload)) {
       throw new Error("invalid bm_move response")
@@ -1150,11 +1203,20 @@ export class BmClient {
       )
     }
 
+    // A note move reports the note's new path; a folder move reports the
+    // folders and how many files went with them.
+    const filePath =
+      asString(payload.file_path) ?? asString(payload.destination)
+    if (!filePath) {
+      throw new Error("invalid bm_move payload")
+    }
+
     return {
-      title: asString(payload.title) ?? identifier,
-      permalink: asString(payload.permalink) ?? identifier,
+      title: asString(payload.title) ?? asString(payload.path) ?? identifier,
+      permalink: asString(payload.permalink) ?? "",
       content: "",
-      file_path: asString(payload.file_path) ?? "",
+      file_path: filePath,
+      checksum: asString(payload.checksum),
     }
   }
 
@@ -1170,7 +1232,7 @@ export class BmClient {
     if (noteType) args.note_type = noteType
     if (identifier) args.identifier = identifier
 
-    const payload = await this.callTool("bm_schema_validate", args)
+    const payload = await this.callBmTool("bm_schema_validate", args)
 
     if (!isRecord(payload)) {
       throw new Error("invalid bm_schema_validate response")
@@ -1191,7 +1253,7 @@ export class BmClient {
       project: this.routedProject(project),
     }
 
-    const payload = await this.callTool("bm_schema_infer", args)
+    const payload = await this.callBmTool("bm_schema_infer", args)
 
     if (!isRecord(payload)) {
       throw new Error("invalid bm_schema_infer response")
@@ -1210,7 +1272,7 @@ export class BmClient {
       project: this.routedProject(project),
     }
 
-    const payload = await this.callTool("bm_schema_diff", args)
+    const payload = await this.callBmTool("bm_schema_diff", args)
 
     if (!isRecord(payload)) {
       throw new Error("invalid bm_schema_diff response")

@@ -141,15 +141,15 @@ This uses sensible defaults: auto-generated project name, maps to your workspace
 
 ### Memory search
 
-Agents search Basic Memory with `search_notes` and read results with `read_note`. The plugin adds a short system-prompt section that points the agent at these tools.
+Agents search Basic Memory with `bm_search` and read results with `bm_read`. The plugin adds a short system-prompt section that points the agent at these tools.
 
 OpenClaw's built-in `memory_search` and `memory_get` tools belong to its bundled Memory Core plugin, which OpenClaw keeps loaded even when this plugin holds the memory slot. Those tools search only the workspace `MEMORY.md` and `memory/` files, not Basic Memory.
 
 As the memory slot owner, the plugin also serves OpenClaw's own memory consumers:
 
 - **Gateway memory search, get and status, and `openclaw doctor`** read Basic Memory through the plugin's provider runtime.
-- **Active Memory deep recall** uses `search_notes`, `read_note` and `build_context`.
-- **Pre-compaction flush** saves durable context with `write_note` and `edit_note` instead of appending to a workspace file.
+- **Active Memory deep recall** uses `bm_search`, `bm_read` and `bm_context`.
+- **Pre-compaction flush** saves durable context with `bm_write` and `bm_edit` instead of appending to a workspace file.
 
 Search scores are shown as raw numbers. A score above 1 means the note matched on both keywords and meaning.
 
@@ -167,29 +167,37 @@ The plugin keeps a long-lived Basic Memory process running over standard I/O. No
 
 ## Agent tools
 
-All tools accept an optional `project` parameter for cross-project operations.
+The plugin registers the Basic Memory tool set: the tools and arguments are the server's own, taken from a `bm mcp` `tools/list` and committed as `tools/contract.generated.ts`. Regenerate it with `just fetch-contract` when Basic Memory adds or changes a tool.
+
+All tools accept an optional `project` parameter; when you name no scope the plugin fills in the configured default project. A multi-project search uses `projects` or `all_projects` instead, and `bm_search` with no argument at all searches the default project.
 
 | Tool | Description |
 |------|-------------|
-| `search_notes` | Search the knowledge graph directly |
-| `read_note` | Read a note by title, permalink, or `memory://` URL |
-| `write_note` | Create or overwrite a note with optional tags, note type, and custom frontmatter metadata |
-| `edit_note` | Append, prepend, replace content, and merge custom frontmatter metadata |
-| `delete_note` | Delete a note |
-| `move_note` | Move a note to a different folder |
-| `build_context` | Navigate the knowledge graph — follow relations and connections |
-| `list_memory_projects` | List accessible projects |
-| `list_workspaces` | List workspaces (personal and org) |
-| `schema_validate` | Validate notes against Picoschema definitions |
-| `schema_infer` | Analyze notes and suggest a schema |
-| `schema_diff` | Detect drift between schema and actual usage |
+| `bm_search` | Search the knowledge graph; `query` is optional when you pass `filters` |
+| `bm_read` | Read a note by title, permalink, `memory://` URL or `identifier` |
+| `bm_write` | Create or overwrite a note with optional tags, note type, `directory`, and custom frontmatter metadata |
+| `bm_edit` | Change part of a note: `append`, `prepend`, `find_replace`, section edits, or `set_metadata` |
+| `bm_delete` | Delete a note |
+| `bm_move` | Move a note or folder to a new `destination` |
+| `bm_list` | List one folder of a project |
+| `bm_find` | Find notes by file name or frontmatter filters |
+| `bm_observations` | Search the observation graph across notes |
+| `bm_context` | Navigate the knowledge graph — follow relations and connections |
+| `bm_recent` | Recently changed notes, observations and relations |
+| `bm_project_list` | List accessible projects |
+| `bm_schema_validate` | Validate notes against Picoschema definitions |
+| `bm_schema_infer` | Analyze notes and suggest a schema |
+| `bm_schema_diff` | Detect drift between schema and actual usage |
+| `list_workspaces` | List workspaces (personal and org) — plugin-only, derived from `bm_project_list` |
+
+Left out on purpose: `bm_project_create` and `bm_project_delete` (admin; the plugin creates its own project), `bm_man`, `bm_graph` and `bm_changes` (no plugin workflow reads them).
 
 Use the dedicated frontmatter parameters when creating structured notes:
 
 ```
-write_note(
+bm_write(
   title="auth-middleware-rollout",
-  folder="tasks",
+  directory="tasks",
   note_type="Task",
   tags=["auth", "rollout"],
   metadata={"status": "active", "current_step": 2},
@@ -198,7 +206,7 @@ Rolling JWT middleware to all API routes."""
 )
 ```
 
-`edit_note` accepts `metadata` alongside any edit operation, so content and frontmatter state can be updated in one call. Metadata keys supplied by the caller are merged into existing frontmatter; unrelated fields remain unchanged.
+`bm_edit` accepts `metadata` alongside any edit operation, so content and frontmatter state can be updated in one call. Metadata keys supplied by the caller are merged into existing frontmatter; unrelated fields remain unchanged. Pass `expected_checksum` (from `bm_read` or a previous write) to change only the revision you read.
 
 ## Slash commands
 
@@ -226,7 +234,10 @@ openclaw basic-memory status
 
 These skills ship with the plugin — no installation needed:
 
+- **memory-capture** — capture a working thread's state into one coherent note
 - **memory-comark** — charts, tables, boards, and live views in notes with `::bm-*` components
+- **memory-continue** — resume prior work by rebuilding context from the graph
+- **memory-curate** — link orphan notes, propose relations, keep the graph tidy
 - **memory-defrag** — cleanup and reorganization of a project's notes
 - **memory-ingest** — import existing material into Basic Memory
 - **memory-lifecycle** — manage note/project lifecycle workflows
@@ -234,6 +245,7 @@ These skills ship with the plugin — no installation needed:
 - **memory-metadata-search** — query notes by frontmatter fields
 - **memory-notes** — guidance for writing well-structured notes
 - **memory-okf** — make a project ready for OKF export
+- **memory-quest** — confirm the assistant reaches Basic Memory Cloud
 - **memory-reflect** — periodic consolidation of recent notes into durable memory
 - **memory-research** — research synthesis into durable notes
 - **memory-schema** — schema lifecycle (infer, create, validate, diff)

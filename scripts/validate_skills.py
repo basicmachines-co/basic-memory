@@ -266,16 +266,6 @@ SKILL_LISTS = (
         "integrations/openclaw/openclaw.plugin.json",
         _openclaw_manifest_skills,
         may_omit={
-            # OpenClaw's tool wrappers drop the `source`/`external_id` and
-            # checksum fields memory-quest needs, so OpenClaw users couldn't
-            # finish it. A follow-up fixes the wrappers and adds it here.
-            "memory-quest": "OpenClaw wrappers lack fields the skill needs",
-            # These call tools OpenClaw doesn't register (recent_activity,
-            # list_directory) or a metadata-only search_notes, which OpenClaw's
-            # schema rejects without `query`. List them once OpenClaw has the tools.
-            "memory-capture": "needs a query-less search_notes",
-            "memory-continue": "needs recent_activity",
-            "memory-curate": "needs list_directory",
             # Agents run in Basic Memory Cloud; OpenClaw registers no agent tools.
             "memory-agents": "needs the Cloud agent tools",
             # Doctor is a CLI command; OpenClaw agents have no `bm` shell.
@@ -286,12 +276,8 @@ SKILL_LISTS = (
         "integrations/openclaw/README.md",
         _pattern_extractor(r"^- \*\*(memory-[a-z0-9-]+)\*\* —"),
         may_omit={
-            # Not in the OpenClaw manifest yet either (see above); list it here
+            # Not in the OpenClaw manifest either (see above); list it here
             # when the manifest gains it.
-            "memory-quest": "not shipped for OpenClaw yet",
-            "memory-capture": "not shipped for OpenClaw yet",
-            "memory-continue": "not shipped for OpenClaw yet",
-            "memory-curate": "not shipped for OpenClaw yet",
             "memory-agents": "not shipped for OpenClaw yet",
             "memory-doctor": "not shipped for OpenClaw yet",
         },
