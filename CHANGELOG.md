@@ -1,9 +1,3 @@
----
-permalink: main/changelog
-title: CHANGELOG
-type: note
----
-
 # CHANGELOG
 
 ## Unreleased
@@ -37,8 +31,10 @@ translation.
 
 `list_workspaces` stays as the plugin's one non-`bm_` tool: it lists the
 workspaces represented by `bm_project_list`, since Basic Memory has no
-workspace-listing tool of its own. `bm_project_create`, `bm_project_delete`,
-`bm_man`, `bm_graph` and `bm_changes` are not registered.
+workspace-listing tool of its own. `bm_project_list` itself takes no workspace
+filter, so the plugin's old client-side one is gone; read `workspace_name` /
+`workspace_slug` off the listing, or call `list_workspaces`. `bm_project_create`,
+`bm_project_delete`, `bm_man`, `bm_graph` and `bm_changes` are not registered.
 
 The bundled skills grow from 13 to 17: `memory-capture`, `memory-continue`,
 `memory-curate` and `memory-quest` now ship with the plugin, because the tools

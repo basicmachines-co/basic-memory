@@ -34,8 +34,8 @@ list_workspaces()
 ```
 
 ### `bm_project_list`
-**Purpose**: List all Basic Memory projects, optionally filtered by workspace
-**When to use**: When the user wants to see available projects, discover projects in a specific workspace, or before cross-project operations
+**Purpose**: List every accessible Basic Memory project
+**When to use**: When the user wants to see available projects, or before cross-project operations
 **Returns**: Project names, `external_id`, `source` (`local`, `cloud`, or `local+cloud`), paths, default status, workspace metadata, and qualified names. Pass a project's `external_id` as `project` on `bm_read` or `bm_write` to route to that exact project.
 
 **Examples**:
@@ -43,8 +43,10 @@ list_workspaces()
 # List all projects
 bm_project_list()
 
-# List projects in a specific workspace
-bm_project_list(workspace="my-organization")
+# Which workspaces do these projects belong to?
+list_workspaces()
+# -> then filter the projects yourself by their workspace_name/workspace_slug,
+#    or read a project directly with its external_id as `project`
 ```
 
 ### `bm_search`
@@ -55,13 +57,13 @@ bm_project_list(workspace="my-organization")
 **Examples**:
 ```
 # User asks "What did we decide about the API design?"
-bm_search(query="API design decisions", limit=5)
+bm_search(query="API design decisions", page_size=5)
 
 # Looking for context on a project
-bm_search(query="authentication implementation", limit=3)
+bm_search(query="authentication implementation", page_size=3)
 
 # Exploring a broad topic
-bm_search(query="meeting notes client feedback", limit=10)
+bm_search(query="meeting notes client feedback", page_size=10)
 
 # Search in a different project
 bm_search(query="API endpoints", project="backend-docs")
@@ -175,7 +177,7 @@ bm_write(
 # Add an update to an existing note
 bm_edit(
   identifier="projects/api-redesign",
-  operation="append",
+  command="append",
   content="""
 
 ## Update - February 8, 2024
@@ -187,7 +189,7 @@ Next: Deploy to staging environment.
 # Add an observation to the Observations section
 bm_edit(
   identifier="projects/api-redesign",
-  operation="insert_after_section",
+  command="insert_after_section",
   section="Observations",
   content="- [decision] Ship token refresh behind a feature flag"
 )
@@ -195,7 +197,7 @@ bm_edit(
 # Update a specific section
 bm_edit(
   identifier="weekly-review",
-  operation="replace_section",
+  command="replace_section",
   section="## This Week",
   metadata={"status": "review", "progress": {"completed": 4, "total": 6}},
   content="""## This Week
@@ -209,7 +211,7 @@ bm_edit(
 # Fix a specific detail
 bm_edit(
   identifier="team-contacts",
-  operation="find_replace",
+  command="find_replace",
   find_text="sarah@oldcompany.com",
   content="sarah@newcompany.com",
   expected_replacements=1
@@ -418,7 +420,7 @@ Use `bm_context` when:
 ### Helpful Patterns
 ```
 User: "What did we decide about the database?"
-1. Search: bm_search(query="database decision", limit=5)
+1. Search: bm_search(query="database decision", page_size=5)
 2. Read relevant: bm_read(identifier="decisions/database-choice")
 3. Provide answer with context
 4. Ask: "Should I add any updates to this decision note?"
@@ -449,7 +451,7 @@ If users maintain review notes, help them:
 # Update weekly review
 bm_edit(
   identifier="weekly-review",
-  operation="replace_section",
+  command="replace_section",
   section="## This Week",
   content="Updated accomplishments and next steps"
 )
@@ -461,7 +463,7 @@ Keep project notes current:
 # Add project updates
 bm_edit(
   identifier="projects/current-sprint",
-  operation="append",
+  command="append",
   content="""
 ## Sprint Review
 - Completed authentication

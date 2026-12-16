@@ -16,7 +16,7 @@ bun install
 bun test
 
 # Run a single test file
-bun test tools/search-notes.test.ts
+bun test tools/register.test.ts
 
 # Integration tests (requires basic-memory CLI installed)
 bun run test:int

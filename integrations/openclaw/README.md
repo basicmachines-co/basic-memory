@@ -192,6 +192,8 @@ All tools accept an optional `project` parameter; when you name no scope the plu
 
 Left out on purpose: `bm_project_create` and `bm_project_delete` (admin; the plugin creates its own project), `bm_man`, `bm_graph` and `bm_changes` (no plugin workflow reads them).
 
+`bm_project_list` lists every accessible project and takes no workspace filter (Basic Memory has none); `list_workspaces` is how you see which workspaces those projects belong to, and each row names its `workspace_name`/`workspace_slug`. The plugin's previous client-side workspace filter on the project listing is gone with the wrapper.
+
 Use the dedicated frontmatter parameters when creating structured notes:
 
 ```

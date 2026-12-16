@@ -127,4 +127,47 @@ describe("BM tool contract", () => {
     // presence means the contract came from this checkout rather than a guess.
     expect(existsSync(resolve(MAN_DIR, "bm-search(3).md"))).toBe(true)
   })
+
+  it("shows only arguments the documented tools accept", () => {
+    // A guide example is what an agent copies, so its keyword arguments must
+    // exist on the registered schema (additionalProperties is false).
+    const docs = [
+      "README.md",
+      "docs/agent-guide.md",
+      "BASIC_MEMORY.md",
+      "MEMORY_TASK_FLOW.md",
+    ]
+    const problems: string[] = []
+
+    for (const doc of docs) {
+      const text = readFileSync(resolve(PACKAGE_DIR, doc), "utf-8")
+      for (const block of text.matchAll(/```[a-z]*\n([\s\S]*?)```/g)) {
+        const code = block[1]
+        for (const match of code.matchAll(/\b(bm_[a-z_]+)\(/g)) {
+          const tool = spec(match[1])
+          const open = (match.index ?? 0) + match[0].length - 1
+          let depth = 0
+          let end = open
+          while (end < code.length) {
+            if (code[end] === "(") depth += 1
+            else if (code[end] === ")") {
+              depth -= 1
+              if (depth === 0) break
+            }
+            end += 1
+          }
+          const declared = new Set(properties(tool))
+          for (const kwarg of code
+            .slice(open + 1, end)
+            .matchAll(/(?:^|[\s,([{])("?)([a-z_]+)\1\s*=/g)) {
+            if (!declared.has(kwarg[2])) {
+              problems.push(`${doc}: ${tool.name} has no argument ${kwarg[2]}`)
+            }
+          }
+        }
+      }
+    }
+
+    expect(problems).toEqual([])
+  })
 })

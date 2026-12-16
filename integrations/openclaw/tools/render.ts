@@ -66,8 +66,7 @@ function searchText(payload: Record<string, unknown>): string {
     })
     .join("\n\n")
 
-  const more =
-    payload.has_more === true ? "\n\nMore results are available." : ""
+  const more = nextPageHint(payload, "results")
   return `Found ${results.length} notes:\n\n${rows}${more}`
 }
 
@@ -199,9 +198,45 @@ function observationsText(payload: Record<string, unknown>): string {
     const where = filePath ? ` — ${filePath}` : ""
     return `- [${category}]${score} ${content}${where}`
   })
-  const more =
-    payload.has_more === true ? "\n\nMore observations are available." : ""
+  const nextCursor = asString(payload.next_cursor)
+  const truncated = payload.truncated === true
+  // A truncated page carries the cursor that reads on; without it in the text
+  // the agent cannot see that there is more.
+  const more = nextCursor
+    ? `\n\nMore observations are available: pass cursor="${nextCursor}" to continue.`
+    : truncated
+      ? "\n\nMore observations are available."
+      : ""
   return `${rows.join("\n")}${more}`
+}
+
+/** The page window a page-shaped payload reports, when it reports one. */
+function pageWindow(payload: Record<string, unknown>): string {
+  const page = typeof payload.page === "number" ? payload.page : null
+  const pageSize =
+    typeof payload.page_size === "number" ? payload.page_size : null
+  if (page === null || pageSize === null) return ""
+  return ` (page ${page}, ${pageSize} per page)`
+}
+
+/** "Found 10 of 30 entries (page 1, 10 per page):" */
+function pagedHeading(
+  noun: string,
+  shown: number,
+  payload: Record<string, unknown>,
+): string {
+  const total = typeof payload.total === "number" ? payload.total : null
+  const window = pageWindow(payload)
+  return total !== null && total !== shown
+    ? `Found ${shown} of ${total} ${noun}${window}:`
+    : `Found ${shown} ${noun}${window}:`
+}
+
+/** The next page's request, so a bounded page never looks like the whole set. */
+function nextPageHint(payload: Record<string, unknown>, noun: string): string {
+  if (payload.has_more !== true) return ""
+  const page = typeof payload.page === "number" ? payload.page : 1
+  return `\n\nMore ${noun} are available: pass page=${page + 1} to see the next page.`
 }
 
 function nodesText(
@@ -224,16 +259,16 @@ function listingText(payload: Record<string, unknown>): string {
   const nodes = recordsOf(payload.nodes)
   if (nodes === null) return prettyJson(payload)
   if (nodes.length === 0) return "No entries found."
-  return (
-    nodesText(nodes, `Found ${nodes.length} entries:`) ?? prettyJson(payload)
-  )
+  const body = nodesText(nodes, pagedHeading("entries", nodes.length, payload))
+  return (body ?? prettyJson(payload)) + nextPageHint(payload, "entries")
 }
 
 function findText(payload: Record<string, unknown>): string {
   const hits = recordsOf(payload.results)
   if (hits !== null) {
     if (hits.length === 0) return "No matching files found."
-    return nodesText(hits, `Found ${hits.length} files:`) ?? prettyJson(payload)
+    const body = nodesText(hits, pagedHeading("files", hits.length, payload))
+    return (body ?? prettyJson(payload)) + nextPageHint(payload, "files")
   }
   return listingText(payload)
 }
@@ -255,8 +290,7 @@ function recentText(payload: Record<string, unknown>): string {
     const when = createdAt ? ` — ${createdAt}` : ""
     lines.push(`- **${title}** (${filePath})${when}`)
   }
-  const more =
-    payload.has_more === true ? "\n\nMore changes are available." : ""
+  const more = nextPageHint(payload, "changes")
   return `${lines.join("\n")}${more}`
 }
 

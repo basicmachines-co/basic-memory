@@ -85,7 +85,9 @@ Workspaces group projects by owner (personal or organization):
 ```
 list_workspaces()
 
-bm_project_list(workspace="my-org")
+# bm_project_list() takes no workspace filter: list the workspaces above, then
+# pick the project by its workspace_name/workspace_slug in the bm_project_list()
+# rows, or read straight from a project with its external_id as `project`.
 ```
 
 ## Auto-Recall

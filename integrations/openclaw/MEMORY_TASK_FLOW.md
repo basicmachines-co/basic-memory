@@ -125,7 +125,7 @@ Update the plan and its frontmatter state together:
 ```
 bm_edit(
   identifier="tasks/migrate-auth-routes",
-  operation="replace_section",
+  command="replace_section",
   section="## Plan",
   metadata={"current_step": 2},
   content="""## Plan
@@ -141,7 +141,7 @@ Record the outcome while setting the structured status field:
 ```
 bm_edit(
   identifier="tasks/migrate-auth-routes",
-  operation="append",
+  command="append",
   metadata={"status": "done"},
   content="""
 
