@@ -15,9 +15,12 @@ Intended behaviour:
   authoritative re-read returns B, so the accepted revision stays synced: no
   revision, no journal row, no relabeling, and the note reads as healthy.
 - Without an authoritative reader (object storage), superseded bytes cannot be
-  trusted either way. The accepted revision survives untouched, and the split
-  between storage and the database is recorded where a caller and the health
-  inspection can see it.
+  trusted either way. The accepted revision survives untouched, and the row
+  records the checksum it was told to observe, so a caller and the health
+  inspection see the divergence when the delivered bytes really differ from
+  storage. The same path cannot tell that case from a snapshot of its own
+  storage, and records a conflict even when the file still matches the accepted
+  version: the false alarm the negative control below measures.
 
 Observed limitations, measured rather than wished for:
 
@@ -42,6 +45,13 @@ Observed limitations, measured rather than wished for:
   accepted-new-version path above. The sweep does refuse a genuinely competing
   edit; a later index of that edit is still deferred, so the edit is not
   accepted either.
+- A delivery without an authoritative reader is only as trustworthy as the
+  snapshot. The negative control delivers A while the file still holds the
+  accepted B, so there is no storage/database split to report: the row is
+  relabeled ``external_change_detected``, ``file_checksum`` becomes the
+  *observed* A, and the note is put in conflict although its file matches the
+  accepted version. Whether that observation was stale, or storage had really
+  changed, is exactly what the missing reader would have answered.
 
 Every assertion reads caller-visible persisted state: the ``note_content`` row,
 the project change journal, the bytes on disk, the API payload and the health
@@ -566,35 +576,6 @@ async def test_a_delayed_superseded_observation_keeps_the_accepted_version_synce
 
 
 @pytest.mark.asyncio
-async def test_without_confirmation_the_same_delayed_observation_is_not_trusted(
-    client: AsyncClient,
-    test_project: Project,
-    session_maker: SessionMaker,
-    revisions: AcceptedRevisions,
-    note_file: Path,
-    snapshot_runtime: SnapshotRuntime,
-) -> None:
-    """The negative control: identical bytes and disk, no reader to confirm them."""
-    assert note_file.read_bytes() == revisions.b_bytes
-
-    await index_snapshot(
-        snapshot_runtime,
-        revisions.file_path,
-        revisions.a_bytes,
-        observed_at=STALE_OBSERVED_AT,
-    )
-
-    observed = await persisted_note(session_maker, test_project, revisions.entity_id)
-    assert observed.db_version == revisions.b_version
-    assert observed.markdown_content == revisions.b_bytes.decode("utf-8")
-    assert observed.file_write_status == "external_change_detected"
-    assert observed.file_checksum == await checksum(revisions.a_bytes)
-    assert observed.last_materialization_error == older_accepted_version_error(revisions)
-    assert await journal_rows(session_maker, test_project) == revisions.journal_before
-    assert note_file.read_bytes() == revisions.b_bytes
-
-
-@pytest.mark.asyncio
 async def test_without_an_authoritative_reader_the_accepted_version_survives_and_the_split_is_visible(
     client: AsyncClient,
     test_project: Project,
@@ -641,6 +622,44 @@ async def test_without_an_authoritative_reader_the_accepted_version_survives_and
 
 
 # --- Observed limitations ---
+
+
+@pytest.mark.asyncio
+async def test_without_confirmation_the_same_delayed_observation_is_not_trusted(
+    client: AsyncClient,
+    test_project: Project,
+    session_maker: SessionMaker,
+    revisions: AcceptedRevisions,
+    note_file: Path,
+    snapshot_runtime: SnapshotRuntime,
+) -> None:
+    """Observed limitation: with no reader, the same delivery is recorded as a conflict.
+
+    This is the negative control for the confirmed re-read above: identical bytes
+    and identical disk, only the reader is missing. Nothing here diverges in
+    storage -- the file holds the accepted B, asserted before and after -- yet the
+    row is relabeled ``external_change_detected`` and records the *observed*
+    checksum (A), so the note is put in conflict although its file matches the
+    accepted version. That is the price of a delivery the guard cannot confirm:
+    it cannot tell this false alarm from real storage drift.
+    """
+    assert note_file.read_bytes() == revisions.b_bytes
+
+    await index_snapshot(
+        snapshot_runtime,
+        revisions.file_path,
+        revisions.a_bytes,
+        observed_at=STALE_OBSERVED_AT,
+    )
+
+    observed = await persisted_note(session_maker, test_project, revisions.entity_id)
+    assert observed.db_version == revisions.b_version
+    assert observed.markdown_content == revisions.b_bytes.decode("utf-8")
+    assert observed.file_write_status == "external_change_detected"
+    assert observed.file_checksum == await checksum(revisions.a_bytes)
+    assert observed.last_materialization_error == older_accepted_version_error(revisions)
+    assert await journal_rows(session_maker, test_project) == revisions.journal_before
+    assert note_file.read_bytes() == revisions.b_bytes
 
 
 @pytest.mark.asyncio
