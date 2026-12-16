@@ -26,7 +26,7 @@ translation.
 | `schema_infer` | `bm_schema_infer` | `noteType` → `note_type` |
 | `schema_diff` | `bm_schema_diff` | `noteType` → `note_type` |
 | `recent_activity` | `bm_recent` | — (was only reachable through the skills) |
-| `list_directory` | `bm_list` | `path`, `depth`, `glob` |
+| `list_directory` | `bm_list` | `path`, `glob`, `sort`, `page`, `page_size` (`depth` moved to `bm_find`) |
 | — | `bm_find`, `bm_observations` | new |
 
 `list_workspaces` stays as the plugin's one non-`bm_` tool: it lists the

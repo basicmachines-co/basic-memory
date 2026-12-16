@@ -1090,7 +1090,7 @@ export class BmClient {
   ): Promise<NoteResult> {
     const args: Record<string, unknown> = {
       identifier,
-      include_frontmatter: options.includeFrontmatter ?? true,
+      include_frontmatter: options.includeFrontmatter === true,
       output_format: "json",
       ...this.routing(project, options.projectId),
     }

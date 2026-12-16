@@ -251,17 +251,24 @@ if (!RUN_INTEGRATION) {
         timeout: 60_000,
       })
 
+      // bm_find answers with the directory listing's `nodes`, not a search's
+      // `results`; the poll has to read the field the tool actually sends.
       const deadline = Date.now() + 15_000
       let found = await call("bm_find", { name: "*pixel*" })
       while (
         found.details.error === undefined &&
-        ((found.details.results as unknown[]) ?? []).length === 0 &&
+        ((found.details.nodes as unknown[]) ?? []).length === 0 &&
         Date.now() < deadline
       ) {
         await delay(250)
         found = await call("bm_find", { name: "*pixel*" })
       }
       expect(found.details.error).toBeUndefined()
+      expect(
+        (found.details.nodes as Array<{ name: string }>).some((node) =>
+          node.name.includes("pixel"),
+        ),
+      ).toBe(true)
 
       const read = await call("bm_read", {
         identifier: "attachments/pixel.png",

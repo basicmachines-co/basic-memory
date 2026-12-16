@@ -45,7 +45,7 @@ describe("BmClient MCP behavior", () => {
     client = new BmClient("/usr/local/bin/bm", DEFAULT_PROJECT)
   })
 
-  it("readNote calls bm_read with JSON output and frontmatter by default", async () => {
+  it("readNote calls bm_read with JSON output and no frontmatter by default", async () => {
     const callTool = jest.fn().mockResolvedValue(
       mcpResult({
         title: "t",
@@ -63,7 +63,7 @@ describe("BmClient MCP behavior", () => {
       name: "bm_read",
       arguments: {
         identifier: "t",
-        include_frontmatter: true,
+        include_frontmatter: false,
         output_format: "json",
         project: DEFAULT_PROJECT,
       },
