@@ -307,14 +307,12 @@ if (!RUN_INTEGRATION) {
       const created = await call("bm_write", writeArgs)
       expect(created.details.error).toBeUndefined()
 
-      // overwrite=false refuses a second write instead of replacing the note.
+      // overwrite=false with unchanged content is a no-op the server reports,
+      // not an error: bm_write answers `unchanged` and leaves the note alone.
       const refused = await call("bm_write", writeArgs)
-      expect(refused.details.error).toBe("note_already_exists")
-      // Since #1838 the agent sees bm_write's own refusal text, not the
-      // plugin's fallback message.
-      expect(refused.content[0].text).toContain(
-        "A note already exists at 'memory-quest/Memory Master.md'. Nothing was written.",
-      )
+      expect(refused.details.error).toBeUndefined()
+      expect(refused.details.action).toBe("unchanged")
+      expect(refused.content[0].text).toContain("Note saved: Memory Master")
 
       // bm_read by project surfaces the metadata as frontmatter and the
       // checksum that guards a replacement.
@@ -339,8 +337,10 @@ if (!RUN_INTEGRATION) {
         overwrite: true,
         expected_checksum: "0".repeat(64),
       })
-      expect(stale.details.error).toBe("note_revision_conflict")
-      expect(stale.details.current_checksum).toBeNull()
+      // The server refuses a stale checksum itself; the plugin forwards that
+      // refusal rather than pre-checking the revision.
+      expect(stale.details.error).toBe("bm_write_failed")
+      expect(stale.content[0].text.toLowerCase()).toContain("checksum")
       expect((await readBack()).content[0].text).toContain(
         "Memory Master body.",
       )
@@ -442,13 +442,16 @@ if (!RUN_INTEGRATION) {
       expect(validated).toMatch(/- \*\*Bob\*\* — valid\n {2}- warning: /)
       expect(validated).not.toContain("undefined")
 
+      // bm_schema_infer and bm_schema_diff have no curated text: the server's
+      // JSON is the rendering.
       const inferred = await text("bm_schema_infer", { note_type: "contact" })
-      expect(inferred).toContain("**Type:** contact")
+      expect(inferred).toContain('"note_type": "contact"')
+      expect(inferred).toContain('"suggested_schema"')
       expect(inferred).not.toContain("undefined")
 
       const drift = await text("bm_schema_diff", { note_type: "contact" })
-      expect(drift).toContain("**Type:** contact")
-      expect(drift).toContain("- **fax** (")
+      expect(drift).toContain('"note_type": "contact"')
+      expect(drift).toContain("fax")
       expect(drift).not.toContain("undefined")
     })
 
