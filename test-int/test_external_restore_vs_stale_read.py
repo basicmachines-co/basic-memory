@@ -25,9 +25,15 @@ Observed limitations, measured rather than wished for:
   row still expects the pre-write file, is a lagging *pre-write* read (here A),
   not a deliberate restore of it. Its checksum matches the pending row's
   ``file_checksum``, so the planner books the observation time
-  (``file_updated_at``) and defers the semantic decision: no version, checksum,
-  write status, error, entity row, search row or journal entry moves. Nothing a
-  caller reads reports the split. This is #2130's fourth case, unimplemented.
+  (``file_updated_at``) and defers the semantic decision. In the ``note_content``
+  row that stamp is the only move: no version, checksum, write status, error or
+  journal entry changes. The entity and search projections do follow the
+  delivered snapshot instead, because the batch indexer commits them before
+  note-content reconciliation runs, so the entity carries the snapshot's checksum
+  and the search row was refreshed from its content while the note itself still
+  reads at B. What stays hidden is the disagreement's own report: nothing in the
+  note's status, error or change history names it. This is #2130's fourth case,
+  unimplemented.
 - The startup recovery sweep re-drives the pending accepted version and writes
   it over whatever bytes the file holds now. Both halves of that arrangement are
   made by hand, so what it shows is an overwrite of the arranged pre-write
@@ -40,8 +46,9 @@ Observed limitations, measured rather than wished for:
 Every assertion reads caller-visible persisted state: the ``note_content`` row,
 the project change journal, the bytes on disk, the API payload and the health
 inspection. Nothing here asserts log telemetry, which the guard's unit tests
-own, and nothing asserts entity or search rows after a stale observation: a scan
-snapshot is authoritative for those writes by design, so they lag alongside it.
+own, and nothing here asserts entity or search rows after a stale observation:
+a scan snapshot is authoritative for those writes by design, so they follow the
+delivered snapshot rather than the accepted row.
 """
 
 from __future__ import annotations
@@ -649,12 +656,20 @@ async def test_an_observation_of_the_pre_write_bytes_while_b_is_pending_only_sta
 
     B is accepted and pending, and the observation re-delivers A's bytes, which
     match the pending row's expected ``file_checksum``. That selects the
-    planner's bookkeeping plan (``NoteContentFileObserved``), whose only write is
-    ``file_updated_at``; reconciliation then returns deferred, so no entity or
-    search write follows either. Nothing else a caller reads changes, so a person
-    cannot tell from the note that storage and the database disagree. This is a
-    lagging observation of the pre-write bytes, not the deliberate-restore case:
-    that one needs B settled first (see the accepted-new-version test above).
+    planner's bookkeeping plan (``NoteContentFileObserved``), whose only
+    ``note_content`` write is ``file_updated_at`` -- a caller-read payload field,
+    asserted below -- and reconciliation then returns deferred before any
+    semantic write, leaving the journal untouched.
+
+    The projections did move, though: ``IndexBatchRuntime.index_loaded_files``
+    runs the batch indexer first, so the entity checksum and the search content
+    already describe the delivered snapshot (A) while ``note_content`` stays at
+    B. A caller therefore reads A's checksum off the entity and A's text out of
+    the refreshed search row, even though the note itself still reports B. What
+    no caller can read is a report of the split: no status, ``sync_error`` or
+    change history names it. This is a lagging observation of the pre-write
+    bytes, not the deliberate-restore case: that one needs B settled first (see
+    the accepted-new-version test above).
     """
     await interrupt_b_materialization(session_maker, revisions)
     note_file.write_bytes(revisions.a_bytes)
