@@ -21,7 +21,7 @@ from basic_memory.schemas.response import (
     DirectoryMoveResult,
     DirectoryDeleteResult,
 )
-from basic_memory.schemas.v2.graph import GraphNode, OrphanEntitiesResponse
+from basic_memory.schemas.v2.graph import GraphNode, GraphResponse, OrphanEntitiesResponse
 from basic_memory.schemas.v2.entity import (
     EntityResolveResponse,
     EntityResponseV2,
@@ -172,6 +172,7 @@ class KnowledgeClient:
         section: str | None = None,
         lines: str | None = None,
         max_tokens: int | None = None,
+        include_content: bool = True,
     ) -> EntityResponseV2:
         """Get an entity by ID, optionally sliced server-side.
 
@@ -181,6 +182,9 @@ class KnowledgeClient:
                 "Heading[1]") returning one section slice
             lines: Optional document-absolute line range ("N-M", "N-", or "N")
             max_tokens: Optional token budget truncating the returned content
+            include_content: False asks for entity metadata only. An older server
+                ignores the undeclared param and answers the full body, which the
+                caller projects to the same fields.
 
         Returns:
             EntityResponseV2 with accepted note content and entity metadata;
@@ -199,6 +203,10 @@ class KnowledgeClient:
             params["lines"] = lines
         if max_tokens is not None:
             params["max_tokens"] = max_tokens
+        # Sent only when opted in, so the default request stays byte-identical for a
+        # server that predates the parameter.
+        if not include_content:
+            params["include_content"] = "false"
 
         with debug_span(
             "mcp.client.knowledge.get_entity",
@@ -456,7 +464,25 @@ class KnowledgeClient:
             )
         return EntityResponse.model_validate(response.json())
 
-    # --- Orphan detection ---
+    # --- Project graph ---
+
+    async def get_graph(self) -> GraphResponse:
+        """Read all project nodes and resolved relations without note content."""
+        from basic_memory.mcp.api_calls import call_get
+
+        with debug_span(
+            "mcp.client.knowledge.get_graph",
+            client_name="knowledge",
+            operation="get_graph",
+        ):
+            response = await call_get(
+                self.http_client,
+                f"{self._base_path}/graph",
+                client_name="knowledge",
+                operation="get_graph",
+                path_template="/v2/projects/{project_id}/knowledge/graph",
+            )
+        return GraphResponse.model_validate(response.json())
 
     async def get_orphans(self) -> list[GraphNode]:
         """Get entities that have no incoming or outgoing relations."""
@@ -483,6 +509,8 @@ class KnowledgeClient:
         identifier: str,
         *,
         strict: bool = False,
+        source_path: str | None = None,
+        literal_path: bool = False,
     ) -> dict[str, Any]:
         """Request the complete entity-resolution payload."""
         from basic_memory.mcp.api_calls import call_query
@@ -492,10 +520,17 @@ class KnowledgeClient:
             client_name="knowledge",
             operation="resolve_entity",
         ):
+            body: dict[str, Any] = {"identifier": identifier, "strict": strict}
+            # Each option is sent only when set: the resolve request stays the same shape
+            # for a plain call, so an older server never sees an option it does not know.
+            if source_path is not None:
+                body["source_path"] = source_path
+            if literal_path:
+                body["literal_path"] = True
             response = await call_query(
                 self.http_client,
                 f"{self._base_path}/resolve",
-                json={"identifier": identifier, "strict": strict},
+                json=body,
                 client_name="knowledge",
                 operation="resolve_entity",
                 path_template="/v2/projects/{project_id}/knowledge/resolve",
@@ -508,12 +543,16 @@ class KnowledgeClient:
         identifier: str,
         *,
         strict: bool = False,
+        source_path: str | None = None,
+        literal_path: bool = False,
     ) -> EntityResolveResponse:
         """Resolve an identifier while preserving owning-project metadata.
 
         Args:
             identifier: The identifier to resolve (permalink, title, or path)
             strict: If True, require exact matching (no fuzzy fallback)
+            source_path: If set, the file path the identifier was read from
+            literal_path: If True, a file path names that path inside the project only
 
         Returns:
             The complete validated resolution response
@@ -521,7 +560,9 @@ class KnowledgeClient:
         Raises:
             ToolError: If the identifier cannot be resolved
         """
-        data = await self._resolve_entity_data(identifier, strict=strict)
+        data = await self._resolve_entity_data(
+            identifier, strict=strict, source_path=source_path, literal_path=literal_path
+        )
         return EntityResolveResponse.model_validate(data)
 
     async def resolve_link(

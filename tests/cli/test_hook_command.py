@@ -48,6 +48,19 @@ def _search_result(*titles: str) -> dict[str, Any]:
 def bm_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     home = tmp_path / "bm-home"
     monkeypatch.setenv("BASIC_MEMORY_CONFIG_DIR", str(home))
+    # A configured install names its default explicitly; nothing is selected for it.
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "main").mkdir(exist_ok=True)
+    (home / "config.json").write_text(
+        json.dumps(
+            {
+                "env": "dev",
+                "projects": {"main": {"path": str(home / "main")}},
+                "default_project": "main",
+            }
+        ),
+        encoding="utf-8",
+    )
     return home
 
 
@@ -1619,8 +1632,10 @@ def test_install_uses_uvx_launcher_when_no_binary_on_path(monkeypatch: pytest.Mo
 
     assert result.exit_code == 0
     command = _read_json(_claude_settings_path())["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-    assert command.startswith('uvx "basic-memory>=')
-    assert command.endswith("hook session-start --harness claude")
+    assert command == (
+        f'uvx "basic-memory=={hook_module.basic_memory.__version__}" hook session-start --harness claude'
+    )
+    assert ">=" not in command
 
     # remove must still recognize the uvx form via the suffix-based ownership tag.
     remove_result = runner.invoke(cli_app, ["hook", "remove"])
@@ -1651,8 +1666,62 @@ def test_install_uses_uv_tool_run_when_only_uv(monkeypatch: pytest.MonkeyPatch) 
 
     assert result.exit_code == 0
     command = _read_json(_claude_settings_path())["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-    assert command.startswith('uv tool run "basic-memory>=')
-    assert command.endswith("hook session-start --harness claude")
+    assert command == (
+        f'uv tool run "basic-memory=={hook_module.basic_memory.__version__}" '
+        "hook session-start --harness claude"
+    )
+    assert ">=" not in command
+
+
+def test_hook_launcher_strips_dev_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Dev builds are never published: the exact pin must name the release build
+    # it was cut from, or uvx would try to fetch a version PyPI does not have.
+    monkeypatch.setattr(
+        hook_module.shutil, "which", lambda name: "/opt/bin/uvx" if name == "uvx" else None
+    )
+    monkeypatch.setattr(hook_module.basic_memory, "__version__", "1.2.3.dev4")
+
+    assert hook_module._hook_launcher() == 'uvx "basic-memory==1.2.3"'
+
+
+def test_install_replaces_legacy_floor_entry_without_duplicating(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Entries written by releases before the exact pin carry a `>=` floor. The
+    # ownership tag keys on the verb suffix, so both remove and reinstall must
+    # still recognize them — and reinstall must replace, not append.
+    monkeypatch.setattr(
+        hook_module.shutil, "which", lambda name: "/opt/bin/uvx" if name == "uvx" else None
+    )
+    path = _claude_settings_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    legacy = {
+        "type": "command",
+        "command": 'uvx "basic-memory>=1.0.0" hook session-start --harness claude',
+    }
+    path.write_text(
+        json.dumps({"hooks": {"SessionStart": [{"hooks": [legacy]}]}}),
+        encoding="utf-8",
+    )
+
+    remove_result = runner.invoke(cli_app, ["hook", "remove"])
+    assert remove_result.exit_code == 0
+    assert "hooks" not in _read_json(path)
+
+    path.write_text(
+        json.dumps({"hooks": {"SessionStart": [{"hooks": [legacy]}]}}),
+        encoding="utf-8",
+    )
+    install_result = runner.invoke(cli_app, ["hook", "install"])
+    assert install_result.exit_code == 0
+    commands = [
+        hook["command"]
+        for group in _read_json(path)["hooks"]["SessionStart"]
+        for hook in group["hooks"]
+    ]
+    assert commands == [
+        f'uvx "basic-memory=={hook_module.basic_memory.__version__}" hook session-start --harness claude'
+    ]
 
 
 def test_install_skips_stale_basic_memory_and_uses_uvx(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1670,8 +1739,9 @@ def test_install_skips_stale_basic_memory_and_uses_uvx(monkeypatch: pytest.Monke
 
     assert result.exit_code == 0
     command = _read_json(_claude_settings_path())["hooks"]["SessionStart"][0]["hooks"][0]["command"]
-    assert command.startswith('uvx "basic-memory>=')
-    assert command.endswith("hook session-start --harness claude")
+    assert command == (
+        f'uvx "basic-memory=={hook_module.basic_memory.__version__}" hook session-start --harness claude'
+    )
 
 
 def test_supports_hook_true_on_zero_exit(monkeypatch: pytest.MonkeyPatch) -> None:

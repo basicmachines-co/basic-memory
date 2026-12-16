@@ -16,7 +16,7 @@ from functools import partial
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import Depends, Path as FastAPIPath
+from fastapi import Depends, Path as FastAPIPath, Request
 from loguru import logger
 
 from basic_memory.deps.config import AppConfigDep
@@ -405,7 +405,10 @@ async def get_project_index_runner(
     return LocalProjectIndexRunner(
         project_repository=project_repository,
         session_maker=session_maker,
-        runtime_factory=LocalProjectIndexRuntimeFactory(read_cache=read_cache),
+        runtime_factory=LocalProjectIndexRuntimeFactory(
+            read_cache=read_cache,
+            session_maker=session_maker,
+        ),
     )
 
 
@@ -417,6 +420,7 @@ async def get_project_index_observer(
     return LocalProjectIndexRunner(
         project_repository=project_repository,
         session_maker=session_maker,
+        runtime_factory=LocalProjectIndexRuntimeFactory(session_maker=session_maker),
     )
 
 
@@ -443,6 +447,7 @@ ProjectReadinessServiceDep = Annotated[
 
 
 async def get_entity_vector_sync_scheduler(
+    request: Request,
     project_external_id: Annotated[
         str, FastAPIPath(alias="project_id", description="Project external UUID")
     ],
@@ -450,6 +455,18 @@ async def get_entity_vector_sync_scheduler(
     app_config: AppConfigDep,
     read_cache: ReadCacheDep,
 ) -> EntityVectorSyncScheduler:
+    # Trigger: a test installs a spy on ``app.state``.
+    # Why: this mirrors the ``app.state.read_cache_scope_resolver`` host seam, and
+    # it is what keeps a test app's ``dependency_overrides`` empty — FastAPI
+    # rebuilds every route's Depends graph per request while that table is set.
+    # Outcome: the installed scheduler is returned instead of the local one. This
+    # is test-only: no deployment sets it, and a cloud host overrides the provider
+    # through its own client factory, not through app.state.
+    override: EntityVectorSyncScheduler | None = getattr(
+        request.app.state, "entity_vector_sync_scheduler_override", None
+    )
+    if override is not None:
+        return override
     return LocalEntityVectorSyncScheduler(
         search_service=search_service,
         project_external_id=project_external_id,
@@ -485,6 +502,7 @@ async def get_search_reindex_scheduler(
 
 
 async def get_relation_resolution_scheduler(
+    request: Request,
     project_external_id: Annotated[
         str, FastAPIPath(alias="project_id", description="Project external UUID")
     ],
@@ -495,6 +513,18 @@ async def get_relation_resolution_scheduler(
     app_config: AppConfigDep,
     read_cache: ReadCacheDep,
 ) -> RelationResolutionScheduler:
+    # Trigger: a test installs a spy on ``app.state``.
+    # Why: this mirrors the ``app.state.read_cache_scope_resolver`` host seam, and
+    # it is what keeps a test app's ``dependency_overrides`` empty — FastAPI
+    # rebuilds every route's Depends graph per request while that table is set.
+    # Outcome: the installed scheduler is returned instead of the local one. This
+    # is test-only: no deployment sets it, and a cloud host overrides the provider
+    # through its own client factory, not through app.state.
+    override: RelationResolutionScheduler | None = getattr(
+        request.app.state, "relation_resolution_scheduler_override", None
+    )
+    if override is not None:
+        return override
     # Build the project-scoped resolution runtime. It owns its own sessions via
     # session_maker, so it is safe to run from a detached background task.
     project_id = entity_repository.project_id

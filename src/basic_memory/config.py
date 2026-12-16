@@ -30,6 +30,7 @@ from basic_memory.config_models import (
     ProjectMode as ProjectMode,
     _secure_config_dir,
     _secure_config_file,
+    bootstrap_default_project as bootstrap_default_project,
     default_fastembed_cache_dir as default_fastembed_cache_dir,
     resolve_data_dir as resolve_data_dir,
 )
@@ -149,6 +150,11 @@ class ConfigManager:
                 )
 
         config = BasicMemoryConfig()
+        # Trigger: no config file exists yet (a fresh install).
+        # Why: the config no longer seeds a project itself; seeding on load would
+        #      resurrect "main" after a person deletes their last project.
+        # Outcome: a first run gets "main" on disk, with no default project set.
+        bootstrap_default_project(config)
         self.save_config(config)
         return config
 
@@ -198,17 +204,36 @@ class ConfigManager:
         self.save_config(config)
         return ProjectConfig(name=name, home=project_path)
 
-    def remove_project(self, name: str) -> None:
+    def remove_project(self, name: str) -> bool:
+        """Remove a project from config.json.
+
+        Returns whether the stored default preference named this project and was
+        cleared with it.
+        """
         project_name, _ = self.get_project(name)
         if not project_name:  # pragma: no cover
             raise ValueError(f"Project '{name}' not found")
 
         config = self.load_config()
-        if project_name == config.default_project:  # pragma: no cover
-            raise ValueError(f"Cannot remove the default project '{name}'")
-
         del config.projects[project_name]
-        self.save_config(config)
+        # Trigger: the default recorded in config.json names the project being removed.
+        # Why: load_config merges BASIC_MEMORY_DEFAULT_PROJECT over the file, so its
+        #      default_project cannot say what the file stores. Deciding from the
+        #      merged value either kept a stale name or wrote an unrelated env
+        #      override into config.json (#2368 review).
+        # Outcome: the stored preference is cleared and persisted only when it names
+        #      this project; every other env-overridden setting keeps its file value.
+        stored_default = _read_config_file(self.config_file).get("default_project")
+        clears_stored_default = isinstance(stored_default, str) and generate_permalink(
+            stored_default
+        ) == generate_permalink(project_name)
+        if clears_stored_default:
+            config.default_project = None
+        self.save_config(
+            config,
+            persist_env_keys={"default_project"} if clears_stored_default else frozenset(),
+        )
+        return clears_stored_default
 
     def set_default_project(self, name: str) -> None:
         project_name, _ = self.get_project(name)
@@ -229,7 +254,7 @@ class ConfigManager:
 
 
 def get_project_config(project_name: Optional[str] = None) -> ProjectConfig:
-    """Get the requested or default project configuration."""
+    """Get the requested project, or the one configured locally as the default."""
     actual_project_name = None
     app_config = ConfigManager().load_config()
 
@@ -245,7 +270,18 @@ def get_project_config(project_name: Optional[str] = None) -> ProjectConfig:
     else:  # pragma: no cover
         actual_project_name = project_name
 
-    assert actual_project_name is not None, "actual_project_name cannot be None"
+    # Trigger: neither a project argument nor a configured default.
+    # Why: nothing is chosen automatically, and a bare assertion would give the
+    #      caller no way to pick a project.
+    # Outcome: an error naming the projects that can be passed and how to set one.
+    if actual_project_name is None:
+        available = ", ".join(sorted(app_config.projects)) or "none configured"
+        raise ValueError(
+            "No project specified and no default project configured. "
+            f"Pass a project name (available: {available}) or run "
+            "`bm project default <name>`."
+        )
+
     project_permalink = generate_permalink(actual_project_name)
     for name, entry in app_config.projects.items():
         if project_permalink == generate_permalink(name):
@@ -308,6 +344,13 @@ def env_override_sources(file_data: Mapping[str, Any]) -> dict[str, str]:
     return sources
 
 
+def _read_config_file(file_path: Path) -> dict[str, Any]:
+    """Return the JSON currently on disk, or {} when there is no file yet."""
+    if not file_path.exists():
+        return {}
+    return json.loads(file_path.read_text(encoding="utf-8"))
+
+
 def _file_config_dict(
     file_path: Path,
     config: BasicMemoryConfig,
@@ -323,9 +366,7 @@ def _file_config_dict(
     when the file never had it.
     """
     config_dict = config.model_dump(mode="json")
-    file_data: dict[str, Any] = (
-        json.loads(file_path.read_text(encoding="utf-8")) if file_path.exists() else {}
-    )
+    file_data = _read_config_file(file_path)
 
     # Trigger: `bm config set KEY` (or another command that writes one named
     #          setting) while BASIC_MEMORY_KEY is set.

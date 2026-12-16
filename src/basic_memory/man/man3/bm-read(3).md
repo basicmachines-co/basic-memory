@@ -20,7 +20,7 @@ verified: 0.24.1 mcp
 ```
 bm_read(identifier, project, section=None, start_line=None, end_line=None,
         max_tokens=None, include_frontmatter=True, include_content=True,
-        output_format="text")
+        output_format="text", source_path=None)
 ```
 
 Cloud additionally supports the following hosted signature. These options are not
@@ -36,8 +36,11 @@ bm_read(identifier, section=None, start_line=None, end_line=None,
 ## DESCRIPTION
 
 Returns one note's Markdown, frontmatter included. The identifier can be a file
-path (`notes/plan.md`), a permalink, a `memory://` URL, an exact title, an
-external id, or a project-qualified path (`research/notes/plan.md`).
+path (`notes/plan.md`), a permalink, a `memory://` URL, an exact title, or an
+external id. When you supply `project`, give the path within that project; do
+not prepend the project name or ID. A leading folder is always a folder, even
+when it matches a project: with `project="main"`, `docs/note.md` is the folder
+`docs`, while `main/docs/note.md` is a nested folder named `main`.
 
 Read part of a long note with `section` (a heading), `start_line`/`end_line`,
 or `max_tokens`. Line numbers count the whole file, frontmatter included, so
@@ -59,15 +62,16 @@ The shell counterpart is cat(1).
 
 ## PARAMETERS
 
-- **identifier** (string, required) — The note or file: a file path ('notes/plan.md'), permalink, memory:// URL, exact title, external id, or '<project>/path'.
-- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
+- **identifier** (string, required) — The note or file: a file path ('notes/plan.md'), permalink, memory:// URL, exact title, or external id.
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule. A server started with --project and --strict-project refuses a value that is not provably that project: pass the pinned name or external id. To use another project, start the server pinned to it (`bm mcp --project <that project>`) or without `--project`.
 - **section** (string | null, optional, default: None) — A heading to read: "Decisions", "Auth/Decisions" for a heading under "Auth", or "Decisions[1]" for the second "Decisions" heading.
-- **start_line** (integer | null, optional, default: None)
-- **end_line** (integer | null, optional, default: None)
+- **start_line** (integer | null, optional, default: None) — First line of the range, counting the whole file, frontmatter included. Default: the first line.
+- **end_line** (integer | null, optional, default: None) — Last line of the range, inclusive, in the same count as start_line. Default: the last line of the file.
 - **max_tokens** (integer | null, optional, default: None) — Approximate token budget. Longer content is cut at a section or paragraph boundary, and the result says which line to continue from.
 - **include_frontmatter** (boolean, optional, default: True) — Include the YAML frontmatter in a whole-note read.
 - **include_content** (boolean, optional, default: True) — False returns only title, paths, checksum and updated_at.
-- **output_format** (optional, default: "text")
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
+- **source_path** (string | null, optional, default: None) — Project-relative path of the note containing this wiki link. Prefer matches near that note.
 
 ## CLOUD PARAMETERS
 
@@ -110,7 +114,7 @@ bm_read(identifier="plans/launch-plan.md", include_content=False,
 #    "file_path": "plans/launch-plan.md", "checksum": "13e0d14c…",
 #    "updated_at": "2026-10-23T14:47:04.550062-05:00"}
 
-bm_read(identifier="demo/plans/launch-plan.md", start_line=1, end_line=4, project="demo")
+bm_read(identifier="plans/launch-plan.md", start_line=1, end_line=4, project="demo")
 # → Lines 1-4 of 21 (document, including frontmatter); next: start_line=5, end_line=8
 #   1: ---
 #   2: title: launch-plan
@@ -123,8 +127,14 @@ bm_read(identifier="plans/missing.md", project="demo")
 
 ## GOTCHAS
 
-- `project` is required even with one configured project, a server project
-  constraint, or a qualified identifier. A qualified path must agree with it.
+- `project` is required even with one configured project or a server project
+  constraint. A supplied project settles the call: the identifier is a path
+  inside it, and a leading folder is a folder, even one named like a project.
+- A server started with `bm mcp --project` uses that project even when a call
+  names another one. Started with `--strict-project`, it refuses the mismatch
+  instead, before reading anything: pass the pinned name or its external id
+  (`bm_project_list(output_format='json')` shows both). To read another
+  project, start the server pinned to it, or without `--project`.
 - A section read returns numbered lines, like `start_line`/`end_line`; a whole
   note comes back without line numbers.
 - The token budget is approximate. The first nonblank line is returned whole

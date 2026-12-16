@@ -14,7 +14,7 @@ from sqlalchemy import text as sql_text
 from basic_memory import db
 
 from basic_memory.index.local_project import LocalProjectIndexRunner
-from basic_memory.mcp.tools import bm_read, bm_search, bm_write
+from basic_memory.mcp.tools import bm_observations, bm_read, bm_search, bm_write
 from basic_memory.mcp.tools.ranked_search import _query_terms
 
 
@@ -86,17 +86,19 @@ async def test_path_limits_the_search_to_a_folder(client, test_project):
 
 
 @pytest.mark.asyncio
-async def test_project_qualified_path_returns_qualified_paths(client, test_project):
+async def test_search_path_is_relative_to_the_project(client, test_project):
+    """A search restricted to a folder inside the project answers in
+    project-relative paths."""
     await _seed(test_project.name)
 
     payload = await search_json(
         query="deploy",
         mode="text",
-        path=f"{test_project.permalink}/tasks",
+        path="tasks",
         project=test_project.name,
     )
 
-    assert payload["results"][0]["file_path"] == f"{test_project.permalink}/tasks/Deploy Plan.md"
+    assert payload["results"][0]["file_path"] == "tasks/Deploy Plan.md"
 
 
 @pytest.mark.asyncio
@@ -458,10 +460,17 @@ async def test_results_across_projects_carry_routable_paths(client, test_project
     text = await search_text(query="rollback", mode="text", all_projects=True)
 
     paths = [row["file_path"] for row in payload["results"]]
-    assert f"{test_project.permalink}/tasks/Deploy Plan.md" in paths
+    qualified = f"{test_project.permalink}/tasks/Deploy Plan.md"
+    assert qualified in paths
     assert text.startswith("Results for 'rollback' in all projects:")
-    note = await bm_read(paths[0], project=test_project.name)
+    # A supplied project makes the whole path inside it, so the caller drops the
+    # project prefix the cross-project address carries (#2293).
+    note = await bm_read(
+        paths[0].removeprefix(f"{test_project.permalink}/"), project=test_project.name
+    )
     assert isinstance(note, str)
+    with pytest.raises(ToolError, match="^NOT_FOUND:"):
+        await bm_read(qualified, project=test_project.name)
 
 
 @pytest.mark.asyncio
@@ -606,3 +615,45 @@ async def test_all_projects_search_carries_the_freshness(client, test_project, s
 
     assert datetime.fromisoformat(payload["semantic_index_current_as_of"]) == edited_at
     assert "Semantic results current as of 2026-03-04 05:06 UTC." in text
+
+
+@pytest.mark.asyncio
+async def test_empty_ranked_observation_page_reports_embedding_lag(
+    client, test_project, session_maker
+):
+    project = test_project.name
+    await _seed(project)
+    edited_at = await _hold_every_embedding(session_maker)
+    result = await bm_observations(
+        project=project,
+        query="deploy",
+        categories=["missing"],
+        mode="semantic",
+        output_format="json",
+    )
+    assert isinstance(result, dict)
+    assert result["observations"] == []
+    assert datetime.fromisoformat(result["semantic_index_current_as_of"]) == edited_at
+    text = await bm_observations(
+        project=project, query="deploy", categories=["missing"], mode="hybrid"
+    )
+    assert "No matching observations." in text
+    assert "Semantic results current as of" in text
+    literal = await bm_observations(project=project, query="deploy", output_format="json")
+    assert "semantic_index_current_as_of" not in literal
+
+
+@pytest.mark.asyncio
+async def test_literal_observations_work_without_sqlite_vec(
+    client, test_project, monkeypatch, db_backend
+):
+    if db_backend != "sqlite":
+        pytest.skip("SQLite-only runtime check")
+    from basic_memory.repository import semantic_runtime
+
+    project = test_project.name
+    await _seed(project)
+    monkeypatch.setattr(semantic_runtime, "sqlite_vector_runtime_available", lambda: False)
+    with pytest.raises(ToolError, match="Semantic search is unavailable"):
+        await bm_observations(project=project, query="deploy", mode="semantic")
+    assert "blue-green" in await bm_observations(project=project, query="deploy")

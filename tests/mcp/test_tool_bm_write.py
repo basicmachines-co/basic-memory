@@ -117,16 +117,77 @@ async def test_write_into_existing_folder_spelling(client, test_project):
 
 
 @pytest.mark.asyncio
-async def test_requested_path_is_qualified_like_the_request(client, test_project):
+async def test_requested_path_is_returned_in_its_own_spelling(client, test_project):
+    """With project supplied, a write path is inside it, and the returned path
+    is the project-relative one — the spelling to pass back."""
     await bm_write(identifier="Plans/seed.md", content="Seed", project=test_project.name)
+
+    result = await write_json(identifier="plans/q4.md", content="Body", project=test_project.name)
+
+    assert result["file_path"] == "Plans/q4.md"
+    assert result["requested_file_path"] == "plans/q4.md"
+
+
+@pytest.mark.asyncio
+async def test_write_into_a_folder_named_like_the_project_nests_it(client, test_project):
+    """A supplied project makes a leading folder a folder (#2219): a path that
+    begins with the project's own permalink is not stripped, so the note lands
+    in a nested folder and its permalink carries the segment twice."""
     prefix = test_project.permalink
 
     result = await write_json(
-        identifier=f"{prefix}/plans/q4.md", content="Body", project=test_project.name
+        identifier=f"{prefix}/notes/a.md", content="Body", project=test_project.name
     )
 
-    assert result["file_path"] == f"{prefix}/Plans/q4.md"
-    assert result["requested_file_path"] == f"{prefix}/plans/q4.md"
+    assert result["file_path"] == f"{prefix}/notes/a.md"
+    assert result["permalink"] == f"{prefix}/{prefix}/notes/a"
+    assert (Path(test_project.path) / prefix / "notes" / "a.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_a_folder_named_after_another_project_is_a_folder(
+    client, test_project, second_project
+):
+    """A leading folder naming a sibling project stays inside the selected one."""
+    prefix = second_project.permalink
+
+    result = await write_json(
+        identifier=f"{prefix}/a.md", content="Body", project=test_project.name
+    )
+
+    assert result["file_path"] == f"{prefix}/a.md"
+    assert (Path(test_project.path) / prefix / "a.md").exists()
+    assert not (Path(second_project.path) / "a.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_docs_and_project_docs_note_do_not_collide(client, test_project):
+    """'docs/note.md' and '<project>/docs/note.md' are two different notes."""
+    prefix = test_project.permalink
+
+    await write_json(
+        identifier="docs/note.md", content="The docs folder", project=test_project.name
+    )
+    await write_json(
+        identifier=f"{prefix}/docs/note.md", content="The nested folder", project=test_project.name
+    )
+
+    top = await bm_read("docs/note.md", project=test_project.name)
+    nested = await bm_read(f"{prefix}/docs/note.md", project=test_project.name)
+
+    assert "The docs folder" in str(top)
+    assert "The nested folder" in str(nested)
+
+
+@pytest.mark.asyncio
+async def test_the_returned_path_feeds_back(client, test_project):
+    """The path a write returns is the path a read accepts, unchanged."""
+    created = await write_json(identifier="notes/x.md", content="Body", project=test_project.name)
+
+    payload = await bm_read(created["file_path"], output_format="json", project=test_project.name)
+
+    assert isinstance(payload, dict)
+    assert payload["file_path"] == "notes/x.md"
 
 
 # --- Overwrite and revision guards ---
@@ -136,7 +197,7 @@ async def test_requested_path_is_qualified_like_the_request(client, test_project
 async def test_existing_note_is_refused_without_overwrite(client, test_project):
     await bm_write(identifier="notes/a.md", content="One", project=test_project.name)
 
-    with pytest.raises(ToolError, match="^ALREADY_EXISTS:.*\nTry instead: bm_edit"):
+    with pytest.raises(ToolError, match="^ALREADY_EXISTS:.*\nTry instead: bm_read"):
         await bm_write(
             identifier="notes/a.md", content="Two", overwrite=False, project=test_project.name
         )
@@ -428,16 +489,13 @@ async def test_similar_notes_name_the_routed_path(client, test_project, monkeypa
         return [SimilarNote(title="Old Plan", permalink="notes/old-plan", file_path="notes/o.md")]
 
     monkeypatch.setattr(write_module, "find_similar_notes", neighbors)
-    prefix = test_project.permalink
-    text = await write_text(
-        identifier=f"{prefix}/notes/new.md", content="Body", project=test_project.name
-    )
+    text = await write_text(identifier="notes/new.md", content="Body", project=test_project.name)
     payload = await write_json(
-        identifier=f"{prefix}/notes/newer.md", content="Body", project=test_project.name
+        identifier="notes/newer.md", content="Body", project=test_project.name
     )
 
-    assert f"Ask the user whether to merge it into `{prefix}/notes/o.md`" in text
-    assert payload["similar_notes"][0]["file_path"] == f"{prefix}/notes/o.md"
+    assert "Ask the user whether to merge it into `notes/o.md`" in text
+    assert payload["similar_notes"][0]["file_path"] == "notes/o.md"
 
 
 @pytest.mark.asyncio
@@ -564,7 +622,7 @@ async def test_existing_note_hint_names_the_qualified_path(client, test_project)
     prefix = test_project.permalink
     await bm_write(identifier=f"{prefix}/notes/a.md", content="One", project=test_project.name)
 
-    with pytest.raises(ToolError, match=f"bm_edit\\(identifier='{prefix}/notes/a.md'"):
+    with pytest.raises(ToolError, match=f"bm_read\\(identifier='{prefix}/notes/a.md'"):
         await bm_write(
             identifier=f"{prefix}/notes/a.md",
             content="Two",
@@ -600,3 +658,39 @@ async def test_note_type_is_validated_as_an_argument(client, test_project, note_
     assert "note_type" in result.content[0].text  # pyright: ignore[reportAttributeAccessIssue]
     with pytest.raises(ToolError, match="^NOT_FOUND:"):
         await bm_read(identifier="notes/typed.md", project=test_project.name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ["", "Body\n", "---\ntype: plan\nstatus: draft\n---\n\nBody\n"])
+async def test_identical_create_returns_the_saved_revision(client, test_project, content):
+    args = dict(identifier="notes/plan.md", project=test_project.name, content=content)
+    first = await write_json(**args)
+    second = await write_json(**args)
+
+    assert second["action"] == "unchanged"
+    assert second["checksum"] == first["checksum"]
+    assert (await write_text(**args)).startswith("Already written: notes/plan.md")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changed",
+    [
+        {"content": "Body "},
+        {"content": "---\npermalink: other\n---\n\nBody"},
+        {"tags": ["different"]},
+        {"metadata": {"priority": "1"}},
+        {"note_type": "plan"},
+    ],
+)
+async def test_create_requires_an_exact_match(client, test_project, changed):
+    args = dict(
+        identifier="notes/plan.md",
+        project=test_project.name,
+        content="Body",
+        metadata={"priority": 1},
+    )
+    first = await write_json(**args)
+    with pytest.raises(ToolError, match="^ALREADY_EXISTS:"):
+        await write_text(**(args | changed))
+    assert (await write_json(**args))["checksum"] == first["checksum"]

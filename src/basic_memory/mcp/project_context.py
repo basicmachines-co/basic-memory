@@ -13,7 +13,6 @@ compatibility with existing MCP tools.
 from __future__ import annotations
 
 import asyncio
-import os
 import time
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
@@ -36,6 +35,17 @@ from loguru import logger
 
 import logfire
 from basic_memory.config import BasicMemoryConfig, ConfigManager, ProjectMode, has_cloud_credentials
+from basic_memory.project_constraint import (
+    ProjectConstraintError,
+    ambiguous_constraint_message,
+    check_pin_alias,
+    matches_pin,
+    constrained_project,
+    project_aliases,
+    project_constraint_message,
+    project_uuid,
+    strict_project_selection,
+)
 from basic_memory.project_resolver import ProjectResolver
 from basic_memory.schemas.cloud import (
     WorkspaceInfo,
@@ -68,6 +78,15 @@ from basic_memory.mcp.project_context_identifiers import (
     split_qualified_project_identifier as _split_qualified_project_identifier_impl,
     split_workspace_slug_prefix as _split_workspace_slug_prefix,
 )
+from basic_memory.mcp.discovery_cache import (
+    cache_identity,
+    clear_cached_workspaces,
+    clear_discovery_cache,
+    read_cached_projects,
+    read_cached_workspaces,
+    write_cached_projects,
+    write_cached_workspaces,
+)
 from basic_memory.mcp.workspace_project_index import (
     WORKSPACE_PROJECT_INDEX_STATE_KEY as _WORKSPACE_PROJECT_INDEX_STATE_KEY,
     FailedWorkspace,
@@ -77,10 +96,10 @@ from basic_memory.mcp.workspace_project_index import (
     build_workspace_project_index as _build_workspace_project_index,
     clear_cached_active_project as _clear_cached_active_project,
     clear_cached_active_workspace_for_local_route as _clear_cached_active_workspace_for_local_route,
+    find_workspace_identifier as _find_workspace_identifier,
     format_qualified_choices as _format_qualified_choices_impl,
     get_cached_active_project as _get_cached_active_project,
     get_cached_active_workspace as _get_cached_active_workspace,
-    get_cached_default_project as _get_cached_default_project,
     match_workspace_identifier as _match_workspace_identifier_impl,
     resolve_workspace_project_from_index as _resolve_workspace_project_from_index,
     set_cached_active_project as _set_cached_active_project,
@@ -112,29 +131,6 @@ def set_workspace_provider(provider: Callable[[], Awaitable[list[WorkspaceInfo]]
     _workspace_provider = provider
 
 
-async def _resolve_default_project_from_api() -> Optional[str]:
-    """Query the projects API for the default project.
-
-    Used as a fallback when ConfigManager has no local config (cloud mode).
-    """
-    from basic_memory.mcp.async_client import get_client
-
-    try:
-        async with get_client() as client:
-            response = await client.get("/v2/projects/")
-            if response.status_code == 200:
-                project_list = ProjectList.model_validate(response.json())
-                if project_list.default_project:
-                    return project_list.default_project
-                # Fallback: find project with is_default=True
-                for p in project_list.projects:
-                    if p.is_default:
-                        return p.name
-    except Exception:
-        pass
-    return None
-
-
 async def resolve_project_parameter(
     project: Optional[str] = None,
     context: Optional[Context] = None,
@@ -159,34 +155,35 @@ async def resolve_project_parameter(
         Resolved project name or None if no resolution possible
     """
     with debug_span("routing.resolve_project", requested_project=project):
+        # Strict selection refuses a selector that is provably not the pin
+        # before the resolver applies the pin over it (#2215).
+        await enforce_project_constraint(project, context=context)
         config = ConfigManager().config
 
+        # The pin already determines the route. Looking up a default could contact
+        # a different workspace, and checking the selector again would use local
+        # config in place of the session's project listing.
+        pinned = constrained_project()
+        if pinned:
+            return _canonicalize_project_name(pinned, config)
+
         # Trigger: project already resolved earlier in the same MCP request
-        # Why: the active project is request-constant, so re-discovering the
-        #   default project via /v2/projects/ just repeats work
+        # Why: the active project is request-constant, and re-resolving a name the
+        #   user already selected would repeat work on every tool call
         # Outcome: reuse the cached project name as the explicit candidate
         if project is None:
             cached_project = await _get_cached_active_project(context)
             if cached_project is not None:
                 project = cached_project.name
 
-        # Trigger: there is no explicit project after env/context normalization
-        # Why: default-project discovery is only needed as a fallback; doing it
-        #   for explicit requests adds an avoidable /v2/projects/ round-trip
-        # Outcome: skip default lookup when the active project is already known
+        # Trigger: there is no explicit project after env/context normalization.
+        # Why: the only default is the local preference; a cached or API-reported
+        #   is_default flag belongs to another client's state, not this user's.
+        # Outcome: an unconfigured default leaves the resolver with nothing to pick,
+        #   so the call fails with a selection error instead of routing arbitrarily.
         default_project: Optional[str] = None
         if project is None:
-            # ConfigManager reads from the local config file, which doesn't exist in cloud mode.
-            # When it returns None, fall back to querying the projects API for the is_default flag.
             default_project = config.default_project
-
-            if default_project is None:
-                default_project = await _get_cached_default_project(context)
-
-            if default_project is None:
-                default_project = await _resolve_default_project_from_api()
-                if default_project and context:
-                    await context.set_state("default_project_name", default_project)
 
         # Create resolver with configuration and resolve
         resolver = ProjectResolver.from_env(
@@ -369,8 +366,15 @@ async def _resolve_workspace_route(
     return WorkspaceMemoryUrlResolution(entry=entry, canonical_path=canonical_path), remainder
 
 
-async def get_available_workspaces(context: Optional[Context] = None) -> list[WorkspaceInfo]:
-    """Load available cloud workspaces for the current authenticated user."""
+async def get_available_workspaces(
+    context: Optional[Context] = None, *, identity: dict[str, str] | None = None
+) -> list[WorkspaceInfo]:
+    """Load available cloud workspaces for the current authenticated user.
+
+    ``identity`` is the discovery run's already-derived cache identity; a caller
+    that has one passes it so the on-disk cache is keyed without re-deriving the
+    credential fingerprint. Omitted, each cache call derives its own.
+    """
     if context:
         cached_raw = await context.get_state("available_workspaces")
         if isinstance(cached_raw, list):
@@ -392,8 +396,21 @@ async def get_available_workspaces(context: Optional[Context] = None) -> list[Wo
     from basic_memory.mcp.async_client import (
         build_discovery_timeout,
         get_cloud_control_plane_client,
+        is_factory_mode,
     )
     from basic_memory.mcp.api_calls import call_get
+
+    config = ConfigManager().config
+    # Trigger: a contextless CLI run (`bm tool` calls tools with context=None).
+    # Why: with no session state every invocation started cold, re-running
+    #   workspace discovery before it could route the project it was given (#2251).
+    # Outcome: a fresh on-disk discovery answers with no HTTP call; a miss falls
+    #   through to the control plane and is written back for the next run.
+    use_disk_cache = context is None and not is_factory_mode()
+    if use_disk_cache:
+        cached_workspaces = await read_cached_workspaces(config, identity=identity)
+        if cached_workspaces is not None:
+            return cached_workspaces
 
     async with get_cloud_control_plane_client(timeout=build_discovery_timeout()) as client:
         response = await call_get(client, "/workspaces/")
@@ -404,14 +421,78 @@ async def get_available_workspaces(context: Optional[Context] = None) -> list[Wo
             "available_workspaces",
             [ws.model_dump() for ws in workspace_list.workspaces],
         )
+    elif use_disk_cache:
+        await write_cached_workspaces(config, workspace_list.workspaces, identity=identity)
 
     return workspace_list.workspaces
 
 
+async def _workspaces_for_qualified_scope(
+    context: Optional[Context] = None,
+    *,
+    identity: dict[str, str] | None,
+    workspace_scope: Optional[str],
+) -> tuple[WorkspaceInfo, ...]:
+    """The account's workspaces, re-listed once when the cache lacks the named one.
+
+    A contextless run answers discovery from ``cloud-discovery.json`` (#2251), and
+    that file can predate the workspace a qualified name points at: a workspace
+    created, or access granted, from another machine. Trusting it would sweep every
+    workspace for a name that should have scoped, or report the name as absent,
+    until the file ages out (#2305 review). The cached list still answers the
+    common case, where the workspace it named is in it.
+    """
+    config = ConfigManager().config
+    # Trigger: a contextless qualified read — the only shape whose cached workspace
+    #   list can be missing the workspace the name just picked.
+    # Why: probe before the fetch below, never after it. A cold run writes the
+    #   section it fetches, so a later probe would read that fresh write back as
+    #   "the cache answered" and re-list for nothing.
+    # Outcome: None means the cache did not answer, which leaves a cold run on
+    #   exactly the request count it had.
+    cached_workspaces = (
+        await read_cached_workspaces(config, identity=identity)
+        if identity is not None and workspace_scope is not None
+        else None
+    )
+
+    workspaces = tuple(await get_available_workspaces(context=context, identity=identity))
+
+    # Trigger: the cache answered for a qualified name, and nothing in it is the
+    #   workspace that name names — an empty cached list included.
+    # Why: a still-absent workspace falls back to the widening sweep and its
+    #   errors anyway, so the refresh only has to make a gain visible; a name that
+    #   matches more than one cached workspace matches, and must keep raising its
+    #   ambiguity rather than be "refreshed" away.
+    # Outcome: drop the workspace section and list once more. The project listings
+    #   survive, a refresh happens at most once per run, and a second miss is
+    #   authoritative.
+    if (
+        cached_workspaces is not None
+        and workspace_scope is not None
+        and not any(
+            workspace_matches_exact_identifier(workspace, workspace_scope)
+            for workspace in cached_workspaces
+        )
+    ):
+        await clear_cached_workspaces(config, identity=identity)
+        return tuple(await get_available_workspaces(context=context, identity=identity))
+
+    return workspaces
+
+
 async def invalidate_workspace_project_index(context: Optional[Context] = None) -> None:
-    """Invalidate the cached cloud workspace/project lookup index."""
+    """Invalidate the cached cloud workspace/project lookup index.
+
+    Both copies go: the session state a hosted run keeps, and the on-disk
+    discovery a contextless CLI run reads — so a project created or deleted by
+    one `bm tool` call is addressable (or gone) on the next one instead of
+    waiting out the cache TTL. Clearing an absent file is a no-op, which is
+    what a hosted runtime always has.
+    """
     if context:
         await context.set_state(_WORKSPACE_PROJECT_INDEX_STATE_KEY, None)
+    await clear_discovery_cache()
 
 
 async def invalidate_project_caches(context: Optional[Context] = None) -> None:
@@ -443,8 +524,14 @@ async def invalidate_project_caches(context: Optional[Context] = None) -> None:
 async def _fetch_workspace_project_entries(
     workspace: WorkspaceInfo,
     context: Optional[Context] = None,
+    *,
+    identity: dict[str, str] | None = None,
 ) -> tuple[WorkspaceProjectEntry, ...]:
-    """Fetch projects for one workspace and tag each project with workspace metadata."""
+    """Fetch projects for one workspace and tag each project with workspace metadata.
+
+    ``identity`` is the discovery run's already-derived cache identity, so a
+    fan-out over several workspaces shares one slow credential derivation.
+    """
     from basic_memory.mcp.async_client import (
         build_discovery_timeout,
         get_client,
@@ -452,6 +539,21 @@ async def _fetch_workspace_project_entries(
         is_factory_mode,
     )
     from basic_memory.mcp.clients import ProjectClient
+
+    config = ConfigManager().config
+    # Trigger: a contextless CLI run routing a project in this workspace.
+    # Why: one `GET /v2/projects/` per workspace per invocation is the fan-out
+    #   #2251 measured; the listing changes rarely, and the TTL bounds how long
+    #   a new project stays invisible.
+    # Outcome: a fresh cached listing answers with no HTTP call.
+    use_disk_cache = context is None and not is_factory_mode()
+    if use_disk_cache:
+        cached_projects = await read_cached_projects(config, workspace.tenant_id, identity=identity)
+        if cached_projects is not None:
+            return tuple(
+                WorkspaceProjectEntry(workspace=workspace, project=project)
+                for project in cached_projects
+            )
 
     client_context = (
         get_client(workspace=workspace.tenant_id)
@@ -474,6 +576,13 @@ async def _fetch_workspace_project_entries(
             entry_project = project.model_copy(update={"is_default": True})
         entries.append(WorkspaceProjectEntry(workspace=workspace, project=entry_project))
 
+    if use_disk_cache:
+        # The default-project correction above is part of what a warm run has to
+        # see, so cache the corrected entries rather than the raw listing.
+        await write_cached_projects(
+            config, workspace.tenant_id, [entry.project for entry in entries], identity=identity
+        )
+
     if context:  # pragma: no cover
         await context.info(
             f"Discovered {len(entries)} cloud projects in workspace {workspace.slug}"
@@ -486,33 +595,84 @@ async def _ensure_workspace_project_index(
     context: Optional[Context] = None,
     *,
     force_refresh: bool = False,
+    workspace_scope: Optional[str] = None,
 ) -> WorkspaceProjectIndex:
     """Build or load the session-local workspace/project lookup index.
 
     force_refresh bypasses the cached index and rebuilds from discovery —
     used by resolve_workspace_project_identifier when a lookup misses (#956).
+    For a contextless run it drops the on-disk discovery too: with no session
+    state to bypass, the file would otherwise answer the retry with the same
+    stale payload.
+
+    workspace_scope is the workspace half of a '<workspace>/<project>' spelling.
+    When it names a workspace, discovery lists that workspace's projects and no
+    other's, which is the fan-out #2251 reported. The result is then a partial
+    index, marked scoped_workspace: it is never stored in session state, where a
+    later unqualified lookup would see one workspace and silently misroute, and
+    it refuses a reading that needs every workspace to decide (the
+    whole-permalink fallback), so the caller widens once before accepting it.
     """
+    if force_refresh and context is None:
+        # Trigger: a contextless lookup missed, so the caller retried with force_refresh.
+        # Why: the on-disk discovery is what answered the first attempt, and there
+        #   is no session state whose bypass would reach the network.
+        # Outcome: clear the file; the fetch below re-lists and the write restores it.
+        await clear_discovery_cache()
+
     if context and not force_refresh:
         cached_raw = await context.get_state(_WORKSPACE_PROJECT_INDEX_STATE_KEY)
         cached_index = _workspace_project_index_from_state(cached_raw)
         if cached_index is not None:
             return cached_index
 
-    workspaces = tuple(await get_available_workspaces(context=context))
+    # Trigger: a contextless CLI run, where one index build reads and writes the
+    #   discovery cache up to four times (both sections, read and write).
+    # Why: the credential fingerprint is a deliberately slow PBKDF2 derivation,
+    #   and holding it in a module-level memo would keep the raw token alive
+    #   for the process; deriving it here costs one derivation per run.
+    # Outcome: the derived identity is threaded into every cache call below. A
+    #   hosted run (context) or a factory-mode client keeps session state and
+    #   resolves its own credentials, so it never derives eagerly.
+    from basic_memory.mcp.async_client import is_factory_mode
+
+    identity = (
+        await cache_identity(ConfigManager().config)
+        if context is None and not is_factory_mode()
+        else None
+    )
+
+    workspaces = await _workspaces_for_qualified_scope(
+        context, identity=identity, workspace_scope=workspace_scope
+    )
     if not workspaces:
         raise ValueError(
             "No accessible workspaces found for this account. "
             "Ensure you have an active subscription and tenant access."
         )
 
+    # Trigger: the identifier named a workspace ('<workspace>/<project>').
+    # Why: the workspace half is checked against the list just fetched, so the
+    #   scoped sweep costs no extra discovery call; a segment that matches no
+    #   workspace (or an ambiguous display name) has to fall back, because
+    #   'acme/docs' may equally be a project whose own name contains '/'.
+    # Outcome: only that workspace's projects are listed, or, on a fallback, all.
+    scoped_workspace = (
+        _match_workspace_scope(workspaces, workspace_scope) if workspace_scope is not None else None
+    )
+
+    fetch_targets = (scoped_workspace,) if scoped_workspace is not None else workspaces
     fetched_results = await asyncio.gather(
-        *[_fetch_workspace_project_entries(workspace, context=context) for workspace in workspaces],
+        *[
+            _fetch_workspace_project_entries(workspace, context=context, identity=identity)
+            for workspace in fetch_targets
+        ],
         return_exceptions=True,
     )
     entries_list: list[WorkspaceProjectEntry] = []
     failed_workspaces: list[FailedWorkspace] = []
     successful_fetches = 0
-    for workspace, result in zip(workspaces, fetched_results, strict=True):
+    for workspace, result in zip(fetch_targets, fetched_results, strict=True):
         if isinstance(result, BaseException):
             if not isinstance(result, Exception):
                 raise result
@@ -544,14 +704,23 @@ async def _ensure_workspace_project_index(
         workspaces,
         entries,
         failed_workspaces=tuple(failed_workspaces),
+        scoped_workspace=scoped_workspace,
     )
-    if failed_workspaces and successful_fetches == 0:
+    if failed_workspaces and successful_fetches == 0 and scoped_workspace is None:
+        # Trigger: every workspace in a full sweep failed. A scoped sweep asks one
+        #   workspace, so its failure stays in the index instead: the lookup reports
+        #   it as a miss with the workspace's own reason, and the retry widens to
+        #   the full index, which is what decides the error the caller finally sees.
         raise ValueError(
             "Unable to discover projects in any accessible workspace. "
             f"Failed workspaces: {index.failure_summary}"
         )
 
-    if context:
+    # Trigger: discovery covered only the scoped workspace.
+    # Why: this index is a partial view; caching it would make a later unqualified
+    #   lookup, or the default-project search, see one workspace and misroute.
+    # Outcome: only a full index is stored in session state.
+    if context and scoped_workspace is None:
         await context.set_state(
             _WORKSPACE_PROJECT_INDEX_STATE_KEY,
             _workspace_project_index_to_state(index),
@@ -567,12 +736,48 @@ async def ensure_workspace_project_index(
     return await _ensure_workspace_project_index(context=context)
 
 
+def _match_workspace_scope(
+    workspaces: tuple[WorkspaceInfo, ...],
+    workspace_identifier: str,
+) -> Optional[WorkspaceInfo]:
+    """The workspace a qualified identifier names, or None when it names none.
+
+    None also covers an ambiguous display name: the scoped read cannot pick one,
+    and guessing would run the call against a tenant the caller did not single
+    out, so the full index answers instead — its lookup raises the ambiguity.
+    """
+    try:
+        return _find_workspace_identifier(workspaces, workspace_identifier)
+    except ValueError:
+        return None
+
+
 async def resolve_workspace_project_identifier(
     project: str,
     context: Optional[Context] = None,
 ) -> WorkspaceProjectEntry:
-    """Resolve a project by external_id (UUID), qualified name, or unqualified name."""
-    index = await _ensure_workspace_project_index(context=context)
+    """Resolve a project by external_id (UUID), qualified name, or unqualified name.
+
+    A '<workspace>/<project>' spelling names its workspace, so discovery lists that
+    workspace alone: no other workspace can hold the project it names (#2251).
+    Everything else — a UUID, a bare name — still sweeps every workspace, because
+    only the sweep can say where it lives.
+
+    A miss is retried once against the full index. That pays for the fan-out only
+    when the first reading was wrong, and it is what keeps a project literally
+    named 'acme/docs' reachable: it lives in whichever workspace holds it, which
+    the qualified reading never looked at. A scoped index is partial, so a
+    reading that needs every workspace to decide — the whole-permalink fallback,
+    where 'ws/main' may be a project of that name in any workspace — reports a
+    miss there and is only accepted on the widened, full index.
+    """
+    workspace_identifier, _project_identifier = _split_qualified_project_identifier(project)
+    if workspace_identifier is None:
+        index = await _ensure_workspace_project_index(context=context)
+    else:
+        index = await _ensure_workspace_project_index(
+            context=context, workspace_scope=workspace_identifier
+        )
     try:
         return await _resolve_workspace_project_from_index(index, project, context)
     except WorkspaceProjectLookupMiss:
@@ -587,26 +792,6 @@ async def resolve_workspace_project_identifier(
         )
         refreshed = await _ensure_workspace_project_index(context=context, force_refresh=True)
         return await _resolve_workspace_project_from_index(refreshed, project, context)
-
-
-async def _default_workspace_project_entry(
-    context: Optional[Context] = None,
-) -> WorkspaceProjectEntry | None:
-    """Return the default project from the default cloud workspace, when available."""
-    index = await _ensure_workspace_project_index(context=context)
-    default_workspace = next(
-        (workspace for workspace in index.workspaces if workspace.is_default),
-        None,
-    )
-    if default_workspace is None:
-        return None
-
-    default_entries = [
-        entry
-        for entry in index.entries
-        if entry.workspace.tenant_id == default_workspace.tenant_id and entry.project.is_default
-    ]
-    return default_entries[0] if default_entries else None
 
 
 async def _workspace_metadata_by_tenant_id(
@@ -757,8 +942,9 @@ async def get_active_project(
         if not resolved_project:
             project_names = await get_project_names(client, headers)
             raise ValueError(
-                "No project specified. "
-                "Either set 'default_project' in config, or use 'project' argument.\n"
+                "No project specified and no default project configured. "
+                "Pass a project with 'project=' or '--project', or run "
+                "`bm project default <name>`.\n"
                 f"Available projects: {project_names}"
             )
 
@@ -795,20 +981,23 @@ async def get_active_project(
 
 
 async def _active_project_for_workspace_entry(
-    client: AsyncClient,
     entry: WorkspaceProjectEntry,
     context: Optional[Context] = None,
 ) -> ProjectItem:
-    """Validate a workspace-index project on its cloud route, by external id.
+    """Return the project a workspace-index entry already names.
 
-    The bare name is ambiguous across routes and workspaces; the external id is
-    not. A cached project counts only when its external id is the entry's, so a
-    same-named project cached earlier in the session is never reused.
+    The discovery listing the entry came from carries the whole ``ProjectItem``,
+    so asking ``QUERY /v2/projects/resolve`` for it only re-answers what the
+    caller holds — a third discovery round-trip for a call that already has the
+    answer (#2251). A cached project counts only when its external id is the
+    entry's, so a same-named project cached earlier in the session is never
+    reused.
     """
     cached_project = await _get_cached_active_project(context)
     if cached_project is not None and cached_project.external_id == entry.project.external_id:
         return cached_project
-    return await get_active_project(client, entry.project.external_id, context)
+    await _set_cached_active_project(context, entry.project)
+    return entry.project
 
 
 async def resolve_project_and_path(
@@ -1179,10 +1368,11 @@ async def detect_project_from_identifier_prefix(
 # caller meant. One question settles it: does the call already say which project
 # it means?
 #
-#   1. An explicit project (param or env constraint) says so. The remaining path
-#      is inside that project and nothing reroutes it. A prefix naming a
-#      *different* addressable mount still conflicts rather than being silently
-#      preferred — that is a contradiction in one call, not an ambiguity.
+#   1. An explicit project (param, env constraint, or project_id) says so. The
+#      whole path is inside that project and nothing reroutes, strips or refuses
+#      it: a leading folder is always a folder, even when it spells that project
+#      or another project's name (#2219). The caller already resolved the
+#      ambiguity, so there is nothing left to infer or agree about.
 #   2. Otherwise the leading segments are read as a route, but only when they
 #      name an accessible workspace AND a project inside it. A path that merely
 #      looks workspace-shaped ('notes/2026/foo') matches nothing and stays
@@ -1206,9 +1396,8 @@ async def detect_project_from_identifier_prefix(
 # qualified path spelling. With 'team' an addressable project, 'team/docs/x' is
 # project 'team', path 'docs/x' — never workspace 'team', project 'docs'. Those
 # projects stay addressable through the project param (project='team/docs' with
-# the project-relative path 'x'), which is the escape hatch the prefix-conflict
-# message already teaches, so nothing becomes unreachable — only differently
-# spelled.
+# the project-relative path 'x'), so nothing becomes unreachable — only
+# differently spelled.
 
 
 @dataclass(frozen=True)
@@ -1219,8 +1408,11 @@ class ProjectPathRoute:
     ``path`` is the caller's input byte-for-byte and ``project`` is the
     explicit value that was passed (or None, meaning the existing default
     resolution chain applies — only reachable when the session addresses at
-    most one project; several addressable projects refuse instead).
-    ``stripped=True`` means a project prefix was recognized: ``project``
+    most one project; several addressable projects refuse instead). A supplied
+    project always lands here, so a caller that named its project gets its path
+    back untouched.
+    ``stripped=True`` means a project prefix was recognized on an
+    omitted-project route: ``project``
     is the canonical config name (or workspace-qualified name) and ``path`` is
     the remainder with no leading slash, "" meaning the project root.
 
@@ -1237,10 +1429,6 @@ class ProjectPathRoute:
     path: str
     stripped: bool
     project_id: Optional[str] = None
-
-
-class ProjectPrefixConflictError(ValueError):
-    """Explicit project param and the path's project prefix name different projects."""
 
 
 class UnqualifiedPathRefusedError(ValueError):
@@ -1417,6 +1605,25 @@ async def addressable_projects(
     return tuple(sorted(projects, key=lambda project: project.name))
 
 
+def configured_local_default(config: BasicMemoryConfig) -> Optional[str]:
+    """Return the local user's configured default project, when it is addressable.
+
+    ``default_project`` is a local preference: a name the person who runs this
+    machine wrote with ``bm project default``. It answers a route only for a
+    project this same config still lists, so a missing, blank, stale or invalid
+    preference returns None and redirects nothing. The canonical config key is
+    returned, not whatever spelling the preference happened to use.
+    """
+    preferred = config.default_project
+    if not preferred:
+        return None
+    normalized = generate_permalink(preferred)
+    for name in config.projects:
+        if generate_permalink(name) == normalized:
+            return name
+    return None
+
+
 def _addressable_project_prefixes(projects: tuple[AddressableProject, ...]) -> str:
     """Render addressable projects as copyable '<permalink>/' prefixes."""
     return ", ".join(f"{permalink}/" for permalink in sorted(item.permalink for item in projects))
@@ -1549,68 +1756,6 @@ async def _detect_workspace_qualified_route(
     return resolution.project_identifier, remainder, resolution.entry.project.external_id
 
 
-def _workspace_qualifies(qualified: str, bare: str) -> bool:
-    """True when ``qualified`` is ``bare`` with exactly one workspace slug in front.
-
-    Asking "is this identifier workspace-qualified?" of a single string is not
-    answerable — a project name may contain '/', so 'Research/2026' and
-    'acme/docs' have the same shape. Comparing two spellings of the *same*
-    project is answerable without any candidate set, because a workspace slug is
-    exactly one segment: the qualified spelling is the bare one plus exactly one
-    leading segment. That is the whole rule, and it is why 'acme/Research/2026'
-    qualifies 'Research/2026' while it does not qualify a project named '2026'.
-    """
-    qualified_permalink = generate_permalink(qualified)
-    bare_permalink = generate_permalink(bare)
-    return qualified_permalink.endswith(f"/{bare_permalink}") and (
-        qualified_permalink.count("/") - bare_permalink.count("/") == 1
-    )
-
-
-def _agreed_route_project(
-    detected: str,
-    explicit: str,
-    addressable: tuple[AddressableProject, ...],
-) -> str | None:
-    """The project both spellings name, or None when they name different projects.
-
-    Identity first, spelling only as a last resort. When ``explicit`` names a
-    project this session addresses, the question is settled without looking at
-    the strings at all: the two either name the same addressable project or two
-    different ones, and two different ones are a conflict. Deciding that by
-    shape instead read 'team/docs' as a workspace-qualified spelling of 'docs'
-    and served the wrong project, silently, in a config where both exist.
-
-    The shape comparison survives for exactly one case: ``explicit`` names no
-    addressable project, so it addresses another workspace. There is no local
-    identity to compare against — resolving it would take the workspace
-    discovery that rule 1 deliberately does not run when a project was named —
-    and a workspace slug is exactly one segment, so the qualified spelling is
-    the bare one plus exactly one leading segment. That is a genuine fallback
-    for identities this session cannot resolve, not a shortcut around ones it
-    can.
-
-    Returns the more-qualified spelling, so an explicit '<workspace>/<project>'
-    outlives a bare prefix match: a local project can shadow a same-named
-    project in another workspace, and dropping the explicitly named workspace
-    would silently reroute the call to the local shadow.
-    """
-    if generate_permalink(detected) == generate_permalink(explicit):
-        return detected
-
-    # Both name projects this session can address, and they are not the same
-    # one — a contradiction in a single call, whatever their spellings suggest.
-    explicit_permalink = generate_permalink(explicit)
-    if any(project.permalink == explicit_permalink for project in addressable):
-        return None
-
-    if _workspace_qualifies(explicit, detected):
-        return explicit
-    if _workspace_qualifies(detected, explicit):
-        return detected
-    return None
-
-
 OTHER_WORKSPACES_HINT = (
     "projects in other workspaces are addressed as '<workspace-slug>/<project>/<path>' "
     "or by project UUID; bm_project_list() lists them"
@@ -1714,6 +1859,155 @@ async def _other_workspace_hint(
     return None
 
 
+# --- Strict project selection (#2215) ---
+# BASIC_MEMORY_MCP_PROJECT pins every call to one project, and by default a
+# selector naming another project is applied silently: the call reads or writes
+# the pin under a name the caller never asked for. --strict-project makes that
+# a refusal. A supplied selector must prove it names the pin; when it cannot,
+# the call stops before anything is looked up for the project it named.
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedProjectIdentity:
+    """Identity and workspace spellings from the pinned project's own route."""
+
+    name: str
+    external_id: str
+    qualified: frozenset[str]
+
+
+_PINNED_IDENTITY_STATE_KEY = "pinned_project_identity"
+
+
+async def enforce_project_constraint(
+    selector: str | None,
+    *,
+    project_id: str | None = None,
+    context: Context | None = None,
+) -> None:
+    """Validate each supplied selector before routing applies the server pin."""
+    pinned = constrained_project()
+    if not pinned or not strict_project_selection():
+        return
+
+    name = selector.strip() if selector else ""
+    uuid_selector = project_uuid(name) if name else None
+    if project_id is not None or uuid_selector:
+        # Resolving a UUID pin would re-enter this check before the client has opened.
+        pinned_id = project_uuid(pinned)
+        if pinned_id is None:
+            pinned_id = (await _pinned_project_identity(pinned, context=context)).external_id
+        for candidate in (uuid_selector, project_id):
+            if candidate is not None and project_uuid(candidate) != pinned_id:
+                raise ProjectConstraintError(
+                    project_constraint_message(pinned, candidate, external_id=pinned_id)
+                )
+
+    if not name or uuid_selector or name == pinned:
+        return
+    if "/" in name:
+        await _refuse_unless_qualified_pin(name, pinned, context=context)
+        return
+
+    # Compare bare spellings with the name returned by the pin's own route.
+    pin_name = pinned
+    if "/" in pinned or project_uuid(pinned):
+        pin_name = (await _pinned_project_identity(pinned, context=context)).name
+    if not matches_pin(name, pin_name):
+        raise ProjectConstraintError(project_constraint_message(pinned, name))
+    projects = await addressable_projects(context=context)
+    check_pin_alias(name, pin_name, [(p.name, p.permalink) for p in projects])
+
+
+async def _refuse_unless_qualified_pin(
+    selector: str,
+    pinned: str,
+    *,
+    context: Optional[Context],
+) -> None:
+    """A slash can belong to a local name or qualify a workspace project."""
+    matches = [
+        project
+        for project in await addressable_projects(context=context)
+        if selector == project.permalink or matches_pin(selector, project.name)
+    ]
+    if len(matches) > 1:
+        raise ProjectConstraintError(
+            ambiguous_constraint_message(pinned, selector, [match.name for match in matches])
+        )
+
+    # Local rows have no UUID. The unique whole name identifies the pin even
+    # when a client copied its lower-case permalink from the project list.
+    if matches and matches[0].external_id is None:
+        pin_name = pinned
+        if project_uuid(pinned):
+            pin_name = (await _pinned_project_identity(pinned, context=context)).name
+        if matches_pin(pin_name, matches[0].name):
+            return
+        raise ProjectConstraintError(project_constraint_message(pinned, selector))
+
+    identity = await _pinned_project_identity(pinned, context=context)
+    if matches:
+        if matches[0].external_id == identity.external_id:
+            return
+    elif selector in identity.qualified or matches_pin(selector, pinned):
+        return
+    raise ProjectConstraintError(
+        project_constraint_message(pinned, selector, external_id=identity.external_id)
+    )
+
+
+async def _pinned_project_identity(
+    pinned: str, *, context: Optional[Context]
+) -> PinnedProjectIdentity:
+    """The pinned project's identity, resolved through the pin's own configured route.
+
+    The pin's route is the one ``get_project_client`` picks for it: its cloud
+    workspace when it is a cloud project, local ASGI otherwise. That is what
+    makes a cloud UUID comparable — a bare client would answer with a same-named
+    local project's id, or with nothing. Resolved once per session and cached in
+    session state; the selector is never resolved, so a refusal still cannot
+    touch the project the caller named.
+    """
+    if context is not None:
+        stored = await context.get_state(_PINNED_IDENTITY_STATE_KEY)
+        if isinstance(stored, dict) and stored.get("pinned") == pinned:
+            return PinnedProjectIdentity(
+                name=stored["name"],
+                qualified=frozenset(stored["qualified"]),
+                external_id=stored["external_id"],
+            )
+
+    active = await _get_cached_active_project(context)
+    if active is None or active.name != pinned:
+        # Omission selects the pin with its configured workspace and no default lookup.
+        async with get_project_client(None, context=context) as (_client, active):
+            pass
+
+    workspace = await _get_cached_active_workspace(context)
+    qualified = (
+        frozenset(f"{workspace.slug}/{spelling}" for spelling in project_aliases(active.name))
+        if workspace is not None
+        else frozenset()
+    )
+    identity = PinnedProjectIdentity(
+        name=active.name,
+        qualified=qualified,
+        external_id=active.external_id,
+    )
+    if context is not None:
+        await context.set_state(
+            _PINNED_IDENTITY_STATE_KEY,
+            {
+                "pinned": pinned,
+                "name": identity.name,
+                "qualified": sorted(identity.qualified),
+                "external_id": identity.external_id,
+            },
+        )
+    return identity
+
+
 async def resolve_project_path_route(
     path: str,
     *,
@@ -1723,15 +2017,15 @@ async def resolve_project_path_route(
 ) -> ProjectPathRoute:
     """Resolve a tool's path/identifier into an effective project route.
 
-    First-segment project resolution (#1415), in order:
+    Project resolution (#1415), in order:
 
     1. ``project_id`` (UUID) bypasses parsing entirely — comparing a path
        prefix against a UUID would need an API round-trip.
     2. An explicit project (the ``BASIC_MEMORY_MCP_PROJECT`` constraint, else
-       the ``project`` param) wins: an agreeing path prefix is stripped, a
-       disagreeing one raises ProjectPrefixConflictError — never silently
-       preferring either. Agreement keeps the more-qualified spelling: an
-       explicit '<workspace>/<project>' outlives a bare local prefix match.
+       the ``project`` param) settles it: the whole path is inside that project,
+       byte-for-byte, and a leading folder is always a folder even when it
+       spells this project or another one. Name, 'workspace/project' and UUID
+       all follow this one rule (#2219).
     3. Otherwise leading segments naming an addressable project route there
        with the remainder as the project-relative path.
     4. Otherwise an explicitly workspace-qualified '<workspace>/<project>[/<path>]'
@@ -1740,22 +2034,54 @@ async def resolve_project_path_route(
        in the mount table rule 3 reads. Both segments must match, so an
        unqualified first segment never reaches another workspace. With no path it
        names that project's root, the same way a bare mount name does.
-    5. Otherwise, when the session addresses more than one project, raise
+    5. Otherwise, in a locally routed session, the user's own configured default
+       preference settles it when it names a project this config lists. A
+       hosted factory session, an explicit ``--cloud`` route, and a missing,
+       blank or stale preference never take this branch.
+    6. Otherwise, when the session addresses more than one project, raise
        UnqualifiedPathRefusedError instead of silently defaulting; a session
        that addresses at most one project keeps today's default resolution.
 
-    Rules 3 and 5 read the set from ``addressable_projects``, the session's own
-    projects, so a project the session lists can never go unrecognized as a path
-    prefix (#1421). Rule 3 deliberately precedes rule
-    4; see the mount-precedence note above this section for the collision that
-    ordering resolves and the spelling it costs.
+    Rule 2 never strips, so ``stripped=True`` now only ever comes from rule 3 or
+    4 — an omitted-project route. Rules 3 and 5 read the set from
+    ``addressable_projects``, the session's own projects, so a project the
+    session lists can never go unrecognized as a path prefix (#1421). Rule 3
+    deliberately precedes rule 4; see the mount-precedence note above this
+    section for the collision that ordering resolves and the spelling it costs.
     """
+    # --- Strict project selection (#2215) ---
+    # Trigger: this server pins a project with BASIC_MEMORY_MCP_PROJECT and
+    #   strict selection is on.
+    # Why: rule 2 below applies the pin over any selector it is given, so a call
+    #   naming another project reads or writes the pin under a name the caller
+    #   never asked for. The refusal must precede rule 1 too, so a project_id
+    #   never routes on a guess.
+    # Outcome: a ProjectConstraintError before any read, write or lookup.
+    await enforce_project_constraint(project, project_id=project_id, context=context)
+
     if project_id is not None:
         return ProjectPathRoute(project=project, path=path, stripped=False, project_id=project_id)
 
-    # The env constraint is ProjectResolver's priority 1, so it participates in
-    # agree/strip and conflict exactly like the param it outranks.
-    explicit = os.environ.get("BASIC_MEMORY_MCP_PROJECT") or project
+    # --- Rule 2: a supplied project settles the route ---
+    # Trigger: a project was named by param, by the BASIC_MEMORY_MCP_PROJECT env
+    #   constraint, or by project_id (which returned above).
+    # Why: a project selects once and the whole path is inside it — one rule for
+    #   a name, 'workspace/project' and a UUID alike, so a leading folder is
+    #   always a folder even when it spells this project or another project
+    #   (#2219). Inferring, stripping or refusing
+    #   a prefix here is the ambiguity the caller already resolved.
+    # Outcome: no mount claim, no workspace discovery, no agreement, no
+    #   conflict, no strip, and no UUID lookup — the path is untouched.
+    constraint = constrained_project()
+    explicit = constraint or project
+    if explicit is not None:
+        config = ConfigManager().config
+        return ProjectPathRoute(
+            project=_canonicalize_project_name(explicit, config),
+            path=path,
+            stripped=False,
+        )
+
     config = ConfigManager().config
     candidate = normalize_project_reference(_identifier_path(path)).strip("/")
 
@@ -1785,36 +2111,6 @@ async def resolve_project_path_route(
             detected = mount.name
             mount_project_id = mount.external_id
 
-    # --- Rule 3b: the explicit project's own permalink, spelled as the prefix ---
-    # Trigger: a project was named, no mount claimed the segments, and the path
-    #   begins with that same project's permalink.
-    # Why: rule 2 already strips a prefix that agrees with the explicit project;
-    #   that only worked for spellings the mount table recognizes, so a
-    #   workspace-qualified project reached it solely through rule 4's discovery
-    #   — which the precedence order now (correctly) declines to run when a
-    #   project was named. The agreement is decidable right here without any
-    #   network: it is the caller's own two spellings of one project.
-    # Outcome: cat("acme/docs/foo", project="acme/docs") reads 'foo', and a path
-    #   from a routed ls("acme/docs") round-trips with the project param set.
-    if detected is None and explicit is not None:
-        # Trigger: the candidate is exactly the explicit display-name spelling,
-        #   normalized without discarding its extension.
-        # Why: the permalink parser must preserve a terminal extension to keep a
-        #   same-named note from becoming a root claim, while the explicit
-        #   project supplies the identity that makes this root unambiguous.
-        # Outcome: project="team/docs.txt" plus path="team/docs.txt" names that
-        #   root; a relative "docs.txt" still remains a note inside it.
-        explicit_root = generate_permalink(candidate, split_extension=False) == generate_permalink(
-            explicit, split_extension=False
-        )
-        explicit_claim = (
-            (generate_permalink(explicit), "")
-            if explicit_root
-            else _split_project_permalink_prefix(candidate, (generate_permalink(explicit),))
-        )
-        if explicit_claim is not None:
-            detected, remainder = explicit, explicit_claim[1]
-
     # --- Rule 4: explicitly workspace-qualified spellings for everything else ---
     # Trigger: no addressable project claimed the leading segments, the input has
     #   more than one segment, and no project was named.
@@ -1830,38 +2126,10 @@ async def resolve_project_path_route(
     #   the refusal below instead of being searched for across every accessible
     #   workspace — that search read another tenant's same-named project under
     #   an ordinary project-relative path (#1421).
-    if detected is None and "/" in candidate and explicit is None:
+    if detected is None and "/" in candidate:
         qualified = await _detect_workspace_qualified_route(candidate, config, context=context)
         if qualified is not None:
             detected, remainder, mount_project_id = qualified
-
-    if explicit is not None:
-        if detected is None:
-            return ProjectPathRoute(
-                project=_canonicalize_project_name(explicit, config), path=path, stripped=False
-            )
-        routed = _agreed_route_project(detected, explicit, addressable or ())
-        if routed is not None:
-            # Trigger: the explicit spelling is workspace-qualified while the
-            #   path prefix matched an unqualified local config name.
-            # Why: the explicitly named workspace must survive, or the call
-            #   silently reroutes to a same-named local shadow.
-            # Outcome: when the explicit spelling wins it also drops the mount
-            #   id that names this session's own workspace; every other
-            #   agreement keeps the detected (canonical) spelling and stays
-            #   bound to the mount that matched.
-            prefer_explicit = routed is explicit
-            return ProjectPathRoute(
-                project=_canonicalize_project_name(routed, config),
-                path=remainder,
-                stripped=True,
-                project_id=None if prefer_explicit else mount_project_id,
-            )
-        raise ProjectPrefixConflictError(
-            f"path names project '{detected}' but project '{explicit}' was passed — "
-            f"pass project='{detected}', or keep project='{explicit}' and drop the "
-            f"'{detected}/' prefix"
-        )
 
     if detected is not None:
         return ProjectPathRoute(
@@ -1870,6 +2138,23 @@ async def resolve_project_path_route(
             stripped=True,
             project_id=mount_project_id,
         )
+
+    # --- Rule 5: the local user's own default preference ---
+    # Trigger: nothing above settled the route and this session is locally
+    #   routed (no injected client factory, no explicit --cloud).
+    # Why: an unqualified call still has to land somewhere, and the only thing
+    #   entitled to answer it is the person running this machine, through the
+    #   preference they wrote locally — never a shared database flag a teammate
+    #   can flip, and never list order. A hosted factory session serves other
+    #   users and has no local preference to speak for them, so it keeps the
+    #   refusal below.
+    # Outcome: the configured project takes the whole path, exactly as an
+    #   explicit selector would (``stripped=False``), so a leading folder stays
+    #   a folder inside that project.
+    if not _session_routes_to_cloud():
+        preferred = configured_local_default(config)
+        if preferred is not None:
+            return ProjectPathRoute(project=preferred, path=path, stripped=False)
 
     # Trigger: no explicit project, no recognized prefix, several addressable projects.
     # Why: the stateless server would otherwise fall back to a default project —
@@ -1946,29 +2231,19 @@ async def get_project_client(
     config = ConfigManager().config
     factory_mode = is_factory_mode()
     explicit_cloud_routing = _explicit_routing() and not _force_local_mode()
-    cloud_default_entry: WorkspaceProjectEntry | None = None
-
-    if (
-        resolved_project is None
-        and not (_explicit_routing() and _force_local_mode())
-        and (
-            factory_mode
-            or explicit_cloud_routing
-            or (not config.projects and has_cloud_credentials(config))
-        )
-    ):
-        cloud_default_entry = await _default_workspace_project_entry(context=context)
-        if cloud_default_entry is not None:
-            resolved_project = cloud_default_entry.project.name
-            await _set_cached_active_workspace(context, cloud_default_entry.workspace)
 
     if not resolved_project:
-        # Fall back to local client to discover projects and raise helpful error
+        # Trigger: the call named no project and no local default is configured.
+        # Why: a workspace default would be an implicit Cloud DB preference the
+        #      boundary must not invent, so the refusal happens here rather than
+        #      routing to an arbitrary candidate.
+        # Outcome: an actionable selection error naming projects to pass explicitly.
         async with get_client() as client:
             project_names = await get_project_names(client)
             raise ValueError(
-                "No project specified. "
-                "Either set 'default_project' in config, or use 'project' argument.\n"
+                "No project specified and no default project configured. "
+                "Pass a project with 'project=' or '--project', or run "
+                "`bm project default <name>`.\n"
                 f"Available projects: {project_names}"
             )
 
@@ -2072,28 +2347,27 @@ async def get_project_client(
             workspace_id = project_entry.workspace_id
             active_ws = await _workspace_metadata_by_tenant_id(workspace_id, context=context)
         else:
-            resolved_entry = cloud_default_entry
-            if resolved_entry is None or not _project_matches_identifier(
-                resolved_entry.project, resolved_project
-            ):
-                try:
-                    resolved_entry = await resolve_workspace_project_identifier(
-                        resolved_project,
-                        context=context,
-                    )
-                except WorkspaceProjectLookupMiss as exc:
-                    # Trigger: a name missing from local config also missed cloud discovery.
-                    # Why: the lookup started from local config, so a list of only cloud
-                    #   projects hides every local project the caller could use (#1809).
-                    # Outcome: keep the cloud diagnostic whole (its project list and any
-                    #   discovery failure) and add the local projects; a hosted
-                    #   (factory) runtime has no local projects, so its message stands.
-                    if factory_mode or explicit_cloud_routing or project_entry is not None:
-                        raise
-                    local_projects = ", ".join(sorted(config.projects)) or "none"
-                    raise WorkspaceProjectLookupMiss(
-                        f"{exc} Local projects: {local_projects}."
-                    ) from exc
+            # The project is resolved explicitly here: there is no workspace
+            # default to fall back on, so a name the caller did not name never
+            # reaches the index as a candidate.
+            try:
+                resolved_entry = await resolve_workspace_project_identifier(
+                    resolved_project,
+                    context=context,
+                )
+            except WorkspaceProjectLookupMiss as exc:
+                # Trigger: a name missing from local config also missed cloud discovery.
+                # Why: the lookup started from local config, so a list of only cloud
+                #   projects hides every local project the caller could use (#1809).
+                # Outcome: keep the cloud diagnostic whole (its project list and any
+                #   discovery failure) and add the local projects; a hosted
+                #   (factory) runtime has no local projects, so its message stands.
+                if factory_mode or explicit_cloud_routing or project_entry is not None:
+                    raise
+                local_projects = ", ".join(sorted(config.projects)) or "none"
+                raise WorkspaceProjectLookupMiss(
+                    f"{exc} Local projects: {local_projects}."
+                ) from exc
             active_ws = resolved_entry.workspace
             workspace_id = active_ws.tenant_id
             project_for_api = resolved_entry.project.name
@@ -2137,12 +2411,11 @@ async def get_project_client(
                 #   name sent the request to a same-named local project and
                 #   dropped the workspace, so reads and writes hit the wrong
                 #   project without any error.
-                # Outcome: route by the resolved workspace alone, and validate by
-                #   external id so a same-named project on another route, or in
-                #   the session cache, cannot stand in for it.
+                # Outcome: route by the resolved workspace alone; the validated
+                #   project is the one discovery already returned for that entry.
                 async with get_client(workspace=workspace_id) as client:
                     active_project = await _active_project_for_workspace_entry(
-                        client, resolved_entry, context
+                        resolved_entry, context
                     )
                     yield client, active_project
         return

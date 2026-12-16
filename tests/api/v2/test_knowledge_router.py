@@ -8,7 +8,7 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import delete, update
+from sqlalchemy import delete, event, update
 
 from basic_memory import db
 from basic_memory.api.v2.routers.knowledge_router import _canonical_file_path
@@ -49,11 +49,9 @@ async def _get_note_content(session_maker, project_id: int, entity_id: int):
 
 @pytest.mark.asyncio
 async def test_resolve_identifier_by_permalink(
-    client: AsyncClient, test_graph, v2_project_url, test_project: Project, entity_repository
+    client: AsyncClient, v2_project_url, test_project: Project, entity_repository
 ):
     """Test resolving an identifier by permalink returns correct entity ID."""
-    # test_graph fixture creates some test entities
-    # We'll use one of them to test resolution
 
     # Create an entity first
     entity_data = {
@@ -236,8 +234,200 @@ async def test_resolve_link_with_source_path_no_fuzzy_match(client: AsyncClient,
     assert "Link target not found" in response.json()["detail"]
 
 
+async def _create_other_project(session_maker, tmp_path, name: str = "other-project"):
+    """Create a second project so a qualified reference names a real project."""
+    async with db.scoped_session(session_maker) as session:
+        return await ProjectRepository().create(
+            session,
+            {
+                "name": name,
+                "description": "Secondary project",
+                "path": str(tmp_path / name),
+                "is_active": True,
+                "is_default": False,
+            },
+        )
+
+
 @pytest.mark.asyncio
-async def test_get_entity_by_id(client: AsyncClient, test_graph, v2_project_url, entity_repository):
+async def test_resolution_returns_identity_without_hydration(
+    client: AsyncClient, session_maker, tmp_path, v2_project_url
+):
+    """Every spelling resolve accepts answers with the note's identity, on both endpoints.
+
+    The rows cover the lookup paths the router and resolver take: external id, permalink,
+    title, file path, a source-relative path target, ``literal_path``, and the qualified
+    project reference that the entity endpoint refuses. Each 200 must carry the same
+    identity whichever spelling found it, so handing resolution a lightweight row cannot
+    silently blank one of its columns.
+    """
+    created = await client.post(
+        f"{v2_project_url}/knowledge/entities",
+        json={"title": "Alpha", "directory": "notes", "content": "Alpha body"},
+    )
+    assert created.status_code == 202
+    alpha = EntityResponseV2.model_validate(created.json())
+    sibling = await client.post(
+        f"{v2_project_url}/knowledge/entities",
+        json={"title": "Beta", "directory": "notes", "content": "Beta body"},
+    )
+    assert sibling.status_code == 202
+    await _create_other_project(session_maker, tmp_path)
+
+    # The endpoint, the request body, the expected status and resolution method.
+    cases = [
+        ("resolve", {"identifier": alpha.external_id, "strict": True}, 200, "external_id"),
+        ("resolve", {"identifier": alpha.permalink, "strict": True}, 200, "permalink"),
+        ("resolve", {"identifier": "Alpha", "strict": True}, 200, "title"),
+        ("resolve", {"identifier": alpha.file_path, "strict": True}, 200, "path"),
+        (
+            "resolve",
+            {"identifier": "./Alpha.md", "source_path": "notes/Beta.md", "strict": True},
+            200,
+            "search",
+        ),
+        ("resolve", {"identifier": alpha.file_path, "literal_path": True}, 200, "path"),
+        ("resolve", {"identifier": "other-project::Missing", "strict": True}, 400, None),
+        ("resolve", {"identifier": "missing-note", "strict": True}, 404, None),
+        ("links/resolve", {"identifier": alpha.external_id, "strict": True}, 200, "search"),
+        ("links/resolve", {"identifier": alpha.permalink, "strict": True}, 200, "permalink"),
+        ("links/resolve", {"identifier": "Alpha", "strict": True}, 200, "title"),
+        ("links/resolve", {"identifier": alpha.file_path, "strict": True}, 200, "path"),
+        (
+            "links/resolve",
+            {"identifier": "./Alpha.md", "source_path": "notes/Beta.md", "strict": True},
+            200,
+            "search",
+        ),
+        ("links/resolve", {"identifier": "missing-note", "strict": True}, 404, None),
+    ]
+
+    for endpoint, payload, expected_status, expected_method in cases:
+        response = await client.request(
+            "QUERY", f"{v2_project_url}/knowledge/{endpoint}", json=payload
+        )
+        assert response.status_code == expected_status, (endpoint, payload, response.text)
+        if expected_status != 200:
+            continue
+        resolved = response.json()
+        assert resolved["external_id"] == alpha.external_id, (endpoint, payload)
+        assert resolved["entity_id"] == alpha.id, (endpoint, payload)
+        assert resolved["permalink"] == alpha.permalink, (endpoint, payload)
+        assert resolved["file_path"] == alpha.file_path, (endpoint, payload)
+        assert resolved["title"] == alpha.title, (endpoint, payload)
+        assert resolved["resolution_method"] == expected_method, (endpoint, payload)
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_title_returns_identity_without_hydration(
+    client: AsyncClient, session_maker, test_project: Project, tmp_path, v2_project_url
+):
+    """The strict 409 and the qualified ambiguity retry both carry full identity.
+
+    The retry lookup runs only when a qualified reference is ambiguous locally and the
+    caller is not strict, so it is the second place resolve reads a note.
+    """
+    now = datetime.now(timezone.utc)
+    async with db.scoped_session(session_maker) as session:
+        await ProjectRepository().create(
+            session,
+            {
+                "name": "other-project",
+                "description": "Secondary project",
+                "path": str(tmp_path / "other-project"),
+                "is_active": True,
+                "is_default": False,
+            },
+        )
+        repository = EntityRepository(project_id=test_project.id)
+        for folder in ("reports", "archive"):
+            await repository.add(
+                session,
+                EntityModel(
+                    title="other-project::Duplicate",
+                    note_type="note",
+                    content_type="text/markdown",
+                    file_path=f"{folder}/duplicate.md",
+                    permalink=f"{folder}/duplicate",
+                    created_at=now,
+                    updated_at=now,
+                    project_id=test_project.id,
+                ),
+            )
+
+    strict = await client.request(
+        "QUERY",
+        f"{v2_project_url}/knowledge/resolve",
+        json={"identifier": "other-project::Duplicate", "strict": True},
+    )
+    assert strict.status_code == 409
+
+    retried = await client.request(
+        "QUERY",
+        f"{v2_project_url}/knowledge/resolve",
+        json={"identifier": "other-project::Duplicate"},
+    )
+    assert retried.status_code == 200, retried.text
+    resolved = EntityResolveResponse.model_validate(retried.json())
+    assert resolved.title == "other-project::Duplicate"
+    assert resolved.permalink in {"reports/duplicate", "archive/duplicate"}
+    assert resolved.file_path in {"reports/duplicate.md", "archive/duplicate.md"}
+
+
+@pytest.mark.asyncio
+async def test_a_folder_named_like_another_project_resolves_literally(
+    client: AsyncClient, session_maker, tmp_path, v2_project_url
+):
+    """A folder that spells another project's name is still a folder (#2293).
+
+    Resolve must not consult the project prefix for a literal path, so both spellings of
+    the file path name the local note even though a project of that name exists. A
+    qualified reference that misses locally is still the 400 that points the caller at
+    source-aware link resolution.
+    """
+    await _create_other_project(session_maker, tmp_path, name="archive")
+    created = await client.post(
+        f"{v2_project_url}/knowledge/entities",
+        json={"title": "Note", "directory": "archive", "content": "Local note"},
+    )
+    assert created.status_code == 202
+    local_note = EntityResponseV2.model_validate(created.json())
+
+    for payload in (
+        {"identifier": local_note.file_path, "strict": True},
+        {"identifier": local_note.file_path, "literal_path": True},
+    ):
+        response = await client.request(
+            "QUERY", f"{v2_project_url}/knowledge/resolve", json=payload
+        )
+        assert response.status_code == 200, response.text
+        resolved = EntityResolveResponse.model_validate(response.json())
+        assert resolved.external_id == local_note.external_id
+        assert resolved.resolution_method == "path"
+
+    # The local folder claim wins over the project name: the namespace form names the
+    # local note, and a qualified reference that misses locally is still the 400 that
+    # sends the caller to source-aware link resolution.
+    namespaced = await client.request(
+        "QUERY",
+        f"{v2_project_url}/knowledge/resolve",
+        json={"identifier": "archive::Note", "strict": True},
+    )
+    assert namespaced.status_code == 200, namespaced.text
+    assert EntityResolveResponse.model_validate(namespaced.json()).external_id == (
+        local_note.external_id
+    )
+    qualified = await client.request(
+        "QUERY",
+        f"{v2_project_url}/knowledge/resolve",
+        json={"identifier": "archive::Only In The Other Project", "strict": True},
+    )
+    assert qualified.status_code == 400
+    assert "/knowledge/links/resolve" in qualified.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_get_entity_by_id(client: AsyncClient, v2_project_url, entity_repository):
     """Test getting an entity by its external_id (UUID)."""
     # Create an entity first
     entity_data = {
@@ -373,6 +563,168 @@ async def test_get_entity_by_id_not_found(client: AsyncClient, v2_project_url):
 
     assert response.status_code == 404
     assert "not found" in response.json()["detail"].lower()
+
+
+async def _record_statements(engine, request) -> list[str]:
+    """Record every SQL statement the request's route issues against this engine."""
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, parameters, context, executemany) -> None:
+        statements.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", record)
+    try:
+        await request()
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", record)
+    return statements
+
+
+async def _create_accepted_note(
+    client: AsyncClient, session_maker, test_project: Project, v2_project_url: str, checksum: str
+) -> EntityResponseV2:
+    """Create a note, then pin it to explicit accepted note_content state."""
+    create_response = await client.post(
+        f"{v2_project_url}/knowledge/entities",
+        json={"title": "MetadataNote", "directory": "test", "content": "Original file content"},
+    )
+    assert create_response.status_code == 202
+    created = EntityResponseV2.model_validate(create_response.json())
+    async with db.scoped_session(session_maker) as session:
+        await NoteContentRepository(project_id=test_project.id).upsert(
+            session,
+            {
+                "entity_id": created.id,
+                "markdown_content": "# MetadataNote\n\nAccepted note_content body.\n",
+                "db_version": 42,
+                "db_checksum": checksum,
+                "file_write_status": "pending",
+                "last_source": "test",
+            },
+        )
+    return created
+
+
+@pytest.mark.asyncio
+async def test_metadata_only_read_matches_the_full_read(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    project_config,
+    session_maker,
+):
+    """include_content=false answers the same metadata as a full read.
+
+    The accepted checksum and updated_at must come from the DB rows, so they survive
+    a divergent disk file: the file is rewritten here and never indexed.
+    """
+    created = await _create_accepted_note(
+        client, session_maker, test_project, v2_project_url, "accepted-db-checksum"
+    )
+    url = f"{v2_project_url}/knowledge/entities/{created.external_id}"
+    fields = ("title", "permalink", "file_path", "updated_at", "db_checksum")
+
+    full = EntityResponseV2.model_validate((await client.get(url)).json())
+    metadata = EntityResponseV2.model_validate(
+        (await client.get(url, params={"include_content": "false"})).json()
+    )
+
+    for field in fields:
+        assert getattr(metadata, field) == getattr(full, field), field
+    assert metadata.content is None
+    assert metadata.observations == []
+    assert metadata.relations == []
+    assert full.content == "# MetadataNote\n\nAccepted note_content body.\n"
+
+    # A stale disk file must not change either read's metadata.
+    (project_config.home / created.file_path).write_text("# Rewritten, not indexed\n")
+    stale_full = (await client.get(url)).json()
+    stale_metadata = (await client.get(url, params={"include_content": "false"})).json()
+    assert stale_metadata["db_checksum"] == stale_full["db_checksum"] == "accepted-db-checksum"
+    assert stale_metadata["updated_at"] == stale_full["updated_at"]
+    assert stale_metadata["file_path"] == stale_full["file_path"]
+
+
+@pytest.mark.asyncio
+async def test_metadata_only_read_projects_columns_without_the_body(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    engine_factory,
+    session_maker,
+):
+    """The metadata read selects the checksum only and never hydrates the note graph."""
+    created = await _create_accepted_note(
+        client, session_maker, test_project, v2_project_url, "accepted-db-checksum"
+    )
+    url = f"{v2_project_url}/knowledge/entities/{created.external_id}"
+    engine = engine_factory[0]
+
+    full_statements = await _record_statements(engine, lambda: client.get(url))
+    metadata_statements = await _record_statements(
+        engine, lambda: client.get(url, params={"include_content": "false"})
+    )
+
+    full_sql = " ".join(full_statements).lower()
+    metadata_sql = " ".join(metadata_statements).lower()
+    # Guards that the comparison below is not vacuous: the full read does transfer the
+    # body and hydrate the graph.
+    assert "markdown_content" in full_sql
+    assert "from observation" in full_sql
+    assert "from relation" in full_sql
+
+    assert "markdown_content" not in metadata_sql
+    assert "from observation" not in metadata_sql
+    assert "from relation" not in metadata_sql
+    assert len(metadata_statements) < len(full_statements)
+
+
+@pytest.mark.asyncio
+async def test_metadata_only_read_keeps_a_file_checksum_for_a_non_note(
+    client: AsyncClient,
+    test_project: Project,
+    project_config,
+    v2_project_url: str,
+    entity_repository,
+    session_maker,
+):
+    """A file that is not a note has no accepted row; its own checksum is the answer."""
+    csv_path = project_config.home / "metadata-only.csv"
+    csv_path.write_text("id,name\n1,alpha\n")
+
+    index_result = await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+    )
+    assert index_result.enqueued_files == 1
+
+    async with db.scoped_session(session_maker) as session:
+        entity = await entity_repository.get_by_file_path(session, "metadata-only.csv")
+    assert entity is not None and entity.checksum is not None
+
+    url = f"{v2_project_url}/knowledge/entities/{entity.external_id}"
+    full = (await client.get(url)).json()
+    metadata = (await client.get(url, params={"include_content": "false"})).json()
+
+    for field in ("title", "permalink", "file_path", "updated_at", "checksum"):
+        assert metadata[field] == full[field], field
+    assert metadata["checksum"] == entity.checksum
+    assert metadata["content"] is None
+    assert metadata["db_checksum"] is None
+
+
+@pytest.mark.parametrize("params", [{"section": "Goals"}, {"lines": "1-2"}, {"max_tokens": 5}])
+@pytest.mark.asyncio
+async def test_metadata_only_read_rejects_a_slice(client: AsyncClient, v2_project_url, params):
+    """include_content=false cannot be sliced: the response carries no body to slice."""
+    fake_uuid = "00000000-0000-0000-0000-000000000000"
+    response = await client.get(
+        f"{v2_project_url}/knowledge/entities/{fake_uuid}",
+        params={"include_content": "false", **params},
+    )
+
+    assert response.status_code == 422
+    assert "include_content=false" in response.json()["detail"]
 
 
 @pytest.mark.asyncio
@@ -1109,7 +1461,7 @@ def _lose_the_compare_and_set(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     accept_write = NoteContentRepository.accept_write
 
-    async def advance_then_accept(self, session, write):
+    async def advance_then_accept(self, session, write, **kwargs):
         await session.execute(
             update(NoteContent)
             .where(NoteContent.entity_id == write.entity_id)
@@ -1117,7 +1469,7 @@ def _lose_the_compare_and_set(monkeypatch: pytest.MonkeyPatch) -> None:
             .execution_options(synchronize_session=False)
         )
         monkeypatch.setattr(NoteContentRepository, "accept_write", accept_write)
-        return await accept_write(self, session, write)
+        return await accept_write(self, session, write, **kwargs)
 
     monkeypatch.setattr(NoteContentRepository, "accept_write", advance_then_accept)
 

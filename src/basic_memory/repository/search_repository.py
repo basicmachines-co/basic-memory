@@ -36,6 +36,7 @@ from basic_memory.repository.semantic_vector_index_factory import (
 from basic_memory.repository.sqlite_search_query import SQLiteFts
 from basic_memory.runtime.vector_sync import VectorSyncBatchResult
 from basic_memory.repository.sqlite_search_repository import SQLiteSearchRepository
+from basic_memory.schemas.observations import ObservationQuery
 from basic_memory.schemas.search import SearchItemType, SearchRetrievalMode
 from basic_memory.temporal import TemporalFilter
 
@@ -96,6 +97,10 @@ class SearchRepository(Protocol):
         """Return whether semantic retrieval can actually run right now."""
         ...
 
+    async def ranked_observations(self, query: ObservationQuery) -> list[SearchIndexRow]:
+        """Rank one observation page plus a lookahead row."""
+        ...
+
     async def search(
         self,
         search_text: Optional[str] = None,
@@ -117,6 +122,7 @@ class SearchRepository(Protocol):
         session: AsyncSession | None = None,
         *,
         candidate_keys: Sequence[SearchIndexKey] | None = None,
+        display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
         exclude_projector_owned: bool = False,
     ) -> List[SearchIndexRow]:
@@ -127,6 +133,12 @@ class SearchRepository(Protocol):
         self, search_index_row: SearchIndexRow, session: AsyncSession | None = None
     ) -> None:
         """Index a single item, inside ``session``'s transaction when one is given."""
+        ...
+
+    async def replace_entity_rows(
+        self, entity_id: int, rows: list[SearchIndexRow], session: AsyncSession
+    ) -> None:
+        """Publish the full search projection in the caller's transaction."""
         ...
 
     async def bulk_index_items(
@@ -192,6 +204,16 @@ class SearchRepository(Protocol):
 
     async def reconcile_vector_index(self) -> None:
         """Remove adapter vectors that have no current ready manifest row."""
+        ...
+
+    async def rebuild_mismatched_vector_storage(
+        self, *, allow_shared_storage_rebuild: bool = False
+    ) -> None:
+        """Recreate backend vector storage that was built for another embedding size.
+
+        ``allow_shared_storage_rebuild`` is True only when the run re-embeds every
+        project that shares this database's storage.
+        """
         ...
 
     async def sync_entity_vectors_batch(
@@ -299,7 +321,7 @@ def create_search_reader(
         embedding_provider=embedding_provider,
         embedding_model=semantic_embedding_identity(embedding_provider),
         vector_k=app_config.semantic_vector_k,
-        min_similarity=app_config.semantic_min_similarity,
+        min_similarity=app_config.resolved_semantic_min_similarity(),
     )
     rerank_provider = create_rerank_provider(app_config)
     rerank = (

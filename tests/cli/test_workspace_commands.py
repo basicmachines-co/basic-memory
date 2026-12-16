@@ -41,7 +41,7 @@ def runner():
 
 
 def test_workspace_list_prints_available_workspaces(runner, monkeypatch):
-    async def fake_get_available_workspaces(context=None):
+    async def fake_get_available_workspaces(context=None, *, identity=None):
         return [
             _workspace(
                 tenant_id="11111111-1111-1111-1111-111111111111",
@@ -112,7 +112,7 @@ class TestWorkspaceSetDefault:
         config_manager.save_config(test_config)
 
     def test_set_default_workspace_by_name(self, runner, monkeypatch):
-        async def fake_get_available_workspaces(context=None):
+        async def fake_get_available_workspaces(context=None, *, identity=None):
             return [
                 _workspace(
                     tenant_id="11111111-1111-1111-1111-111111111111",
@@ -142,7 +142,7 @@ class TestWorkspaceSetDefault:
         assert config.default_workspace == "11111111-1111-1111-1111-111111111111"
 
     def test_set_default_workspace_by_tenant_id(self, runner, monkeypatch):
-        async def fake_get_available_workspaces(context=None):
+        async def fake_get_available_workspaces(context=None, *, identity=None):
             return [
                 _workspace(
                     tenant_id="22222222-2222-2222-2222-222222222222",
@@ -165,7 +165,7 @@ class TestWorkspaceSetDefault:
         assert "Default workspace set" in result.stdout
 
     def test_set_default_workspace_not_found(self, runner, monkeypatch):
-        async def fake_get_available_workspaces(context=None):
+        async def fake_get_available_workspaces(context=None, *, identity=None):
             return [
                 _workspace(
                     tenant_id="11111111-1111-1111-1111-111111111111",
@@ -187,7 +187,7 @@ class TestWorkspaceSetDefault:
         assert "not found" in result.stdout
 
     def test_set_default_workspace_ambiguous_type_lists_matching_choices(self, runner, monkeypatch):
-        async def fake_get_available_workspaces(context=None):
+        async def fake_get_available_workspaces(context=None, *, identity=None):
             return [
                 _workspace(
                     tenant_id="11111111-1111-1111-1111-111111111111",
@@ -227,7 +227,7 @@ class TestWorkspaceSetDefault:
         assert "workspace: personal" not in result.stdout
 
     def test_set_default_workspace_no_workspaces(self, runner, monkeypatch):
-        async def fake_get_available_workspaces(context=None):
+        async def fake_get_available_workspaces(context=None, *, identity=None):
             return []
 
         monkeypatch.setattr(

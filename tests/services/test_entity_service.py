@@ -381,6 +381,9 @@ async def test_delete_entity_removes_search_and_vector_state(
         else PgVectorIndex(repository.session_maker, scope)
     )
     repository._vector_tables_initialized = False
+    # An explicit rebuild is the only path allowed to recreate storage at the new
+    # dimensions; startup no longer drops vectors built for another model (#2365).
+    await repository.rebuild_mismatched_vector_storage()
     await search_service.init_search_index()
 
     entity = await entity_service_with_search.create_entity(
@@ -2397,3 +2400,27 @@ async def test_path_link_that_climbs_out_of_the_project_is_not_a_relation(
 
     assert created is True
     assert [relation.to_name for relation in entity.relations] == ["../../Inside.md"]
+
+
+@pytest.mark.asyncio
+async def test_same_note_fragment_links_are_not_indexed_as_relations(
+    entity_service: EntityService,
+    project_config: ProjectConfig,
+):
+    """Same-note fragment links are prose, and their neighbours keep their edges (#2367)."""
+    content = "See [[#Heading]] and [[#^block-id|the block]] and [[Other Note#Section]]"
+    entity, created = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="Fragments",
+            directory="notes",
+            note_type="note",
+            content=content,
+        )
+    )
+
+    assert created is True
+    assert [relation.to_name for relation in entity.relations] == ["Other Note#Section"]
+
+    written = (project_config.home / entity.file_path).read_text()
+    for wikilink in ("[[#Heading]]", "[[#^block-id|the block]]", "[[Other Note#Section]]"):
+        assert wikilink in written

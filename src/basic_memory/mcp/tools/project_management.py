@@ -298,14 +298,12 @@ async def list_memory_projects(
     if is_factory_mode():
         workspace_index = await ensure_workspace_project_index(context=context)
         merged = _merge_workspace_projects(None, workspace_index.entries)
-        default_project = next(
-            (
-                entry.project.name
-                for entry in workspace_index.entries
-                if entry.workspace.is_default and entry.project.is_default
-            ),
-            None,
-        )
+        # Trigger: the cloud app lists a person's projects.
+        # Why: there is no local preference here to report, and a workspace or
+        #   project `is_default` flag is another client's state, so inferring one
+        #   would present an implicit DB preference as the user's default.
+        # Outcome: `default_project` is null until a client selects one explicitly.
+        default_project = None
         if output_format == "json":
             return _format_project_list_json(merged, default_project, constrained_project)
         if constrained_project:
@@ -779,7 +777,8 @@ async def delete_project(
         cloud_routed = _routes_to_cloud(workspace_id)
         files_deleted = delete_notes or cloud_routed
 
-        # The API refuses some deletes (the default project, for one).
+        # A refused delete is an error the tool reports; a default project is no
+        # longer one of them, since no automatic replacement exists.
         with api_refusals(output_format):
             status_response = await project_client.delete_project(
                 target_project.external_id, delete_notes=files_deleted

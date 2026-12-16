@@ -18,6 +18,7 @@ from basic_memory.repository.litellm_provider import LiteLLMEmbeddingProvider
 from basic_memory.repository.semantic_errors import (
     SemanticDependenciesMissingError,
     SemanticEmbeddingTransientError,
+    SemanticEmbeddingInputTooLongError,
 )
 from typing import Any
 
@@ -639,6 +640,19 @@ async def test_litellm_provider_classifies_transient_status_codes(embedding_erro
 
     with pytest.raises(SemanticEmbeddingTransientError, match="text-embedding-3-small"):
         await provider.embed_query("offline query")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "embedding_error_endpoint", [(400, "maximum context length is 512 tokens")], indirect=True
+)
+async def test_litellm_rejects_overlong_input(embedding_error_endpoint: str):
+    pytest.importorskip("litellm")
+    provider = LiteLLMEmbeddingProvider(
+        dimensions=3, api_key="test-key", api_base=embedding_error_endpoint
+    )
+    with pytest.raises(SemanticEmbeddingInputTooLongError):
+        await provider.embed_documents(["long document"])
 
 
 @pytest.mark.asyncio

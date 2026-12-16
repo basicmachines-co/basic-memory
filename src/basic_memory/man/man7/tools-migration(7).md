@@ -112,9 +112,9 @@ JSON result with `--json`.
 | `bm tail` | removed; use `bm tool recent` |
 | `--plain`, Rich tables, JSON when piped | removed; text result by default, `--json` for JSON |
 | `--project-id UUID` | `--project UUID` |
-| no `--project` with several projects: refused | the configured default project |
-| `<project>/path` routes to that project by itself | pass `--project <project>`; a prefix naming another project is refused |
-| `bm ls /` lists the projects | lists the default project's root; `bm project list` lists projects |
+| no `--project` with several projects: refused | the configured default project, or a selection error when none is configured |
+| `<project>/path` routes to that project by itself | pass `--project <project>`; the whole path is inside it, so drop the prefix: a leading folder is a folder, even one named like the project |
+| `bm ls /` lists the projects | lists the named or default project's root; `bm project list` lists projects |
 | `bm cat --lines` with `--no-frontmatter` counts body lines | `--lines` always counts the whole file, frontmatter included; `--frontmatter` applies to whole-note reads |
 | `bm head --frontmatter/--no-frontmatter` | removed; `head` reads lines 1-N of the file |
 | `bm grep -C/--context-lines N` | `bm grep -C/--lines N` |
@@ -123,6 +123,33 @@ JSON result with `--json`.
 | (new) `bm ls --glob`, `--sort` | `bm_list`'s file-name glob and order |
 | `ls`/`find`/`tree` `--page-size` up to 200 | 1-100; `tree` defaults to 100 |
 | `bm find --fields` hit rows rendered as a table | `bm_find`'s text result |
+
+## PATH ROUTING
+
+A supplied `project` — by name, `workspace/project`, or external UUID — settles
+the call, and the whole path is inside that project. Nothing strips a prefix,
+infers a project from the path, or refuses one as conflicting. A leading folder
+is always a folder, even when it spells the selected project or another
+project's name. Callers that relied on the prefix being stripped must drop it,
+**especially on writes**, where a redundant prefix creates a nested folder and
+doubles the permalink.
+
+| Call | Before | Now |
+| --- | --- | --- |
+| `bm_read(project="main", identifier="main/docs/note.md")` | read `docs/note.md` | reads the nested folder `main/docs/note.md` |
+| `bm_write(project="main", identifier="main/notes/x.md")` | wrote `notes/x.md` | creates `main/notes/x.md` inside project main (permalink `main/main/notes/x`); drop the prefix |
+| `bm_move(project="main", destination="other/plan.md")` | refused when a project `other` existed | moves into the folder `other`; use `destination_project` to cross projects |
+| `bm_read(project="main", identifier="main/docs/note.md")` when only `docs/note.md` exists | read the shorter note | `NOT_FOUND` — a file path never falls back to a shorter one; `bm_edit`, `bm_move` and `bm_delete` refuse with it too |
+| `bm_context(project="main", identifier="main/graph/*")` with project prefixes on | matched `graph/root.md` | matches the nested folder `main/graph/`; the pattern is inside the project, so it carries the prefix once |
+
+A file path with an extension is read as that path and nothing else, so a
+missing one is `NOT_FOUND` rather than a different note. A `memory://` URL is
+still a stored-permalink identity, and an extension-free qualified identifier
+(`main/docs/note`, with `project="main"`) still resolves by its stored permalink,
+because that permalink names exactly one note.
+
+Without `project`, a leading segment that names a project you can address still
+selects it — that is the omitted-project route the search tools keep.
 
 ## SEE ALSO
 

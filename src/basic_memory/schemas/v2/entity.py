@@ -1,7 +1,7 @@
 """V2 entity and project schemas with ID-first design."""
 
 from datetime import datetime
-from typing import Dict, List, Literal, Optional
+from typing import Annotated, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
@@ -35,6 +35,14 @@ class EntityResolveRequest(BaseModel):
     strict: bool = Field(
         False,
         description="If True, only exact matches are allowed (no fuzzy search fallback)",
+    )
+    literal_path: bool = Field(
+        False,
+        description=(
+            "If True, an identifier that names a file is that path inside the target "
+            "project and nothing else: a missing 'main/docs/note.md' is not found, "
+            "rather than resolving the shorter 'docs/note.md' or its permalink"
+        ),
     )
 
 
@@ -93,6 +101,99 @@ class LinkResolveResponse(BaseModel):
     title: str = Field(..., description="Resolved entity title")
     resolution_method: Literal["external_id", "permalink", "title", "path", "search"] = Field(
         ..., description="How the wikilink was resolved"
+    )
+
+
+# A batch resolves every target from one shared session, so it stays small enough that
+# one request cannot hold a connection for an unbounded time.
+MAX_LINK_RESOLVE_BATCH = 100
+
+
+class LinkResolveBatchTarget(BaseModel):
+    """One wikilink to resolve inside a batch request.
+
+    Same limits as ``LinkResolveRequest``, plus no ``strict`` field: every target is
+    strict, because a batch answers a whole page of links and must not guess.
+    """
+
+    identifier: str = Field(
+        ...,
+        description="Wikilink or identifier to resolve from the source project",
+        min_length=1,
+        max_length=500,
+    )
+    source_path: Optional[str] = Field(
+        None,
+        description="Path of the source note within the route project",
+        max_length=500,
+    )
+
+
+class LinkResolveBatchRequest(BaseModel):
+    """Request to resolve many wikilinks from one explicit source project.
+
+    Targets are answered in request order, and a repeated target is legal: callers
+    paste note bodies that link the same note more than once.
+    """
+
+    targets: List[LinkResolveBatchTarget] = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_LINK_RESOLVE_BATCH,
+        description="Wikilinks to resolve, at most MAX_LINK_RESOLVE_BATCH, in answer order",
+    )
+
+
+class LinkResolveBatchResolved(BaseModel):
+    """One target the batch resolved."""
+
+    status: Literal[200] = 200
+    identifier: str = Field(..., description="The target's identifier, echoed back")
+    source_path: Optional[str] = Field(
+        None, description="The target's source path within the route project, echoed back"
+    )
+    link: LinkResolveResponse
+
+
+class LinkResolveBatchMissing(BaseModel):
+    """One target that resolved to nothing."""
+
+    status: Literal[404] = 404
+    identifier: str = Field(..., description="The target's identifier, echoed back")
+    source_path: Optional[str] = Field(
+        None, description="The target's source path within the route project, echoed back"
+    )
+    detail: str = Field(..., description="Why the target is missing, as the single route says it")
+
+
+class LinkResolveBatchAmbiguous(BaseModel):
+    """One target whose name matches several notes."""
+
+    status: Literal[409] = 409
+    identifier: str = Field(..., description="The target's identifier, echoed back")
+    source_path: Optional[str] = Field(
+        None, description="The target's source path within the route project, echoed back"
+    )
+    detail: str = Field(..., description="Which notes are ambiguous, as the single route says it")
+
+
+type LinkResolveBatchItem = Annotated[
+    LinkResolveBatchResolved | LinkResolveBatchMissing | LinkResolveBatchAmbiguous,
+    Field(discriminator="status"),
+]
+
+
+class LinkResolveBatchResponse(BaseModel):
+    """The answer for every target, in request order and with duplicates kept.
+
+    Each item carries its own outcome, so one missing or ambiguous target leaves its
+    siblings unanswered for nothing. Hosted callers must separately authorize each
+    item's ``target_project_external_id`` before exposing target metadata.
+    """
+
+    items: List[LinkResolveBatchItem] = Field(
+        ...,
+        description="One item per request target, same length and order as ``targets``",
     )
 
 

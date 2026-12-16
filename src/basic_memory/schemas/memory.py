@@ -266,3 +266,11 @@ class GraphContext(BaseModel):
     page: Optional[int] = None
     page_size: Optional[int] = None
     has_more: bool = False
+    relations_pending: bool = Field(
+        default=False,
+        description=(
+            "True when an incoming link to a returned note is written but not yet "
+            "resolved, so a missing backlink is not proof that none exist. Retry "
+            "shortly; this is not pagination (has_more) or index readiness."
+        ),
+    )

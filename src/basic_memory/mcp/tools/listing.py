@@ -32,7 +32,8 @@ from basic_memory.schemas.directory import DirectoryListResponse, DirectorySortO
         "title, date and id. `project` is required; '/' lists its root. Discover projects "
         "with bm_project_list(). Filter files with `glob` "
         "and order them with `sort`. For a recursive search by name or frontmatter, use "
-        "bm_find."
+        "bm_find. `output_format='json'` returns nodes (each a folder or a file, with its "
+        "path, title and id), total, page, page_size and has_more."
     ),
     tags={"navigation", "notes"},
     annotations={
@@ -65,11 +66,12 @@ async def bm_list(
 ) -> str | dict[str, Any]:
     """List one directory level within the required project."""
     async with open_project_target(path, project, context, output_format=output_format) as target:
-        list_path = f"/{target.route.path}" if target.route.stripped else path
+        list_path = path
         listing = await DirectoryClient(target.client, target.project.external_id).list(
             list_path,
             depth=1,
             file_name_glob=glob,
+            include_directories=True,
             sort=sort,
             page=page,
             page_size=page_size,

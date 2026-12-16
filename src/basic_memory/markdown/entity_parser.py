@@ -12,6 +12,7 @@ import dateparser
 import frontmatter
 from loguru import logger
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
 from basic_memory.file_utils import build_post, file_created_timestamp
 from basic_memory.markdown.plugins import observation_plugin, relation_plugin
@@ -173,7 +174,7 @@ class EntityContent:
     relations: list[Relation] = field(default_factory=list)
 
 
-def parse(content: str) -> EntityContent:
+def parse(content: str, *, tokens: list[Token] | None = None) -> EntityContent:
     """Parse markdown content into EntityMarkdown."""
 
     # Parse content for observations and relations using markdown-it
@@ -181,7 +182,7 @@ def parse(content: str) -> EntityContent:
     relations = []
 
     if content:
-        for token in md.parse(content):
+        for token in md.parse(content) if tokens is None else tokens:
             # MarkdownIt owns link syntax, including escapes, reference links and
             # code exclusion. A Markdown link is recorded as the path its author
             # wrote; it resolves against the note's own path later, like any other
@@ -215,6 +216,44 @@ def parse(content: str) -> EntityContent:
 #     if isinstance(tags, (list, tuple)):
 #         return [str(t).strip() for t in tags if str(t).strip()]
 #     return [t.strip() for t in tags.split(",") if t.strip()]
+
+
+def classify_frontmatter(file_path: Path, content: str) -> tuple[str, FrontmatterState]:
+    """Apply identical input sanitation and YAML rules before a parse or move."""
+    from basic_memory.file_utils import (
+        ParseError,
+        has_frontmatter,
+        parse_frontmatter,
+        strip_bom,
+    )
+
+    content = strip_bom(content)
+
+    # PostgreSQL rejects null bytes (0x00) in text columns.
+    # Some markdown files (e.g. Claude agent definitions) contain embedded nulls.
+    content = content.replace("\x00", "")
+
+    # Parse frontmatter with proper error handling for malformed YAML.
+    # We use frontmatter.parse() instead of frontmatter.loads() because
+    # loads() does Post(content, handler, **metadata), which crashes when
+    # the YAML contains reserved keys like 'content' or 'handler'.
+    # See basic-memory-cloud#375.
+    # Classify before splitting. python-frontmatter strips a fenced block that
+    # is valid YAML but not a mapping (a bare scalar, a list) as if it were
+    # metadata, silently discarding its text; parse_frontmatter applies the
+    # rule every writer here enforces, so a block it rejects is body (#1451).
+    frontmatter_state: FrontmatterState = "absent"
+    if has_frontmatter(content):
+        try:
+            parse_frontmatter(content)
+            frontmatter_state = "present"
+        except ParseError as e:
+            logger.warning(
+                f"Failed to parse YAML frontmatter in {file_path}: {e}. "
+                f"Treating file as plain markdown without frontmatter."
+            )
+            frontmatter_state = "malformed"
+    return content, frontmatter_state
 
 
 class EntityParser:
@@ -303,39 +342,7 @@ class EntityParser:
         """
         # Strip BOM before parsing (can be present in files from Windows or certain sources)
         # See issue #452
-        from basic_memory.file_utils import (
-            ParseError,
-            has_frontmatter,
-            parse_frontmatter,
-            strip_bom,
-        )
-
-        content = strip_bom(content)
-
-        # PostgreSQL rejects null bytes (0x00) in text columns.
-        # Some markdown files (e.g. Claude agent definitions) contain embedded nulls.
-        content = content.replace("\x00", "")
-
-        # Parse frontmatter with proper error handling for malformed YAML.
-        # We use frontmatter.parse() instead of frontmatter.loads() because
-        # loads() does Post(content, handler, **metadata), which crashes when
-        # the YAML contains reserved keys like 'content' or 'handler'.
-        # See basic-memory-cloud#375.
-        # Classify before splitting. python-frontmatter strips a fenced block that
-        # is valid YAML but not a mapping (a bare scalar, a list) as if it were
-        # metadata, silently discarding its text; parse_frontmatter applies the
-        # rule every writer here enforces, so a block it rejects is body (#1451).
-        frontmatter_state: FrontmatterState = "absent"
-        if has_frontmatter(content):
-            try:
-                parse_frontmatter(content)
-                frontmatter_state = "present"
-            except ParseError as e:
-                logger.warning(
-                    f"Failed to parse YAML frontmatter in {file_path}: {e}. "
-                    f"Treating file as plain markdown without frontmatter."
-                )
-                frontmatter_state = "malformed"
+        content, frontmatter_state = classify_frontmatter(file_path, content)
         if frontmatter_state == "present":
             fm_metadata, fm_content = frontmatter.parse(content)
             post = build_post(fm_content, fm_metadata)
@@ -377,8 +384,13 @@ class EntityParser:
             semantic_setting is False
             or (isinstance(semantic_setting, str) and semantic_setting.lower() == "false")
         )
+        # Plugins annotate the same MarkdownIt heading tokens the section scan uses.
+        # Structural-only notes must keep using the plain parser, without plugins.
+        tokens = md.parse(post.content) if parse_semantics else None
         entity_content = (
-            parse(post.content) if parse_semantics else EntityContent(content=post.content)
+            parse(post.content, tokens=tokens)
+            if parse_semantics
+            else EntityContent(content=post.content)
         )
 
         # Extraction provenance comes from the validated source contract, not raw body syntax.
@@ -408,7 +420,7 @@ class EntityParser:
 
         # Sections are structural, not semantic: they index the body for range reads,
         # so the bm_parse_semantics opt-out above must not suppress them.
-        sections = scan_sections(post.content)
+        sections = scan_sections(post.content, tokens=tokens)
 
         # Canonical frontmatter timestamps describe note semantics. File times are
         # only compatibility fallbacks for notes that do not declare them.

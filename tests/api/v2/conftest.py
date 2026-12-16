@@ -8,12 +8,8 @@ import pytest_asyncio
 from fastapi import FastAPI
 from httpx import AsyncClient, ASGITransport
 
-from basic_memory.deps import get_app_config, get_engine_factory
-from basic_memory.deps.services import (
-    get_entity_vector_sync_scheduler,
-    get_relation_resolution_scheduler,
-)
 from basic_memory.models import Project
+from app_state_overrides import install_test_app_state, override_app_state_attribute
 
 
 @pytest_asyncio.fixture
@@ -21,17 +17,8 @@ async def app(test_config, engine_factory, app_config) -> AsyncGenerator[FastAPI
     """Create FastAPI test application."""
     from basic_memory.api.app import app
 
-    previous_overrides = dict(app.dependency_overrides)
-    app.dependency_overrides[get_app_config] = lambda: app_config
-    app.dependency_overrides[get_engine_factory] = lambda: engine_factory
-    try:
+    with install_test_app_state(app, app_config=app_config, engine_factory=engine_factory):
         yield app
-    finally:
-        # Trigger: the FastAPI app is a module-level singleton shared across tests.
-        # Why: dependency overrides that capture a per-test engine can leak into
-        # later CLI/MCP tests and create connections outside fixture ownership.
-        # Outcome: each API test leaves the shared app exactly as it found it.
-        app.dependency_overrides = previous_overrides
 
 
 @pytest_asyncio.fixture
@@ -50,9 +37,10 @@ def vector_sync_scheduler_spy(app: FastAPI) -> Generator[list[dict[str, Any]], N
         def schedule_entity_vector_sync(self, *, entity_id: int, project_id: int) -> None:
             scheduled.append({"entity_id": entity_id, "project_id": project_id})
 
-    app.dependency_overrides[get_entity_vector_sync_scheduler] = lambda: VectorSyncSchedulerSpy()
-    yield scheduled
-    app.dependency_overrides.pop(get_entity_vector_sync_scheduler, None)
+    with override_app_state_attribute(
+        app, "entity_vector_sync_scheduler_override", VectorSyncSchedulerSpy()
+    ):
+        yield scheduled
 
 
 @pytest.fixture(autouse=True)
@@ -64,11 +52,10 @@ def relation_resolution_scheduler_spy(app: FastAPI) -> Generator[list[dict[str, 
         def schedule_relation_resolution(self, *, project_id: int) -> None:
             scheduled.append({"project_id": project_id})
 
-    app.dependency_overrides[get_relation_resolution_scheduler] = lambda: (
-        RelationResolutionSchedulerSpy()
-    )
-    yield scheduled
-    app.dependency_overrides.pop(get_relation_resolution_scheduler, None)
+    with override_app_state_attribute(
+        app, "relation_resolution_scheduler_override", RelationResolutionSchedulerSpy()
+    ):
+        yield scheduled
 
 
 @pytest.fixture

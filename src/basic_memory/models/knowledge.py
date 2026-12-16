@@ -519,6 +519,11 @@ class Observation(Base):
     tags: Mapped[Optional[list[str]]] = mapped_column(
         JSON, nullable=True, default=list, server_default="[]"
     )
+    # Legacy dates are seeded from their note on the next publication.
+    created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at_inferred: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # Legacy rows have no hash until their note next publishes its observations.
+    source_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     # Which of the note's same-identity observations this one is, in document order.
     # See `observation_permalink_tail` for why an ordinal is needed at all and why it is
     # stored rather than derived: `permalink` is read on *detached* instances, long after

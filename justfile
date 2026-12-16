@@ -7,6 +7,10 @@ PYTEST_SPLIT_FLAGS := env_var_or_default("BASIC_MEMORY_PYTEST_SPLIT_FLAGS", "")
 # Full suites run on every core. Postgres workers each get their own database
 # (tests/postgres_test_server.py). Set to "" to run a suite serially.
 PYTEST_XDIST_FLAGS := env_var_or_default("BASIC_MEMORY_PYTEST_XDIST_FLAGS", "-n auto")
+# Semantic suites spawn one pgvector testcontainer and one FastEmbed model per
+# xdist worker, so they stay serial unless a caller asks: CI passes "-n 2" after
+# warming the shared model cache once. Empty locally.
+PYTEST_SEMANTIC_XDIST_FLAGS := env_var_or_default("BASIC_MEMORY_PYTEST_SEMANTIC_XDIST_FLAGS", "")
 # Coverage is off for the test-* recipes. CI turns it on for its Python 3.14 jobs
 # with "--cov --cov-report= --cov-fail-under=0" and COVERAGE_CORE=sysmon, then combines every job's
 # data in one coverage job.
@@ -60,6 +64,13 @@ test-unit-sqlite *args:
 # them, and the Postgres integration suite covers MCP against Postgres end to end.
 POSTGRES_UNIT_EXCLUDES := "--exclude tests/mcp --exclude tests/cli"
 
+# CLI, agent and stdio transport integration suites are left out on Postgres: they drive
+# CliRunner, agent wiring and real subprocesses, none of which speak SQL, and the stdio
+# server's child environment carries no BASIC_MEMORY_TEST_POSTGRES so it runs SQLite
+# inside anyway. The SQLite job still runs them, and every DB, search, sync and
+# MCP-data integration test stays on Postgres.
+POSTGRES_INT_EXCLUDES := "--exclude test-int/cli --exclude test-int/test_pydantic_ai_capability.py --exclude test-int/mcp/test_note_changed_events_stdio.py"
+
 # Run unit tests against Postgres; e.g. just test-unit-postgres --splits 3 --group 1
 [positional-arguments]
 test-unit-postgres *args:
@@ -75,7 +86,7 @@ test-int-sqlite *args:
 # a killed process does not prove that the selected suite finished successfully.
 [positional-arguments]
 test-int-postgres *args:
-    BASIC_MEMORY_ENV=test BASIC_MEMORY_TEST_POSTGRES=1 uv run python scripts/run_tests.py test-int {{PYTEST_SPLIT_FLAGS}} "$@" -- -p pytest_mock -v {{PYTEST_COV_FLAGS}} {{PYTEST_XDIST_FLAGS}} {{PYTEST_FLAGS}} -m "not semantic and not benchmark"
+    BASIC_MEMORY_ENV=test BASIC_MEMORY_TEST_POSTGRES=1 uv run python scripts/run_tests.py test-int {{POSTGRES_INT_EXCLUDES}} {{PYTEST_SPLIT_FLAGS}} "$@" -- -p pytest_mock -v {{PYTEST_COV_FLAGS}} {{PYTEST_XDIST_FLAGS}} {{PYTEST_FLAGS}} -m "not semantic and not benchmark"
 
 # Run the named test files or directories for local iteration. Name the tests your
 # change touches; CI runs the full SQLite + Postgres matrix. There is no change-based
@@ -377,9 +388,12 @@ test-benchmark:
     BASIC_MEMORY_ENV=test uv run pytest -p pytest_mock -v --no-cov {{PYTEST_FLAGS}} -m benchmark tests test-int
 
 # Run semantic search quality benchmarks (all combos)
+# Callers that pass PYTEST_SEMANTIC_XDIST_FLAGS must warm the shared FastEmbed
+# cache serially first (CI does): two cold workers that download on first use
+# can leave a half-written snapshot the provider purges as corruption.
 [positional-arguments]
 test-semantic *args:
-    BASIC_MEMORY_ENV=test uv run python scripts/run_tests.py test-int/semantic {{PYTEST_SPLIT_FLAGS}} "$@" -- -p pytest_mock -v --no-cov {{PYTEST_FLAGS}} -m semantic
+    BASIC_MEMORY_ENV=test uv run python scripts/run_tests.py test-int/semantic {{PYTEST_SPLIT_FLAGS}} "$@" -- -p pytest_mock -v --no-cov {{PYTEST_FLAGS}} {{PYTEST_SEMANTIC_XDIST_FLAGS}} -m semantic
 
 # Run semantic benchmarks with JSON artifact output, then show report
 test-semantic-report:

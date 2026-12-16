@@ -46,7 +46,10 @@ SECTION_COMMANDS: frozenset[EditCommand] = frozenset(
         "'Decisions[1]', as bm_read takes it); set_metadata to merge `metadata` into the "
         "frontmatter without touching the body. `metadata` also merges with any other "
         "command. Pass `expected_checksum` (from bm_read) to edit only the revision you "
-        "read. A missing note is an error; create notes with bm_write."
+        "read. After a timeout or conflict, read again and check whether the edit landed. "
+        "Never blindly retry an append or prepend with a fresh checksum. A missing note is an error; create notes with bm_write. "
+        "`output_format='json'` returns command, action, title, permalink, file_path and "
+        "checksum (plus requested_file_path when the note landed in another spelling)."
     ),
     tags={"notes", WRITES_TAG},
     annotations={
@@ -62,7 +65,15 @@ async def bm_edit(
     identifier: NoteIdentifier,
     command: Annotated[
         EditCommand,
-        Field(validation_alias=AliasChoices("command", "operation"), description="The edit."),
+        Field(
+            validation_alias=AliasChoices("command", "operation"),
+            description=(
+                "The edit: append or prepend `content`; find_replace `find_text` with "
+                "`content`; replace_section, insert_before_section or "
+                "insert_after_section around `section`; set_metadata to merge "
+                "`metadata` into the frontmatter."
+            ),
+        ),
     ],
     content: Annotated[
         str | None,

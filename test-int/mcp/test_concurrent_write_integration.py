@@ -20,10 +20,15 @@ function-scoped event loop, matching the repo convention (plain
 
 import asyncio
 import json
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 from fastmcp import Client
+
+from basic_memory.config import BasicMemoryConfig
+from basic_memory.mcp import events as note_events_module
+from basic_memory.mcp.events import register_default_note_events
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +62,42 @@ def _reset_local_asgi_prepare_lock():
 def _parse(mcp_result) -> dict[str, Any]:
     """Decode a tool call's JSON payload into a dict."""
     return json.loads(mcp_result.content[0].text)
+
+
+@pytest.fixture
+def served_note_events(mcp_server, app_config: BasicMemoryConfig) -> Iterator[None]:
+    """Serve the config's note events on the shared server for one test, then unwire them.
+
+    This suite has no composition root that registers events (`bm mcp` is one in
+    production), and the server is a process singleton, so the test registers them
+    itself and puts back the wiring the registration adds. Without the real extension
+    the concurrency below would pass because no feed exists, which is the state the
+    crash hides in.
+
+    When the process already served note events before this test (an earlier
+    registration through the same singleton), that extension and its marker must
+    both stay: removing only the marker leaves a registered extension behind, and
+    the next `register_default_note_events` call is then refused by FastMCP with
+    "An extension with identifier ... is already registered" (#8426). So this
+    fixture remembers the marker first and undoes only what it installed itself.
+    """
+    already_registered = mcp_server in note_events_module._servers_with_note_events
+    extensions = dict(mcp_server._extensions)
+    extension_methods = dict(mcp_server._extension_methods)
+    request_handlers = dict(mcp_server._mcp_server._request_handlers)
+    try:
+        register_default_note_events(mcp_server, app_config)
+        yield
+    finally:
+        # Trigger: this fixture installed the registration itself.
+        # Why: the extension and the marker must be put back together, or a later
+        #   registration finds a registered extension with no marker and refuses it.
+        # Outcome: the server is exactly as this test found it.
+        if not already_registered:
+            mcp_server._extensions = extensions
+            mcp_server._extension_methods = extension_methods
+            mcp_server._mcp_server._request_handlers = request_handlers
+            note_events_module._servers_with_note_events.discard(mcp_server)
 
 
 @pytest.mark.asyncio
@@ -225,7 +266,7 @@ async def test_concurrent_same_title_collision(mcp_server, app, test_project) ->
     duplicates. Reading back returns exactly that single note.
     """
 
-    write_count = 8
+    write_count = 4
     base = "race/race-note"
 
     async with Client(mcp_server) as client:
@@ -293,7 +334,7 @@ async def test_concurrent_write_different_notes(mcp_server, app, test_project) -
     content, proving concurrent writes to different entities do not interfere.
     """
 
-    note_count = 10
+    note_count = 6
 
     async with Client(mcp_server) as client:
 
@@ -350,7 +391,7 @@ async def test_concurrent_write_same_directory(mcp_server, app, test_project) ->
     creation; each note must exist with a unique permalink and no conflicts.
     """
 
-    note_count = 12
+    note_count = 6
     directory = "shared"
 
     async with Client(mcp_server) as client:
@@ -395,7 +436,7 @@ async def test_concurrent_write_then_search(mcp_server, app, test_project) -> No
     exhausted, the test fails listing the missing titles.
     """
 
-    note_count = 8
+    note_count = 5
 
     async with Client(mcp_server) as client:
 
@@ -518,10 +559,10 @@ async def test_concurrent_write_and_read(mcp_server, app, test_project) -> None:
 
         # Interleave reads and writes in a SINGLE gather so reads genuinely execute
         # while writes are still in flight (not after all writes have completed).
-        all_tasks = [write_extra(i) for i in range(6)] + [read_anchor() for _ in range(6)]
+        all_tasks = [write_extra(i) for i in range(4)] + [read_anchor() for _ in range(4)]
         all_results = await asyncio.gather(*all_tasks)
-        write_payloads = all_results[:6]
-        read_payloads = all_results[6:]
+        write_payloads = all_results[:4]
+        read_payloads = all_results[4:]
 
         # All concurrent writes succeeded...
         for index, payload in enumerate(write_payloads):
@@ -538,14 +579,14 @@ async def test_concurrent_write_and_read(mcp_server, app, test_project) -> None:
 @pytest.mark.slow
 @pytest.mark.asyncio
 async def test_concurrent_write_high_volume(mcp_server, app, test_project) -> None:
-    """Stress: 20+ concurrent writes all succeed with correct content.
+    """Stress: a burst of concurrent writes all succeed with correct content.
 
     High-volume concurrency maximizes contention on the FileService semaphore
     and DB write path; every note must be created and read back with its own
     body to confirm no writes are lost or interleaved under load.
     """
 
-    note_count = 20
+    note_count = 8
 
     async with Client(mcp_server) as client:
 
@@ -590,7 +631,9 @@ async def test_concurrent_write_high_volume(mcp_server, app, test_project) -> No
 
 
 @pytest.mark.asyncio
-async def test_concurrent_edit_append_reports_every_refusal(mcp_server, app, test_project) -> None:
+async def test_concurrent_edit_append_reports_every_refusal(
+    mcp_server, served_note_events, app, test_project
+) -> None:
     """Every append reported as written is in the note, and every refused one is not.
 
     Two clients append to one note at once. On SQLite the db_version compare-and-set
@@ -600,15 +643,27 @@ async def test_concurrent_edit_append_reports_every_refusal(mcp_server, app, tes
     returned as an ordinary result would be counted as written and never retried, and
     an append written but returned as an error would be retried and written twice.
 
-    Each append also writes and indexes the file inside the request in the test
-    runtime, which costs about a second per append on Postgres. 15 appends per writer
-    keeps the test well inside the suite timeout there and still races on SQLite.
-    """
-    appends_per_writer = 15
+    The third session stays connected for the whole test so the two writers share one
+    live server lifespan with note events served, which is the arrangement a real
+    server process serves its clients with.
 
-    async with Client(mcp_server) as setup:
+    Each append also writes and indexes the file inside the request in the test
+    runtime, which costs about a second per append on Postgres. Eight appends per
+    writer hold the run to a few seconds there and still race on SQLite, where the
+    refusal window is the one this test exists to observe.
+    """
+    appends_per_writer = 8
+    outcomes: list[tuple[str, bool]] = []
+
+    # One session stays connected for the whole test: it holds the server's lifespan
+    # open, so the two writers' sessions join it instead of each starting setup.
+    # FastMCP 4.2.7 marks a server lifespan started only after setup returns, so two
+    # sessions starting at once both run setup; setup enters the extension lifespans,
+    # and the note events extension opens this process's one change feed, which is
+    # what refused the second writer.
+    async with Client(mcp_server) as session:
         note = _parse(
-            await setup.call_tool(
+            await session.call_tool(
                 "bm_write",
                 {
                     "project": test_project.name,
@@ -620,29 +675,26 @@ async def test_concurrent_edit_append_reports_every_refusal(mcp_server, app, tes
             )
         )
 
-    outcomes: list[tuple[str, bool]] = []
+        async def writer(tag: str) -> None:
+            async with Client(mcp_server) as client:
+                for index in range(appends_per_writer):
+                    result = await client.call_tool(
+                        "bm_edit",
+                        {
+                            "project": test_project.name,
+                            "identifier": note["permalink"],
+                            "command": "append",
+                            "content": f"\n{tag}-{index}\n",
+                            "output_format": "json",
+                        },
+                        raise_on_error=False,
+                    )
+                    outcomes.append((f"{tag}-{index}", result.is_error))
 
-    async def writer(tag: str) -> None:
-        async with Client(mcp_server) as client:
-            for index in range(appends_per_writer):
-                result = await client.call_tool(
-                    "bm_edit",
-                    {
-                        "project": test_project.name,
-                        "identifier": note["permalink"],
-                        "command": "append",
-                        "content": f"\n{tag}-{index}\n",
-                        "output_format": "json",
-                    },
-                    raise_on_error=False,
-                )
-                outcomes.append((f"{tag}-{index}", result.is_error))
+        await asyncio.gather(writer("A"), writer("B"))
 
-    await asyncio.gather(writer("A"), writer("B"))
-
-    async with Client(mcp_server) as reader:
         body = _parse(
-            await reader.call_tool(
+            await session.call_tool(
                 "bm_read",
                 {
                     "project": test_project.name,

@@ -18,9 +18,13 @@ import os
 from importlib import import_module
 from typing import Any
 
-from basic_memory.repository.embedding_provider import unit_normalized
+from basic_memory.repository.embedding_provider import (
+    is_input_length_rejection,
+    unit_normalized,
+)
 from basic_memory.repository.semantic_errors import (
     SemanticDependenciesMissingError,
+    SemanticEmbeddingInputTooLongError,
     SemanticEmbeddingTransientError,
 )
 
@@ -197,12 +201,19 @@ class LiteLLMEmbeddingProvider:
                 if input_type:
                     params["input_type"] = input_type
 
-                # Trigger: the hosted embedding endpoint is offline, overloaded, or slow.
-                # Why: raw LiteLLM exceptions surface as generic search failures, so
-                #      callers cannot tell a network outage from a bad query.
-                # Outcome: a typed transient error that the API maps to a retryable 503.
+                # Only input limits can be isolated by retrying a smaller batch.
+                # Outages keep the retryable error used by the API.
                 try:
                     response = await litellm.aembedding(**params)
+                except (litellm.ContextWindowExceededError, litellm.BadRequestError) as exc:
+                    if not (
+                        isinstance(exc, litellm.ContextWindowExceededError)
+                        or is_input_length_rejection(exc)
+                    ):
+                        raise
+                    raise SemanticEmbeddingInputTooLongError(
+                        f"Embedding input too long for model {self.model_name!r}."
+                    ) from exc
                 except (
                     litellm.Timeout,
                     litellm.APIConnectionError,

@@ -116,8 +116,20 @@ async def index(
 class SignedInPerson:
     """Attribute every write to one signed-in person, as a hosted runtime does.
 
-    The origin stays unknown (no actor kind or name), like a write from the web app.
+    The origin stays unknown (no actor kind or name), like a write from the web app,
+    unless the test names one.
     """
+
+    def __init__(
+        self,
+        *,
+        author: str | None = None,
+        actor_kind: str | None = None,
+        actor_name: str | None = None,
+    ) -> None:
+        self.author = author
+        self.actor_kind = actor_kind
+        self.actor_name = actor_name
 
     def resolve_mutation_actor(
         self,
@@ -126,21 +138,31 @@ class SignedInPerson:
         requested: NoteContentMutationActorContext,
     ) -> NoteContentMutationActorContext:
         return NoteContentMutationActorContext(
-            user_profile_id=SIGNED_IN_USER_ID, source=requested.source
+            user_profile_id=SIGNED_IN_USER_ID,
+            source=requested.source,
+            actor_kind=self.actor_kind,
+            actor_name=self.actor_name,
+            author=self.author,
         )
 
 
-@pytest.fixture
-def signed_in(app: FastAPI) -> None:
+def sign_in(app: FastAPI, person: SignedInPerson | None = None) -> None:
+    """Resolve every mutation through `person`, as a hosted runtime does."""
+
     # FastAPI reads the override's parameters through __wrapped__, so the real
     # dependency's wiring still builds the service this override decorates.
     @functools.wraps(get_note_content_mutation_service)
     async def attributed_service(**dependencies: Any) -> NoteContentMutationService:
         service = await get_note_content_mutation_service(**dependencies)
-        service.actor_resolver = SignedInPerson()
+        service.actor_resolver = person or SignedInPerson()
         return service
 
     app.dependency_overrides[get_note_content_mutation_service] = attributed_service
+
+
+@pytest.fixture
+def signed_in(app: FastAPI) -> None:
+    sign_in(app)
 
 
 # --- Delivery ---
@@ -503,6 +525,40 @@ async def test_a_signed_in_write_carries_the_persons_user_id(client, test_projec
     assert event.data["user_id"] == str(SIGNED_IN_USER_ID)
     # The person is known even when the write's origin is not.
     assert event.data["actor"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_signed_in_write_names_the_person(client, test_project, app):
+    sign_in(app, SignedInPerson(author="Ada Lovelace"))
+    arguments = {"project": test_project.name}
+    async with events_client() as mcp_client:
+        start = await poll(mcp_client, arguments, None)
+        await write(mcp_client, identifier="notes/a.md", content="# A", project=test_project.name)
+        [event] = await poll_until(mcp_client, arguments, start.cursor, 1)
+
+    # A web or OAuth write has no agent origin, so the trusted label makes the actor.
+    assert event.data["actor"] == {"kind": "user", "name": "Ada Lovelace"}
+    assert event.data["author"] == "Ada Lovelace"
+    assert event.data["user_id"] == str(SIGNED_IN_USER_ID)
+
+
+@pytest.mark.asyncio
+async def test_an_agent_write_keeps_its_origin_and_carries_the_author_beside_it(
+    client, test_project, app
+):
+    sign_in(
+        app, SignedInPerson(author="Member via Key", actor_kind="agent", actor_name="board-key")
+    )
+    arguments = {"project": test_project.name}
+    async with events_client() as mcp_client:
+        start = await poll(mcp_client, arguments, None)
+        await write(mcp_client, identifier="notes/a.md", content="# A", project=test_project.name)
+        [event] = await poll_until(mcp_client, arguments, start.cursor, 1)
+
+    # A composite API-key label is shown whole: the origin keeps its own kind and name.
+    assert event.data["actor"] == {"kind": "agent", "name": "board-key"}
+    assert event.data["author"] == "Member via Key"
+    assert event.data["user_id"] == str(SIGNED_IN_USER_ID)
 
 
 # --- What the server offers ---

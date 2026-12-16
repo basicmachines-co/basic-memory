@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import re
 
 from markdown_it import MarkdownIt
+from markdown_it.token import Token
 
 # Path segments join on "/" for storage and for the split form of a selector.
 # A heading whose own text contains "/" stays addressable: _match_sections tries
@@ -116,7 +117,10 @@ class _ScannedHeading:
 
 def _scan_headings(body: str) -> list[_ScannedHeading]:
     """Collect heading levels, inline text, and 0-indexed start lines in order."""
-    tokens = _md.parse(body)
+    return _headings_from_tokens(_md.parse(body))
+
+
+def _headings_from_tokens(tokens: list[Token]) -> list[_ScannedHeading]:
     headings: list[_ScannedHeading] = []
     for index, token in enumerate(tokens):
         if token.type != "heading_open" or token.map is None:
@@ -134,7 +138,7 @@ def _scan_headings(body: str) -> list[_ScannedHeading]:
     return headings
 
 
-def scan_sections(body: str) -> tuple[MarkdownSection, ...]:
+def scan_sections(body: str, *, tokens: list[Token] | None = None) -> tuple[MarkdownSection, ...]:
     """Scan a frontmatter-stripped note body into its heading-bounded sections.
 
     The scan is pure and deterministic over the exact string given: read paths
@@ -144,7 +148,7 @@ def scan_sections(body: str) -> tuple[MarkdownSection, ...]:
     if not body:
         return ()
 
-    headings = _scan_headings(body)
+    headings = _scan_headings(body) if tokens is None else _headings_from_tokens(tokens)
     if not headings:
         return ()
 

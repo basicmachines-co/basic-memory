@@ -87,7 +87,12 @@ async def search_scope(
             # Outcome: probe one row past the page and report a lower bound, marked
             #   inexact: rows at this offset prove offset + len(results) exist; an
             #   empty page proves nothing about the offset it skipped, so it reports 0.
-            results = await service.search(query, limit=page_size + 1, offset=offset)
+            # The probe row is sliced away below, so retrieval hydrates preview text
+            #   for the page_size rows that are returned and not for the probe (#1746).
+            #   Reads, ranking and offsets are unchanged: it is still one row too many.
+            results = await service.search(
+                query, limit=page_size + 1, offset=offset, display_limit=page_size
+            )
             has_more = len(results) > page_size
             results = results[:page_size]
             total = offset + len(results) if results else 0

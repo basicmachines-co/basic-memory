@@ -241,6 +241,19 @@ def parse_relation_type(content: str) -> str | None:
     return before_link
 
 
+def is_same_note_link(link_body: str) -> bool:
+    """Whether a wikilink body is an Obsidian same-note reference.
+
+    # Trigger: the body starts with `#` after its surrounding spaces are gone.
+    # Why: `[[#Heading]]`, `[[#^block-id]]` and their aliased spellings name a
+    #   heading or block inside the note that writes them, so an edge for one
+    #   would point at a target no index pass can ever create (#2367).
+    # Outcome: the link stays authored Markdown and mints no relation, while
+    #   `[[Note#Heading]]`, `[[Note#^block]]` and `[[Note|Alias]]` are unchanged.
+    """
+    return link_body.strip().startswith("#")
+
+
 def is_explicit_relation(token: Token) -> bool:
     """Check if token looks like our relation format."""
     if token.type != "inline":  # pragma: no cover
@@ -266,8 +279,9 @@ def _parse_explicit_relation(
     if start == -1 or end == -1:
         return None
 
-    target = normalize_project_reference(source_content[start + 2 : end].strip())
-    if not target:
+    link_body = source_content[start + 2 : end].strip()
+    target = normalize_project_reference(link_body)
+    if not target or is_same_note_link(link_body):
         return None
 
     # Trigger: text follows the target that is not a single parenthesized context.
@@ -363,8 +377,9 @@ def parse_inline_relations(content: str, source_content: str | None = None) -> L
             # No matching ]] found
             break
 
-        target = normalize_project_reference(source_content[start + 2 : end].strip())
-        if target:
+        link_body = source_content[start + 2 : end].strip()
+        target = normalize_project_reference(link_body)
+        if target and not is_same_note_link(link_body):
             relations.append({"type": "links_to", "target": target, "context": None})
 
         start = end + 2
@@ -385,12 +400,7 @@ def observation_plugin(md: MarkdownIt) -> None:
         # don't get parsed as observations with category `!info`.
         blockquote_depth = 0
 
-        for idx in range(len(tokens)):
-            token = tokens[idx]
-
-            # Initialize meta for all tokens
-            token.meta = token.meta or {}
-
+        for idx, token in enumerate(tokens):
             if token.type == "blockquote_open":
                 blockquote_depth += 1
                 continue
@@ -403,8 +413,14 @@ def observation_plugin(md: MarkdownIt) -> None:
             if blockquote_depth > 0:
                 continue
 
-            # Parse observations in list items
-            if token.type == "inline" and is_observation(token):
+            # Markdown-it also emits inline tokens for headings and ordinary prose.
+            # Only the opening paragraph of a list item can introduce a fact.
+            if (
+                idx >= 2
+                and tokens[idx - 2].type == "list_item_open"
+                and tokens[idx - 1].type == "paragraph_open"
+                and is_observation(token)
+            ):
                 obs = parse_observation(token)
                 if obs["content"]:  # Only store if we have content
                     token.meta["observation"] = obs

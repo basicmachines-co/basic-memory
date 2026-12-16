@@ -407,7 +407,14 @@ class BasicMemory(AbstractCapability[Any]):
         # Reads happen here, before the run starts, so a missing or oversized
         # reference fails the run before the model is called.
         run = copy(self)
-        run._context_parts = [await self.brief(), *await self.read_references()]
+        # Trigger: the brief's searches and each reference read are separate calls.
+        # Why: `_call` enters the toolset per call, and outside an open toolset each
+        #      entry is a new MCP connection: a discovery and a tools listing every
+        #      time, a round trip each to a remote server.
+        # Outcome: holding the toolset open here makes the calls inside share one
+        #      connection (MCPToolset counts nested entries).
+        async with self.toolset:
+            run._context_parts = [await self.brief(), *await self.read_references()]
         run._instructions = self.guidance()
         return run
 

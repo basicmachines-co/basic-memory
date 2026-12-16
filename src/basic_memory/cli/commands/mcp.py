@@ -11,6 +11,7 @@ from loguru import logger
 from basic_memory.cli.app import app
 from basic_memory.cli.auto_update import AutoUpdateResult, AutoUpdateStatus, run_auto_update
 from basic_memory.config import ConfigManager, init_mcp_logging
+from basic_memory.project_constraint import PROJECT_CONSTRAINT_ENV, STRICT_PROJECT_ENV
 
 
 class _DeferredMcpServer:
@@ -64,6 +65,14 @@ def mcp(
     port: int = typer.Option(8000, help="Port for HTTP transports"),
     path: str = typer.Option("/mcp", help="Path prefix for streamable-http transport"),
     project: Optional[str] = typer.Option(None, help="Restrict MCP server to single project"),
+    strict_project: bool = typer.Option(
+        False,
+        "--strict-project",
+        help=(
+            "Refuse any project selector that is not provably the pinned project "
+            "instead of applying the pin silently (requires --project)"
+        ),
+    ),
 ):  # pragma: no cover
     """Run the MCP server with configurable transport options.
 
@@ -78,6 +87,15 @@ def mcp(
     Note: This command is available regardless of cloud mode setting.
     Users who have cloud mode enabled can still use local MCP for Claude Code
     and Claude Desktop while using cloud MCP for web and mobile access.
+
+    With --project, every call uses that project even when it names another one.
+    Add --strict-project to refuse the mismatch instead, before any read or write:
+
+        basic-memory mcp --project main --strict-project
+
+    The pin also decides a call that omits project, so a client reaches another
+    project by restarting the server pinned to it (--project <that project>),
+    or with no --project at all.
     """
     # --- Routing setup ---
     # Trigger: MCP server command invocation.
@@ -111,6 +129,14 @@ def mcp(
     init_mcp_logging()
 
     # Validate and set project constraint if specified
+    # Trigger: --strict-project was passed without --project.
+    # Why: strict selection only means something beside a pin; ignoring the flag
+    #   would start an unpinned server the caller believes is strict.
+    # Outcome: exit 1 with the requirement spelled out, before the server starts.
+    if strict_project and not project:
+        typer.echo("--strict-project requires --project NAME.", err=True)
+        raise typer.Exit(1)
+
     if project:
         config_manager = ConfigManager()
         project_name, _ = config_manager.get_project(project)
@@ -119,7 +145,13 @@ def mcp(
             raise typer.Exit(1)
 
         # Set env var with validated project name
-        os.environ["BASIC_MEMORY_MCP_PROJECT"] = project_name
+        os.environ[PROJECT_CONSTRAINT_ENV] = project_name
+        # Trigger: --strict-project was passed beside a valid pin.
+        # Why: the MCP tools read their configuration from the environment, not
+        #   from this command's arguments.
+        # Outcome: a selector that is not provably the pin is refused, not applied.
+        if strict_project:
+            os.environ[STRICT_PROJECT_ENV] = "true"
         logger.info(f"MCP server constrained to project: {project_name}")
 
     def _run_background_auto_update() -> None:

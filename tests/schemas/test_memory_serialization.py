@@ -617,3 +617,26 @@ class TestV018BackwardCompatContract:
         assert result["related_results"][0]["entity_id"] == 1
         assert result["related_results"][0]["from_entity_id"] == 1
         assert result["related_results"][0]["to_entity_id"] == 2
+
+
+class TestRelationsPendingCompatibility:
+    """`relations_pending` is additive: absent input stays valid, output always carries it."""
+
+    def test_defaults_false_and_survives_a_v_0_18_shaped_payload(self):
+        graph = GraphContext(results=[], metadata=MemoryMetadata(depth=1))
+        assert graph.model_dump()["relations_pending"] is False
+
+        # A v0.18 response has no such key; it must still parse, with the flag off.
+        legacy = {
+            "results": [],
+            "metadata": {"depth": 1},
+            "page": 1,
+            "page_size": 10,
+            "has_more": False,
+        }
+        restored = GraphContext.model_validate(legacy)
+        assert restored.relations_pending is False
+
+        # And the flag is its own field, never folded into pagination.
+        assert restored.has_more is False
+        assert GraphContext.model_validate({**legacy, "relations_pending": True}).relations_pending

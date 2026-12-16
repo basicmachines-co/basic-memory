@@ -46,7 +46,11 @@ from basic_memory.repository import NoteContentVersionConflict
 from basic_memory.repository.accepted_note_search_row import AcceptedNoteSearchRow
 from basic_memory.repository.note_file_vacate_repository import NoteFileVacateRepository
 from basic_memory.services.exceptions import EntityAlreadyExistsError
-from basic_memory.services.note_authorship import NoteAuthor, NoteAuthorship
+from basic_memory.services.note_authorship import (
+    NoteAuthor,
+    NoteAuthorship,
+    normalize_note_author,
+)
 from basic_memory.runtime.note_content import (
     RuntimeAcceptedNoteChange,
     RuntimeAcceptedNoteWriteConflictKind,
@@ -91,6 +95,8 @@ class AcceptedNoteMutationRejectKind(StrEnum):
     not_found = "not_found"
     unsupported_media_type = "unsupported_media_type"
     locked = "locked"
+    # The local filesystem refuses the note's destination (a permission failure).
+    forbidden = "forbidden"
 
     @property
     def http_status_code(self) -> int:
@@ -106,6 +112,8 @@ class AcceptedNoteMutationRejectKind(StrEnum):
                 return 415
             case AcceptedNoteMutationRejectKind.locked:
                 return 423
+            case AcceptedNoteMutationRejectKind.forbidden:
+                return 403
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,6 +338,8 @@ class AcceptedNoteMutationPreparer(
         session: AsyncSession | None = ...,
     ) -> list[str]: ...
 
+    async def verify_note_target_writable(self, file_path: RuntimeFilePath) -> None: ...
+
 
 class AcceptedNoteMutationPreparerFactory(Protocol):
     """Factory for Basic Memory prepare-only note semantics."""
@@ -370,9 +380,13 @@ class AcceptedNoteMutationDependencies:
     # Why: a DB-first create over a file that exists on disk but is not yet
     #   indexed would commit new DB/search rows while the file keeps old content;
     #   the next watcher pass then overwrites the DB with the stale file content,
-    #   silently losing the write. Cloud reconciles object storage during
-    #   materialization, so it keeps DB-first acceptance.
-    # Outcome: local creates reject the conflict up front (409) instead.
+    #   silently losing the write. A destination the process cannot write fails
+    #   the same way: the accept would commit bytes no file can ever carry.
+    #   Cloud reconciles object storage during materialization, so it keeps
+    #   DB-first acceptance.
+    # Outcome: gates both local-only guards before the accept — absent-on-create
+    #   (409) and a writable destination (403). False skips both, so no filesystem
+    #   is probed or written on a cloud runtime.
     verify_storage_absent_on_create: bool = False
 
 
@@ -431,6 +445,9 @@ async def record_accepted_project_note_change(
         actor_user_profile_id=actor.user_profile_id if actor is not None else None,
         actor_kind=actor.kind if actor is not None else None,
         actor_name=actor.name if actor is not None else None,
+        # The label the note's `updated_by` frontmatter carries. Only the runtime
+        # boundary that authenticated the person sets it; nothing here reads the note.
+        author=normalize_note_author(actor.author) if actor is not None else None,
     )
     await dependencies.project_repository.record_accepted_note_change(session, change)
     return change
@@ -897,6 +914,9 @@ async def _run_accepted_note_create(
         session=session,
         authorship=NoteAuthorship.for_write(request.actor.author, current_markdown=None),
     )
+    await reject_unwritable_accepted_note_target(
+        preparer, data.file_path, dependencies=dependencies
+    )
     prepared_write = apply_accepted_note_graph_policy(
         prepared_write,
         publish_graph_facts=request.publish_graph_facts,
@@ -1037,13 +1057,21 @@ async def _run_accepted_note_update(
             data=request.data,
             dependencies=dependencies,
         )
-    await reject_conflicting_accepted_note_file_path(
-        session,
-        project_id=project.id,
-        file_path=data.file_path,
-        allowed_entity_external_id=request.entity_external_id,
-        dependencies=dependencies,
-    )
+    # Trigger: the resolved path is exactly the one the refreshed entity already owns.
+    # Why: entity.file_path is unique per project (uix_entity_file_path_project), so a
+    #     lookup by that exact path can only find this entity, which the caller is
+    #     allowed to write; the conflict scan cannot reject and would be a wasted read
+    #     under the note lock. Any relocation, case variant or other path still scans.
+    # Outcome: unchanged-path PUTs skip the lookup; every other mutation keeps it.
+    unchanged_path = entity is not None and data.file_path == entity.file_path
+    if not unchanged_path:
+        await reject_conflicting_accepted_note_file_path(
+            session,
+            project_id=project.id,
+            file_path=data.file_path,
+            allowed_entity_external_id=request.entity_external_id,
+            dependencies=dependencies,
+        )
     if existing_file_path is not None and data.file_path != existing_file_path:
         await reject_equivalent_note_file_path_on_rename(
             session,
@@ -1167,6 +1195,12 @@ async def _run_accepted_note_update(
                 stamped_updated_by=authorship.updated_by if authorship is not None else None,
             )
 
+    # Both branches above prepared the accepted bytes; probe the resolved path
+    # here so a create-as-PUT and a replace/rename are both covered, and before
+    # any graph policy or persistence work.
+    await reject_unwritable_accepted_note_target(
+        preparer, data.file_path, dependencies=dependencies
+    )
     prepared_write = apply_accepted_note_graph_policy(
         prepared_write,
         publish_graph_facts=request.publish_graph_facts,
@@ -1270,6 +1304,9 @@ async def _run_accepted_note_edit(
     # onto this entity, after which a frontmatter rename would look unchanged.
     previous_identity = (entity.title, entity.permalink)
     preparer = dependencies.preparer_factory.create_note_preparer(project)
+    await reject_unwritable_accepted_note_target(
+        preparer, entity.file_path, dependencies=dependencies
+    )
     try:
         prepared_write = await prepare_accepted_note_edit(
             preparer,
@@ -1427,6 +1464,12 @@ async def _run_accepted_note_move(
             )
         except EntityAlreadyExistsError as error:
             reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.conflict, str(error))
+    # Probed on the destination, before persist_accepted_note_move can remove the
+    # source: a move into a directory the process cannot write must not vacate
+    # the note's only file.
+    await reject_unwritable_accepted_note_target(
+        preparer, accepted_file_path, dependencies=dependencies
+    )
     try:
         prepared_move = await prepare_accepted_note_move(
             preparer,
@@ -1659,6 +1702,30 @@ async def reject_equivalent_note_file_path_on_rename(
             AcceptedNoteMutationRejectKind.conflict,
             equivalent_note_file_path_message(conflicting_note_paths),
         )
+
+
+async def reject_unwritable_accepted_note_target(
+    preparer: AcceptedNoteMutationPreparer,
+    file_path: RuntimeFilePath,
+    *,
+    dependencies: AcceptedNoteMutationDependencies,
+) -> None:
+    """Refuse a note target whose destination the local filesystem cannot write.
+
+    Trigger: a local runtime, where the accepted row is materialized to a file
+    after the commit, so an unwritable destination used to fail only afterwards.
+    Why: an advisory probe of the nearest existing directory is enough to refuse
+    the clear permission failure before any accepted state exists, and costs no
+    write, temp file or API call.
+    Outcome: a 403 (``forbidden``) rejection and nothing persisted. Cloud runtimes
+    keep ``verify_storage_absent_on_create`` False, so they probe nothing.
+    """
+    if not dependencies.verify_storage_absent_on_create:
+        return
+    try:
+        await preparer.verify_note_target_writable(file_path)
+    except PermissionError as error:
+        reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.forbidden, str(error))
 
 
 async def prepare_create_or_reject(

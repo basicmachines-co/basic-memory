@@ -297,14 +297,13 @@ async def test_invalid_arguments(client, test_project, arguments, message):
 
 
 @pytest.mark.asyncio
-async def test_refusal_guidance_keeps_the_project_prefix(client, test_project):
-    """A suggested bm_read must reach the same project the edit addressed."""
+async def test_refusal_guidance_names_the_path_it_addressed(client, test_project):
+    """A suggested bm_read must reach the same note the edit addressed."""
     await _seed(test_project.name)
-    prefix = test_project.permalink
 
-    with pytest.raises(ToolError, match=f"bm_read\\(identifier='{prefix}/notes/plan.md', project="):
+    with pytest.raises(ToolError, match="bm_read\\(identifier='notes/plan.md', project="):
         await bm_edit(
-            identifier=f"{prefix}/notes/plan.md",
+            identifier="notes/plan.md",
             command="append",
             content="x",
             expected_checksum="stale",
@@ -532,7 +531,7 @@ async def test_identifiers_outside_the_project_write_nothing(client, test_projec
 
     with pytest.raises(ToolError, match="^(NOT_FOUND|OUTSIDE_PROJECT|INVALID_ARGUMENTS):"):
         await bm_edit(
-            identifier=f"{test_project.permalink}/{identifier}",
+            identifier=identifier,
             command="append",
             content="should never be written",
             project=test_project.name,

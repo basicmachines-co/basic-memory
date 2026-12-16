@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
+from typing import override
 from unittest.mock import AsyncMock
 
 import pytest
@@ -20,6 +21,7 @@ from basic_memory.indexing.models import (
     IndexFileJobStatus,
 )
 from basic_memory.indexing.project_index_coordinator import ProjectIndexCoordinatorResult
+from basic_memory.repository.semantic_errors import VectorDimensionsMismatchError
 import basic_memory.cli.commands.db as db_cmd  # noqa: F401
 
 
@@ -80,6 +82,9 @@ def _configure_embedding_runtime(
     monkeypatch,
     session_maker,
     stats: Mapping[str, object],
+    *,
+    reindex_error: Exception | None = None,
+    reindex_calls: list[dict[str, object]] | None = None,
 ) -> tuple[SimpleNamespace, AsyncMock, list[str]]:
     """Install the runtime boundaries needed to exercise the real reindex command."""
     app_config = _stub_app_config()
@@ -102,7 +107,22 @@ def _configure_embedding_runtime(
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-        async def reindex_vectors(self, *, progress_callback=None, force_full: bool = False):
+        async def reindex_vectors(
+            self,
+            *,
+            progress_callback=None,
+            force_full: bool = False,
+            allow_shared_storage_rebuild: bool = False,
+        ):
+            if reindex_calls is not None:
+                reindex_calls.append(
+                    {
+                        "force_full": force_full,
+                        "allow_shared_storage_rebuild": allow_shared_storage_rebuild,
+                    }
+                )
+            if reindex_error is not None:
+                raise reindex_error
             return dict(stats)
 
     class SilentProgress:
@@ -168,7 +188,25 @@ def _configure_embedding_runtime(
     return app_config, project_index, printed_lines
 
 
-def test_reindex_defaults_to_incremental_search_and_embeddings(monkeypatch):
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        # Bare `reindex` refreshes search and embeddings incrementally.
+        ([], {"search": True, "embeddings": True, "full": False, "project": None}),
+        # `--full` widens the same default pair to a full rebuild.
+        (["--full"], {"search": True, "embeddings": True, "full": True, "project": None}),
+        # `--search` narrows a full rebuild to search rows only.
+        (
+            ["--full", "--search"],
+            {"search": True, "embeddings": False, "full": True, "project": None},
+        ),
+        # `--embeddings` narrows to embeddings without leaving incremental mode.
+        (["--embeddings"], {"search": False, "embeddings": True, "full": False, "project": None}),
+    ],
+)
+def test_reindex_maps_flags_to_reindex_options(
+    monkeypatch, argv: list[str], expected: dict[str, object]
+) -> None:
     app_config = _stub_app_config()
     _configure_reindex_cli(monkeypatch, app_config)
     captured: dict[str, object] = {}
@@ -187,103 +225,10 @@ def test_reindex_defaults_to_incremental_search_and_embeddings(monkeypatch):
     monkeypatch.setattr(db_cmd, "_reindex", _stub_reindex)
     monkeypatch.setattr(db_cmd, "run_with_cleanup", lambda coro: asyncio.run(coro))
 
-    result = runner.invoke(app, ["reindex"])
+    result = runner.invoke(app, ["reindex", *argv])
 
     assert result.exit_code == 0
-    assert captured == {
-        "app_config": app_config,
-        "search": True,
-        "embeddings": True,
-        "full": False,
-        "project": None,
-    }
-
-
-def test_reindex_full_runs_full_search_and_embeddings(monkeypatch):
-    app_config = _stub_app_config()
-    _configure_reindex_cli(monkeypatch, app_config)
-    captured: dict[str, object] = {}
-
-    async def _stub_reindex(app_config, *, search: bool, embeddings: bool, full: bool, project):
-        captured.update(
-            {
-                "search": search,
-                "embeddings": embeddings,
-                "full": full,
-                "project": project,
-            }
-        )
-
-    monkeypatch.setattr(db_cmd, "_reindex", _stub_reindex)
-    monkeypatch.setattr(db_cmd, "run_with_cleanup", lambda coro: asyncio.run(coro))
-
-    result = runner.invoke(app, ["reindex", "--full"])
-
-    assert result.exit_code == 0
-    assert captured == {
-        "search": True,
-        "embeddings": True,
-        "full": True,
-        "project": None,
-    }
-
-
-def test_reindex_full_search_runs_search_only(monkeypatch):
-    app_config = _stub_app_config()
-    _configure_reindex_cli(monkeypatch, app_config)
-    captured: dict[str, object] = {}
-
-    async def _stub_reindex(app_config, *, search: bool, embeddings: bool, full: bool, project):
-        captured.update(
-            {
-                "search": search,
-                "embeddings": embeddings,
-                "full": full,
-                "project": project,
-            }
-        )
-
-    monkeypatch.setattr(db_cmd, "_reindex", _stub_reindex)
-    monkeypatch.setattr(db_cmd, "run_with_cleanup", lambda coro: asyncio.run(coro))
-
-    result = runner.invoke(app, ["reindex", "--full", "--search"])
-
-    assert result.exit_code == 0
-    assert captured == {
-        "search": True,
-        "embeddings": False,
-        "full": True,
-        "project": None,
-    }
-
-
-def test_reindex_embeddings_only_preserves_incremental_default(monkeypatch):
-    app_config = _stub_app_config()
-    _configure_reindex_cli(monkeypatch, app_config)
-    captured: dict[str, object] = {}
-
-    async def _stub_reindex(app_config, *, search: bool, embeddings: bool, full: bool, project):
-        captured.update(
-            {
-                "search": search,
-                "embeddings": embeddings,
-                "full": full,
-                "project": project,
-            }
-        )
-
-    monkeypatch.setattr(db_cmd, "_reindex", _stub_reindex)
-    monkeypatch.setattr(db_cmd, "run_with_cleanup", lambda coro: asyncio.run(coro))
-
-    result = runner.invoke(app, ["reindex", "--embeddings"])
-
-    assert result.exit_code == 0
-    assert captured == {
-        "search": False,
-        "embeddings": True,
-        "full": False,
-        "project": None,
-    }
+    assert captured == {"app_config": app_config, **expected}
 
 
 @pytest.mark.asyncio
@@ -368,11 +313,18 @@ async def test_reindex_embeddings_only_full_passes_force_full_to_vector_reindex(
             self.file_service = file_service
             self.session_maker = session_maker
 
-        async def reindex_vectors(self, *, progress_callback=None, force_full: bool = False):
+        async def reindex_vectors(
+            self,
+            *,
+            progress_callback=None,
+            force_full: bool = False,
+            allow_shared_storage_rebuild: bool = False,
+        ):
             vector_reindex_calls.append(
                 {
                     "progress_callback": progress_callback,
                     "force_full": force_full,
+                    "allow_shared_storage_rebuild": allow_shared_storage_rebuild,
                 }
             )
             return _vector_stats(total_entities=2, embedded=2, skipped=0, errors=0)
@@ -442,6 +394,9 @@ async def test_reindex_embeddings_only_full_passes_force_full_to_vector_reindex(
 
     assert len(vector_reindex_calls) == 1
     assert vector_reindex_calls[0]["force_full"] is True
+    # A `--project` run re-embeds one project, so it never consents to recreating the
+    # shared vector storage another project may still hold vectors in (#2365).
+    assert vector_reindex_calls[0]["allow_shared_storage_rebuild"] is False
     assert callable(vector_reindex_calls[0]["progress_callback"])
     assert any("full rebuild" in line for line in printed_lines)
 
@@ -464,7 +419,13 @@ async def test_reindex_embeddings_only_warns_when_project_has_no_indexed_entitie
         def __init__(self, search_repository, entity_repository, file_service, *, session_maker):
             pass
 
-        async def reindex_vectors(self, *, progress_callback=None, force_full: bool = False):
+        async def reindex_vectors(
+            self,
+            *,
+            progress_callback=None,
+            force_full: bool = False,
+            allow_shared_storage_rebuild: bool = False,
+        ):
             return _vector_stats(total_entities=0, embedded=0, skipped=0, errors=0)
 
     class SilentProgress:
@@ -749,8 +710,19 @@ async def test_reindex_full_does_not_double_embed(monkeypatch, session_maker):
         def __init__(self, *args, **kwargs) -> None:
             pass
 
-        async def reindex_vectors(self, *, progress_callback=None, force_full: bool = False):
-            vector_reindex_calls.append({"force_full": force_full})
+        async def reindex_vectors(
+            self,
+            *,
+            progress_callback=None,
+            force_full: bool = False,
+            allow_shared_storage_rebuild: bool = False,
+        ):
+            vector_reindex_calls.append(
+                {
+                    "force_full": force_full,
+                    "allow_shared_storage_rebuild": allow_shared_storage_rebuild,
+                }
+            )
             return _vector_stats(total_entities=1, embedded=1, skipped=0, errors=0)
 
     class SilentProgress:
@@ -805,6 +777,64 @@ async def test_reindex_full_does_not_double_embed(monkeypatch, session_maker):
     assert index_call.kwargs["embeddings"] is False
     assert len(vector_reindex_calls) == 1
     assert vector_reindex_calls[0]["force_full"] is True
+    # `--project foo` re-embeds one project, so the shared vector table is not its to drop.
+    assert vector_reindex_calls[0]["allow_shared_storage_rebuild"] is False
+
+
+def test_reindex_unscoped_full_consents_to_recreating_shared_storage(monkeypatch, session_maker):
+    """An un-scoped `--full` rebuild walks every project, so it owns the shared storage.
+
+    sqlite-vec storage is one table typed by a single size for every project in the
+    database, so only a run that re-embeds them all may recreate it (#2365).
+    """
+    reindex_calls: list[dict[str, object]] = []
+    _configure_embedding_runtime(
+        monkeypatch,
+        session_maker,
+        _vector_stats(total_entities=1, embedded=1, skipped=0, errors=0),
+        reindex_calls=reindex_calls,
+    )
+
+    result = runner.invoke(app, ["reindex", "--full"])
+
+    assert result.exit_code == 0, result.output
+    assert reindex_calls == [{"force_full": True, "allow_shared_storage_rebuild": True}]
+
+
+def test_reindex_refuses_a_project_scoped_mismatch_rebuild(monkeypatch, session_maker):
+    """The repository's refusal is printed with both sizes and exits 1 (#2365).
+
+    A project-scoped full embedding rebuild cannot recreate a vector table another
+    project still holds vectors in, so the CLI reports the refusal and how to rebuild
+    instead of failing with a traceback.
+    """
+    refusal = VectorDimensionsMismatchError(
+        "SQLite vector storage holds 1024-dimensional vectors, but the configured "
+        "embedding model produces 384. Nothing was deleted: this database's vector table "
+        "is shared, and these other projects still hold vectors in it: neighbour-project. "
+        "Rebuild every project with `bm reindex --embeddings --full` (no `--project`), or "
+        "restore the embedding model that produced 1024-dimensional vectors."
+    )
+    reindex_calls: list[dict[str, object]] = []
+    _app_config, _project_index, printed_lines = _configure_embedding_runtime(
+        monkeypatch,
+        session_maker,
+        _vector_stats(total_entities=1, embedded=0, skipped=0, errors=0),
+        reindex_error=refusal,
+        reindex_calls=reindex_calls,
+    )
+
+    result = runner.invoke(app, ["reindex", "--embeddings", "--full", "--project", "foo"])
+
+    assert result.exit_code == 1
+    output = "\n".join(printed_lines)
+    assert "refused" in output
+    assert "holds 1024-dimensional vectors" in output
+    assert "produces 384" in output
+    assert "neighbour-project" in output
+    assert "bm reindex --embeddings --full" in output
+    assert "Reindex complete!" not in output
+    assert reindex_calls == [{"force_full": True, "allow_shared_storage_rebuild": False}]
 
 
 def test_reindex_total_embedding_failure_surfaces_error_and_exits_one(
@@ -1159,3 +1189,336 @@ async def test_reindex_still_refuses_a_configured_cloud_project(app_config, conf
 
     assert exc.value.exit_code == 1
     assert "Project 'research' is a cloud project." in capsys.readouterr().out
+
+
+# --- vector storage built for another model survives a reindex (#2365) ---
+
+
+class _EmbeddingProvider:
+    """A 384-dimensional stub: embeds locally, never loads a model, counts the work."""
+
+    model_name = "stub-384"
+    dimensions = 384
+
+    def __init__(self) -> None:
+        self.embed_calls = 0
+
+    async def embed_query(self, text: str) -> list[float]:
+        self.embed_calls += 1
+        return [0.1] * self.dimensions
+
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        self.embed_calls += len(texts)
+        return [[0.1] * self.dimensions for _ in texts]
+
+
+class _NoEmbeddingProvider(_EmbeddingProvider):
+    """The same provider, counting and refusing every embedding.
+
+    Counting matters: the indexing pipeline records a failed chunk instead of
+    propagating a provider error, so a count is what proves nothing embedded.
+    """
+
+    @override
+    async def embed_query(self, text: str) -> list[float]:
+        self.embed_calls += 1
+        raise AssertionError("a search-only reindex must not embed a query")
+
+    @override
+    async def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        self.embed_calls += len(texts)
+        raise AssertionError("a search-only reindex must not embed documents")
+
+
+def _patch_embedding_provider(monkeypatch, provider):
+    """Make every CLI search repository use ``provider``.
+
+    `create_search_repository` resolves the provider itself and injects it into
+    `SQLiteSearchRepository`, so patching the repository's own default factory would
+    never take effect. Returns the constructions the CLI made, so a test can show the
+    patch was live rather than inert.
+    """
+    from basic_memory.repository import search_repository
+
+    constructed: list[object] = []
+
+    def create(_config):
+        constructed.append(provider)
+        return provider
+
+    monkeypatch.setattr(search_repository, "create_embedding_provider", create)
+    return constructed
+
+
+def _write_note(config_home) -> None:
+    (config_home / "vectors.md").write_text(
+        "---\ntitle: Vectors\n---\n\n# Vectors\n\nWeights stay put.\n",
+        encoding="utf-8",
+    )
+
+
+def _open_vector_database(database_path):
+    import sqlite3
+
+    import sqlite_vec
+
+    connection = sqlite3.connect(database_path)
+    connection.enable_load_extension(True)
+    sqlite_vec.load(connection)
+    return connection
+
+
+def _store_vectors_at_dimension(
+    config_manager, dimensions: int, *, project_name: str = "test-project"
+) -> None:
+    """Rewrite vec storage at ``dimensions``, as a model swap leaves it behind."""
+    connection = _open_vector_database(config_manager.config.database_path)
+    try:
+        [project_id] = connection.execute(
+            "SELECT id FROM project WHERE name = ?", (project_name,)
+        ).fetchone()
+        connection.execute("DROP TABLE search_vector_embeddings")
+        connection.execute(
+            "CREATE VIRTUAL TABLE search_vector_embeddings USING vec0("
+            f"project_id integer partition key, embedding float[{dimensions}], +source_hash text)"
+        )
+        # A ready manifest row and its vector, as an embedding pass would have written.
+        connection.execute(
+            "INSERT INTO search_vector_chunks (id, entity_id, project_id, chunk_key, chunk_text, "
+            "source_hash, source_type, source_row_id, chunk_index, entity_fingerprint, "
+            "embedding_model, vector_index, embedding_status) VALUES "
+            "(900001, 900001, ?, 'entity:900001:0', 'Vectors', 'embed-hash', 'entity', 900001, 0, "
+            "'fingerprint', 'stub-384', 'sqlite-vec', 'ready')",
+            (project_id,),
+        )
+        connection.execute(
+            "INSERT INTO search_vector_embeddings (rowid, project_id, embedding, source_hash) "
+            "VALUES (900001, ?, ?, 'embed-hash')",
+            (project_id, "[" + ",".join(["0.1"] * dimensions) + "]"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _read_vector_storage(config_manager) -> tuple[str, int, int, int]:
+    """Read the stored declaration, its row count, and ready/pending manifest counts."""
+    connection = _open_vector_database(config_manager.config.database_path)
+    try:
+        vector_sql = connection.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type = 'table' AND name = 'search_vector_embeddings'"
+        ).fetchone()[0]
+        vector_rows = connection.execute(
+            "SELECT COUNT(*) FROM search_vector_embeddings"
+        ).fetchone()[0]
+        manifest = connection.execute(
+            "SELECT embedding_status, COUNT(*) FROM search_vector_chunks GROUP BY embedding_status"
+        ).fetchall()
+    finally:
+        connection.close()
+    by_status = {str(status): int(count) for status, count in manifest}
+    return str(vector_sql), int(vector_rows), by_status.get("ready", 0), by_status.get("pending", 0)
+
+
+@pytest.mark.usefixtures("engine_factory")
+def test_reindex_search_keeps_vectors_built_at_another_dimension(
+    monkeypatch, config_home, config_manager
+):
+    """`bm reindex --search` never embeds, so it must not drop vectors (#2365).
+
+    Startup initializes sqlite-vec storage. Its dimension guard used to recreate the
+    table and flip every manifest row to pending whenever the configured model
+    differed from the stored one, so a database embedded with a 1024-dimensional
+    model lost every vector to a `--search` run under a 384-dimensional model, and
+    a search-only run can never rebuild them.
+    """
+    from basic_memory.cli.commands.command_utils import run_with_cleanup
+
+    provider = _NoEmbeddingProvider()
+    constructed = _patch_embedding_provider(monkeypatch, provider)
+    _write_note(config_home)
+    # The CLI opens its own sessions against the persistent database, not the
+    # in-memory engine the SQLite fixtures hand out.
+    run_with_cleanup(db.shutdown_db())
+
+    first = runner.invoke(
+        app,
+        ["reindex", "--search", "--project", "test-project"],
+        env={"BASIC_MEMORY_NO_PROMOS": "1"},
+    )
+
+    assert first.exit_code == 0, first.output
+    assert "Full-text search index rebuilt" in first.output
+    _store_vectors_at_dimension(config_manager, 1024)
+
+    second = runner.invoke(
+        app,
+        ["reindex", "--search", "--project", "test-project"],
+        env={"BASIC_MEMORY_NO_PROMOS": "1"},
+    )
+
+    assert second.exit_code == 0, second.output
+    assert "Full-text search index rebuilt" in second.output
+    vector_sql, vector_rows, ready, pending = _read_vector_storage(config_manager)
+    assert "float[1024]" in vector_sql
+    assert vector_rows == 1
+    assert (ready, pending) == (1, 0)
+    # The refusing provider really was the one these runs built repositories with, and
+    # neither run embedded: a search-only reindex has no embedding pass to rebuild with.
+    assert constructed
+    assert provider.embed_calls == 0
+
+
+@pytest.mark.usefixtures("engine_factory")
+def test_reindex_embeddings_full_rebuilds_storage_built_at_another_dimension(
+    monkeypatch, config_home, config_manager
+):
+    """The documented recovery command must rebuild mismatched storage (#2365).
+
+    `VectorDimensionsMismatchError` names `bm reindex --embeddings --full` as the
+    remedy. The stale-row sweep that a full reindex runs first opens vector storage,
+    so the rebuild has to happen before that sweep, not after it.
+    """
+    from basic_memory.cli.commands.command_utils import run_with_cleanup
+
+    provider = _EmbeddingProvider()
+    constructed = _patch_embedding_provider(monkeypatch, provider)
+    _write_note(config_home)
+    run_with_cleanup(db.shutdown_db())
+
+    first = runner.invoke(
+        app,
+        ["reindex", "--search", "--project", "test-project"],
+        env={"BASIC_MEMORY_NO_PROMOS": "1"},
+    )
+    assert first.exit_code == 0, first.output
+    _store_vectors_at_dimension(config_manager, 1024)
+
+    reembed = runner.invoke(
+        app,
+        ["reindex", "--embeddings", "--full", "--project", "test-project"],
+        env={"BASIC_MEMORY_NO_PROMOS": "1"},
+    )
+
+    assert reembed.exit_code == 0, reembed.output
+    vector_sql, vector_rows, ready, pending = _read_vector_storage(config_manager)
+    assert "float[384]" in vector_sql
+    assert vector_rows >= 1
+    assert ready >= 1
+    assert pending == 0
+    # The rebuild re-embedded through the patched provider, not a real model.
+    assert constructed
+    assert provider.embed_calls >= 1
+
+
+def _register_neighbour_project(config_manager, config_home) -> str:
+    """Add a second local project to config, the source of truth for project rows."""
+    neighbour_path = config_home / "neighbour"
+    neighbour_path.mkdir(exist_ok=True)
+    config = config_manager.load_config()
+    config.projects["neighbour-project"] = ProjectEntry(path=str(neighbour_path))
+    config_manager.save_config(config)
+    return "neighbour-project"
+
+
+def _store_neighbour_vector(config_manager, dimensions: int, name: str) -> None:
+    """Store one ready vector for another local project in the shared vec0 table."""
+    connection = _open_vector_database(config_manager.config.database_path)
+    try:
+        [project_id] = connection.execute(
+            "SELECT id FROM project WHERE name = ?", (name,)
+        ).fetchone()
+        connection.execute(
+            "INSERT INTO search_vector_chunks (id, entity_id, project_id, chunk_key, chunk_text, "
+            "source_hash, source_type, source_row_id, chunk_index, entity_fingerprint, "
+            "embedding_model, vector_index, embedding_status) VALUES "
+            "(900002, 900002, ?, 'entity:900002:0', 'Neighbour', 'neighbour-hash', 'entity', "
+            "900002, 0, 'fingerprint', 'stub-384', 'sqlite-vec', 'ready')",
+            (project_id,),
+        )
+        connection.execute(
+            "INSERT INTO search_vector_embeddings (rowid, project_id, embedding, source_hash) "
+            "VALUES (900002, ?, ?, 'neighbour-hash')",
+            (project_id, "[" + ",".join(["0.2"] * dimensions) + "]"),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def _read_vector_owners(config_manager) -> list[tuple[str, str]]:
+    """Read every stored vector's project name and its manifest status."""
+    connection = _open_vector_database(config_manager.config.database_path)
+    try:
+        owners = connection.execute(
+            "SELECT p.name, c.embedding_status FROM search_vector_chunks AS c "
+            "JOIN project AS p ON p.id = c.project_id ORDER BY c.id"
+        ).fetchall()
+    finally:
+        connection.close()
+    return [(str(name), str(status)) for name, status in owners]
+
+
+@pytest.mark.usefixtures("engine_factory")
+def test_reindex_project_full_refuses_while_a_neighbour_holds_vectors(
+    monkeypatch, config_home, config_manager
+):
+    """A project-scoped full rebuild must not drop a neighbour's vectors (#2365).
+
+    The vec0 table is shared by every local project and typed by one vector size, so
+    recreating it during `bm reindex --embeddings --full --project test-project` used to
+    delete the other project's vectors and flip its manifest rows to pending, even
+    though this run only re-embeds `test-project`. The refusal names both sizes and the
+    neighbour, and both projects' vectors, identities and statuses survive unchanged.
+    """
+    from basic_memory.cli.commands.command_utils import run_with_cleanup
+
+    provider = _NoEmbeddingProvider()
+    constructed = _patch_embedding_provider(monkeypatch, provider)
+    _write_note(config_home)
+    run_with_cleanup(db.shutdown_db())
+
+    first = runner.invoke(
+        app,
+        ["reindex", "--search", "--project", "test-project"],
+        env={"BASIC_MEMORY_NO_PROMOS": "1"},
+    )
+    assert first.exit_code == 0, first.output
+
+    neighbour = _register_neighbour_project(config_manager, config_home)
+    # A second search pass reconciles the new config entry into a real project row.
+    reconcile = runner.invoke(
+        app,
+        ["reindex", "--search", "--project", "test-project"],
+        env={"BASIC_MEMORY_NO_PROMOS": "1"},
+    )
+    assert reconcile.exit_code == 0, reconcile.output
+
+    _store_vectors_at_dimension(config_manager, 1024)
+    _store_neighbour_vector(config_manager, 1024, neighbour)
+    stored_before = (_read_vector_storage(config_manager), _read_vector_owners(config_manager))
+
+    refused = runner.invoke(
+        app,
+        ["reindex", "--embeddings", "--full", "--project", "test-project"],
+        env={"BASIC_MEMORY_NO_PROMOS": "1"},
+    )
+
+    assert refused.exit_code == 1
+    assert "refused" in refused.output
+    assert "holds 1024-dimensional vectors" in refused.output
+    assert "produces 384" in refused.output
+    assert neighbour in refused.output
+    assert "Nothing was deleted" in refused.output
+    assert "Reindex complete!" not in refused.output
+    # Nothing moved: same declaration, both projects' vectors and statuses, no embedding.
+    assert (_read_vector_storage(config_manager), _read_vector_owners(config_manager)) == (
+        stored_before
+    )
+    vector_sql, vector_rows, ready, pending = stored_before[0]
+    assert "float[1024]" in vector_sql
+    assert (vector_rows, ready, pending) == (2, 2, 0)
+    assert stored_before[1] == [("test-project", "ready"), (neighbour, "ready")]
+    assert constructed
+    assert provider.embed_calls == 0

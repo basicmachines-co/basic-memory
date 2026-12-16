@@ -70,6 +70,7 @@ class _TestRepository(SearchRepositoryBase):
         session: AsyncSession | None = None,
         *,
         candidate_keys: Sequence[SearchIndexKey] | None = None,
+        display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
         exclude_projector_owned: bool = False,
         with_text: bool = True,
@@ -368,8 +369,11 @@ def test_vector_shard_planning_and_logging_edges(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_prepare_window_read_helpers_handle_empty_inputs() -> None:
+async def test_prepare_window_handles_empty_inputs_and_a_failed_read(monkeypatch) -> None:
+    """An empty window short-circuits without SQL, and a failed read never aborts the batch."""
     repository = _TestRepository()
+    assert await semantic_vector_sync.prepare_entity_vector_jobs_window(repository, []) == []
+
     session = AsyncMock()
 
     source_rows = await semantic_vector_sync.fetch_prepare_window_source_rows(
@@ -397,14 +401,6 @@ async def test_prepare_window_read_helpers_handle_empty_inputs() -> None:
     assert "embedding_status" in manifest_sql
     assert "search_vector_embeddings" not in manifest_sql
     session.execute.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_prepare_window_handles_empty_input_and_shared_read_failure(monkeypatch) -> None:
-    repository = _TestRepository()
-    assert await semantic_vector_sync.prepare_entity_vector_jobs_window(repository, []) == []
-
-    session = AsyncMock()
 
     @asynccontextmanager
     async def scoped_session(_session_maker):

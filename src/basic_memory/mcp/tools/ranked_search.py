@@ -29,9 +29,9 @@ from basic_memory.mcp.note_targets import (
     open_project_target,
     resolve_note,
 )
+from basic_memory.mcp.observation_categories import NON_ASSERTION_SEARCH_CLAUSE
 from basic_memory.mcp.project_context_identifiers import (
     canonical_memory_path_for_active_route,
-    split_project_permalink_prefix,
 )
 from basic_memory.mcp.refusals import refusal
 from basic_memory.mcp.server import mcp
@@ -67,7 +67,8 @@ from basic_memory.schemas.search import (
 )
 from basic_memory.schemas.v2.entity import EntityResolveResponse
 from basic_memory.temporal import TemporalQualifierError, parse_temporal_filter
-from basic_memory.utils import generate_permalink, parse_str_list
+from basic_memory.utils import generate_permalink, own_project_remainder, parse_str_list
+from basic_memory.workspace_context import current_workspace_permalink_context
 
 type SearchMode = Literal["hybrid", "text", "semantic", "title", "permalink"]
 
@@ -95,13 +96,15 @@ DEFAULT_MAX_MATCHES = 10
     title="Search notes",
     description=(
         "Search a Basic Memory project, ranked by relevance. `query` supports quoted "
-        "phrases, AND/OR/NOT and tag:name. `mode` picks hybrid (the default when semantic "
-        "search is available), text, semantic, title or permalink (globs with *). Narrow "
+        "phrases, AND/OR/NOT and tag:name. Without `mode`, Boolean queries use text search. Narrow "
         "with `filters` (frontmatter), `note_types`, `items` (notes, observations, "
         "relations) and `since`. `lines` returns the matching lines of each hit with that "
         "many lines of context, like grep. `path` limits the search to a folder; "
         "`identifier` searches one note's lines and ignores mode and paging. Scope every search with `project` (one project), "
-        "`projects` (a list), or `all_projects=true`. Read full notes with bm_read."
+        "`projects` (a list), or `all_projects=true`. Read full notes with bm_read. "
+        "`output_format='json'` returns results with current_page, page_size, total and "
+        "has_more, each hit carrying its score, permalink and file_path; `lines` puts "
+        "each hit's matching lines in its row. " + NON_ASSERTION_SEARCH_CLAUSE
     ),
     tags={"search"},
     annotations={
@@ -123,7 +126,14 @@ async def bm_search(
     mode: Annotated[
         SearchMode | None,
         BeforeValidator(_parse_mode),
-        Field(validation_alias=AliasChoices("mode", "search_type"), description="Search mode."),
+        Field(
+            validation_alias=AliasChoices("mode", "search_type"),
+            description=(
+                "Use `text` for keywords or Boolean expressions, `semantic` for related ideas, "
+                "or `hybrid` to combine keyword and semantic matches. Use `title` for note titles "
+                "or `permalink` for an exact permalink or a pattern like `plans/*`."
+            ),
+        ),
     ] = None,
     filters: Filters = None,
     note_types: Annotated[
@@ -458,41 +468,44 @@ async def bm_search(
     ) as target:
         search_mode: str = mode or _search_type_for(None, query, [target.project.name])
         include_project = ConfigManager().config.permalinks_include_project
-        if memory_query and query is not None:
-            # A routed URL can name a legacy project-qualified stored permalink.
-            # Preserve that identity rather than adding the current workspace prefix.
-            query = memory_url_path(query if include_project else target.route.path)
-            if include_project and target.route.stripped:
-                # Normalize only the recognized prefix, leaving note patterns intact.
-                # Both legacy project and workspace/project forms can be stored;
-                # selecting a workspace must not rewrite one form into the other.
-                prefixes = [target.project.permalink]
-                if target.route.project is not None:
-                    prefixes.append(generate_permalink(target.route.project))
-                claimed = split_project_permalink_prefix(query, prefixes)
-                if claimed is not None:
-                    prefix, remainder = claimed
-                    query = f"{prefix}/{remainder}" if remainder else prefix
-            search_mode = "permalink"
         # Trigger: an exact or glob permalink search without a recognized URL qualifier.
         # Why: generated permalinks include the project prefix, but explicit frontmatter
         #      can retain a bare or foreign-prefixed value.
         # Outcome: match literal and canonical forms in one scoped, paginated query.
         permalink_alternatives: list[str] | None = None
-        if (
-            search_mode == "permalink"
-            and query is not None
-            and not (memory_query and target.route.stripped)
-        ):
-            literal_query = query.strip()
-            query = canonical_memory_path_for_active_route(
-                target.project,
-                literal_query,
+        if memory_query and query is not None:
+            # Without project prefixes in permalinks the stored identity is the remainder
+            # the route already resolved, so search that rather than the written URL.
+            query = memory_url_path(query if include_project else target.route.path)
+            search_mode = "permalink"
+            spellings = await _memory_permalink_spellings(
+                target,
+                query,
                 include_project=include_project,
-                cached_workspace=await get_cached_active_workspace(context),
+                context=context,
             )
-            if literal_query and literal_query != query:
-                permalink_alternatives = [literal_query, query]
+            if spellings is not None:
+                # The URL named this project, so only its stored spelling is searched: a
+                # qualified URL must not widen into a bare row that happens to share the
+                # tail (or vice versa).
+                query = spellings[0]
+                permalink_alternatives = spellings
+            else:
+                # An unqualified URL may name a bare stored permalink or the project-
+                # qualified one, so both spellings stay in the union.
+                permalink_alternatives, query = await _permalink_alternative_pair(
+                    target,
+                    query,
+                    include_project=include_project,
+                    context=context,
+                )
+        elif search_mode == "permalink" and query is not None:
+            permalink_alternatives, query = await _permalink_alternative_pair(
+                target,
+                query,
+                include_project=include_project,
+                context=context,
+            )
 
         search_query = _build_search_query(
             query=query,
@@ -550,6 +563,79 @@ async def bm_search(
         next_call=next_call,
         ranked=has_search_text and search_mode != "permalink",
     )
+
+
+async def _permalink_alternative_pair(
+    target: ProjectTarget,
+    query: str,
+    *,
+    include_project: bool,
+    context: Context | None,
+) -> tuple[list[str] | None, str]:
+    """The canonical permalink and the literal spelling the caller wrote, if they differ.
+
+    Generated permalinks include the project prefix, but explicit frontmatter can retain
+    a bare or foreign-prefixed value, so both spellings are matched in one scoped query.
+    """
+    literal_query = query.strip()
+    canonical_query = canonical_memory_path_for_active_route(
+        target.project,
+        literal_query,
+        include_project=include_project,
+        cached_workspace=await get_cached_active_workspace(context),
+    )
+    if literal_query and literal_query != canonical_query:
+        return [literal_query, canonical_query], canonical_query
+    return None, canonical_query
+
+
+async def _memory_permalink_spellings(
+    target: ProjectTarget,
+    path: str,
+    *,
+    include_project: bool,
+    context: Context | None,
+) -> list[str] | None:
+    """Every stored spelling of a memory:// permalink whose project prefix routes here.
+
+    A memory URL addresses the note by its stored permalink, yet it spells the project
+    the caller used: a display name, a workspace-qualified form, or a legacy
+    project-qualified one. Only that spelling is rewritten -- to the project's canonical
+    permalink, keeping the workspace segment the caller wrote -- so the URL never widens
+    into another row's stored identity. None means nothing to add: the URL named no
+    recognized prefix.
+    """
+    if target.route.stripped or not path:
+        return None
+    cached_workspace = await get_cached_active_workspace(context)
+    workspace_slug = cached_workspace.slug if cached_workspace is not None else None
+    if workspace_slug is None:
+        workspace_context = current_workspace_permalink_context()
+        workspace_slug = workspace_context.workspace_slug if workspace_context else None
+    remainder = own_project_remainder(
+        path,
+        target.project.permalink,
+        workspace_permalink=workspace_slug,
+    )
+    if remainder is None:
+        return None
+    # Split the written path where the remainder starts, so a display-name project or
+    # workspace segment is rewritten without touching the note's own path. A project
+    # permalink can carry '/', so how many segments it owns is counted, never assumed:
+    # 'team/docs' is one project, and must not become 'team/team/docs'.
+    written_segments = path.split("/")
+    prefix_segments = written_segments[: len(written_segments) - len(remainder.split("/"))]
+    project_segments = target.project.permalink.count("/") + 1
+    workspace_segments = prefix_segments[: max(len(prefix_segments) - project_segments, 0)]
+    canonical_prefix = "/".join(
+        [generate_permalink(segment) for segment in workspace_segments]
+        + target.project.permalink.split("/")
+    )
+    spellings = [f"{canonical_prefix}/{remainder}" if remainder else canonical_prefix]
+    if not include_project and remainder:
+        # Stored before project prefixes were written into permalinks.
+        spellings.append(remainder)
+    return spellings
 
 
 def _nothing_to_search(output_format: OutputFormat) -> ToolError:

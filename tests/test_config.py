@@ -12,11 +12,14 @@ from basic_memory.cli.commands.config import CONFIGURABLE_FIELDS
 from basic_memory.config import (
     BasicMemoryConfig,
     ConfigManager,
+    DatabaseBackend,
     ProjectEntry,
     ProjectMode,
+    bootstrap_default_project,
     default_fastembed_cache_dir,
     resolve_data_dir,
 )
+from basic_memory.embedding_models import MULTILINGUAL_MINILM_MODEL
 from basic_memory.temporal import DEFAULT_DATE_ORDER, DateOrder
 from pathlib import Path
 
@@ -147,10 +150,15 @@ class TestBasicMemoryConfig:
 
         config = BasicMemoryConfig()
 
-        # Should use the default path (home/basic-memory)
+        # Nothing is seeded on construction: an empty config stays empty.
+        assert config.projects == {}
+        assert config.default_project is None
+
+        # The first-run bootstrap is what creates "main", and it picks no default.
+        bootstrap_default_project(config)
         expected_path = config_home / "basic-memory"
         assert Path(config.projects["main"].path) == expected_path
-        assert config.default_project == "main"
+        assert config.default_project is None
 
     def test_respects_basic_memory_home_environment_variable(self, config_home, monkeypatch):
         """Test that config respects BASIC_MEMORY_HOME environment variable."""
@@ -162,64 +170,60 @@ class TestBasicMemoryConfig:
         # Should use the custom path from environment variable
         assert Path(config.projects["main"].path) == custom_path
 
-    def test_model_post_init_respects_basic_memory_home_creates_main(
-        self, config_home, monkeypatch
-    ):
-        """Test that model_post_init creates main project with BASIC_MEMORY_HOME when missing and no other projects."""
+    def test_bootstrap_respects_basic_memory_home_creates_main(self, config_home, monkeypatch):
+        """BASIC_MEMORY_HOME seeds main on a first run, and no default is chosen."""
         custom_path = config_home / "custom" / "memory" / "path"
         monkeypatch.setenv("BASIC_MEMORY_HOME", str(custom_path))
 
-        # Create config without main project
+        # The model itself picks no default, so deleting the last project sticks.
         config = BasicMemoryConfig()
-
-        # model_post_init should have added main project with BASIC_MEMORY_HOME
-        assert "main" in config.projects
         assert Path(config.projects["main"].path) == custom_path
+        assert config.default_project is None
 
-    def test_model_post_init_respects_basic_memory_home_sets_non_main_default(
+        bootstrap_default_project(config)
+
+        assert list(config.projects) == ["main"]
+        assert Path(config.projects["main"].path) == custom_path
+        assert config.default_project is None
+
+    def test_model_post_init_never_seeds_main_next_to_another_project(
         self, config_home, monkeypatch
     ):
-        """Test that model_post_init does not create main project with BASIC_MEMORY_HOME when another project exists."""
+        """A config that has projects gets no extra entry and no default chosen."""
         custom_path = config_home / "custom" / "memory" / "path"
         monkeypatch.setenv("BASIC_MEMORY_HOME", str(custom_path))
 
-        # Create config without main project
         other_path = config_home / "some" / "path"
         config = BasicMemoryConfig(projects={"other": {"path": str(other_path)}})
+        bootstrap_default_project(config)
 
-        # model_post_init should not add main project with BASIC_MEMORY_HOME
         assert "main" not in config.projects
         assert Path(config.projects["other"].path) == other_path
-        assert config.default_project == "other"
+        assert config.default_project is None
 
-    def test_model_post_init_fallback_without_basic_memory_home(self, config_home, monkeypatch):
-        """Test that model_post_init can set a non-main default when BASIC_MEMORY_HOME is not set."""
-        # Ensure BASIC_MEMORY_HOME is not set
+    def test_model_post_init_chooses_no_default_from_project_order(self, config_home, monkeypatch):
+        """Project order never selects a default, however many projects there are."""
         monkeypatch.delenv("BASIC_MEMORY_HOME", raising=False)
 
-        # Create config without main project
         other_path = config_home / "some" / "path"
         config = BasicMemoryConfig(projects={"other": {"path": str(other_path)}})
 
-        # model_post_init should not add main project, but "other" should now be the default
         assert "main" not in config.projects
         assert Path(config.projects["other"].path) == other_path
-        assert config.default_project == "other"
+        assert config.default_project is None
 
-    def test_model_post_init_seeds_default_for_local_postgres(self, config_home, monkeypatch):
-        """A LOCAL Postgres backend still seeds a default project, like SQLite.
-
-        The seeding skip is for stateless/cloud (skip_initialization_sync), not the
-        Postgres backend — otherwise a fresh local Postgres has no default project
-        and create_memory_project raises "No default project configured".
-        """
+    def test_local_postgres_seeds_no_default(self, config_home, monkeypatch):
+        """A LOCAL Postgres backend behaves like SQLite: main is bootstrapped, no default."""
         monkeypatch.delenv("BASIC_MEMORY_HOME", raising=False)
         monkeypatch.delenv("BASIC_MEMORY_CLOUD_MODE", raising=False)
 
         config = BasicMemoryConfig(database_backend="postgres")
+        assert config.projects == {}
+        assert config.default_project is None
 
+        bootstrap_default_project(config)
         assert "main" in config.projects
-        assert config.default_project == "main"
+        assert config.default_project is None
 
     def test_model_post_init_skips_seeding_for_stateless_deployments(
         self, config_home, monkeypatch
@@ -373,8 +377,12 @@ class TestBasicMemoryConfig:
 
         assert config.default_project == "beta"
 
-    def test_invalid_default_project_corrected(self, config_home, monkeypatch):
-        """Test that an invalid default_project is corrected to the first project."""
+    def test_stale_default_project_is_preserved(self, config_home, monkeypatch):
+        """A default naming a project config no longer has is kept, never repointed.
+
+        It fails actionably at resolution instead; rewriting it to some other
+        project would silently choose a project the person never picked.
+        """
         monkeypatch.delenv("BASIC_MEMORY_HOME", raising=False)
 
         config = BasicMemoryConfig(
@@ -385,14 +393,12 @@ class TestBasicMemoryConfig:
             default_project="nonexistent",
         )
 
-        assert config.default_project == "alpha"
+        assert config.default_project == "nonexistent"
 
-    def test_no_default_project_key_uses_first_project(self, config_home, monkeypatch):
-        """Test that config without default_project key sets it to the first project."""
+    def test_no_default_project_key_stays_unset(self, config_home, monkeypatch):
+        """A config file without the key loads with no default at all."""
         monkeypatch.delenv("BASIC_MEMORY_HOME", raising=False)
 
-        # Simulate loading a config file that has no default_project key —
-        # the field default (None) kicks in, and model_post_init resolves it
         config = BasicMemoryConfig(
             projects={
                 "research": {"path": str(config_home / "research")},
@@ -400,34 +406,34 @@ class TestBasicMemoryConfig:
             },
         )
 
-        assert config.default_project == "research"
+        assert config.default_project is None
 
-    def test_empty_string_default_project_corrected(self, config_home, monkeypatch):
-        """Test that an empty-string default_project is corrected to the first project."""
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_blank_default_project_loads_as_none(self, config_home, monkeypatch, blank):
+        """A blank default is "no default", not an unaddressable project name."""
         monkeypatch.delenv("BASIC_MEMORY_HOME", raising=False)
 
         config = BasicMemoryConfig(
             projects={
                 "alpha": {"path": str(config_home / "alpha")},
             },
-            default_project="",
+            default_project=blank,
         )
 
-        # Empty string is not in projects, so model_post_init corrects it
-        assert config.default_project == "alpha"
+        assert config.default_project is None
 
-    def test_single_project_default_always_matches(self, config_home, monkeypatch):
-        """Test that a config with one project always resolves default_project to it."""
+    def test_one_project_still_has_no_default(self, config_home, monkeypatch):
+        """A lone project is not implicitly the default."""
         monkeypatch.delenv("BASIC_MEMORY_HOME", raising=False)
 
         config = BasicMemoryConfig(
             projects={"only": {"path": str(config_home / "only")}},
         )
 
-        assert config.default_project == "only"
+        assert config.default_project is None
 
     def test_stale_default_project_loaded_from_file(self, config_home, monkeypatch):
-        """Test that a config file with a stale default_project is corrected on load."""
+        """A config file naming a removed project keeps it: no rewrite on load."""
         import json
         import basic_memory.config
 
@@ -452,10 +458,10 @@ class TestBasicMemoryConfig:
         basic_memory.config._CONFIG_SIZE = None
 
         loaded = config_manager.load_config()
-        assert loaded.default_project == "research"
+        assert loaded.default_project == "deleted-project"
 
     def test_config_file_without_default_project_key(self, config_home, monkeypatch):
-        """Test that a config file with no default_project key resolves dynamically."""
+        """A config file with no default_project key loads with no default."""
         import json
         import basic_memory.config
 
@@ -479,7 +485,40 @@ class TestBasicMemoryConfig:
         basic_memory.config._CONFIG_SIZE = None
 
         loaded = config_manager.load_config()
-        assert loaded.default_project == "work"
+        assert loaded.default_project is None
+
+    def test_null_default_project_survives_a_config_reload(self, config_home, monkeypatch):
+        """Writing no default and reloading it from disk keeps it absent."""
+        import json
+        import basic_memory.config
+
+        monkeypatch.delenv("BASIC_MEMORY_HOME", raising=False)
+
+        config_manager = ConfigManager()
+        config_manager.config_dir = config_home / ".basic-memory"
+        config_manager.config_file = config_manager.config_dir / "config.json"
+        config_manager.config_dir.mkdir(parents=True, exist_ok=True)
+
+        config_data = {
+            "projects": {
+                "work": {"path": str(config_home / "work")},
+            },
+            "default_project": None,
+        }
+        config_manager.config_file.write_text(json.dumps(config_data, indent=2))
+        basic_memory.config._CONFIG_CACHE = None
+        basic_memory.config._CONFIG_MTIME = None
+        basic_memory.config._CONFIG_SIZE = None
+
+        assert config_manager.load_config().default_project is None
+
+        # Drop the cache and re-read the same file: still no default.
+        basic_memory.config._CONFIG_CACHE = None
+        basic_memory.config._CONFIG_MTIME = None
+        basic_memory.config._CONFIG_SIZE = None
+        reloaded = config_manager.load_config()
+        assert reloaded.default_project is None
+        assert set(reloaded.projects) == {"work"}
 
 
 class TestDataDirHelpers:
@@ -557,6 +596,40 @@ class TestDataDirHelpers:
         assert resolved == config_home / ".basic-memory" / "fastembed_cache"
         # And must not equal FastEmbed's own <tempdir>/fastembed_cache fallback.
         assert resolved != Path(tempfile.gettempdir()) / "fastembed_cache"
+
+
+def test_get_project_config_without_a_default_names_available_projects(config_home, monkeypatch):
+    """No default: the error names the projects to pass and how to set one."""
+    import basic_memory.config
+    from basic_memory.config import get_project_config
+
+    monkeypatch.setenv("BASIC_MEMORY_CONFIG_DIR", str(config_home / ".basic-memory"))
+    monkeypatch.delenv("BASIC_MEMORY_PROJECT", raising=False)
+
+    config_manager = ConfigManager()
+    config_manager.config_dir = config_home / ".basic-memory"
+    config_manager.config_file = config_manager.config_dir / "config.json"
+    config_manager.save_config(
+        BasicMemoryConfig(
+            projects={
+                "alpha": {"path": str(config_home / "alpha")},
+                "beta": {"path": str(config_home / "beta")},
+            },
+            default_project=None,
+        )
+    )
+    basic_memory.config._CONFIG_CACHE = None
+    basic_memory.config._CONFIG_MTIME = None
+    basic_memory.config._CONFIG_SIZE = None
+
+    with pytest.raises(ValueError, match="no default project configured"):
+        get_project_config()
+    with pytest.raises(ValueError, match="alpha, beta"):
+        get_project_config()
+    with pytest.raises(ValueError, match="bm project default"):
+        get_project_config()
+
+    assert get_project_config("beta").name == "beta"
 
 
 class TestConfigManager:
@@ -783,13 +856,18 @@ class TestConfigManager:
         with pytest.raises(ValueError, match="Project 'nonexistent' not found"):
             config_manager.remove_project("nonexistent")
 
-    def test_remove_project_cannot_remove_default(self, temp_config_manager):
-        """Test remove_project raises ValueError when trying to remove default project."""
+    def test_remove_project_clears_the_default_it_names(self, temp_config_manager):
+        """Deleting the default project is allowed and clears the preference."""
         config_manager = temp_config_manager
+        config_manager.add_project("second", str(Path(config_manager.config_dir) / "second"))
+        config_manager.set_default_project("second")
+        assert config_manager.config.default_project == "second"
 
-        # Try to remove the default project
-        with pytest.raises(ValueError, match="Cannot remove the default project"):
-            config_manager.remove_project("main")
+        config_manager.remove_project("second")
+
+        config = config_manager.load_config()
+        assert "second" not in config.projects
+        assert config.default_project is None
 
     def test_config_project_entry_cloud_sync_defaults(self, temp_config_manager):
         """Test that ProjectEntry cloud sync fields default to None/False."""
@@ -1177,8 +1255,10 @@ class TestPlatformNativePathSeparators:
 
         monkeypatch.delenv("BASIC_MEMORY_HOME", raising=False)
 
-        # Create config without projects (triggers model_post_init to add main)
+        # A config without projects stays empty; the bootstrap adds main.
         config = BasicMemoryConfig(projects={})
+        assert config.projects == {}
+        bootstrap_default_project(config)
 
         # Verify main project path uses platform-native separators
         main_path = config.projects["main"].path
@@ -1296,6 +1376,85 @@ class TestSemanticSearchConfig:
 
         with pytest.raises(Exception):
             BasicMemoryConfig(semantic_min_similarity=1.1)
+
+    def test_resolved_min_similarity_keeps_the_default_model_floor(self):
+        """The default model keeps the 0.55 floor it was measured with."""
+        config = BasicMemoryConfig()
+
+        assert config.resolved_semantic_min_similarity() == pytest.approx(0.55)
+
+    def test_resolved_min_similarity_uses_the_multilingual_calibration(self):
+        """MiniLM's scores sit lower, so its calibrated floor replaces the default."""
+        config = BasicMemoryConfig(semantic_embedding_model=MULTILINGUAL_MINILM_MODEL)
+
+        assert config.resolved_semantic_min_similarity() == pytest.approx(0.40)
+
+    def test_resolved_min_similarity_survives_a_saved_config_round_trip(self):
+        """config.json keeps every field, so a saved default floor is not an override."""
+        saved = BasicMemoryConfig(semantic_embedding_model=MULTILINGUAL_MINILM_MODEL).model_dump(
+            mode="json"
+        )
+
+        reloaded = BasicMemoryConfig(**saved)
+
+        assert "semantic_min_similarity" in reloaded.model_fields_set
+        assert reloaded.resolved_semantic_min_similarity() == pytest.approx(0.40)
+
+    def test_resolved_min_similarity_honors_an_explicit_floor(self):
+        """A user-supplied floor always wins over a calibrated default."""
+        config = BasicMemoryConfig(
+            semantic_embedding_model=MULTILINGUAL_MINILM_MODEL,
+            semantic_min_similarity=0.62,
+        )
+
+        assert config.resolved_semantic_min_similarity() == pytest.approx(0.62)
+
+    def test_resolved_min_similarity_sees_an_attribute_override(self):
+        """Mutating the attribute after construction is as explicit as passing it in."""
+        config = BasicMemoryConfig(semantic_embedding_model=MULTILINGUAL_MINILM_MODEL)
+        config.semantic_min_similarity = 0.0
+
+        assert config.resolved_semantic_min_similarity() == pytest.approx(0.0)
+
+    def test_resolved_min_similarity_leaves_other_providers_alone(self):
+        """A model id means something else on a remote provider, so no floor applies."""
+        for provider in ("litellm", "openai"):
+            config = BasicMemoryConfig(
+                semantic_embedding_provider=provider,
+                semantic_embedding_model=MULTILINGUAL_MINILM_MODEL,
+            )
+
+            assert config.resolved_semantic_min_similarity() == pytest.approx(0.55)
+
+    def test_for_cloud_tenant_embedding_overrides(self, monkeypatch):
+        """A tenant's embedding settings win over the environment default."""
+        monkeypatch.setenv("BASIC_MEMORY_SEMANTIC_EMBEDDING_MODEL", "bge-small-en-v1.5")
+        monkeypatch.setenv("BASIC_MEMORY_SEMANTIC_EMBEDDING_DIMENSIONS", "512")
+
+        config = BasicMemoryConfig.for_cloud_tenant(
+            "postgresql+asyncpg://user:pass@localhost/db",
+            semantic_embedding_model=MULTILINGUAL_MINILM_MODEL,
+            semantic_embedding_dimensions=384,
+            semantic_embedding_document_prefix="passage: ",
+            semantic_embedding_query_prefix="query: ",
+        )
+
+        assert config.semantic_embedding_model == MULTILINGUAL_MINILM_MODEL
+        assert config.semantic_embedding_dimensions == 384
+        assert config.semantic_embedding_document_prefix == "passage: "
+        assert config.semantic_embedding_query_prefix == "query: "
+        assert config.database_backend is DatabaseBackend.POSTGRES
+        assert config.skip_initialization_sync is True
+
+        # Omitted arguments keep resolving from the environment; the overrides only
+        # changed the config they were passed to.
+        untouched = BasicMemoryConfig.for_cloud_tenant(
+            "postgresql+asyncpg://user:pass@localhost/db"
+        )
+        assert untouched.semantic_embedding_model == "bge-small-en-v1.5"
+        assert untouched.semantic_embedding_dimensions == 512
+        assert untouched.semantic_embedding_document_prefix is None
+        assert untouched.semantic_embedding_query_prefix is None
 
     def test_default_search_type_defaults_to_none(self):
         """default_search_type should be None by default (auto-detect)."""

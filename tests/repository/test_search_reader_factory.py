@@ -7,6 +7,7 @@ import pytest
 
 import basic_memory.repository.search_repository as search_repository_module
 from basic_memory.config import BasicMemoryConfig, DatabaseBackend
+from basic_memory.embedding_models import MULTILINGUAL_MINILM_MODEL
 from basic_memory.repository.search_reader import Reranking
 from basic_memory.repository.search_repository import create_search_reader
 from basic_memory.repository.search_scope import ProjectScope
@@ -89,3 +90,33 @@ def test_reader_with_semantic_search_composes_the_shared_stack(monkeypatch, rera
         assert semantic.rerank is None
     else:
         assert semantic.rerank == Reranking(provider=reranker, candidates=9, max_document_chars=123)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_floor"),
+    [
+        ({"semantic_embedding_model": MULTILINGUAL_MINILM_MODEL}, 0.40),
+        (
+            {
+                "semantic_embedding_model": MULTILINGUAL_MINILM_MODEL,
+                "semantic_min_similarity": 0.62,
+            },
+            0.62,
+        ),
+    ],
+)
+def test_reader_applies_the_configured_model_floor(monkeypatch, overrides, expected_floor):
+    """The scoped reader resolves the same per-model floor a project repository does."""
+    provider = _StubEmbeddingProvider()
+    monkeypatch.setattr(search_repository_module, "create_embedding_provider", lambda _c: provider)
+    monkeypatch.setattr(
+        search_repository_module,
+        "create_semantic_vector_index",
+        lambda **_kwargs: ("sqlite-vec", MagicMock()),
+    )
+    monkeypatch.setattr(search_repository_module, "create_rerank_provider", lambda _c: None)
+
+    reader = create_search_reader(MagicMock(), SCOPE, _config(DatabaseBackend.SQLITE, **overrides))
+
+    assert reader.semantic is not None
+    assert reader.semantic.vector.min_similarity == pytest.approx(expected_floor)

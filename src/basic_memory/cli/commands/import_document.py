@@ -82,7 +82,7 @@ async def import_document(path: Path, project: str | None) -> tuple[str, RawDocu
 @import_app.command(
     name="document",
     help=(
-        "Extract a PDF, DOCX, PPTX, or CSV already stored inside a project into a sidecar "
+        "Extract a PDF, DOCX, PPTX, CSV, or TSV already stored inside a project into a sidecar "
         "Markdown note."
     ),
 )

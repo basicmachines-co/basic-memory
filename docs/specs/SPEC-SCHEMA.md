@@ -73,7 +73,7 @@ authors to learn.
 | `field?(array): EntityType` | Multiple `field` relations | `- authored [[Book]]` (×N) |
 | `tags` | Frontmatter `tags` array | `tags: [startups, essays]` |
 | `field?(enum): [values]` | Observation `[field] value` where value ∈ set | `- [status] active` |
-| `settings.frontmatter` field | Frontmatter key presence/value | `tags: [python, ai]` |
+| `settings.frontmatter` field | Frontmatter key presence, declared type and enum value | `tags: [python, ai]` |
 
 ### Key Insight
 
@@ -251,7 +251,16 @@ settings:
 
 - Frontmatter rules use the same Picoschema key syntax (`?` for optional, `(enum)`, `(array)`)
 - Only available on schema notes (inline schemas skip frontmatter validation)
-- Checks key presence (required vs optional) and enum value membership
+- Checks key presence (required vs optional), declared scalar/array types (including array
+  item types), and enum value membership. A mismatch is a warning in `warn` mode and an
+  error in `strict` mode
+- Types are checked against the raw YAML values of the revision being validated, so
+  `description: 123` does not satisfy `description: string` and `topics: single` does not
+  satisfy `topics?(array): string`
+- A bare `tags:` string (`tags: python, ai`) is intentional note-format shorthand and is
+  expanded to a list before the item type check; other keys keep the strict array contract
+- Empty strings, empty lists and cardinality are not checked, except that a `tags` value
+  naming no tags (`tags: []`, `tags: [""]`) counts as a missing key
 - Unmatched frontmatter keys not in the schema are silently ignored
 - Missing required frontmatter keys produce a warning (or error in strict mode)
 
@@ -260,6 +269,13 @@ Example output for a missing required frontmatter key:
 ```
 ⚠ Person schema validation:
   - Missing required frontmatter key: status
+```
+
+Example output for a declared type mismatch (`description: 123` under `description: string`):
+
+```
+✗ Person schema validation:
+  - Frontmatter key 'description' has invalid type: integer (expected string)
 ```
 
 ### Batch Validation

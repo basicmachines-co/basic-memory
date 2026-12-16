@@ -406,6 +406,7 @@ class SearchService:
         offset: int,
         allow_relaxed: bool = False,
         session: AsyncSession | None = None,
+        display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
     ) -> List[SearchIndexRow]:
         if trace is None:
@@ -427,6 +428,7 @@ class SearchService:
                 offset=offset,
                 allow_relaxed=allow_relaxed,
                 session=session,
+                display_limit=display_limit,
             )
         return await self.repository.search(
             search_text=search_text,
@@ -446,6 +448,7 @@ class SearchService:
             offset=offset,
             allow_relaxed=allow_relaxed,
             session=session,
+            display_limit=display_limit,
             trace=trace,
         )
 
@@ -456,6 +459,7 @@ class SearchService:
         offset=0,
         session: AsyncSession | None = None,
         *,
+        display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
     ) -> List[SearchIndexRow]:
         """Search across all indexed content.
@@ -464,6 +468,9 @@ class SearchService:
         1. Exact permalink: finds direct matches for a specific path
         2. Pattern match: handles * wildcards in paths
         3. Text search: full-text search across title/content
+
+        ``display_limit`` hydrates preview text for at most that many leading rows;
+        see ``SearchReader.search``.
         """
         prepared = self.prepare_query(query)
         if prepared is None:
@@ -506,6 +513,7 @@ class SearchService:
                 offset=offset,
                 allow_relaxed=allow_relaxed,
                 session=session,
+                display_limit=display_limit,
                 trace=trace,
             )
 
@@ -643,12 +651,14 @@ class SearchService:
             #   the previous projection, or to none on a first index, and stays retryable.
             try:
                 async with db.scoped_session(self.repository.session_maker) as session:
-                    await self.repository.delete_by_entity_id(entity_id=entity.id, session=session)
                     if entity.is_markdown:
                         await self.index_entity_markdown(
                             entity, replacement_content, session=session
                         )
                     else:
+                        await self.repository.delete_by_entity_id(
+                            entity_id=entity.id, session=session
+                        )
                         await self.index_entity_file(entity, session=session)
             except DBAPIError as error:
                 # Trigger: another refresh of this entity overlapped this one on Postgres
@@ -895,7 +905,11 @@ class SearchService:
         return batch_result
 
     async def reindex_vectors(
-        self, progress_callback=None, force_full: bool = False
+        self,
+        progress_callback=None,
+        force_full: bool = False,
+        *,
+        allow_shared_storage_rebuild: bool = False,
     ) -> dict[str, Any]:
         """Rebuild vector embeddings for all entities.
 
@@ -904,6 +918,9 @@ class SearchService:
                 reporting when an entity reaches a terminal state in this run.
             force_full: When True, clear this project's derived vectors first so every
                 eligible entity re-embeds from scratch.
+            allow_shared_storage_rebuild: True only when this run re-embeds every
+                project in the database, so recreating storage shared with other local
+                projects destroys nothing this run will not rebuild.
 
         Returns:
             dict with counts, sampled errors, and the active vector index/model identity.
@@ -941,6 +958,19 @@ class SearchService:
                 "embedding_model": None,
                 "search_rows_restored": search_rows_restored,
             }
+
+        # Trigger: an operator asked for a full embedding rebuild.
+        # Why: only that explicit request may discard vectors built at another
+        #   dimension; this model cannot query them, and nothing else may drop them on
+        #   a plain reindex or index pass (#2365). It runs before the stale-row sweep
+        #   below, because that sweep reads vector storage and would otherwise fail on
+        #   the very storage the rebuild exists to replace.
+        # Outcome: mismatched storage is recreated at the configured size first, while
+        #   matching storage is untouched and other projects keep their vectors.
+        if force_full:
+            await self.repository.rebuild_mismatched_vector_storage(
+                allow_shared_storage_rebuild=allow_shared_storage_rebuild
+            )
 
         # Clean up stale rows in search_index and search_vector_chunks
         # that reference entity_ids no longer in the entity table
@@ -1188,8 +1218,8 @@ class SearchService:
                     metadata={
                         "tags": obs.tags,
                     },
-                    created_at=entity.created_at,
-                    updated_at=entity.updated_at,
+                    created_at=obs.created_at or entity.created_at,
+                    updated_at=obs.created_at or entity.created_at,
                     project_id=entity.project_id,
                 )
             )
@@ -1222,7 +1252,8 @@ class SearchService:
                 )
             )
 
-        await self.repository.bulk_index_items(rows_to_index, session)
+        async with db.scoped_session(self.repository.session_maker, session) as transaction:
+            await self.repository.replace_entity_rows(entity.id, rows_to_index, transaction)
 
     async def delete_by_permalink(self, permalink: str, search_item_type: SearchItemType):
         """Delete the search row one permalink owns for the given row kind."""

@@ -1110,3 +1110,58 @@ def test_append_list_items_and_observations_join_on_single_newline(
     result = apply_edit_operation(current_content, "append", appended)
 
     assert result == current_content.removesuffix("\n") + "\n" + appended
+
+
+@pytest.mark.asyncio
+async def test_permalink_changes_reuse_one_body_parse_and_preserve_temporal_graph(
+    entity_service, file_service, monkeypatch
+):
+    """A permalink rewrite must still describe the exact moved file."""
+    calls = []
+    original = MarkdownIt.parse
+
+    def count(parser, src, *args, **kwargs):
+        if "cutover" in src:
+            calls.append(src)
+        return original(parser, src, *args, **kwargs)
+
+    monkeypatch.setattr(MarkdownIt, "parse", count)
+    created = await entity_service.create_entity(
+        EntitySchema(
+            title="Cutover",
+            directory="notes",
+            note_type="note",
+            content="## rollout\n\n- [decision] @effective[2026-01-01,) cutover [[Plan]]\n\n```\n# ignored\n```",
+        )
+    )
+    assert len(calls) == 1
+    calls.clear()
+    current = await file_service.read_file_content(created.file_path)
+    entity_service.app_config.update_permalinks_on_move = True
+    moved = await entity_service.prepare_move_entity_content(created, current, "archive/Cutover.md")
+    assert len(calls) == 1
+    assert (
+        parse_frontmatter(moved.markdown_content)["permalink"]
+        == moved.permalink
+        == "test-project/archive/cutover"
+    )
+    assert len(moved.sections) == 1
+    assert moved.observations[0].temporal[0].source_text == "@effective[2026-01-01,)"
+    assert moved.relations[0].target_name == "Plan"
+
+
+@pytest.mark.asyncio
+async def test_storage_changes_require_a_new_parse(entity_service, file_service, monkeypatch):
+    prepared = await entity_service.prepare_create_entity_content(
+        EntitySchema(
+            title="Readback", directory="notes", note_type="note", content="- [decision] old"
+        )
+    )
+
+    async def read(_):
+        return prepared.markdown_content.replace("[decision] old", "[decision] new")
+
+    monkeypatch.setattr(file_service, "read_file_content", read)
+    markdown, stored, search = await entity_service._read_persisted_write_snapshot(prepared)
+    assert markdown.observations[0].content == "new"
+    assert "[decision] new" in stored and "[decision] new" in search

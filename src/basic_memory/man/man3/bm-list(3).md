@@ -26,8 +26,10 @@ bm_list(project, path="/", glob=None, sort=None, page=1, page_size=10,
 
 Lists one level of a folder: subfolders first, then files with their title,
 date and id. `project` is required, including when `path="/"` lists its root.
-Discover available projects with `bm_project_list`. A qualified path
-must agree with `project`; returned paths keep that prefix.
+Discover available projects with `bm_project_list`. When you supply `project`,
+give the path within that project; do not prepend the project name or ID. A
+leading folder is always a folder, even when it matches a project, and returned
+paths are relative to the project.
 
 Filter files with `glob` and order them with `sort`. Results are paged; the text
 output ends with the call for the next page. For a recursive search by name or
@@ -37,13 +39,13 @@ The shell counterpart is ls(1).
 
 ## PARAMETERS
 
-- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
-- **path** (string, optional, default: "/") — A directory in the project, e.g. 'specs' or 'specs/active'. '/' is the project root; '<project>/path' must agree with the project parameter.
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule. A server started with --project and --strict-project refuses a value that is not provably that project: pass the pinned name or external id. To use another project, start the server pinned to it (`bm mcp --project <that project>`) or without `--project`.
+- **path** (string, optional, default: "/") — A directory in the project, e.g. 'specs' or 'specs/active'. '/' is the project root. A leading folder is always a folder, even when it matches a project name.
 - **glob** (string | null, optional, default: None) — File-name glob, e.g. '*.md' or '*meeting*'.
 - **sort** (string | null, optional, default: None) — File order. Folders always come first.
-- **page** (integer, optional, default: 1) — Page number.
-- **page_size** (integer, optional, default: 10) — Results per page (1-100).
-- **output_format** (optional, default: "text")
+- **page** (integer, optional, default: 1) — Page number, counted from 1. A result that has more names the call that fetches the next page.
+- **page_size** (integer, optional, default: 10) — Results per page. A result that has more names the next call.
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
 

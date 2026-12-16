@@ -25,6 +25,7 @@ from basic_memory.schemas.v2.note_write import (
     NoteRevisionConflict,
     NoteTargetMoved,
     NoteUpdated,
+    NoteUnchanged,
     WriteNoteRequest,
     WriteNoteResponse,
 )
@@ -40,6 +41,7 @@ from basic_memory.services.note_write_outcomes import (
     RevisionConflict,
     TargetMoved,
     Updated,
+    Unchanged,
 )
 from basic_memory.utils import build_permalink_resolution_candidates
 from basic_memory.workspace_context import current_workspace_permalink_context
@@ -115,6 +117,11 @@ async def write_note(
                         return NoteUpdated(entity=entity)
                     case _:
                         assert_never(outcome)
+            case Unchanged(payload=payload):
+                entity = EntityResponseV2.model_validate(
+                    runtime_note_content_payload_as_dict(payload)
+                )
+                return NoteUnchanged(entity=entity)
             case AlreadyExists(file_path=file_path, note=existing):
                 # existing is None only when no note can be named at the path.
                 return NoteAlreadyExists(

@@ -25,10 +25,11 @@ bm_move(destination, project, identifier=None, path=None,
 
 ## DESCRIPTION
 
-Moves a note (`identifier`) or a directory (`path`). `destination` is the new
-project-relative path; ending it with `/` moves into that folder under the
-current name (`archive/`). A destination that names only the project
-(`demo/`) is its root.
+Moves a note (`identifier`) or a directory (`path`). Both are paths inside
+`project`, so a leading folder is always a folder even when it matches a project
+name. `destination` is the new path inside that same project; ending it with `/`
+moves into that folder under the current name (`archive/`), and `/` is the
+project root.
 
 A note keeps its file extension (`.markdown` may become `.md`). A folder that
 differs from an existing one only in case or Unicode form lands in the existing
@@ -48,18 +49,19 @@ the destination is never replaced, and a locked note is refused. A directory
 moves note by note; files that are not notes stay, and the result lists
 whatever did not move.
 
-A `destination` that starts with another project's name, without
-`destination_project`, is refused rather than becoming a folder of that name.
+A `destination` that starts with another project's name is a folder of that
+name inside `project`; pass `destination_project` to move into that other
+project itself.
 
 ## PARAMETERS
 
-- **destination** (string, required) — New path, e.g. 'archive/plan.md'. A trailing '/' ('archive/') moves the note or directory into that folder under its current name.
-- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
+- **destination** (string, required) — New path inside `project`, e.g. 'archive/plan.md'. A leading folder is always a folder, even one named like a project. A trailing '/' ('archive/') moves the note or directory into that folder under its current name. To move into another project, pass `destination_project`.
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule. A server started with --project and --strict-project refuses a value that is not provably that project: pass the pinned name or external id. To use another project, start the server pinned to it (`bm mcp --project <that project>`) or without `--project`.
 - **identifier** (string | null, optional, default: None) — The note to move: a path, permalink, memory:// URL or exact title.
-- **path** (string | null, optional, default: None) — The directory to move, with everything in it, e.g. 'drafts/2025'.
+- **path** (string | null, optional, default: None) — The directory to move, a path inside `project`, e.g. 'drafts/2025'.
 - **expected_checksum** (string | null, optional, default: None) — Move the note only while it is still this revision (from bm_read).
 - **destination_project** (string | null, optional, default: None) — Move into this project instead: a project name, 'workspace/project', or project external id. `destination` is then a path in that project.
-- **output_format** (optional, default: "text")
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
 
@@ -67,8 +69,11 @@ A `destination` that starts with another project's name, without
 bm_move(identifier="plans/release-checklist.md", destination="archive/", project="demo")
 # → Moved plans/Release Checklist.md to archive/Release Checklist.md
 
-bm_move(path="archive", destination="old", project="demo")
-# → Moved directory archive to old (1 files)
+bm_move(path="drafts", destination="archive/", project="demo")
+# → Moved directory drafts to archive/drafts (2 files)
+
+bm_move(path="archive/drafts", destination="old", project="demo")
+# → Moved directory archive/drafts to old (2 files)
 
 bm_move(identifier="plans/launch.md", destination="inbox/", project="demo",
         destination_project="research")

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -398,6 +400,87 @@ async def test_entity_and_resolve_cache_then_freshened_write_invalidates(
     assert refreshed_entity.headers["x-redis-cache"] == "MISS"
     assert "Externally edited" in refreshed_entity.json()["content"]
     assert "Version two." in refreshed_entity.json()["content"]
+
+
+@pytest.mark.asyncio
+async def test_entity_cache_then_mtime_only_freshened_write_invalidates(
+    cached_app: Any,
+    client: AsyncClient,
+    test_project: Project,
+    redis_cache: RedisCacheHarness,
+) -> None:
+    """A metadata-only freshen retires the note and republishes its new file time.
+
+    No bytes move here, so nothing but the freshen's own pass can carry the file's
+    earlier mtime into the entity and into the cached read: a skip that certified
+    "unchanged" from equal checksums left both the cache version and the served
+    timestamp where they were.
+    """
+    project_external_id = str(test_project.external_id)
+    project_url = f"/v2/projects/{project_external_id}"
+
+    created_response = await client.post(
+        f"{project_url}/knowledge/entities",
+        json={
+            "title": "Redis Mtime Note",
+            "directory": "cache",
+            "content": "# Redis Mtime Note\n\nVersion one.",
+        },
+    )
+    assert created_response.status_code == 202
+    created = created_response.json()
+    entity_id = created["external_id"]
+    entity_url = f"{project_url}/knowledge/entities/{entity_id}"
+    note = NoteGroup(entity_id)
+    await drain_pending_materializations()
+
+    resolve_body = EntityResolveRequest(identifier=created["permalink"]).model_dump(mode="json")
+    workspace_headers = {
+        WORKSPACE_SLUG_HEADER: "team-paul",
+        WORKSPACE_TYPE_HEADER: "organization",
+    }
+    for _ in range(2):
+        entity_response = await client.get(entity_url)
+        resolve_response = await client.request(
+            "QUERY", f"{project_url}/knowledge/resolve", json=resolve_body
+        )
+        workspace_resolve_response = await client.request(
+            "QUERY",
+            f"{project_url}/knowledge/resolve",
+            headers=workspace_headers,
+            json=resolve_body,
+        )
+
+    assert entity_response.headers["x-redis-cache"] == "HIT"
+    assert resolve_response.headers["x-redis-cache"] == "HIT"
+    assert workspace_resolve_response.headers["x-redis-cache"] == "HIT"
+    note_before = await redis_cache.cache.versions(project_external_id, note)
+
+    # Metadata only: identical bytes, a file time one hour earlier.
+    disk_path = Path(test_project.path) / created["file_path"]
+    bytes_before = disk_path.read_bytes()
+    target = time.time() - 3600
+    os.utime(disk_path, (target, target))
+    assert disk_path.read_bytes() == bytes_before
+
+    rejected_response = await client.put(
+        entity_url,
+        headers={NOTE_CONTENT_BASE_CHECKSUM_HEADER: "stale-checksum"},
+        json={
+            "title": "Redis Mtime Note",
+            "directory": "cache",
+            "content": "# Redis Mtime Note\n\nRejected replacement.",
+        },
+    )
+    assert rejected_response.status_code == 409
+    assert await redis_cache.cache.versions(project_external_id, note) != note_before
+
+    freshened_entity = await client.get(entity_url)
+    assert freshened_entity.headers["x-redis-cache"] == "MISS"
+    assert "Version one." in freshened_entity.json()["content"]
+    assert datetime.fromisoformat(freshened_entity.json()["updated_at"]).timestamp() == (
+        pytest.approx(target, abs=1)
+    )
 
 
 @pytest.mark.asyncio

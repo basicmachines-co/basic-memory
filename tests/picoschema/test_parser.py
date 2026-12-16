@@ -1,5 +1,7 @@
 """Tests for basic_memory.picoschema.parser -- Picoschema parsing."""
 
+from datetime import UTC, datetime
+
 import pytest
 
 from basic_memory.picoschema.parser import (
@@ -290,6 +292,26 @@ class TestParsePicoschema:
     def test_enum_values_coerced_to_string(self):
         fields = parse_picoschema({"year?(enum)": [2020, 2021, 2022]})
         assert fields[0].enum_values == ["2020", "2021", "2022"]
+
+    def test_enum_timestamp_members_are_spelled_iso_8601(self):
+        """An unquoted YAML timestamp member matches the indexer's ISO 8601 text."""
+        fields = parse_picoschema({"slot?(enum)": [datetime(2026, 12, 12, 10, 30, tzinfo=UTC)]})
+        assert fields[0].enum_values == ["2026-12-12T10:30:00+00:00"]
+
+    def test_enum_timestamp_member_scalar_is_spelled_iso_8601(self):
+        fields = parse_picoschema({"slot?(enum)": datetime(2026, 12, 12, 10, 30, tzinfo=UTC)})
+        assert fields[0].enum_values == ["2026-12-12T10:30:00+00:00"]
+
+    def test_quoted_enum_timestamp_members_are_not_reinterpreted(self):
+        """Quoted members are authored strings, so their spelling is never rewritten."""
+        fields = parse_picoschema({"slot?(enum)": ["2026-12-12T10:30:00Z", "active"]})
+        assert fields[0].enum_values == ["2026-12-12T10:30:00Z", "active"]
+
+    def test_enum_members_keep_strings_and_numbers_alongside_timestamps(self):
+        fields = parse_picoschema(
+            {"slot?(enum)": [datetime(2026, 12, 12, 10, 30, tzinfo=UTC), "active", 2020]}
+        )
+        assert fields[0].enum_values == ["2026-12-12T10:30:00+00:00", "active", "2020"]
 
     def test_enum_string_with_brackets_and_description(self):
         """Quoted picoschema enum string parsed from YAML frontmatter."""

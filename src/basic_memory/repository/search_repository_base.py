@@ -19,6 +19,7 @@ from basic_memory import db
 from basic_memory.config import BasicMemoryConfig
 from basic_memory.models.search import SEARCH_INDEX_ROW_KEY_PREDICATE
 from basic_memory.repository import semantic_vector_sync
+from basic_memory.repository.accepted_note_vector_cleanup import stale_vector_entity_ids
 from basic_memory.repository.embedding_provider import (
     EmbeddingProvider,
     embedding_provider_identity,
@@ -72,6 +73,7 @@ from basic_memory.repository.semantic_vector_sync import (
     VectorChunkState,
 )
 from basic_memory.runtime.vector_sync import VectorSyncBatchResult
+from basic_memory.schemas.observations import ObservationQuery
 from basic_memory.schemas.search import (
     SearchItemType,
     SearchRetrievalMode,
@@ -360,6 +362,29 @@ class SearchRepositoryBase(ABC):
         """
         pass
 
+    async def ranked_observations(self, query: ObservationQuery) -> list[SearchIndexRow]:
+        """Use the same admission and ranking for both legs of a hybrid search."""
+        if query.mode == "literal":
+            raise ValueError("Literal observations use the timeline")
+        prepared = PreparedSearchQuery(
+            search_text=query.query,
+            retrieval_mode=SearchRetrievalMode.VECTOR
+            if query.mode == "semantic"
+            else SearchRetrievalMode.HYBRID,
+            search_item_types=[SearchItemType.OBSERVATION],
+            categories=query.categories,
+            file_path_prefix=query.path,
+            temporal=query.temporal,
+            observation_filter=query
+            if query.identifier is not None or query.tags or query.since or query.until
+            else None,
+        )
+        reader = await self._reader_for(prepared)
+        # The observation table supplies the full fact, so no search snippets are needed.
+        return await reader.search(
+            prepared, offset=query.rank_offset, limit=query.limit + 1, display_limit=0
+        )
+
     async def search(
         self,
         search_text: Optional[str] = None,
@@ -381,6 +406,7 @@ class SearchRepositoryBase(ABC):
         session: AsyncSession | None = None,
         *,
         candidate_keys: Sequence[SearchIndexKey] | None = None,
+        display_limit: int | None = None,
         trace: SearchTraceCollector | None = None,
         exclude_projector_owned: bool = False,
     ) -> List[SearchIndexRow]:
@@ -388,7 +414,8 @@ class SearchRepositoryBase(ABC):
 
         The reader owns retrieval. This method owns what only the repository knows:
         whether its semantic stack is enabled and its vector tables exist. See
-        ``SearchReader.search`` for ``candidate_keys`` and ``allow_relaxed``.
+        ``SearchReader.search`` for ``candidate_keys``, ``display_limit`` and
+        ``allow_relaxed``.
         """
         query = PreparedSearchQuery(
             search_text=search_text,
@@ -414,6 +441,7 @@ class SearchRepositoryBase(ABC):
             allow_relaxed=allow_relaxed,
             session=session,
             candidate_keys=candidate_keys,
+            display_limit=display_limit,
             trace=trace,
         )
 
@@ -1036,6 +1064,13 @@ class SearchRepositoryBase(ABC):
             )
             logger.debug(f"indexed row {search_index_row}")
 
+    async def replace_entity_rows(
+        self, entity_id: int, rows: list[SearchIndexRow], session: AsyncSession
+    ) -> None:
+        """Publish the full search projection in the caller's transaction."""
+        await self.delete_by_entity_id(entity_id=entity_id, session=session)
+        await self.bulk_index_items(rows, session)
+
     async def bulk_index_items(
         self, search_index_rows: List[SearchIndexRow], session: AsyncSession | None = None
     ) -> None:
@@ -1551,6 +1586,21 @@ class SearchRepositoryBase(ABC):
         )
         return True
 
+    async def rebuild_mismatched_vector_storage(
+        self, *, allow_shared_storage_rebuild: bool = False
+    ) -> None:
+        """Recreate vector storage whose size no longer matches the embedding model.
+
+        Only a backend whose storage is typed by the embedding dimension has anything
+        to rebuild: SQLite's vec0 table declares ``float[N]``. pgvector creates its
+        columns during the database's own initialization and Milvus owns its
+        collections outside the SQL database, so both keep their storage here.
+
+        ``allow_shared_storage_rebuild`` is True only when the run re-embeds every
+        project that shares this database's storage.
+        """
+        pass
+
     async def delete_stale_vector_rows(self) -> None:
         """Delete vectors whose source entity no longer exists.
 
@@ -1563,16 +1613,7 @@ class SearchRepositoryBase(ABC):
 
         await self._ensure_vector_tables()
         async with db.scoped_session(self.session_maker) as session:
-            result = await session.execute(
-                text(
-                    "SELECT DISTINCT entity_id FROM search_vector_chunks "
-                    "WHERE project_id = :project_id AND entity_id NOT IN ("
-                    "SELECT id FROM entity WHERE project_id = :project_id) "
-                    "ORDER BY entity_id"
-                ),
-                {"project_id": self.project_id},
-            )
-            entity_ids = [int(entity_id) for entity_id in result.scalars().all()]
+            entity_ids = await stale_vector_entity_ids(session, project_id=self.project_id)
 
         for entity_id in entity_ids:
             await self.delete_entity_vector_rows(entity_id)

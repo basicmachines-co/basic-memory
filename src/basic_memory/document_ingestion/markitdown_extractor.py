@@ -156,8 +156,7 @@ class MarkitdownExtractor:
                 )
             except BoundedProcessSpawnError as error:
                 raise MarkitdownExtractionError(
-                    "Office document extraction needs an event loop with subprocess support; "
-                    "Basic Memory runs the selector loop on Windows"
+                    "Office document extraction needs an event loop with subprocess support"
                 ) from error
             except BoundedProcessTimeoutError as error:
                 raise MarkitdownExtractionError(

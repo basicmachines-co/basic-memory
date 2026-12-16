@@ -29,6 +29,10 @@ WARNING_TEXT = "has no authentication"
 @pytest.fixture
 def captured_run(monkeypatch) -> dict[str, Any]:
     """Replace the server run with a recorder so the command returns immediately."""
+    # The CLI writes these directly. Register absent keys too so teardown restores them.
+    for key in ("BASIC_MEMORY_MCP_PROJECT", "BASIC_MEMORY_MCP_PROJECT_STRICT"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
     captured: dict[str, Any] = {}
 
     def record_run(*args: Any, **kwargs: Any) -> None:
@@ -206,3 +210,57 @@ def test_background_update_logs_install_and_failure_and_skips_up_to_date():
     ]
     assert _logged_messages(failed) == ["MCP background auto-update failed: uv exited 2"]
     assert _logged_messages(current) == []
+
+
+# --- strict project selection (#2215) ---
+
+
+def test_strict_project_requires_a_project(captured_run: dict[str, Any]) -> None:
+    """The flag alone would start an unpinned server the caller believes is strict."""
+
+    result = runner.invoke(cli_app, ["mcp", "--strict-project"])
+
+    assert result.exit_code == 1
+    assert "--strict-project requires --project NAME" in result.output
+    assert captured_run == {}
+
+
+def test_strict_project_sets_both_environment_variables(
+    captured_run: dict[str, Any], config_manager
+) -> None:
+    """The CLI exports the pin and strict selection together."""
+    project_name = next(iter(config_manager.load_config().projects))
+
+    result = runner.invoke(
+        cli_app,
+        [
+            "mcp",
+            "--project",
+            project_name,
+            "--strict-project",
+            # Not stdio: that path starts a background auto-update thread that
+            # reaches the network and writes config state.
+            "--transport",
+            "streamable-http",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert mcp_mod.os.environ["BASIC_MEMORY_MCP_PROJECT"] == project_name
+    assert mcp_mod.os.environ["BASIC_MEMORY_MCP_PROJECT_STRICT"] == "true"
+
+
+def test_project_without_strict_leaves_selection_silent(
+    captured_run: dict[str, Any], config_manager
+) -> None:
+    """The flag is the only thing that sets strict selection, and it is opt-in."""
+    project_name = next(iter(config_manager.load_config().projects))
+
+    result = runner.invoke(
+        cli_app,
+        ["mcp", "--project", project_name, "--transport", "streamable-http"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert mcp_mod.os.environ["BASIC_MEMORY_MCP_PROJECT"] == project_name
+    assert "BASIC_MEMORY_MCP_PROJECT_STRICT" not in mcp_mod.os.environ

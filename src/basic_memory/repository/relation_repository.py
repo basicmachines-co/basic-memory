@@ -29,6 +29,7 @@ from sqlalchemy.orm.interfaces import LoaderOption
 from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
 
+from basic_memory import db
 from basic_memory.models import Entity, NoteContent, Observation, Relation, RelationSearchRefresh
 from basic_memory.repository.repository import Repository
 
@@ -788,10 +789,39 @@ class RelationRepository(Repository[Relation]):
         """Load refresh inputs only while the published generation is still accepted.
 
         Entity state, the generation fence, and the exact pending marker IDs are
-        observed by one statement. If a newer accepted generation already won,
-        the old publisher performs no search write and leaves all markers for the
-        newer flow or the durable resolver retry.
+        observed in one read snapshot. On SQLite the eager loads run as
+        ``selectinload`` statements inside an explicitly pinned transaction
+        (``db.pin_sqlite_read_snapshot``) so a concurrent accepted generation cannot
+        leak its rows into this read; Postgres keeps them in the same single
+        statement. If a newer accepted generation already won, the old publisher
+        performs no search write and leaves all markers for the newer flow or the
+        durable resolver retry.
         """
+        # Trigger: SQLite fanned both eager-loaded collections out of the primary
+        # statement, materializing observations x outgoing relations x markers rows
+        # before ``unique()`` deduplicated them in Python (#2208).
+        # Why: its pysqlite driver emits no BEGIN for a SELECT, so the three
+        # statements ``selectinload`` needs would otherwise each take their own WAL
+        # snapshot and a concurrent generation commit could mix generations.
+        # Outcome: one deferred BEGIN pins the snapshot for the whole load while the
+        # eager loads become linear statements; Postgres keeps its single
+        # fanned-out statement and its unchanged semantics.
+        sqlite = session.get_bind().dialect.name == "sqlite"
+        eager_loads: tuple[LoaderOption, ...]
+        if sqlite:
+            await db.pin_sqlite_read_snapshot(session)
+            eager_loads = (
+                selectinload(Entity.observations).joinedload(Observation.entity),
+                selectinload(Entity.outgoing_relations).joinedload(Relation.from_entity),
+                selectinload(Entity.outgoing_relations).joinedload(Relation.to_entity),
+            )
+        else:
+            eager_loads = (
+                joinedload(Entity.observations).joinedload(Observation.entity),
+                joinedload(Entity.outgoing_relations).joinedload(Relation.from_entity),
+                joinedload(Entity.outgoing_relations).joinedload(Relation.to_entity),
+            )
+
         result = await session.execute(
             select(Entity, RelationSearchRefresh.id)
             .join(
@@ -814,11 +844,7 @@ class RelationRepository(Repository[Relation]):
                 Entity.id == entity_id,
                 NoteContent.db_version == generation,
             )
-            .options(
-                joinedload(Entity.observations).joinedload(Observation.entity),
-                joinedload(Entity.outgoing_relations).joinedload(Relation.from_entity),
-                joinedload(Entity.outgoing_relations).joinedload(Relation.to_entity),
-            )
+            .options(*eager_loads)
             .order_by(RelationSearchRefresh.id)
         )
         rows = result.unique().tuples().all()

@@ -3,6 +3,7 @@
 import re
 import unicodedata
 from dataclasses import dataclass
+from enum import StrEnum
 
 
 _SCRIPT_BOUNDARY = "bm_script_boundary"
@@ -14,12 +15,30 @@ type ScriptPhrase = tuple[str, ...]
 type ScriptTokenGroup = tuple[ScriptPhrase, ...]
 
 
+class ScriptExpressionOperator(StrEnum):
+    """One operator of a parsed all-script Boolean query."""
+
+    AND = "AND"
+    OR = "OR"
+    NOT = "NOT"
+    LPAREN = "("
+    RPAREN = ")"
+
+
+# A parsed all-script expression in source order: operand phrases and the operators that
+# join them. Both backends read NOT above AND above OR, so the order carries the grouping.
+type ScriptExpressionPart = ScriptPhrase | ScriptExpressionOperator
+type ScriptExpression = tuple[ScriptExpressionPart, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class ScriptQuery:
     """The word-oriented and script-oriented parts of one user query."""
 
     word_text: str | None
     gram_phrases: tuple[ScriptPhrase, ...]
+    # Set only when the whole query parsed as script operands joined by Boolean operators.
+    expression: ScriptExpression | None = None
 
 
 # Inclusive codepoint ranges for scripts that are written without reliable word boundaries.
@@ -64,9 +83,48 @@ _JOIN_CONTROLS = "\u200c\u200d"
 _SCRIPT_RUN_BODY = re.compile(f"[{_SCRIPT_CHARACTER_CLASS}{_JOIN_CONTROLS}]+")
 _COMBINING_MARK_CATEGORIES = frozenset({"Mn", "Mc", "Me"})
 
+# Scripts the English-only default reranker cannot read. The script-search ranges above
+# already cover CJK, Hangul, Thai, Lao, Tibetan, Myanmar, and Khmer; these add the
+# alphabetic and abjad scripts that tokenize normally but still read as foreign text.
+_NON_LATIN_RANGES: tuple[tuple[int, int], ...] = (
+    *_SCRIPT_SEARCH_RANGES,
+    (0x0370, 0x03FF),  # Greek
+    (0x1F00, 0x1FFF),  # Greek extended
+    (0x0400, 0x04FF),  # Cyrillic
+    (0x0500, 0x052F),  # Cyrillic supplement
+    (0x0530, 0x058F),  # Armenian
+    (0x0590, 0x05FF),  # Hebrew
+    (0x0600, 0x06FF),  # Arabic
+    (0x0750, 0x077F),  # Arabic supplement
+    (0x08A0, 0x08FF),  # Arabic extended-A
+    (0x0900, 0x097F),  # Devanagari
+    (0x0980, 0x09FF),  # Bengali
+    (0x0A00, 0x0A7F),  # Gurmukhi
+    (0x0A80, 0x0AFF),  # Gujarati
+    (0x0B00, 0x0B7F),  # Oriya
+    (0x0B80, 0x0BFF),  # Tamil
+    (0x0C00, 0x0C7F),  # Telugu
+    (0x0C80, 0x0CFF),  # Kannada
+    (0x0D00, 0x0D7F),  # Malayalam
+)
+_NON_LATIN_CHARACTER = re.compile(
+    "[{}]".format("".join(f"\\U{lower:08x}-\\U{upper:08x}" for lower, upper in _NON_LATIN_RANGES))
+)
+
 
 def is_script_search_character(character: str) -> bool:
     return _SCRIPT_CHARACTER.match(character) is not None
+
+
+def contains_non_latin_text(text: str) -> bool:
+    """Whether text holds a character from a script outside Latin.
+
+    Named for the reranker guard (#8970 §5): the default cross-encoder is English-only,
+    so it must not reorder the candidates of a Cyrillic, CJK, or Arabic query. Accented
+    Latin stays Latin on purpose — ``café`` and ``ñ`` are English-model vocabulary, and
+    reranking them is still useful.
+    """
+    return _NON_LATIN_CHARACTER.search(text) is not None
 
 
 def script_runs(text: str) -> tuple[tuple[str, ...], ...]:
@@ -169,16 +227,137 @@ def script_ngram_inputs(
     return (title, content_stems, content_snippet)
 
 
+_EXPRESSION_OPERATORS: dict[str, ScriptExpressionOperator] = {
+    "AND": ScriptExpressionOperator.AND,
+    "OR": ScriptExpressionOperator.OR,
+    "NOT": ScriptExpressionOperator.NOT,
+}
+
+
+def _expression_tokens(text: str) -> list[str]:
+    """Split an expression into parentheses and whitespace-delimited operands."""
+    tokens: list[str] = []
+    position = 0
+    text_length = len(text)
+    while position < text_length:
+        character = text[position]
+        if character.isspace():
+            position += 1
+        elif character in "()":
+            tokens.append(character)
+            position += 1
+        else:
+            end = position
+            while end < text_length and not text[end].isspace() and text[end] not in "()":
+                end += 1
+            tokens.append(text[position:end])
+            position = end
+    return tokens
+
+
+def _expression_operand(token: str) -> ScriptPhrase | None:
+    """The ordered grams of an operand that is exactly one script run, or None.
+
+    Quoting exists to keep a script phrase on the substring path, so it must wrap one
+    unspaced run. Anything else keeps the established word path: mixed Latin and script
+    text, punctuation-split runs, wildcards, and operands carrying join controls, whose
+    normalized form is not the text the index stores.
+    """
+    if '"' in token:
+        if token.count('"') != 2 or not token.startswith('"') or not token.endswith('"'):
+            return None
+        token = token[1:-1]
+        if not token:
+            return None
+    normalized = unicodedata.normalize("NFKC", token)
+    if any(control in normalized for control in _JOIN_CONTROLS):
+        return None
+    runs = script_runs(normalized)
+    if len(runs) != 1 or "".join(runs[0]) != normalized:
+        return None
+    return script_run_grams(runs[0])
+
+
+def _expression_phrases(expression: ScriptExpression) -> tuple[ScriptPhrase, ...]:
+    """The distinct operand phrases of an expression, in source order."""
+    return tuple(
+        dict.fromkeys(part for part in expression if not isinstance(part, ScriptExpressionOperator))
+    )
+
+
+def parse_script_expression(text: str) -> ScriptExpression | None:
+    """Parse a wholly script Boolean expression, or None when it is not unambiguous.
+
+    Accepted: whitespace-delimited ``AND``, ``OR``, binary ``NOT``, parentheses, and
+    operands that are exactly one script run, optionally quoted. Everything else stays
+    on the existing word path, where the backend's own Boolean parser owns it: mixed
+    Latin and script text, adjacent operands without an operator, unary or trailing
+    operators, unbalanced grouping, and operands spanning more than one unspaced run.
+    """
+    parts: list[ScriptExpressionPart] = []
+    depth = 0
+    expects_operand = True
+    for token in _expression_tokens(text):
+        if token in _EXPRESSION_OPERATORS:
+            operator = _EXPRESSION_OPERATORS[token]
+            # Trigger: an operator where an operand belongs.
+            # Why: a parsed expression is always all-script AND/OR/binary-NOT, and FTS5
+            #   rejects its binary "AND NOT" spelling as a syntax error.
+            # Outcome: "A AND NOT B" becomes the binary "A NOT B"; a leading NOT or any
+            #   other misplaced operator rejects the expression.
+            if expects_operand:
+                if operator is not ScriptExpressionOperator.NOT or (
+                    not parts or parts[-1] is not ScriptExpressionOperator.AND
+                ):
+                    return None
+                parts.pop()
+            parts.append(operator)
+            expects_operand = True
+            continue
+        if token == "(":
+            if not expects_operand:
+                return None
+            depth += 1
+            parts.append(ScriptExpressionOperator.LPAREN)
+            continue
+        if token == ")":
+            # A closed group needs an operand before it and an open group to close.
+            if expects_operand or not depth:
+                return None
+            depth -= 1
+            parts.append(ScriptExpressionOperator.RPAREN)
+            expects_operand = False
+            continue
+        if not expects_operand:
+            return None
+        phrase = _expression_operand(token)
+        if phrase is None:
+            return None
+        parts.append(phrase)
+        expects_operand = False
+    if expects_operand or depth:
+        return None
+    return tuple(parts)
+
+
 def analyze_script_query(text: str) -> ScriptQuery:
     """Split a natural-language query into word text and ordered script grams."""
     normalized = unicodedata.normalize("NFKC", text)
-    # Explicit Boolean expressions keep the existing backend parser. Splitting one
-    # operand into a second SQL channel would otherwise change OR/NOT semantics.
+    # Explicit Boolean expressions keep the existing backend parser unless every operand
+    # is one unspaced script run. Splitting one operand into a second SQL channel would
+    # otherwise change the query's OR/NOT semantics.
     # Compatibility forms are natural-language text because neither backend parses
     # their normalized equivalents as operators.
     padded_text = f" {text} "
     if '"' in text or any(f" {operator} " in padded_text for operator in ("AND", "OR", "NOT")):
-        return ScriptQuery(word_text=text, gram_phrases=())
+        expression = parse_script_expression(text)
+        if expression is None:
+            return ScriptQuery(word_text=text, gram_phrases=())
+        return ScriptQuery(
+            word_text=None,
+            gram_phrases=_expression_phrases(expression),
+            expression=expression,
+        )
 
     word_tokens: list[str] = []
     for token in text.split():
@@ -206,9 +385,12 @@ def script_query_token_groups(text: str) -> tuple[ScriptTokenGroup, ...]:
     """Group a query's script phrases by the whitespace-delimited token they came from.
 
     Splitting the NFKC form, as analyze_script_query does, keeps every phrase identical to
-    one of that query's ``gram_phrases``. Repeated tokens collapse to one group.
+    one of that query's ``gram_phrases``. Repeated tokens collapse to one group. A parsed
+    Boolean expression has no token groups: its operands belong to the expression, not to
+    a token a relaxed retry may OR with the others.
     """
-    if not analyze_script_query(text).gram_phrases:
+    query = analyze_script_query(text)
+    if not query.gram_phrases or query.expression is not None:
         return ()
 
     groups: dict[ScriptTokenGroup, None] = {}

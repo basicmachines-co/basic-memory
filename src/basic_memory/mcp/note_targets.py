@@ -1,9 +1,9 @@
 """Route a bm_* tool's target into its project and resolve notes exactly.
 
-Every bm_* tool starts the same way: classify the `project` argument, let a
-'<project>/path' prefix on the target choose or confirm the project, and open a
-client routed to it. Routing is `resolve_project_path_route`, so a bm_* tool
-accepts exactly the project-qualified paths tools return.
+Every bm_* tool starts the same way: classify the `project` argument, route
+the target inside that project, and open a client for it. Routing is
+`resolve_project_path_route`: a supplied project settles the call and the whole
+target is a path inside it, so a leading folder is always a folder.
 
 Resolution is exact. A target that names no note is a NOT_FOUND refusal that
 points to `bm_search`; there is no fuzzy fallback, because a tool that edits or
@@ -24,13 +24,13 @@ from basic_memory.mcp.clients import KnowledgeClient
 from basic_memory.mcp.project_context import (
     AmbiguousMountError,
     ProjectPathRoute,
-    ProjectPrefixConflictError,
     UnqualifiedPathRefusedError,
     get_project_client,
     resolve_project_path_route,
 )
 from basic_memory.mcp.refusals import refusal, revision_conflict
 from basic_memory.mcp.tool_params import OutputFormat, parse_project, routing_arguments
+from basic_memory.project_constraint import ProjectConstraintError
 from basic_memory.schemas.memory import (
     EntitySummary,
     GraphContext,
@@ -50,8 +50,9 @@ type TargetKind = Literal["path", "identifier"]
 class ProjectTarget:
     """A target routed into its project, with a client for that project.
 
-    `route.path` is the project-relative target: the input with any project prefix
-    removed, "" when the input named the project itself.
+    `route.path` is the target inside the project: the caller's input with no
+    prefix removed (a supplied project makes a leading folder a folder), "" when
+    the input named the project itself.
     """
 
     client: AsyncClient
@@ -102,8 +103,13 @@ async def open_project_target(
         route = await resolve_project_path_route(
             target, project=project_name, project_id=project_id, context=context
         )
-    except ProjectPrefixConflictError as error:
-        raise refusal("INVALID_ARGUMENTS", str(error), output_format=output_format) from error
+    except ProjectConstraintError as error:
+        raise refusal(
+            "INVALID_ARGUMENTS",
+            str(error),
+            try_instead="bm_project_list(output_format='json') to see the pinned name and ID",
+            output_format=output_format,
+        ) from error
     except UnqualifiedPathRefusedError as error:
         raise refusal(
             "INVALID_ARGUMENTS",
@@ -164,6 +170,7 @@ async def resolve_note(
     try_instead: str | None = None,
     expected_checksum: str | None = None,
     unchanged: str = "",
+    source_path: str | None = None,
 ) -> EntityResolveResponse:
     """Resolve the routed target to its note, exactly.
 
@@ -177,6 +184,12 @@ async def resolve_note(
     A change pinned to `expected_checksum` whose note is gone fails the pin, as it
     would if the note were deleted after this lookup; `unchanged` says what did
     not happen.
+
+    Resolution is literal for a path inside a supplied project: `main/docs/note.md`
+    names that file, and a missing one is NOT_FOUND rather than the shorter
+    `docs/note.md`. A `memory://` URL stays a stored-permalink identity, and a route
+    that already consumed the project prefix (the input named the project itself) has
+    no path left to read literally.
     """
     # Trigger: the input was a bare project name ('research' or 'research/').
     # Why: routing consumed the whole identifier; there is no note left to resolve.
@@ -191,7 +204,14 @@ async def resolve_note(
 
     knowledge_client = KnowledgeClient(target.client, target.project.external_id)
     try:
-        return await knowledge_client.resolve_entity_response(target.route.path, strict=True)
+        return await knowledge_client.resolve_entity_response(
+            target.route.path,
+            strict=True,
+            source_path=source_path,
+            literal_path=(
+                not target.route.stripped and not identifier.strip().startswith("memory://")
+            ),
+        )
     except ToolError as error:
         answer = _api_answer(error)
         match answer.status_code if answer is not None else None:
@@ -225,11 +245,12 @@ async def resolve_note(
 
 
 # --- Round-trip coherence ---
-# A path a tool returns must be a path the resolver accepts. When a call addresses
-# its project in the path ('research/notes'), the project prefix is stripped before
-# the project-scoped API sees it, so the API answers in project-relative paths.
-# Handing those back unchanged breaks the round trip: '/notes' would be refused as
-# unqualified, or open a different project mounted as 'notes'.
+# A path a tool returns must be a path the resolver accepts. A supplied project
+# selects the project, so the project-scoped API sees the target's path as-is and
+# answers in project-relative paths, the same spelling the caller can pass back.
+# Only an omitted-project route (bm_search) can strip a leading project prefix;
+# that route re-qualifies its response paths so its emitted addresses still
+# resolve.
 #
 # PathQualifier decides once whether and with what to re-qualify; each response
 # shape names which of its fields are addresses. Rewriting by key name anywhere in

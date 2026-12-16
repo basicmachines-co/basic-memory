@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import re
 from copy import deepcopy
 from itertools import dropwhile
@@ -20,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.config import BasicMemoryConfig
+from basic_memory.markdown.entity_parser import classify_frontmatter
 from basic_memory.file_utils import (
     ParseError,
     dump_frontmatter,
@@ -58,6 +60,7 @@ from basic_memory.repository import (
 from basic_memory.repository.entity_repository import EntityMetadata, EntityRepository
 from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.runtime.note_move import normalize_note_move_destination_path
+from basic_memory.services import note_target_writability
 from basic_memory.schemas import Entity as EntitySchema
 from basic_memory.schemas.base import NoteType, Permalink
 from basic_memory.services.exceptions import EntityAlreadyExistsError
@@ -407,6 +410,15 @@ async def _build_prepared_write(
         ),
         entity_markdown=entity_markdown,
     )
+
+
+def matches_note_create(schema: EntitySchema, markdown: str, permalink: str | None) -> bool:
+    """Compare the exact create rendering, including any explicit permalink."""
+    candidate = schema.model_copy()
+    overrides = _apply_schema_frontmatter_overrides(candidate)
+    if overrides and overrides.frontmatter.permalink != permalink:
+        return False
+    return schema_to_markdown(candidate, permalink=permalink or "") == markdown
 
 
 async def prepare_create_entity_content(
@@ -1043,11 +1055,9 @@ async def prepare_move_entity_content(
     file_path = Path(normalize_note_move_destination_path(destination_path))
     markdown_content = current_content
     permalink = entity.permalink
-    entity_markdown = await dependencies.entity_parser.parse_markdown_content(
-        file_path=file_path,
-        content=markdown_content,
-        ctime=entity.created_at.timestamp() if entity.created_at is not None else None,
-    )
+    # A move needs the YAML classification before resolving its permalink.
+    # Parse the body only after the final frontmatter is known.
+    _, frontmatter_state = classify_frontmatter(file_path, markdown_content)
     update_permalink = should_update_permalink
     if update_permalink is None:
         update_permalinks_on_move = bool(
@@ -1057,22 +1067,22 @@ async def prepare_move_entity_content(
     # A malformed leading fence is canonical body content, not writable metadata.
     # Preserve its established semantic identity across moves; legacy null rows still
     # receive a database permalink so every indexed Markdown note has an identity.
-    if update_permalink and (entity_markdown.frontmatter_state != "malformed" or permalink is None):
+    if update_permalink and (frontmatter_state != "malformed" or permalink is None):
         permalink = await resolve_permalink(
             dependencies, file_path, current_file_path=entity.file_path, session=session
         )
     if permalink is None:  # pragma: no cover - update_permalink repairs legacy null rows
         raise ValueError(f"Markdown note is missing a canonical permalink: {entity.file_path}")
-    if entity_markdown.frontmatter_state != "malformed":
+    if frontmatter_state != "malformed":
         post = loads_post(markdown_content, handler=SimpleYamlHandler())
         if post.metadata.get("permalink") != permalink:
             post.metadata["permalink"] = permalink
             markdown_content = dump_frontmatter(post)
-            entity_markdown = await dependencies.entity_parser.parse_markdown_content(
-                file_path=file_path,
-                content=markdown_content,
-                ctime=entity.created_at.timestamp() if entity.created_at is not None else None,
-            )
+    entity_markdown = await dependencies.entity_parser.parse_markdown_content(
+        file_path=file_path,
+        content=markdown_content,
+        ctime=entity.created_at.timestamp() if entity.created_at is not None else None,
+    )
     return PreparedEntityMove(
         file_path=file_path,
         markdown_content=markdown_content,
@@ -1128,6 +1138,28 @@ async def verify_move_destination_absent(
         raise EntityAlreadyExistsError(
             f"file already exists at destination path: {destination.as_posix()}"
         )
+
+
+async def verify_note_target_writable(
+    dependencies: NotePreparationDependencies,
+    file_path: str,
+) -> None:
+    """Refuse a local note write whose destination the filesystem will not accept.
+
+    Trigger: local runtimes accept the note in the database and write the file
+    afterwards, so an unwritable destination used to surface only after the
+    accept, as a phantom note.
+    Why: one advisory metadata probe before the accept (see
+    ``note_target_writability``) refuses the clear case instead of committing
+    bytes that can never be materialized.
+    Outcome: ``PermissionError`` carrying the reason, errno and path; nothing has
+    been persisted when it is raised.
+    """
+    reason = note_target_writability.note_target_unwritable_reason(
+        dependencies.file_service.base_path, file_path
+    )
+    if reason is not None:
+        raise PermissionError(errno.EACCES, reason, file_path)
 
 
 async def resolve_deferred_self_relation(
@@ -1288,6 +1320,9 @@ class NotePreparation:
             source_file_path=source_file_path,
             destination_file_path=destination_file_path,
         )
+
+    async def verify_note_target_writable(self, file_path: str) -> None:
+        await verify_note_target_writable(self.dependencies, file_path)
 
     async def resolve_deferred_self_relation(
         self, target: str, entity: Entity, session: AsyncSession | None = None

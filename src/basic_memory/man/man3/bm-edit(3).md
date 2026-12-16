@@ -42,11 +42,15 @@ Pass `expected_checksum` (from bm_read) to edit only the revision you read; a
 changed note is a `REVISION_CONFLICT` error carrying the current checksum. A
 missing note is an error; create notes with bm_write.
 
+After a timeout or conflict, read the note again. Check whether the edit
+already landed before applying it with a fresh checksum. Repeating an append
+or prepend can duplicate text.
+
 ## PARAMETERS
 
-- **identifier** (string, required) — The note or file: a file path ('notes/plan.md'), permalink, memory:// URL, exact title, external id, or '<project>/path'.
-- **command** (required) — The edit.
-- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
+- **identifier** (string, required) — The note or file: a file path ('notes/plan.md'), permalink, memory:// URL, exact title, or external id.
+- **command** (required) — The edit: append or prepend `content`; find_replace `find_text` with `content`; replace_section, insert_before_section or insert_after_section around `section`; set_metadata to merge `metadata` into the frontmatter.
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule. A server started with --project and --strict-project refuses a value that is not provably that project: pass the pinned name or external id. To use another project, start the server pinned to it (`bm mcp --project <that project>`) or without `--project`.
 - **content** (string | null, optional, default: None) — The text to add or the replacement. Not used by set_metadata.
 - **section** (string | null, optional, default: None) — The heading for section commands: "Decisions", "Auth/Decisions" for one under "Auth", or "Decisions[1]" for the second of two.
 - **find_text** (string | null, optional, default: None) — For find_replace: the exact, case-sensitive text to replace.
@@ -54,7 +58,7 @@ missing note is an error; create notes with bm_write.
 - **replace_subsections** (boolean, optional, default: True) — For replace_section: true replaces the section's subsections too; false stops at the first subsection heading.
 - **metadata** (object | null, optional, default: None) — Frontmatter fields to set; other fields are kept.
 - **expected_checksum** (string | null, optional, default: None) — Edit only while the note is still this revision (from bm_read).
-- **output_format** (optional, default: "text")
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
 

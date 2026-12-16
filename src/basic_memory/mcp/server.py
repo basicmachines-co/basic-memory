@@ -11,8 +11,8 @@ from loguru import logger
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker, AsyncSession
 
+from basic_memory import __version__ as basic_memory_version
 from basic_memory import db
-from basic_memory.api.container import ApiContainer, installed_container
 from basic_memory.cli.auth import CLIAuth
 from basic_memory.index.note_content_materialization import drain_pending_materializations
 from basic_memory.db import scoped_session
@@ -22,9 +22,11 @@ from basic_memory.mcp.container import McpContainer, installed_container as inst
 from basic_memory.mcp.empty_results import EmptyListResultMiddleware
 from basic_memory.mcp.error_results import ToolErrorResultMiddleware
 from basic_memory.mcp.missing_project import MissingProjectMiddleware
+from basic_memory.mcp.observation_categories import NON_ASSERTION_GUIDANCE
 from basic_memory.read_cache import ReadCacheUnavailable
 from basic_memory.read_cache.redis import RedisReadCache
 from basic_memory.read_cache.lifecycle import open_redis_read_cache
+from basic_memory.runtime.api_container import ApiContainer, installed_container
 from basic_memory.services.initialization import initialize_app
 import logfire
 
@@ -252,9 +254,12 @@ BASIC_MEMORY_INSTRUCTIONS = (
     "bm_context. Read before editing with bm_edit; use the returned checksum to guard changes. "
     "bm_write creates notes and explicitly overwrites them; bm_edit never creates missing notes. "
     "Use returned paths for subsequent reads and writes.\n\n"
+    f"{NON_ASSERTION_GUIDANCE}\n\n"
     "bm_project_list() discovers projects, grouped by workspace. Pass a project name, "
     "workspace/project, or external UUID through the required project parameter on note, "
-    "folder, context and schema calls. A qualified path must agree with project. "
+    "folder, context and schema calls. When you supply project, give the path within that "
+    "project; do not prepend the project name or ID — a leading folder is always a folder. "
+    "Without project, a leading segment that names a project you can address selects it. "
     "Search requires project, projects, or all_projects=true. "
     "Calls do not remember a previous project selection.\n\n"
     "The installed tool schemas are authoritative. Most tools default to text; bm_context "
@@ -265,10 +270,42 @@ BASIC_MEMORY_INSTRUCTIONS = (
     "https://docs.basicmemory.com/llms.txt first, then only the relevant linked /raw/...md page."
 )
 
+
+BASIC_MEMORY_SERVER_NAME = "Basic Memory"
+BASIC_MEMORY_SERVER_TITLE = "Basic Memory"
+# Copied from pyproject.toml's description so the handshake and the package agree by wording.
+BASIC_MEMORY_SERVER_DESCRIPTION = (
+    "Local-first knowledge management combining Zettelkasten with knowledge graphs"
+)
+BASIC_MEMORY_SERVER_WEBSITE_URL = "https://basicmemory.com"
+
+
+def set_server_display_identity(server: FastMCP, *, title: str, description: str) -> None:
+    """Advertise a human title and a short description in the MCP `serverInfo`.
+
+    Trigger: FastMCP 4.2.7's constructor takes `name`, `instructions`, `version`,
+    `website_url` and `icons`, but no `title` or `description`.
+    Why: the MCP SDK `Server` carries all six fields into `serverInfo`, so the two
+    missing ones are set on the low-level server FastMCP builds.
+    Outcome: the `initialize` handshake names the product and what it is, instead of
+    leaving both empty for the client to guess.
+
+    The attributes are set before any session starts: the SDK caches the identity dump
+    on first use, so mutating it later would not reach clients.
+    """
+    server._mcp_server.title = title
+    server._mcp_server.description = description
+
+
 mcp = FastMCP(
-    name="Basic Memory",
+    name=BASIC_MEMORY_SERVER_NAME,
     instructions=BASIC_MEMORY_INSTRUCTIONS,
+    version=basic_memory_version,
+    website_url=BASIC_MEMORY_SERVER_WEBSITE_URL,
     lifespan=lifespan,
+)
+set_server_display_identity(
+    mcp, title=BASIC_MEMORY_SERVER_TITLE, description=BASIC_MEMORY_SERVER_DESCRIPTION
 )
 mcp.add_middleware(MCPClientInfoMiddleware())
 # Outside MissingProjectMiddleware, so its refusals get structured content too.

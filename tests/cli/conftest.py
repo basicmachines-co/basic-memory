@@ -9,13 +9,13 @@ from fastapi import FastAPI
 from httpx import AsyncClient, ASGITransport
 
 from basic_memory.api.app import app as fastapi_app
-from basic_memory.deps import get_engine_factory, get_app_config
 from basic_memory.schemas.project_readiness import (
     ProjectIndexPhase,
     ProjectIndexReadiness,
     ProjectIndexStage,
     ProjectIndexStageName,
 )
+from app_state_overrides import install_test_app_state
 
 
 def make_readiness(
@@ -77,7 +77,33 @@ def isolated_home(tmp_path, monkeypatch) -> Path:
     # Set to tmp_path directly (not tmp_path/basic-memory) so default project
     # home is tmp_path - tests expect to find imported files there
     monkeypatch.setenv("BASIC_MEMORY_HOME", str(tmp_path))
+    # Trigger: CLI tests invoke commands that omit --project.
+    # Why: nothing selects a project automatically any more, so a command with no
+    #   --project needs a configured default. These tests exercise a configured
+    #   install; first-run behavior is covered by tests/cli/test_fresh_install.py.
+    # Outcome: the isolated home starts with `main`, defaulted to locally.
+    _seed_configured_home(tmp_path)
     return tmp_path
+
+
+def _seed_configured_home(home: Path) -> None:
+    """Write the config a person would have after `bm project default main`."""
+    from basic_memory.config import BasicMemoryConfig, ConfigManager, ProjectEntry
+
+    config_file = home / ".basic-memory" / "config.json"
+    if config_file.exists():  # pragma: no cover
+        return
+
+    manager = ConfigManager()
+    manager.config_dir = config_file.parent
+    manager.config_file = config_file
+    manager.config_dir.mkdir(parents=True, exist_ok=True)
+    manager.save_config(
+        BasicMemoryConfig(
+            projects={"main": ProjectEntry(path=str(home))},
+            default_project="main",
+        )
+    )
 
 
 @pytest_asyncio.fixture
@@ -86,17 +112,8 @@ async def app(
 ) -> AsyncGenerator[FastAPI, None]:
     """Create test FastAPI application."""
     app = fastapi_app
-    previous_overrides = dict(app.dependency_overrides)
-    app.dependency_overrides[get_app_config] = lambda: app_config
-    app.dependency_overrides[get_engine_factory] = lambda: engine_factory
-    try:
+    with install_test_app_state(app, app_config=app_config, engine_factory=engine_factory):
         yield app
-    finally:
-        # Trigger: CLI tests share the module-level FastAPI app with API/MCP tests.
-        # Why: leaving per-test dependency overrides installed lets later commands
-        # talk to stale engines that no cleanup fixture owns.
-        # Outcome: keep CLI app wiring isolated to the requesting test.
-        app.dependency_overrides = previous_overrides
 
 
 @pytest_asyncio.fixture

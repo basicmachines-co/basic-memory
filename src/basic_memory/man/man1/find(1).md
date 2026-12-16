@@ -53,13 +53,14 @@ Only the surrounding separators and a leading `./` are notation — the plain
 listing reads them the same way, so one `PATH` names one subtree with or
 without `--meta`. Everything else belongs to the path, including whitespace: a
 directory named `" specs "` is addressed by that exact spelling.
-`PATH` may also start with the project's own name
-(`bm find myproject --meta ... --project myproject`) — that prefix is a mount
-point rather than a subtree, and scopes to that project's root.
+`PATH` names a subtree inside the project the call uses, never a project switch:
+without `--project` that is the configured default project, so a leading segment
+is a folder there even when it spells a project you can address, and a
+project-qualified path copied from tool output names a nested folder — drop the
+prefix.
 
-Without `--project` the configured default project is used. A path may start
-with the project's own name (`<project>/<path>`) when it agrees with `--project`;
-a prefix naming a different project is refused. Projects in another cloud
+With `--project` the whole PATH is inside that project, so a leading folder is a
+folder even when it spells the project's own name. Projects in another cloud
 workspace are addressed as `--project <workspace-slug>/<project>` or
 `--project <uuid>`; `bm project list` lists every workspace's projects.
 

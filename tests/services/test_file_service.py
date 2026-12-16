@@ -1,9 +1,11 @@
 """Tests for file operations service."""
 
+import hashlib
 import os
 from dataclasses import FrozenInstanceError
 from pathlib import Path
 
+import aiofiles
 import pytest
 
 from basic_memory import file_utils
@@ -174,21 +176,21 @@ async def test_write_unicode_content(tmp_path: Path, file_service: FileService):
 async def test_update_frontmatter_checksum_matches_windows_crlf_persisted_bytes(
     tmp_path: Path, file_service: FileService, monkeypatch
 ):
-    """Windows-style CRLF writes return the exact payload and hash that reached disk."""
+    """A host that reflows stored bytes still reports the exact payload and hash on disk."""
     test_path = tmp_path / "note.md"
     test_path.write_text("# Note\nBody\n", encoding="utf-8")
 
-    async def fake_write_file_atomic(path: Path, content: str) -> None:
-        # Trigger: simulate Windows text-mode persistence, where logical LF strings
+    async def fake_write_file_atomic_bytes(path: Path, content: bytes) -> None:
+        # Trigger: simulate Windows text-mode persistence, where logical LF bytes
         #          land on disk as CRLF bytes.
-        # Why: the regression happened when the stored bytes diverged from the LF string
-        #      used to build the checksum.
+        # Why: the regression happened when the stored bytes diverged from the LF
+        #      payload used to build the checksum.
         # Outcome: this test proves FileService returns the checksum for the stored file.
-        persisted = content.replace("\n", "\r\n").encode("utf-8")
+        persisted = content.replace(b"\n", b"\r\n")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(persisted)
 
-    monkeypatch.setattr(file_utils, "write_file_atomic", fake_write_file_atomic)
+    monkeypatch.setattr(file_utils, "write_file_atomic_bytes", fake_write_file_atomic_bytes)
 
     result = await file_service.update_frontmatter_with_result(
         test_path,
@@ -383,30 +385,103 @@ async def test_directory_has_files_refuses_paths_outside_the_project(
 @pytest.mark.parametrize(
     ("original", "expected"),
     [
-        (
-            "---\ntitle: Note\n---\n\n# Body\n\nText.\n",
-            "---\ntitle: Note\npermalink: notes/note\n---\n\n# Body\n\nText.\n",
+        pytest.param(
+            b"---\ntitle: Note\n---\n\n# Body\n\nText.\n",
+            b"---\ntitle: Note\npermalink: notes/note\n---\n\n# Body\n\nText.\n",
+            id="lf",
         ),
-        (
-            "---\ntitle: Note\n---\n    indented code\n\n",
-            "---\ntitle: Note\npermalink: notes/note\n---\n    indented code\n\n",
+        pytest.param(
+            b"---\ntitle: Note\n---\n\n",
+            b"---\ntitle: Note\npermalink: notes/note\n---\n\n",
+            id="header-blank-line",
         ),
-        (
-            "    indented code\nText.\n",
-            "---\npermalink: notes/note\n---\n\n    indented code\nText.\n",
+        pytest.param(
+            b"---\ntitle: Note\n---\n    indented code\n\n",
+            b"---\ntitle: Note\npermalink: notes/note\n---\n    indented code\n\n",
+            id="indented-code",
+        ),
+        pytest.param(
+            b"    indented code\nText.\n",
+            b"---\npermalink: notes/note\n---\n\n    indented code\nText.\n",
+            id="no-header",
+        ),
+        pytest.param(
+            b"---\ntitle: Note\n---\n\n# Body without a final newline",
+            b"---\ntitle: Note\npermalink: notes/note\n---\n\n# Body without a final newline",
+            id="no-final-newline",
+        ),
+        pytest.param(
+            b"---\r\ntitle: Note\r\n---\r\n\r\n# Body\r\n\r\nText.\r\n",
+            b"---\ntitle: Note\npermalink: notes/note\n---\n\r\n# Body\r\n\r\nText.\r\n",
+            id="crlf",
+        ),
+        pytest.param(
+            b"---\ntitle: Note\n---\n\n# Body\r\nmixed\nText\r\n",
+            b"---\ntitle: Note\npermalink: notes/note\n---\n\n# Body\r\nmixed\nText\r\n",
+            id="mixed-ending",
+        ),
+        pytest.param(
+            b"---\ntitle: Note\n---\n",
+            b"---\ntitle: Note\npermalink: notes/note\n---\n",
+            id="empty-body",
         ),
     ],
 )
 async def test_update_frontmatter_keeps_body_bytes(
-    tmp_path: Path, file_service: FileService, original: str, expected: str
+    tmp_path: Path, file_service: FileService, original: bytes, expected: bytes
 ):
-    """Adding a frontmatter field rewrites only the frontmatter block (#2125)."""
+    """A frontmatter rewrite regenerates only the header; the body keeps its bytes (#2125).
+
+    Bytes in, bytes out on every platform: a CRLF or mixed-ending body must not be
+    reflowed by the rewrite, and a CRLF note keeps its CRLF body behind an LF header.
+    """
     test_path = tmp_path / "note.md"
-    test_path.write_text(original, encoding="utf-8")
+    test_path.write_bytes(original)
 
     result = await file_service.update_frontmatter_with_result(
         test_path, {"permalink": "notes/note"}
     )
 
-    assert test_path.read_text(encoding="utf-8") == expected
-    assert result.content == expected
+    assert test_path.read_bytes() == expected
+    assert result.content.encode("utf-8") == expected
+
+
+@pytest.mark.asyncio
+async def test_frontmatter_reads_original_and_persisted_bytes_once_each(
+    tmp_path: Path, file_service: FileService, monkeypatch
+):
+    note = tmp_path / "plan.md"
+    note.write_bytes(b"Body\r\n")
+    open_file = aiofiles.open
+    reads = 0
+
+    def count_reads(path, mode="r", **kwargs):
+        nonlocal reads
+        if Path(path) == note and "r" in mode:
+            reads += 1
+        return open_file(path, mode=mode, **kwargs)
+
+    monkeypatch.setattr(aiofiles, "open", count_reads)
+    result = await file_service.update_frontmatter_with_result(note, {"title": "Plan"})
+
+    stored = note.read_bytes()
+    assert result.content.encode() == stored
+    assert result.checksum == hashlib.sha256(stored).hexdigest()
+    assert reads == 2
+
+
+@pytest.mark.asyncio
+async def test_missing_file_during_checksum_is_a_write_failure(
+    tmp_path: Path, file_service: FileService, monkeypatch
+):
+    """Another process can remove the file after replacement and before hashing."""
+    note = tmp_path / "gone.md"
+    write = file_utils.write_file_atomic_bytes
+
+    async def write_then_remove(path: Path, content: bytes) -> None:
+        await write(path, content)
+        path.unlink()
+
+    monkeypatch.setattr(file_utils, "write_file_atomic_bytes", write_then_remove)
+    with pytest.raises(FileOperationError, match="Failed to compute checksum"):
+        await file_service.write_file_bytes(note, b"Body")

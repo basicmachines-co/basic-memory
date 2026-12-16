@@ -15,7 +15,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# The floor the scripts declare must be the released version — read it from
+# The pin the scripts declare must be the released version — read it from
 # the package so `scripts/update_versions.py` keeps this suite green.
 _version_match = re.search(
     r'^__version__ = "(.+)"$',
@@ -54,7 +54,7 @@ def test_hooks_json_wires_uv_run_script(
     # The command is multi-word and the path is quoted: it runs through the
     # harness shell on both POSIX and Windows, and plugin roots can contain
     # spaces. --script forces script mode so a project venv at the session
-    # cwd can never shadow the pinned dependency floor.
+    # cwd can never shadow the pinned dependency.
     commands = _hook_commands(REPO_ROOT / hooks_dir, event)
 
     assert commands == [f'uv run --quiet --script "{root_var}/hooks/{script_name}"']
@@ -76,13 +76,16 @@ def test_hook_scripts_exist_and_are_executable(
 
 
 @pytest.mark.parametrize(("event", "script_name"), EVENTS)
-def test_claude_script_floor_matches_released_version(event: str, script_name: str) -> None:
-    # Release drift between the PEP 723 floor and the package version fails
+def test_claude_script_pin_matches_released_version(event: str, script_name: str) -> None:
+    # Release drift between the PEP 723 pin and the package version fails
     # here (and in each script's co-located test) before a release lands.
     text = (REPO_ROOT / "plugins/claude-code/hooks" / script_name).read_text(encoding="utf-8")
-    floors = re.findall(r'^#     "basic-memory>=([^"]+)",$', text, re.MULTILINE)
+    pins = re.findall(r'^#     "basic-memory==([^"]+)",$', text, re.MULTILINE)
 
-    assert floors == [CURRENT_VERSION]
+    assert pins == [CURRENT_VERSION]
+    # Regression: a `>=` floor lets uv resolve a runtime newer than the plugin
+    # release — and newer than an older installed server (#2302).
+    assert "basic-memory>=" not in text
 
 
 def test_codex_scripts_share_git_dependency_ref() -> None:

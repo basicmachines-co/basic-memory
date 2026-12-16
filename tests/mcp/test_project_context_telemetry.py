@@ -40,7 +40,7 @@ async def test_resolve_workspace_parameter_emits_routing_span(monkeypatch) -> No
         is_default=True,
     )
 
-    async def fake_get_available_workspaces(context=None):
+    async def fake_get_available_workspaces(context=None, *, identity=None):
         return [workspace]
 
     monkeypatch.setattr(logfire, "span", fake_span)

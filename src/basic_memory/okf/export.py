@@ -86,7 +86,7 @@ async def recorded_history(
 def snapshot_files(root: Path) -> tuple[ExportFile, ...]:
     from basic_memory.ignore_utils import load_gitignore_patterns
     from basic_memory.index.local_project import scan_local_project_index_files
-    from basic_memory.index.local_wiki_projection import _is_projector_owned
+    from basic_memory.indexing.wiki_projector import is_projector_document
     from basic_memory.runtime.storage import runtime_file_path_is_markdown_note
 
     scan = scan_local_project_index_files(
@@ -111,7 +111,7 @@ def snapshot_files(root: Path) -> tuple[ExportFile, ...]:
         if PurePosixPath(path).name in {"index.md", "log.md"}:
             document = parse_document(content.decode("utf-8"), source=True)
             # Never silently discard user-authored concepts at reserved names.
-            if not _is_projector_owned(path, content) and not (
+            if not is_projector_document(path, content) and not (
                 path == "index.md" and set(document.metadata) == {"okf_version"}
             ):
                 raise ValueError(

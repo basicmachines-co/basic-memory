@@ -53,6 +53,27 @@ class FakeMaterializationFailureMarker:
             raise self.error
 
 
+class FakeVersionBoundMaterializationFailureMarker:
+    """Failure marker that also records the accepted version whose enqueue failed."""
+
+    def __init__(self, error: Exception | None = None, *, skip: bool = False) -> None:
+        self.error = error
+        self.skip = skip
+        self.calls: list[tuple[int, int, str, int]] = []
+
+    async def mark_note_materialization_failed(
+        self,
+        *,
+        project_id: int,
+        entity_id: int,
+        error_message: str,
+        expected_db_version: int,
+    ) -> None:
+        self.calls.append((project_id, entity_id, error_message, expected_db_version))
+        if self.error is not None:
+            raise self.error
+
+
 class FakeFileDeleteEnqueuer:
     def __init__(self, error: Exception | None = None) -> None:
         self.error = error
@@ -218,6 +239,103 @@ async def test_enqueue_accepted_note_materialization_preserves_double_failure() 
         "queue unavailable",
         "cannot mark failed",
     ]
+
+
+@pytest.mark.asyncio
+async def test_enqueue_accepted_note_materialization_binds_failure_to_accepted_version() -> None:
+    """A version-bound marker records the version the failed enqueue planned for."""
+    version_bound_marker = FakeVersionBoundMaterializationFailureMarker()
+    failure_marker = FakeMaterializationFailureMarker()
+
+    result = await enqueue_accepted_note_materialization(
+        accepted_materialization_change(),
+        materialization_enqueuer=FakeMaterializationEnqueuer(
+            error=RuntimeError("queue unavailable")
+        ),
+        failure_marker=failure_marker,
+        version_bound_failure_marker=version_bound_marker,
+    )
+
+    assert result == AcceptedNoteEnqueueResult(
+        status_code=202,
+        payload={
+            "file_write_status": "failed",
+            "last_materialization_error": "queue unavailable",
+        },
+    )
+    assert version_bound_marker.calls == [(7, 42, "queue unavailable", 3)]
+    assert failure_marker.calls == []
+
+
+@pytest.mark.asyncio
+async def test_enqueue_accepted_note_materialization_keeps_legacy_marker_caller_working() -> None:
+    """Cloud's 3-keyword marker keeps working: it is never handed a version keyword."""
+    failure_marker = FakeMaterializationFailureMarker()
+
+    result = await enqueue_accepted_note_write_jobs(
+        accepted_materialization_change(),
+        materialization_enqueuer=FakeMaterializationEnqueuer(
+            error=RuntimeError("queue unavailable")
+        ),
+        failure_marker=failure_marker,
+        file_delete_enqueuer=FakeFileDeleteEnqueuer(),
+    )
+
+    assert result.status_code == 202
+    assert result.payload == {
+        "file_write_status": "failed",
+        "last_materialization_error": "queue unavailable",
+    }
+    assert failure_marker.calls == [(7, 42, "queue unavailable")]
+
+
+@pytest.mark.asyncio
+async def test_enqueue_accepted_note_materialization_preserves_version_bound_double_failure() -> (
+    None
+):
+    with pytest.raises(ExceptionGroup) as exc_info:
+        await enqueue_accepted_note_materialization(
+            accepted_materialization_change(),
+            materialization_enqueuer=FakeMaterializationEnqueuer(
+                error=RuntimeError("queue unavailable")
+            ),
+            failure_marker=FakeMaterializationFailureMarker(),
+            version_bound_failure_marker=FakeVersionBoundMaterializationFailureMarker(
+                error=RuntimeError("cannot mark failed")
+            ),
+        )
+
+    assert str(exc_info.value).startswith(
+        "Failed to enqueue note materialization and mark the note as failed"
+    )
+    assert [str(error) for error in exc_info.value.exceptions] == [
+        "queue unavailable",
+        "cannot mark failed",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_enqueue_accepted_note_materialization_reports_failure_when_marker_skips() -> None:
+    """A version-bound marker that drops a stale failure still leaves the response intact."""
+    version_bound_marker = FakeVersionBoundMaterializationFailureMarker(skip=True)
+
+    result = await enqueue_accepted_note_materialization(
+        accepted_materialization_change(),
+        materialization_enqueuer=FakeMaterializationEnqueuer(
+            error=RuntimeError("queue unavailable")
+        ),
+        failure_marker=FakeMaterializationFailureMarker(),
+        version_bound_failure_marker=version_bound_marker,
+    )
+
+    assert result == AcceptedNoteEnqueueResult(
+        status_code=202,
+        payload={
+            "file_write_status": "failed",
+            "last_materialization_error": "queue unavailable",
+        },
+    )
+    assert version_bound_marker.calls == [(7, 42, "queue unavailable", 3)]
 
 
 @pytest.mark.asyncio

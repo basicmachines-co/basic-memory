@@ -18,7 +18,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.repository.metadata_filters import parse_metadata_filters
-from basic_memory.repository.script_ngrams import analyze_script_query
+from basic_memory.repository.script_ngrams import (
+    ScriptExpression,
+    ScriptExpressionOperator,
+    ScriptPhrase,
+    analyze_script_query,
+)
 from basic_memory.repository.search_filters import (
     AFTER_DATE_ORDER_BY,
     POSTGRES_FILTER_DIALECT,
@@ -509,8 +514,8 @@ def _script_candidate_from_clause(scope: ProjectScope, params: dict[str, Any]) -
     """Join search rows to the GIN-indexed candidates for the script channel.
 
     Trigger: a query contains script grams, with or without word terms.
-    Why: every script phrase is required, while an English word clause can reduce
-    to an empty tsquery after dictionary processing.
+    Why: a candidate has to hold at least one queried phrase, while an English word
+    clause can reduce to an empty tsquery after dictionary processing.
     Outcome: start from the parent and child script GIN indexes, then apply every
     word and script predicate.
     """
@@ -540,6 +545,37 @@ def _script_candidate_from_clause(scope: ProjectScope, params: dict[str, Any]) -
          AND fts_candidate.id = search_index.id
          AND fts_candidate.type = search_index.type
     """
+
+
+# SQL renders the parsed operators of a script expression.
+_SCRIPT_EXPRESSION_SQL_TOKENS: dict[ScriptExpressionOperator, str] = {
+    ScriptExpressionOperator.AND: "AND",
+    ScriptExpressionOperator.OR: "OR",
+    # The parser only accepts binary NOT, and FTS5's NOT already means "and not", so
+    # the conjunction is part of this operator's spelling rather than a separate token.
+    ScriptExpressionOperator.NOT: "AND NOT",
+    ScriptExpressionOperator.LPAREN: "(",
+    ScriptExpressionOperator.RPAREN: ")",
+}
+
+
+def _script_expression_condition(
+    expression: ScriptExpression, condition_by_phrase: dict[ScriptPhrase, str]
+) -> str:
+    """Combine the per-operand presence conditions into one Boolean predicate.
+
+    Trigger: the whole query parsed as script operands joined by operators.
+    Why: each operand is tested against the note's parent and chunk indexes, so a
+      negation applies to the whole note. One tsquery tested against a single row would
+      read an excluded run that only lives in a later chunk as absent.
+    Outcome: SQL AND/OR/NOT over the same presence tests the plain script path uses.
+    """
+    return " ".join(
+        _SCRIPT_EXPRESSION_SQL_TOKENS[part]
+        if isinstance(part, ScriptExpressionOperator)
+        else condition_by_phrase[part]
+        for part in expression
+    )
 
 
 def compile_fts_filter(
@@ -646,6 +682,9 @@ def compile_fts_filter(
                 f"@@ to_tsquery('simple', :script_text_{index})))"
                 for index in range(len(script_tsqueries))
             ]
+            condition_by_phrase = dict(
+                zip(script_query.gram_phrases, script_conditions, strict=True)
+            )
             # Trigger: the hybrid retry after a strict miss (``relaxed_script``).
             # Why: script text has no word boundaries, so only tokens the user separated
             #   with whitespace may widen recall. Runs split by punctuation inside one
@@ -653,15 +692,21 @@ def compile_fts_filter(
             # Outcome: OR between token groups and AND within each group. The strict
             #   statement keeps its AND across every phrase.
             if script_token_groups is not None:
-                condition_by_phrase = dict(
-                    zip(script_query.gram_phrases, script_conditions, strict=True)
-                )
                 group_conditions = [
                     " AND ".join(condition_by_phrase[phrase] for phrase in group)
                     for group in script_token_groups
                 ]
                 conditions.append(
                     f"({' OR '.join(f'({condition})' for condition in group_conditions)})"
+                )
+            elif script_query.expression is not None:
+                # Trigger: the whole query parsed as script operands joined by operators.
+                # Why: the token-group AND would require every operand, so an OR or NOT
+                #   would silently narrow to the wrong row set.
+                # Outcome: the expression keeps its own structure over per-operand
+                #   presence tests; ranking still reads each phrase's ``script_text_i``.
+                conditions.append(
+                    f"({_script_expression_condition(script_query.expression, condition_by_phrase)})"
                 )
             else:
                 conditions.extend(script_conditions)

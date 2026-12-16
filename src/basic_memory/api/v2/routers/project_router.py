@@ -49,6 +49,7 @@ from basic_memory.models import Project
 from basic_memory.schemas.doctor import ProjectDoctorReport
 from basic_memory.services.project_doctor import diagnose_project
 from basic_memory.repository.project_repository import ProjectRepository
+from basic_memory.runtime.project_partition import note_change_actor_labels
 from basic_memory.schemas.project_info import (
     ProjectItem,
     ProjectList,
@@ -153,6 +154,19 @@ async def _resolve_project_identifier(
     return None, resolution_method
 
 
+def _is_configured_default(project: Project | ProjectItem, default_project: str | None) -> bool:
+    """Whether this project is the locally configured default.
+
+    The local preference in config is the only authority for "default". A
+    per-row ``is_default`` flag is never consulted: it is shared state that one
+    client could set for every other client on the machine, and it goes stale as
+    soon as the preference changes.
+    """
+    if default_project is None:
+        return False
+    return generate_permalink(project.name) == generate_permalink(default_project)
+
+
 @router.get("/", response_model=ProjectList)
 async def list_projects(
     project_service: ProjectServiceDep,
@@ -163,6 +177,8 @@ async def list_projects(
         A list of all projects with metadata
     """
     projects = await project_service.list_projects()
+    # The default is a local, opt-in preference: it is null unless the person
+    # configured one, and no project is inferred from a database flag or order.
     default_project = await project_service.get_default_project_name()
 
     project_items = [
@@ -171,7 +187,7 @@ async def list_projects(
             external_id=project.external_id,
             name=project.name,
             path=normalize_project_path(project.path),
-            is_default=project.is_default or False,
+            is_default=_is_configured_default(project, default_project),
         )
         for project in projects
     ]
@@ -198,6 +214,7 @@ async def add_project(
     """
     # Check if project already exists before attempting to add
     existing_project = await project_service.get_project(project_data.name)
+    default_project = await project_service.get_default_project_name()
     if existing_project:
         # Project exists - check if paths match for true idempotency
         # Normalize paths for comparison (resolve symlinks, etc.)
@@ -209,13 +226,13 @@ async def add_project(
             return ProjectStatusResponse(  # pyright: ignore [reportCallIssue]
                 message=f"Project '{project_data.name}' already exists",
                 status="success",
-                default=existing_project.is_default or False,
+                default=_is_configured_default(existing_project, default_project),
                 new_project=ProjectItem(
                     id=existing_project.id,
                     external_id=existing_project.external_id,
                     name=existing_project.name,
                     path=existing_project.path,
-                    is_default=existing_project.is_default or False,
+                    is_default=_is_configured_default(existing_project, default_project),
                 ),
             )
         else:
@@ -240,16 +257,20 @@ async def add_project(
         if not new_project:
             raise HTTPException(status_code=500, detail="Failed to retrieve newly created project")
 
+        # Read the preference after the add: the service writes it only once the
+        # database transaction has committed.
+        default_project = await project_service.get_default_project_name()
+
         return ProjectStatusResponse(  # pyright: ignore [reportCallIssue]
             message=f"Project '{new_project.name}' added successfully",
             status="success",
-            default=new_project.is_default or False,
+            default=_is_configured_default(new_project, default_project),
             new_project=ProjectItem(
                 id=new_project.id,
                 external_id=new_project.external_id,
                 name=new_project.name,
                 path=new_project.path,
-                is_default=new_project.is_default or False,
+                is_default=_is_configured_default(new_project, default_project),
             ),
         )
     except ValueError as e:  # pragma: no cover
@@ -432,6 +453,14 @@ async def list_project_changes(
 
     Files that are not Markdown notes, such as images and PDFs, are not recorded
     yet. A client that must see those still needs a full reload.
+
+    Each change names the signed-in person behind it, when there is one, as
+    `user_id` and `author`: a stable user id and the display label the note's
+    `updated_by` frontmatter carries. `author` is null for local writes, storage
+    changes, system writes, and every change recorded before the journal kept it;
+    it is never derived from `user_id`. `actor_kind` is `user` for a signed-in
+    person with no agent or connector origin, which keeps `agent` and
+    `mcp_client` origins intact with `author` beside them.
     """
     logger.debug(
         f"API v2 request: list_project_changes for project_id={project_id} "
@@ -461,29 +490,33 @@ async def list_project_changes(
             through_position=head,
             limit=limit,
         )
-    # model_validate checks the stored operation string against the published set.
-    changes = [
-        ProjectChange.model_validate(
-            {
-                "position": row.partition_position,
-                "operation": row.operation,
-                "note_external_id": row.note_external_id,
-                "permalink": row.permalink,
-                "title": row.title,
-                "note_type": row.note_type,
-                "file_path": row.file_path,
-                "previous_file_path": row.previous_file_path,
-                "accepted_at": row.accepted_at,
-                "source": row.source,
-                "db_version": row.db_version,
-                "db_checksum": row.db_checksum,
-                "actor_kind": row.actor_kind,
-                "actor_name": row.actor_name,
-                "user_id": row.actor_user_profile_id,
-            }
+    # model_validate checks the stored operation string against the published set. The
+    # actor labels come from the row's trusted author when no origin is recorded.
+    changes: list[ProjectChange] = []
+    for row in rows:
+        actor_kind, actor_name = note_change_actor_labels(row)
+        changes.append(
+            ProjectChange.model_validate(
+                {
+                    "position": row.partition_position,
+                    "operation": row.operation,
+                    "note_external_id": row.note_external_id,
+                    "permalink": row.permalink,
+                    "title": row.title,
+                    "note_type": row.note_type,
+                    "file_path": row.file_path,
+                    "previous_file_path": row.previous_file_path,
+                    "accepted_at": row.accepted_at,
+                    "source": row.source,
+                    "db_version": row.db_version,
+                    "db_checksum": row.db_checksum,
+                    "actor_kind": actor_kind,
+                    "actor_name": actor_name,
+                    "author": row.author,
+                    "user_id": row.actor_user_profile_id,
+                }
+            )
         )
-        for row in rows
-    ]
     next_after = changes[-1].position if changes else after
     return ProjectChangesResponse(
         head=head,
@@ -516,6 +549,7 @@ async def resolve_project_identifier(
     data: ProjectResolveRequest,
     session: SessionDep,
     project_repository: ProjectRepositoryDep,
+    project_service: ProjectServiceDep,
 ) -> ProjectResolveResponse:
     """Resolve a project identifier (name, permalink, or external_id) to project info.
 
@@ -574,6 +608,13 @@ async def resolve_project_identifier(
             )
         raise HTTPException(status_code=404, detail=detail)
 
+    # Trigger: this answer reports whether the project is the default.
+    # Why: AppConfigDep is the config snapshot the lifespan built once at startup
+    #   and never re-reads, so a `bm project default` run against a live server
+    #   would leave it stale. The service follows config.json through
+    #   ConfigManager's mtime cache and has no database fallback.
+    # Outcome: the answer tracks the on-disk preference inside one process.
+    default_project = await project_service.get_default_project_name()
     return ProjectResolveResponse(
         external_id=project.external_id,
         project_id=project.id,
@@ -581,7 +622,7 @@ async def resolve_project_identifier(
         permalink=generate_permalink(project.name),
         path=normalize_project_path(project.path),
         is_active=project.is_active if hasattr(project, "is_active") else True,
-        is_default=project.is_default or False,
+        is_default=_is_configured_default(project, default_project),
         resolution_method=resolution_method,
     )
 
@@ -590,6 +631,7 @@ async def resolve_project_identifier(
 async def get_project_by_id(
     session: SessionDep,
     project_repository: ProjectRepositoryDep,
+    project_service: ProjectServiceDep,
     project_id: str = Path(..., description="Project external ID (UUID)"),
 ) -> ProjectItem:
     """Get project by its external ID (UUID).
@@ -617,12 +659,15 @@ async def get_project_by_id(
             status_code=404, detail=f"Project with external_id '{project_id}' not found"
         )
 
+    # Same reason as resolve: the lifespan's config snapshot never re-reads, so the
+    # preference is read here from config.json (mtime-cached, no database fallback).
+    default_project = await project_service.get_default_project_name()
     return ProjectItem(
         id=project.id,
         external_id=project.external_id,
         name=project.name,
         path=normalize_project_path(project.path),
-        is_default=project.is_default or False,
+        is_default=_is_configured_default(project, default_project),
     )
 
 
@@ -686,12 +731,18 @@ async def update_project_by_id(
                 status_code=404, detail=f"Project with external_id '{project_id}' not found"
             )
 
+        # Read the preference before and after the update: another client can run
+        # `bm project default` between them, and the response must describe the
+        # state on each side. The per-row is_default flag is never echoed — it is
+        # shared state that goes stale, and a PATCH assigns no default.
+        configured_default_before = await project_service.get_default_project_name()
+
         old_project_info = ProjectItem(
             id=old_project.id,
             external_id=old_project.external_id,
             name=old_project.name,
             path=old_project.path,
-            is_default=old_project.is_default or False,
+            is_default=_is_configured_default(old_project, configured_default_before),
         )
 
         # Update using project name (service layer still uses names internally)
@@ -720,17 +771,20 @@ async def update_project_by_id(
                 detail=f"Project with external_id '{project_id}' not found after update",
             )
 
+        configured_default_after = await project_service.get_default_project_name()
+        is_default_now = _is_configured_default(updated_project, configured_default_after)
+
         return ProjectStatusResponse(
             message=f"Project '{updated_project.name}' updated successfully",
             status="success",
-            default=old_project.is_default or False,
+            default=is_default_now,
             old_project=old_project_info,
             new_project=ProjectItem(
                 id=updated_project.id,
                 external_id=updated_project.external_id,
                 name=updated_project.name,
                 path=updated_project.path,
-                is_default=updated_project.is_default or False,
+                is_default=is_default_now,
             ),
         )
     except ValueError as e:  # pragma: no cover
@@ -758,7 +812,7 @@ async def delete_project_by_id(
         Response confirming the project was deleted
 
     Raises:
-        HTTPException: 400 if trying to delete default project, 404 if not found
+        HTTPException: 404 if not found
 
     Example:
         DELETE /v2/projects/550e8400-e29b-41d4-a716-446655440000?delete_notes=false
@@ -775,19 +829,10 @@ async def delete_project_by_id(
                 status_code=404, detail=f"Project with external_id '{project_id}' not found"
             )
 
-        # Check if trying to delete the default project
-        # Use is_default from database, not ConfigManager (which doesn't work in cloud mode)
-        if old_project.is_default:
-            available_projects = await project_service.list_projects()
-            other_projects = [p.name for p in available_projects if p.external_id != project_id]
-            detail = f"Cannot delete default project '{old_project.name}'. "
-            if other_projects:
-                detail += (  # pragma: no cover
-                    f"Set another project as default first. Available: {', '.join(other_projects)}"
-                )
-            else:
-                detail += "This is the only project in your configuration."  # pragma: no cover
-            raise HTTPException(status_code=400, detail=detail)
+        # Read the preference before the removal: it is the state the project had,
+        # and remove_project clears a preference naming it only after the delete
+        # commits.
+        configured_default = await project_service.get_default_project_name()
 
         # Cached reads are answered before a route checks that its project exists,
         # so a deleted project's entries must be retired, not left to their TTL. A
@@ -806,6 +851,8 @@ async def delete_project_by_id(
         return ProjectStatusResponse(
             message=f"Project '{old_project.name}' removed successfully",
             status="success",
+            # A delete appoints no replacement default: when it removed the
+            # configured one, the preference is cleared, not reassigned.
             default=False,
             file_delete_status=file_delete_status,
             old_project=ProjectItem(
@@ -813,7 +860,7 @@ async def delete_project_by_id(
                 external_id=old_project.external_id,
                 name=old_project.name,
                 path=old_project.path,
-                is_default=old_project.is_default or False,
+                is_default=_is_configured_default(old_project, configured_default),
             ),
             new_project=None,
         )
@@ -846,11 +893,19 @@ async def set_default_project_by_id(
     logger.debug(f"API v2 request: set_default_project_by_id for project_id={project_id}")
 
     try:
-        # Get the old default project from database. It may be absent during
-        # bootstrap/recovery (no default row yet); that is a valid state, not an
-        # error, so we only echo it back when one exists.
+        # The previous default is whatever the local preference names. It may be
+        # absent (no configured preference yet) or stale; a per-row flag left by
+        # an older version is not a choice, so it is never echoed as one.
+        configured_default = await project_service.get_default_project_name()
+
         async with db.scoped_session(session_maker) as session:
-            default_project = await project_repository.get_default_project(session)
+            previous_default = (
+                await project_repository.get_by_permalink(
+                    session, generate_permalink(configured_default)
+                )
+                if configured_default is not None
+                else None
+            )
 
             # Get the new default project by external_id
             new_default_project = await project_repository.get_by_external_id(session, project_id)
@@ -863,19 +918,19 @@ async def set_default_project_by_id(
         async with _retire_project_resolve(read_cache):
             await project_service.set_default_project(new_default_project.name)
 
-        # Trigger: a previous default existed
-        # Why: ProjectStatusResponse.old_project is Optional; the no-default
-        #   bootstrap case must succeed with old_project=None
-        # Outcome: response echoes the prior default only when there was one
+        # Trigger: the previous configured preference named a project
+        # Why: ProjectStatusResponse.old_project is Optional; the no-preference
+        #   case must succeed with old_project=None
+        # Outcome: response echoes the prior default only when one was configured
         old_project = (
             ProjectItem(
-                id=default_project.id,
-                external_id=default_project.external_id,
-                name=default_project.name,
-                path=default_project.path,
+                id=previous_default.id,
+                external_id=previous_default.external_id,
+                name=previous_default.name,
+                path=previous_default.path,
                 is_default=False,
             )
-            if default_project
+            if previous_default
             else None
         )
 

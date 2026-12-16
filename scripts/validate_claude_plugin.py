@@ -137,9 +137,9 @@ def validate_claude_plugin(plugin_dir: Path) -> None:
     # --- Hooks ---
     # The bridge runs on lifecycle events, not on tool calls. Require the two
     # event keys and confirm each backing uv script exists, is executable
-    # (direct runs via its shebang), and carries the PEP 723 dependency floor
-    # that hooks.json's `uv run --script` resolves and the release version
-    # updater bumps.
+    # (direct runs via its shebang), and carries the exact PEP 723 pin that
+    # hooks.json's `uv run --script` resolves and the release version updater
+    # bumps.
     hooks_json = read_json(plugin_dir / "hooks/hooks.json")
     hooks = hooks_json.get("hooks", {})
     for event in REQUIRED_HOOK_EVENTS:
@@ -152,6 +152,14 @@ def validate_claude_plugin(plugin_dir: Path) -> None:
     if not core_match:
         raise SystemExit("pyproject.toml: no exact fastmcp pin found")
     core_fastmcp_pin = core_match.group(1)
+    core_version_match = re.search(
+        r'^__version__ = "([^"]+)"$',
+        (ROOT / "src/basic_memory/__init__.py").read_text(encoding="utf-8"),
+        re.MULTILINE,
+    )
+    if not core_version_match:
+        raise SystemExit("src/basic_memory/__init__.py: no __version__ found")
+    core_version = core_version_match.group(1)
 
     for rel in REQUIRED_HOOK_SCRIPTS:
         script = plugin_dir / rel
@@ -160,10 +168,17 @@ def validate_claude_plugin(plugin_dir: Path) -> None:
         if not os.access(script, os.X_OK):
             raise SystemExit(f"Hook script is not executable: {script}")
         text = script.read_text(encoding="utf-8")
-        if "# /// script" not in text or not re.search(
-            r'^#     "basic-memory>=[^"]+",$', text, re.MULTILINE
-        ):
-            raise SystemExit(f"Hook script missing PEP 723 basic-memory floor: {script}")
+        # An exact `==` pin, never a floor: a floor lets uv resolve a runtime
+        # newer than the plugin release, i.e. newer than an older installed
+        # server the hook borrows the database from (#2302).
+        basic_memory_pins = re.findall(r'^#     "basic-memory==([^"]+)",$', text, re.MULTILINE)
+        if "# /// script" not in text or not basic_memory_pins:
+            raise SystemExit(f"Hook script missing exact PEP 723 basic-memory pin: {script}")
+        if basic_memory_pins != [core_version]:
+            raise SystemExit(
+                f"{script}: basic-memory pin {basic_memory_pins} does not match "
+                f"core version {core_version}"
+            )
         shim_pins = re.findall(r'^#     "fastmcp==([^"]+)",$', text, re.MULTILINE)
         if len(shim_pins) != 1:
             raise SystemExit(f"Hook script missing exact fastmcp pin: {script}")

@@ -32,7 +32,27 @@ from basic_memory.mcp.server import mcp
 from basic_memory.mcp.tool_params import NoteIdentifier, OutputFormat, ProjectParam
 from basic_memory.runtime.storage import runtime_file_path_is_markdown_note
 
-LineNumber = Annotated[int | None, Field(ge=1)]
+StartLine = Annotated[
+    int | None,
+    Field(
+        ge=1,
+        description=(
+            "First line of the range, counting the whole file, frontmatter included. "
+            "Default: the first line."
+        ),
+    ),
+]
+
+EndLine = Annotated[
+    int | None,
+    Field(
+        ge=1,
+        description=(
+            "Last line of the range, inclusive, in the same count as start_line. "
+            "Default: the last line of the file."
+        ),
+    ),
+]
 
 
 @mcp.tool(
@@ -46,7 +66,16 @@ LineNumber = Annotated[int | None, Field(ge=1)]
         "`include_content=false` returns only the metadata and the checksum that "
         "bm_write and bm_edit take as expected_checksum. Images come back as images and "
         "other binary files as documents. A missing note is an error: find notes with "
-        "bm_search."
+        "bm_search. `output_format='json'` returns title, permalink, file_path, content, "
+        "frontmatter and checksum for a note; a slice adds section, start_line, end_line, "
+        "total_lines, has_more, next_start_line and next_end_line (a token-budget cut "
+        "adds continue_line); include_content=false returns only title, permalink, "
+        "file_path, checksum and updated_at. A file that is not a note returns title, "
+        "file_path, content_type, content and checksum instead; a text file's line slice "
+        "returns title, file_path, content_type, content, start_line, end_line, "
+        "total_lines, has_more, next_start_line and next_end_line, with no checksum. An "
+        "image or document ignores output_format: it comes back as the file itself, with "
+        "file_path and checksum in the content block's _meta."
     ),
     tags={"notes"},
     annotations={
@@ -68,8 +97,8 @@ async def bm_read(
             )
         ),
     ] = None,
-    start_line: LineNumber = None,
-    end_line: LineNumber = None,
+    start_line: StartLine = None,
+    end_line: EndLine = None,
     max_tokens: Annotated[
         int | None,
         Field(
@@ -90,7 +119,18 @@ async def bm_read(
     output_format: OutputFormat = "text",
     *,
     project: ProjectParam,
+    source_path: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            description="Project-relative path of the note containing this wiki link. Prefer matches near that note.",
+        ),
+    ] = None,
     context: Context | None = None,
+    # The return stays this union on purpose: the ImageContent and EmbeddedResource arms
+    # suppress FastMCP's output schema. An explicit schema would obligate structured
+    # content for every result, duplicating image and document bytes; the JSON shapes are
+    # named in the description instead.
 ) -> str | dict[str, Any] | ImageContent | EmbeddedResource:
     """Read one note or file."""
     # --- Argument combinations ---
@@ -119,12 +159,18 @@ async def bm_read(
     async with open_project_target(
         identifier, project, context, kind="identifier", output_format=output_format
     ) as target:
-        note = await resolve_note(target, identifier, output_format=output_format)
+        note = await resolve_note(
+            target, identifier, source_path=source_path, output_format=output_format
+        )
         knowledge_client = KnowledgeClient(target.client, target.project.external_id)
 
         # --- Metadata only ---
+        # Trigger: the caller asked for metadata only (the default for
+        #   include_content=false). Why: the five projected fields carry no note
+        #   body or graph, so the body must not be transferred (#7009). Outcome:
+        #   one metadata-only entity read.
         if not include_content:
-            entity = await knowledge_client.get_entity(note.external_id)
+            entity = await knowledge_client.get_entity(note.external_id, include_content=False)
             is_note = runtime_file_path_is_markdown_note(entity.file_path)
             metadata = target.paths.note(
                 {

@@ -42,7 +42,12 @@ from basic_memory.runtime.note_file_guards import (
     read_runtime_file_checksum,
 )
 from basic_memory.runtime.project_partition import RuntimeAcceptedProjectNoteChange
-from basic_memory.runtime.storage import ProjectId, RuntimeEntityId, RuntimeFilePath
+from basic_memory.runtime.storage import (
+    ProjectId,
+    RuntimeEntityId,
+    RuntimeFilePath,
+    RuntimeNoteContentVersion,
+)
 
 type NoteContentUpdatePlan = (
     NoteContentFileSynced
@@ -179,11 +184,14 @@ def local_promotion_confirmation_reader(
 # How the rollback guard judged one planned promotion:
 # - not_superseded: observed bytes match no accepted version, or the newest one
 # - confirmed_by_storage: superseded bytes, but an authoritative re-read agrees
+# - storage_matches_accepted: superseded bytes, and the authoritative re-read returned
+#   the bytes the row already accepts, so storage and the accepted row agree
 # - no_authoritative_reader: superseded bytes and nothing can confirm them
-# - storage_disagrees: superseded bytes and the authoritative re-read differs
+# - storage_disagrees: superseded bytes and the authoritative re-read is a third value
 type NoteContentRollbackGuardOutcome = Literal[
     "not_superseded",
     "confirmed_by_storage",
+    "storage_matches_accepted",
     "no_authoritative_reader",
     "storage_disagrees",
 ]
@@ -200,6 +208,7 @@ async def guard_note_content_promotion(
     confirmation_reader: RuntimeFileChecksumReader | None,
     file_path: RuntimeFilePath,
     observed_checksum: NoteContentChecksum,
+    accepted_checksum: NoteContentChecksum,
 ) -> NoteContentRollbackGuardOutcome:
     """Decide whether observed bytes that would become a new version are trustworthy.
 
@@ -208,7 +217,9 @@ async def guard_note_content_promotion(
     Why: that is the signature of a stale object-storage read. Promoting it would save
       old bytes as the newest version and silently roll the note back.
     Outcome: promote only when an authoritative storage re-read returns the same
-      bytes; otherwise the caller defers and the DB keeps the newer accepted content.
+      bytes. When that re-read returns the accepted bytes instead, storage and the
+      row agree and the caller keeps the row untouched; otherwise the caller defers
+      and records the split, while the DB keeps the newer accepted content.
 
     Trade-off: a sync user who deliberately restores a file to the exact bytes of an
     older accepted version is deferred too, unless the authoritative re-read confirms
@@ -221,6 +232,10 @@ async def guard_note_content_promotion(
     confirmed_checksum = await read_runtime_file_checksum(confirmation_reader, file_path)
     if confirmed_checksum == observed_checksum:
         return "confirmed_by_storage"
+    # A missing file reads as None, which equals neither checksum, so it stays a
+    # genuine split rather than a healthy confirmation.
+    if confirmed_checksum == accepted_checksum:
+        return "storage_matches_accepted"
     return "storage_disagrees"
 
 
@@ -283,17 +298,37 @@ class RepositoryNoteMaterializationFailureMarker:
         project_id: ProjectId,
         entity_id: RuntimeEntityId,
         error_message: str,
+        expected_db_version: RuntimeNoteContentVersion | None = None,
     ) -> None:
-        """Mark accepted note content as failed when queue submission cannot start."""
+        """Mark accepted note content as failed when queue submission cannot start.
+
+        With ``expected_db_version`` the marker is a compare-and-set on the accepted
+        version whose enqueue failed, so a failure that arrives after a newer accepted
+        write landed is dropped instead of relabeling that newer version.
+        """
         async with self.session_maker() as session:
             async with session.begin():
-                await self.note_content_store(project_id).update_state_fields(
+                updated = await self.note_content_store(project_id).update_state_fields(
                     session,
                     entity_id,
+                    expected_db_version=expected_db_version,
                     file_write_status="failed",
                     last_materialization_error=error_message,
                     last_materialization_attempt_at=datetime.now(tz=UTC),
                 )
+
+        # Trigger: the caller bound the marker to a version and the row has moved on.
+        # Why: the newer accepted write is already pending (or synced) and will
+        #   materialize on its own; recording a stale enqueue failure would relabel it
+        #   and hide the real state.
+        # Outcome: this failure is dropped, not retried. No lock, no second write.
+        if expected_db_version is not None and updated is None:
+            logger.debug(
+                "Skipped stale note materialization failure marker for entity {}: "
+                "accepted db_version {} is no longer current",
+                entity_id,
+                expected_db_version,
+            )
 
 
 def note_content_write_status(value: str) -> NoteContentWriteStatus:
@@ -602,6 +637,7 @@ class NoteContentReconciler:
                     confirmation_reader=self._promotion_confirmation_reader,
                     file_path=note_content.file_path,
                     observed_checksum=observed.checksum,
+                    accepted_checksum=current_state.db_checksum,
                 )
                 promotion_record = NoteContentPromotionRecord(
                     entity_id=entity.id,
@@ -616,6 +652,17 @@ class NoteContentReconciler:
                 )
                 if not rollback_guard_allows_promotion(guard_outcome):
                     log_note_content_promotion(promotion_record)
+                    if guard_outcome == "storage_matches_accepted":
+                        # Trigger: the observed bytes belong to an older accepted version,
+                        #   and the authoritative re-read returned the bytes the row
+                        #   already accepts (current_state.db_checksum).
+                        # Why: storage and the accepted, fully written row agree, so the
+                        #   note is healthy. Relabeling it 'external_change_detected'
+                        #   would invent a conflict; a stale observation must also never
+                        #   heal or relabel a conflict it did not create.
+                        # Outcome: defer without writing, preserving the checksum,
+                        #   timestamps, status, error, versions and journal exactly.
+                        return NoteContentReconciliationResult.deferred()
                     # Trigger: storage holds bytes of an older accepted version that the
                     #   guard would not promote.
                     # Why: leaving the row 'synced' hides the split between storage and

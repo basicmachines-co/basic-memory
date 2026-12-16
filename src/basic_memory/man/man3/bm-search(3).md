@@ -29,9 +29,9 @@ bm_search(query=None, mode=None, filters=None, note_types=None, items=None,
 ## DESCRIPTION
 
 Searches notes, observations and relations. `query` supports quoted phrases,
-AND/OR/NOT and `tag:name`. `mode` picks `hybrid` (the default when semantic
-search is available), `text`, `semantic`, `title` or `permalink` (globs with
-`*`). A `memory://` URL as the query searches that permalink.
+AND/OR/NOT and `tag:name`. A `memory://` URL searches that permalink.
+Without `mode`, Boolean queries use text search. Other queries use the configured
+default, falling back to hybrid when available and text otherwise.
 
 Narrow with `filters` (frontmatter), `note_types`, `items` (notes,
 observations, relations), `since` and `path` (a folder). `lines` returns each
@@ -54,7 +54,7 @@ Discover projects with `bm_project_list`.
 ## PARAMETERS
 
 - **query** (string | null, optional, default: None) — What to search for. Omit to search by filters alone.
-- **mode** (string | null, optional, default: None) — Search mode.
+- **mode** (string | null, optional, default: None) — Use `text` for keywords or Boolean expressions, `semantic` for related ideas, or `hybrid` to combine keyword and semantic matches. Use `title` for note titles or `permalink` for an exact permalink or a pattern like `plans/*`.
 - **filters** (object | null, optional, default: None) — Frontmatter filters as {field: condition}. Nested fields use dot notation ("schema.confidence"). A condition is a value for equality ({"status": "draft"}), null for absent-or-null ({"owner": null}), a list for contains-all ({"tags": ["a", "b"]}), or an operator object with $gt, $gte, $lt, $lte, $in, $between, $contains or $exists, e.g. {"priority": {"$in": ["high"]}}. Several operators on one field AND together.
 - **note_types** (array | null, optional, default: None) — Frontmatter `type` values, e.g. ['person', 'meeting'].
 - **items** (array | null, optional, default: None) — What to return: notes, observations, relations, or a mix. Default: notes.
@@ -71,10 +71,10 @@ Discover projects with `bm_project_list`.
 - **min_similarity** (number | null, optional, default: None) — Override the semantic similarity floor (0-1).
 - **projects** (array | null, optional, default: None) — Search these projects together.
 - **all_projects** (boolean, optional, default: False) — Search every project you can access.
-- **page** (integer, optional, default: 1) — Page number.
-- **page_size** (integer, optional, default: 10) — Results per page (1-100).
-- **output_format** (optional, default: "text")
-- **project** (string | null, optional, default: None) — Project name, 'workspace/project', or external id. Required for one-project operations; search may instead use `projects` or `all_projects=true`. Project discovery needs no scope.
+- **page** (integer, optional, default: 1) — Page number, counted from 1. A result that has more names the call that fetches the next page.
+- **page_size** (integer, optional, default: 10) — Results per page. A result that has more names the next call.
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
+- **project** (string | null, optional, default: None) — Project name, 'workspace/project', or external id. Required for one-project operations; search may instead use `projects` or `all_projects=true`. Project discovery needs no scope. When you supply project, give the path within it; do not prepend the project name or ID. Without project, a leading segment that names a project you can address selects it. A server started with --project and --strict-project refuses a value that is not provably that project: pass the pinned name or external id. To use another project, start the server pinned to it (`bm mcp --project <that project>`) or without `--project`.
 
 ## EXAMPLES
 

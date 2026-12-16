@@ -348,6 +348,58 @@ def test_links_to_directive_is_terminal_and_explicit_relations_are_unchanged():
     assert token.meta["relations"][0]["type"] == "links_to"
 
 
+def test_same_note_fragment_links_are_not_relations():
+    """Same-note references name no other note, so they create no edge (#2367).
+
+    `[[#Heading]]`, `[[#^block-id]]` and their aliased spellings point inside the
+    note that writes them. An edge for one points at a target no index pass can
+    ever create, so the link stays authored Markdown and links nothing.
+    """
+    assert parse_inline_relations("See [[#Heading]] and [[#^block-id]]") == []
+    assert parse_inline_relations("Read [[#Heading|Read this]] and [[#^block-id|the block]]") == []
+    assert parse_inline_relations("Spaced [[ #Heading ]] references too") == []
+
+    # Skipping a fragment must not swallow the cross-note links around it.
+    mixed = "[[#Heading]] then [[Other Note#Section]] and [[Other|Alias]]"
+    assert [r["target"] for r in parse_inline_relations(mixed)] == [
+        "Other Note#Section",
+        "Other|Alias",
+    ]
+
+    md = MarkdownIt().use(relation_plugin)
+    for source in [
+        "- relates_to [[#Heading]]",
+        "- relates_to [[#^block-id|block]] (why)",
+    ]:
+        tokens = md.parse(source)
+        token = next(t for t in tokens if t.type == "inline")
+        assert parse_relation(token) is None, source
+        assert not any(t.meta and "relations" in t.meta for t in tokens), source
+
+    # The terminal directive sends the line to inline handling, which drops it too.
+    tokens = md.parse("- Mother [[#Heading]] #bm:links_to")
+    assert not any(t.meta and "relations" in t.meta for t in tokens)
+
+    # A skipped fragment keeps every neighbour, in either order on the line.
+    for source, expected in [
+        ("- relates_to [[Alpha]] and [[#Heading]]", {"Alpha"}),
+        ("- relates_to [[#Heading]] and [[Beta]]", {"Beta"}),
+    ]:
+        tokens = md.parse(source)
+        token = next(t for t in tokens if t.type == "inline")
+        assert parse_relation(token) is None, source
+        assert {r["target"] for r in token.meta["relations"]} == expected, source
+        assert all(
+            r["type"] == "links_to" and r["context"] is None for r in token.meta["relations"]
+        ), source
+
+    # The authored Markdown is canonical and stays exactly as written.
+    source = "See [[#Heading]], [[#^block-id|the block]] and [[Other Note#Section]].\n"
+    parsed = parse(source)
+    assert parsed.content == source
+    assert [relation.target for relation in parsed.relations] == ["Other Note#Section"]
+
+
 def test_links_to_directive_is_not_an_observation_tag():
     """The directive is syntax, not a note tag or indexed observation text."""
     md = MarkdownIt().use(observation_plugin).use(relation_plugin)

@@ -41,7 +41,9 @@ class WikiProjectReport(BaseModel):
     created: int = Field(ge=0)
     updated: int = Field(ge=0)
     unchanged: int = Field(ge=0)
+    deleted: int = Field(ge=0)
     writes: list[str] = Field(default_factory=list)
+    deletes: list[str] = Field(default_factory=list)
     conflicts: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     pending_materialization: list[int] = Field(default_factory=list)
@@ -398,7 +400,9 @@ def _project_report(
         created=plan.result.created,
         updated=plan.result.updated,
         unchanged=plan.result.unchanged,
+        deleted=plan.result.deleted,
         writes=[write.path for write in plan.writes],
+        deletes=[delete.path for delete in plan.deletes],
         conflicts=[
             f"{conflict.path}: {conflict.reason}"
             for conflict in (*plan.result.conflicts, *plan.result.identity_collisions)
@@ -429,7 +433,8 @@ def _render_report(report: WikiCommandReport) -> None:
         if project.state == "conflicted":
             color = "red"
         counts = (
-            f"create {project.created}, update {project.updated}, unchanged {project.unchanged}"
+            f"create {project.created}, update {project.updated}, delete {project.deleted}, "
+            f"unchanged {project.unchanged}"
         )
         prefix = "would rebuild" if report.dry_run else project.state
         console.print(f"[{color}]{literal(project.project)}: {prefix}[/{color}] ({counts})")

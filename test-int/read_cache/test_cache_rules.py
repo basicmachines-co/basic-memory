@@ -684,6 +684,32 @@ async def test_a_slice_the_route_would_reject_is_not_answered_from_cache(
     assert _status(missing_section) is None
 
 
+@pytest.mark.asyncio
+async def test_a_metadata_read_never_slices_a_cached_entry(
+    cached_app: CachedApp, client: AsyncClient, project_url: str
+) -> None:
+    """Rule: include_content=false with a slice is the route's 422, cold or warm.
+
+    The cache strips slice params before the route and renders a hit without the
+    route, so the combination has to be refused in the rendered read's check: a hit
+    would otherwise slice a body-less metadata entry and answer 404.
+    """
+    note = await _create(client, project_url, "Metadata Slice", "## Ops\no1")
+    url = f"{project_url}/knowledge/entities/{note['external_id']}"
+    # Warm both keys first, so each refused read is answered with both entries present.
+    assert _status(await client.get(url)) == "MISS"
+    assert _status(await client.get(url, params={"include_content": "false"})) == "MISS"
+
+    for slice_params in ({"section": "Ops"}, {"lines": "1-2"}, {"max_tokens": 1}):
+        response = await client.get(url, params={"include_content": "false", **slice_params})
+        assert response.status_code == 422, slice_params
+        assert "include_content=false" in response.json()["detail"]
+        assert _status(response) is None
+
+    # A refused read stores nothing: the two warm entries are still the only ones.
+    assert len(await _stored_entries(cached_app.cache, "entity")) == 2
+
+
 @dataclass(frozen=True, slots=True)
 class Exported:
     """What Logfire exported while configured at one min_level."""
@@ -888,6 +914,29 @@ async def test_a_link_resolved_into_another_project_is_never_stored(
 
 
 @pytest.mark.asyncio
+async def test_a_link_batch_is_never_cached(
+    cached_app: CachedApp, client: AsyncClient, project_url: str
+) -> None:
+    """Rule: the batch route carries no cached_read dependency, so it never stores or serves.
+
+    An item may depend on another project's names, which the route project's names group
+    does not track, so there is no group a whole batch answer could safely join.
+    """
+    target = await _create(client, project_url, "Batch Link Target")
+    url = f"{project_url}/knowledge/links/resolve-batch"
+    body = {"targets": [{"identifier": "Batch Link Target"}]}
+
+    first = await _query(client, url, body)
+    second = await _query(client, url, body)
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 200, second.text
+    assert second.json()["items"][0]["link"]["external_id"] == target["external_id"]
+    assert (_status(first), _status(second)) == (None, None)
+    assert await _stored_entries(cached_app.cache, ReadCacheOperation.link_resolve) == set()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("route", "operation", "earlier_operation"),
     [
@@ -1056,3 +1105,32 @@ async def test_oversized_responses_are_served_but_not_stored(
     assert first.status_code == 200
     assert "x" * 600 in first.json()["content"]
     assert _status(second) != "HIT"
+
+
+@pytest.mark.asyncio
+async def test_a_metadata_read_and_a_full_read_never_share_an_entry(
+    cached_app: CachedApp, client: AsyncClient, project_url: str
+) -> None:
+    """Rule: include_content=false keys its own entry, and never stores a body-less one.
+
+    A metadata entry holds no body, so serving it to a full read (or slicing it) would
+    drop content. It must be a separate key, and the full read must still answer its own
+    entry with the note's content.
+    """
+    note = await _create(client, project_url, "Metadata Entry", "body text")
+    url = f"{project_url}/knowledge/entities/{note['external_id']}"
+
+    full_first = await client.get(url)
+    metadata = await client.get(url, params={"include_content": "false"})
+    full_again = await client.get(url)
+    metadata_again = await client.get(url, params={"include_content": "false"})
+
+    assert [
+        _status(response) for response in (full_first, metadata, full_again, metadata_again)
+    ] == ["MISS", "MISS", "HIT", "HIT"]
+    assert metadata.json()["content"] is None
+    assert metadata.json()["db_checksum"] == full_first.json()["db_checksum"]
+    assert full_again.json() == full_first.json()
+    assert full_again.json()["content"] is not None
+    # Each key keeps one entry per note; the metadata read did not overwrite the full one.
+    assert len(await _stored_entries(cached_app.cache, "entity")) == 2

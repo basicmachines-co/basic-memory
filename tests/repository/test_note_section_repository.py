@@ -460,3 +460,65 @@ async def test_project_index_builds_and_rebuilds_section_rows(
         sections = await repository.find_by_entity(session, entity.id)
 
     assert [section.heading_path for section in sections] == ["Spec", "Spec/Ops"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_sections_keeps_survivors_and_moves_their_ranges(
+    sample_entity: Entity, session_maker: async_sessionmaker[AsyncSession]
+):
+    repository = NoteSectionRepository(project_id=sample_entity.project_id)
+    await _add_note_content_generation(session_maker, sample_entity, generation=1)
+
+    async def publish(*sections: AcceptedSectionWrite) -> list[NoteSection]:
+        async with db.scoped_session(session_maker) as session:
+            await repository.replace_sections_for_generation(
+                session, entity_id=sample_entity.id, generation=1, sections=sections
+            )
+        async with db.scoped_session(session_maker) as session:
+            return list(await repository.find_by_entity(session, sample_entity.id))
+
+    first = _section("Same")
+    second = _section(
+        "Same", duplicate_index=1, start_line=5, end_line=6, start_offset=20, end_offset=30
+    )
+    removed = _section("Removed", start_line=3, end_line=4, start_offset=10, end_offset=20)
+    before = await publish(first, removed, second)
+    survivors = [row.id for row in before if row.heading == "Same"]
+    moved = _section(
+        "Same", duplicate_index=1, start_line=3, end_line=5, start_offset=10, end_offset=27
+    )
+    after = await publish(
+        first, moved, _section("New", start_line=6, end_line=7, start_offset=27, end_offset=38)
+    )
+    assert [row.heading for row in after] == ["Same", "Same", "New"]
+    assert [row.id for row in after[:2]] == survivors
+    assert (after[1].start_line, after[1].end_line, after[1].start_offset, after[1].end_offset) == (
+        3,
+        5,
+        10,
+        27,
+    )
+
+
+@pytest.mark.asyncio
+async def test_republish_repairs_path_even_if_cached_digest_matches(
+    sample_entity: Entity, session_maker: async_sessionmaker[AsyncSession]
+):
+    repository = NoteSectionRepository(project_id=sample_entity.project_id)
+    await _add_note_content_generation(session_maker, sample_entity, generation=1)
+    section = _section("Topic", heading_path="Spec/Topic")
+    async with db.scoped_session(session_maker) as session:
+        await repository.replace_sections_for_generation(
+            session, entity_id=sample_entity.id, generation=1, sections=[section]
+        )
+        [row] = await repository.find_by_entity(session, sample_entity.id)
+        row.heading_path = "broken"
+
+    async with db.scoped_session(session_maker) as session:
+        await repository.replace_sections_for_generation(
+            session, entity_id=sample_entity.id, generation=1, sections=[section]
+        )
+
+    async with db.scoped_session(session_maker) as session:
+        [repaired] = await repository.find_by_entity(session, sample_entity.id)
+        assert repaired.heading_path == section.heading_path

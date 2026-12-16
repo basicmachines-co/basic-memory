@@ -68,6 +68,11 @@ async def checksum(content: str) -> str:
     return await file_utils.compute_checksum(content)
 
 
+def stored_instant(value: datetime) -> datetime:
+    """Normalize a persisted timestamp: SQLite drops tzinfo, Postgres keeps UTC."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+
+
 async def record_accepted_versions(
     session_maker: async_sessionmaker[AsyncSession],
     project: Project,
@@ -422,11 +427,66 @@ async def test_repeated_stale_read_after_a_refusal_is_still_refused(
 
 
 @pytest.mark.asyncio
-async def test_superseded_checksum_defers_when_authoritative_read_disagrees(
+async def test_stale_observation_of_accepted_version_keeps_healthy_row_untouched(
     session_maker: async_sessionmaker[AsyncSession],
     test_project: Project,
     sample_entity: Entity,
 ) -> None:
+    """Storage and the accepted row agree, so a stale observation changes nothing.
+
+    The observed bytes are version 1's, but the authoritative re-read returns the
+    bytes the row already accepts (v2) and has already written. The note is healthy:
+    marking it external_change_detected would invent a conflict that no repair
+    mechanism would need to heal.
+    """
+    await record_accepted_versions(
+        session_maker, test_project, sample_entity, [FIRST_ACCEPTED, SECOND_ACCEPTED]
+    )
+    await store_synced_note_content(
+        session_maker, test_project, sample_entity, db_version=2, content=SECOND_ACCEPTED
+    )
+    accepted_checksum = await checksum(SECOND_ACCEPTED)
+
+    result, records = await reconcile_observed(
+        session_maker,
+        test_project,
+        sample_entity,
+        FIRST_ACCEPTED,
+        confirmation_reader=StaticChecksumReader(accepted_checksum),
+    )
+
+    assert result.status == "deferred"
+    stored = await load_note_content(session_maker, test_project, sample_entity)
+    assert stored.db_version == 2
+    assert stored.file_version == 2
+    assert stored.markdown_content == SECOND_ACCEPTED
+    assert stored.file_checksum == accepted_checksum
+    assert stored.file_write_status == "synced"
+    assert stored_instant(stored.updated_at) == ACCEPTED_AT
+    assert stored.file_updated_at is not None
+    assert stored_instant(stored.file_updated_at) == ACCEPTED_AT
+    assert stored.last_materialization_error is None
+
+    [record] = records
+    assert record["level"].name == "WARNING"
+    assert record["extra"]["event"] == "note_content.promotion_refused"
+    assert record["extra"]["rollback_guard"] == "storage_matches_accepted"
+    assert record["extra"]["matched_accepted_db_version"] == 1
+    assert record["extra"]["newest_accepted_db_version"] == 2
+    assert record["extra"]["new_db_version"] is None
+    assert await journal_rows(session_maker, test_project) == [
+        ("updated", 1, "api"),
+        ("updated", 2, "api"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_third_storage_value_still_marks_the_split(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_project: Project,
+    sample_entity: Entity,
+) -> None:
+    """Storage disagreeing with both the observation and the accepted bytes is a real conflict."""
     await record_accepted_versions(
         session_maker, test_project, sample_entity, [FIRST_ACCEPTED, SECOND_ACCEPTED]
     )
@@ -439,16 +499,73 @@ async def test_superseded_checksum_defers_when_authoritative_read_disagrees(
         test_project,
         sample_entity,
         FIRST_ACCEPTED,
-        confirmation_reader=StaticChecksumReader(await checksum(SECOND_ACCEPTED)),
+        confirmation_reader=StaticChecksumReader(await checksum(FRESH_EDIT)),
     )
 
     assert result.status == "deferred"
     stored = await load_note_content(session_maker, test_project, sample_entity)
     assert stored.markdown_content == SECOND_ACCEPTED
+    assert stored.db_version == 2
+    assert stored.file_version == 2
+    assert stored.file_write_status == "external_change_detected"
+    assert stored.file_checksum == await checksum(FIRST_ACCEPTED)
+    assert stored.last_materialization_error == (
+        "Storage holds an older accepted version (v1); accepted v2 was kept"
+    )
+
     [record] = records
     assert record["level"].name == "WARNING"
     assert record["extra"]["rollback_guard"] == "storage_disagrees"
-    assert [row[2] for row in await journal_rows(session_maker, test_project)] == ["api", "api"]
+    assert await journal_rows(session_maker, test_project) == [
+        ("updated", 1, "api"),
+        ("updated", 2, "api"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_matching_storage_does_not_heal_an_existing_conflict(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_project: Project,
+    sample_entity: Entity,
+) -> None:
+    """A stale observation never repairs a split it did not create."""
+    await record_accepted_versions(
+        session_maker, test_project, sample_entity, [FIRST_ACCEPTED, SECOND_ACCEPTED]
+    )
+    await store_synced_note_content(
+        session_maker, test_project, sample_entity, db_version=2, content=SECOND_ACCEPTED
+    )
+    refused, _ = await reconcile_observed(
+        session_maker, test_project, sample_entity, FIRST_ACCEPTED
+    )
+    assert refused.status == "deferred"
+    conflicted = await load_note_content(session_maker, test_project, sample_entity)
+    assert conflicted.file_write_status == "external_change_detected"
+    conflicted_error = conflicted.last_materialization_error
+    conflicted_checksum = conflicted.file_checksum
+    conflicted_file_updated_at = conflicted.file_updated_at
+
+    again, records = await reconcile_observed(
+        session_maker,
+        test_project,
+        sample_entity,
+        FIRST_ACCEPTED,
+        confirmation_reader=StaticChecksumReader(await checksum(SECOND_ACCEPTED)),
+    )
+
+    assert again.status == "deferred"
+    stored = await load_note_content(session_maker, test_project, sample_entity)
+    assert stored.file_write_status == "external_change_detected"
+    assert stored.file_checksum == conflicted_checksum
+    assert stored.last_materialization_error == conflicted_error
+    assert stored.file_updated_at == conflicted_file_updated_at
+
+    [record] = records
+    assert record["extra"]["rollback_guard"] == "storage_matches_accepted"
+    assert await journal_rows(session_maker, test_project) == [
+        ("updated", 1, "api"),
+        ("updated", 2, "api"),
+    ]
 
 
 @pytest.mark.asyncio

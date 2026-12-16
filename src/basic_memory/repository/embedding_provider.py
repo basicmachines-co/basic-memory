@@ -35,6 +35,23 @@ class EmbeddingIdentityProvider(Protocol):
         ...
 
 
+def is_input_length_rejection(error: BaseException) -> bool:
+    """Recognize input limits in provider 400s without retrying invalid parameters."""
+    message = str(error).lower()
+    return any(
+        marker in message
+        for marker in (
+            "maximum context length",
+            "context length exceeded",
+            "context_length_exceeded",
+            "too many tokens",
+            "input is too long",
+            "maximum input length",
+            "input length exceeds",
+        )
+    )
+
+
 def unit_normalized(vector: list[float]) -> list[float]:
     """Scale a vector to length 1; a zero vector stays as it is.
 

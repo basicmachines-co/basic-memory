@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from fastmcp import Client
 
+import basic_memory.services.note_target_writability as note_target_writability
 from basic_memory import file_utils
 from basic_memory.file_utils import FileWriteError, parse_frontmatter
 from basic_memory.index.note_content_materialization import drain_pending_materializations
@@ -518,7 +519,7 @@ async def test_edit_note_refused_concurrent_write_is_an_error(
         path = Path(test_project.path) / note["file_path"]
         original = path.read_text(encoding="utf-8")
 
-        async def lose_the_race(self, session, write):
+        async def lose_the_race(self, session, write, **kwargs):
             raise NoteContentVersionConflict(f"db_version advanced for {write.entity_id}")
 
         monkeypatch.setattr(NoteContentRepository, "accept_write", lose_the_race)
@@ -544,6 +545,62 @@ async def test_edit_note_refused_concurrent_write_is_an_error(
         else:
             assert "REVISION_CONFLICT" in text
         assert path.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.asyncio
+async def test_edit_note_into_an_unwritable_target_is_refused(
+    mcp_server, app, test_project, monkeypatch
+):
+    """An edit into an unwritable target changes neither the note nor its file."""
+
+    def refuse(base_path: Path, file_path: str) -> str:
+        return (
+            f"Cannot write '{base_path / file_path}': '{base_path}' is not writable by this process"
+        )
+
+    async with Client(mcp_server) as client:
+        created = await client.call_tool(
+            "bm_write",
+            {
+                "project": test_project.name,
+                "title": "Unwritable Edit Note",
+                "directory": "test",
+                "content": "# Unwritable Edit Note\n\nOriginal body.",
+                "output_format": "json",
+            },
+        )
+        note = json.loads(created.content[0].text)
+        path = Path(test_project.path) / note["file_path"]
+        original = path.read_text(encoding="utf-8")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(note_target_writability, "note_target_unwritable_reason", refuse)
+            edited = await client.call_tool(
+                "bm_edit",
+                {
+                    "project": test_project.name,
+                    "identifier": note["permalink"],
+                    "command": "append",
+                    "content": "\nThis append had nowhere to go.",
+                },
+                raise_on_error=False,
+            )
+
+        assert edited.is_error is True
+        text = edited.content[0].text
+        assert text.startswith("FORBIDDEN:"), text
+        assert text.splitlines()[0].endswith("Nothing was changed."), text
+        # The accepted note and its file are exactly as they were.
+        assert path.read_text(encoding="utf-8") == original
+        read = await client.call_tool(
+            "bm_read",
+            {
+                "project": test_project.name,
+                "identifier": note["permalink"],
+                "include_frontmatter": False,
+            },
+        )
+        assert "This append had nowhere to go." not in read.content[0].text
 
 
 @pytest.mark.asyncio

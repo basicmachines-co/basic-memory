@@ -21,6 +21,7 @@ V1_TOOLS = {
     "bm_delete",
     "bm_list",
     "bm_find",
+    "bm_graph",
     "bm_search",
     "bm_context",
     "bm_man",
@@ -31,6 +32,7 @@ V1_TOOLS = {
     "bm_project_create",
     "bm_recent",
     "bm_changes",
+    "bm_observations",
 }
 # Pre-1.0 tool names; none may be callable on the 1.0 server.
 RETIRED_TOOLS = frozenset(
@@ -119,6 +121,7 @@ async def test_read_only_mode_hides_and_blocks_write_tools() -> None:
         "bm_context",
         "bm_list",
         "bm_find",
+        "bm_graph",
         "bm_man",
         "bm_project_list",
         "bm_recent",
@@ -126,6 +129,7 @@ async def test_read_only_mode_hides_and_blocks_write_tools() -> None:
         "bm_schema_infer",
         "bm_schema_diff",
         "bm_changes",
+        "bm_observations",
     }
     try:
         set_tool_visibility(mcp, read_only=True, enable_project_delete=False)

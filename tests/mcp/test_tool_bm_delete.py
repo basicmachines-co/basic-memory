@@ -60,13 +60,14 @@ async def test_expected_checksum_guards_the_delete(client, test_project):
 
 
 @pytest.mark.asyncio
-async def test_project_qualified_identifier(client, test_project):
+async def test_identifier_is_a_path_inside_the_project(client, test_project):
+    """With project supplied the identifier is project-relative, and the
+    confirmation names that same path."""
     await _note(test_project.name)
-    prefix = test_project.permalink
 
-    text = await bm_delete(identifier=f"{prefix}/notes/plan.md", project=test_project.name)
+    text = await bm_delete(identifier="notes/plan.md", project=test_project.name)
 
-    assert text == f"Deleted {prefix}/notes/plan.md"
+    assert text == "Deleted notes/plan.md"
 
 
 @pytest.mark.asyncio
@@ -229,3 +230,15 @@ async def test_guarded_delete_of_a_note_already_gone(client, test_project):
         await bm_delete(
             identifier="notes/gone.md", expected_checksum="abc", project=test_project.name
         )
+
+
+@pytest.mark.asyncio
+async def test_a_literal_path_cannot_delete_a_shorter_file(client, test_project):
+    """The doubled spelling refuses instead of deleting `docs/Note.md` (#2293 review)."""
+    project = test_project.name
+    await bm_write(identifier="docs/Note.md", content="# Short\n", project=project)
+
+    with pytest.raises(ToolError, match="^NOT_FOUND:"):
+        await bm_delete(identifier=f"{project}/docs/Note.md", project=project)
+
+    assert await bm_read(identifier="docs/Note.md", project=project)

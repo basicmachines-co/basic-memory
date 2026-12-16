@@ -1,6 +1,5 @@
 """PostgreSQL tsvector-based search repository implementation."""
 
-import asyncio
 from collections.abc import Sequence
 from typing import Any, override, List
 
@@ -35,8 +34,10 @@ from basic_memory.repository.semantic_vector_index_factory import (
 )
 from basic_memory.repository.pgvector_index import PgVectorIndex, lock_vector_storage_ddl
 from basic_memory.repository.postgres_fts_chunks import (
-    slice_postgres_fts_chunk_json_batches,
-    split_postgres_fts_chunks,
+    SEARCH_ROW_CHANGED,
+    SearchDocument,
+    prune_search_rows,
+    reconcile_fts_chunks,
 )
 
 
@@ -49,19 +50,8 @@ def _strip_nul_from_row(row_data: dict[str, Any]) -> dict[str, Any]:
     return {k: v.replace("\x00", "") if isinstance(v, str) else v for k, v in row_data.items()}
 
 
-def _fts_chunk_params(search_index_rows: Sequence[SearchIndexRow]) -> list[dict[str, Any]]:
-    """Build bounded full-content FTS chunk rows, with script n-grams, for one batch."""
-    return [
-        {
-            "search_index_id": row.id,
-            "search_index_type": row.type,
-            "chunk_index": chunk_index,
-            "chunk_text": chunk_text.replace("\x00", ""),
-            "script_ngrams": build_script_ngrams(chunk_text.replace("\x00", "")),
-        }
-        for row in search_index_rows
-        for chunk_index, chunk_text in split_postgres_fts_chunks(row.content_snippet)
-    ]
+def _documents(rows: Sequence[SearchIndexRow]) -> list[SearchDocument]:
+    return [SearchDocument(row.id, row.type, row.permalink, row.content_snippet) for row in rows]
 
 
 async def _vector_chunk_tables_ready(session: AsyncSession) -> bool:
@@ -117,7 +107,7 @@ class PostgresSearchRepository(SearchRepositoryBase):
         self._app_config = app_config or ConfigManager().config
         self._semantic_enabled = True
         self._semantic_vector_k = self._app_config.semantic_vector_k
-        self._semantic_min_similarity = self._app_config.semantic_min_similarity
+        self._semantic_min_similarity = self._app_config.resolved_semantic_min_similarity()
         self._semantic_embedding_sync_batch_size = (
             self._app_config.resolved_embedding_sync_batch_size()
         )
@@ -229,6 +219,7 @@ class PostgresSearchRepository(SearchRepositoryBase):
                         category = EXCLUDED.category,
                         created_at = EXCLUDED.created_at,
                         updated_at = EXCLUDED.updated_at
+                    WHERE {SEARCH_ROW_CHANGED}
                 """),
                 insert_data,
             )
@@ -240,66 +231,7 @@ class PostgresSearchRepository(SearchRepositoryBase):
         session: AsyncSession,
         search_index_rows: Sequence[SearchIndexRow],
     ) -> None:
-        """Replace bounded full-content FTS rows for one indexing batch."""
-        if not search_index_rows:
-            return
-
-        await session.execute(
-            text("""
-                DELETE FROM search_index_fts_chunks
-                WHERE project_id = :project_id
-                  AND (search_index_id, search_index_type) IN (
-                      SELECT search_index_id, search_index_type
-                      FROM unnest(
-                          CAST(:search_index_ids AS INTEGER[]),
-                          CAST(:search_index_types AS VARCHAR[])
-                      ) AS indexed_rows(search_index_id, search_index_type)
-                  )
-            """),
-            {
-                "project_id": self.project_id,
-                "search_index_ids": [row.id for row in search_index_rows],
-                "search_index_types": [row.type for row in search_index_rows],
-            },
-        )
-
-        # Script n-grams scale with note size and are pure CPU work. Building them in a
-        # worker thread keeps a large indexing batch from stalling every request on the loop.
-        chunk_batches = await asyncio.to_thread(
-            lambda: slice_postgres_fts_chunk_json_batches(_fts_chunk_params(search_index_rows))
-        )
-        if not chunk_batches:
-            return
-
-        insert_chunks_sql = text("""
-            INSERT INTO search_index_fts_chunks (
-                project_id,
-                search_index_id,
-                search_index_type,
-                chunk_index,
-                chunk_text,
-                script_ngrams
-            )
-            SELECT
-                :project_id,
-                chunk.search_index_id,
-                chunk.search_index_type,
-                chunk.chunk_index,
-                chunk.chunk_text,
-                chunk.script_ngrams
-            FROM jsonb_to_recordset(CAST(:chunks AS JSONB)) AS chunk(
-                search_index_id INTEGER,
-                search_index_type VARCHAR,
-                chunk_index INTEGER,
-                chunk_text TEXT,
-                script_ngrams TEXT
-            )
-        """)
-        for chunks_json in chunk_batches:
-            await session.execute(
-                insert_chunks_sql,
-                {"project_id": self.project_id, "chunks": chunks_json},
-            )
+        await reconcile_fts_chunks(session, self.project_id, _documents(search_index_rows))
 
     # ------------------------------------------------------------------
     # Abstract hook implementations (vector/semantic, Postgres-specific)
@@ -567,6 +499,14 @@ class PostgresSearchRepository(SearchRepositoryBase):
     # ------------------------------------------------------------------
 
     @override
+    async def replace_entity_rows(
+        self, entity_id: int, rows: list[SearchIndexRow], session: AsyncSession
+    ) -> None:
+        """Publish the full search projection in the caller's transaction."""
+        await prune_search_rows(session, self.project_id, entity_id, _documents(rows))
+        await self.bulk_index_items(rows, session)
+
+    @override
     async def bulk_index_items(
         self, search_index_rows: List[SearchIndexRow], session: AsyncSession | None = None
     ) -> None:
@@ -637,6 +577,7 @@ class PostgresSearchRepository(SearchRepositoryBase):
                         category = EXCLUDED.category,
                         created_at = EXCLUDED.created_at,
                         updated_at = EXCLUDED.updated_at
+                    WHERE {SEARCH_ROW_CHANGED}
                 """),
                 insert_data_list,
             )

@@ -38,6 +38,11 @@ class NoteUpdated(BaseModel):
     entity: EntityResponseV2
 
 
+class NoteUnchanged(BaseModel):
+    kind: Literal["unchanged"] = "unchanged"
+    entity: EntityResponseV2
+
+
 class NoteAlreadyExists(BaseModel):
     kind: Literal["already_exists"] = "already_exists"
     file_path: str
@@ -74,6 +79,7 @@ class NoteRevisionConflict(BaseModel):
 type WriteNoteResponse = Annotated[
     NoteCreated
     | NoteUpdated
+    | NoteUnchanged
     | NoteAlreadyExists
     | NoteTargetMoved
     | NoteLocked

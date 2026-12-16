@@ -236,13 +236,21 @@ class LocalIndexProjectDependencies:
     link_resolver: RelationTargetBatchResolver
     search_service: LocalIndexSearchService
     entity_service: LocalIndexEntityService
+    # Configured byte budget for one project-index file batch; None leaves the
+    # coordinator's count-only plan.
+    index_batch_max_bytes: int | None = None
     external_vector_cleaner: ProjectIndexExternalVectorCleaner | None = None
 
 
 class LocalIndexProjectDependencyProvider(Protocol):
     """Provide local indexing dependencies for a project."""
 
-    async def dependencies_for_project(self, project: Project) -> LocalIndexProjectDependencies:
+    async def dependencies_for_project(
+        self,
+        project: Project,
+        *,
+        session_maker: async_sessionmaker[AsyncSession] | None = None,
+    ) -> LocalIndexProjectDependencies:
         """Build local indexing dependencies for one project."""
 
 
@@ -250,8 +258,13 @@ class LocalIndexProjectDependencyProvider(Protocol):
 class DefaultLocalIndexProjectDependencyProvider:
     """Default provider that composes local filesystem index dependencies."""
 
-    async def dependencies_for_project(self, project: Project) -> LocalIndexProjectDependencies:
-        return await build_local_index_project_dependencies(project)
+    async def dependencies_for_project(
+        self,
+        project: Project,
+        *,
+        session_maker: async_sessionmaker[AsyncSession] | None = None,
+    ) -> LocalIndexProjectDependencies:
+        return await build_local_index_project_dependencies(project, session_maker=session_maker)
 
 
 @dataclass(frozen=True, slots=True)
@@ -760,13 +773,22 @@ def build_local_markdown_file_indexer(
 
 async def build_local_index_project_dependencies(
     project: Project,
+    *,
+    session_maker: async_sessionmaker[AsyncSession] | None = None,
 ) -> LocalIndexProjectDependencies:
     """Build local project dependencies for event/project indexing."""
     app_config = ConfigManager().config
-    _, session_maker = await db.get_or_create_db(
-        db_path=app_config.database_path,
-        db_type=db.DatabaseType.FILESYSTEM,
-    )
+    # Trigger: the host supplies the session maker it is already serving requests on.
+    # Why: a host that installs its own engine (a test app, an embedded host) must
+    # observe and index the same database its requests read. Deriving a second engine
+    # from ConfigManager here silently points the observation at another file, so a
+    # note the host just wrote looks unindexed forever.
+    # Outcome: the injected session maker is used; a bare CLI build still derives one.
+    if session_maker is None:
+        _, session_maker = await db.get_or_create_db(
+            db_path=app_config.database_path,
+            db_type=db.DatabaseType.FILESYSTEM,
+        )
 
     project_path = Path(project.path)
     entity_parser = EntityParser(project_path)
@@ -844,5 +866,6 @@ async def build_local_index_project_dependencies(
         link_resolver=bulk_link_resolver,
         search_service=search_service,
         entity_service=entity_service,
+        index_batch_max_bytes=app_config.index_batch_max_bytes,
         external_vector_cleaner=search_repository,
     )

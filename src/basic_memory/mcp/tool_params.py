@@ -29,7 +29,7 @@ NoteIdentifier = Annotated[
         validation_alias=AliasChoices("identifier", "file_path"),
         description=(
             "The note or file: a file path ('notes/plan.md'), permalink, memory:// URL, "
-            "exact title, external id, or '<project>/path'."
+            "exact title, or external id."
         ),
     ),
 ]
@@ -41,7 +41,8 @@ DirectoryPath = Annotated[
         validation_alias=AliasChoices("path", "dir_name", "folder"),
         description=(
             "A directory in the project, e.g. 'specs' or 'specs/active'. '/' is the "
-            "project root; '<project>/path' must agree with the project parameter."
+            "project root. A leading folder is always a folder, even when it matches "
+            "a project name."
         ),
     ),
 ]
@@ -57,8 +58,16 @@ ProjectParam = Annotated[
         validation_alias=AliasChoices("project", "project_id"),
         description=(
             "Required project name, 'workspace/project', or project external id. "
-            "Discover projects with bm_project_list(). Paths are relative "
-            "to this project; a qualified path must agree with it."
+            "Discover projects with bm_project_list(). When you supply project, give "
+            "the path within that project. Do not prepend the project name or ID. A "
+            "leading folder is always a folder, even when it matches a project: with "
+            "project='main', path='docs/note.md' is the folder docs, while "
+            "path='main/docs/note.md' is a nested folder named main. A name, "
+            "'workspace/project' and a UUID all follow this one rule. A server started "
+            "with --project and --strict-project refuses a value that is not provably "
+            "that project: pass the pinned name or external id. To use another "
+            "project, start the server pinned to it (`bm mcp --project <that "
+            "project>`) or without `--project`."
         ),
     ),
 ]
@@ -72,7 +81,13 @@ OptionalProjectParam = Annotated[
         description=(
             "Project name, 'workspace/project', or external id. Required for one-project "
             "operations; search may instead use `projects` or `all_projects=true`. "
-            "Project discovery needs no scope."
+            "Project discovery needs no scope. When you supply project, give the path "
+            "within it; do not prepend the project name or ID. Without project, a "
+            "leading segment that names a project you can address selects it. A server "
+            "started with --project and --strict-project refuses a value that is not "
+            "provably that project: pass the pinned name or external id. To use "
+            "another project, start the server pinned to it (`bm mcp --project <that "
+            "project>`) or without `--project`."
         ),
     ),
 ]
@@ -153,7 +168,14 @@ MAX_PAGE_SIZE = 100
 
 Page = Annotated[
     int,
-    Field(ge=1, validation_alias=AliasChoices("page", "page_number"), description="Page number."),
+    Field(
+        ge=1,
+        validation_alias=AliasChoices("page", "page_number"),
+        description=(
+            "Page number, counted from 1. A result that has more names the call that "
+            "fetches the next page."
+        ),
+    ),
 ]
 
 PageSize = Annotated[
@@ -162,7 +184,7 @@ PageSize = Annotated[
         ge=1,
         le=MAX_PAGE_SIZE,
         validation_alias=AliasChoices("page_size", "limit", "per_page"),
-        description=f"Results per page (1-{MAX_PAGE_SIZE}).",
+        description="Results per page. A result that has more names the next call.",
     ),
 ]
 
@@ -204,7 +226,16 @@ class Pagination:
 
 # --- Output ---
 
-type OutputFormat = Literal["text", "json"]
+OUTPUT_FORMAT_DESCRIPTION = (
+    "`text` renders the result to read; `json` returns the same result as structured "
+    "content, in the shape this tool's description gives. A refusal is an error in both "
+    "formats, and an image or document comes back as the file itself, not as structured "
+    "content. The default differs per tool."
+)
+
+# The format is an argument of its own, not a rendering hint: the same call returns the
+# same facts either way, so a description names what comes back, never a second query.
+OutputFormat = Annotated[Literal["text", "json"], Field(description=OUTPUT_FORMAT_DESCRIPTION)]
 
 # --- Filters and item kinds ---
 

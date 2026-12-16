@@ -35,8 +35,11 @@ class _RecordingSession:
     def get_bind(self) -> _Bind:
         return self._bind
 
-    async def execute(self, statement: Any, params: dict[str, Any]) -> None:
+    async def execute(
+        self, statement: Any, params: dict[str, Any]
+    ) -> list[tuple[int, str, int, bytes]]:
         self.executed.append((str(statement), params))
+        return []
 
 
 @pytest.mark.asyncio
@@ -64,7 +67,7 @@ async def test_refresh_entity_replaces_project_scoped_hot_search_row() -> None:
     delete_sql, delete_params = session.executed[0]
     insert_sql, insert_params = session.executed[1]
     assert "DELETE FROM search_index" in delete_sql
-    assert delete_params == {"entity_id": 42, "project_id": 7}
+    assert delete_params["entity_id"] == 42 and delete_params["project_id"] == 7
     assert "CAST(:metadata AS jsonb)" in insert_sql
     assert "ON CONFLICT (permalink, type, project_id)" in insert_sql
     assert "script_ngrams = EXCLUDED.script_ngrams" in insert_sql
@@ -87,8 +90,9 @@ async def test_refresh_entity_replaces_project_scoped_hot_search_row() -> None:
     assert "DELETE FROM search_index_fts_chunks" in chunk_delete_sql
     assert chunk_delete_params == {
         "project_id": 7,
-        "search_index_id": 42,
-        "search_index_type": "entity",
+        "ids": [42],
+        "types": ["entity"],
+        "counts": [1],
     }
     chunk_sql, chunk_params = session.executed[3]
     assert "INSERT INTO search_index_fts_chunks" in chunk_sql
@@ -503,3 +507,115 @@ async def test_postgres_multi_mb_note_slices_fts_chunks_and_finds_tail_text(
     assert indexed_count == total_chunks
     indexed_hits = await search_repository.search(indexed_tail_token)
     assert [r.id for r in indexed_hits] == [702]
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres
+async def test_accepted_append_reuses_prefix_and_clears_graph_hits(
+    search_repository, session_maker
+):
+    if not isinstance(search_repository, PostgresSearchRepository):
+        pytest.skip("PostgreSQL stores full-text chunks separately")
+
+    project = search_repository.project_id
+    repository = AcceptedNoteSearchRepository(project_id=project)
+    now = datetime.now(UTC)
+
+    async def publish(body: str) -> str:
+        row = build_accepted_note_search_row(
+            entity_id=42,
+            title="Thread",
+            note_type="note",
+            entity_metadata=None,
+            permalink="thread",
+            file_path="thread.md",
+            search_content=body,
+            created_at=now,
+            updated_at=now,
+            project_id=project,
+        )
+        async with db.scoped_session(session_maker) as session:
+            await repository.refresh_entity(session, row)
+            return (
+                await session.execute(
+                    text("""
+                SELECT xmin::text FROM search_index_fts_chunks
+                WHERE project_id = :project AND search_index_id = 42
+                  AND search_index_type = 'entity' AND chunk_index = 0
+            """),
+                    {"project": project},
+                )
+            ).scalar_one()
+
+    body = "prefix " * 1400
+    original = await publish(body)
+    async with db.scoped_session(session_maker) as session:
+        await session.execute(
+            text("""
+            INSERT INTO search_index (id, type, entity_id, project_id, title)
+            VALUES (42, 'observation', 42, :project, 'obsolete')
+        """),
+            {"project": project},
+        )
+    assert await publish(body + "newtail") == original
+    assert [row.type for row in await search_repository.get_entity_search_rows(42)] == ["entity"]
+    assert [hit.id for hit in await search_repository.search("newtail")] == [42]
+    await publish("short")
+    assert not await search_repository.search("newtail")
+
+
+@pytest.mark.asyncio
+@pytest.mark.postgres
+async def test_large_append_sends_changed_chunks_and_repairs_damaged_grams(
+    search_repository, session_maker
+):
+    if not isinstance(search_repository, PostgresSearchRepository):
+        pytest.skip("Postgres chunk transfer only")
+    project = search_repository.project_id
+    repository = AcceptedNoteSearchRepository(project_id=project)
+    now = datetime.now(UTC)
+    prefix = "测试 " * 5000
+
+    async def refresh(body: str) -> list[int]:
+        sent = []
+
+        def trace(conn, cursor, statement, parameters, context, many):
+            if "INSERT INTO search_index_fts_chunks" in statement:
+                sent.extend(
+                    part["chunk_index"]
+                    for part in json.loads(context.compiled_parameters[0]["chunks"])
+                )
+
+        row = build_accepted_note_search_row(
+            entity_id=33,
+            title="Thread",
+            note_type="note",
+            entity_metadata=None,
+            permalink="thread",
+            file_path="thread.md",
+            search_content=body,
+            created_at=now,
+            updated_at=now,
+            project_id=project,
+        )
+        async with db.scoped_session(session_maker) as session:
+            engine = session.get_bind().engine
+            event.listen(engine, "before_cursor_execute", trace)
+            try:
+                await repository.refresh_entity(session, row)
+            finally:
+                event.remove(engine, "before_cursor_execute", trace)
+        return sent
+
+    assert await refresh(prefix) == [0, 1, 2]
+    assert await refresh(prefix + "reply") == [2]
+    assert await refresh(prefix + "reply") == []
+    async with db.scoped_session(session_maker) as session:
+        await session.execute(
+            text(
+                "UPDATE search_index_fts_chunks SET script_ngrams='' WHERE project_id=:project AND search_index_id=33 AND chunk_index=0"
+            ),
+            {"project": project},
+        )
+    assert await refresh(prefix + "reply") == [0]
+    assert await refresh(prefix + "reply") == []

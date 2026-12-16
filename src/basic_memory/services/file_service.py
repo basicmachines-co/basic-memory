@@ -250,56 +250,37 @@ class FileService:
             raise FileOperationError(f"Failed to create directory {path}: {e}")
 
     async def write_file(self, path: FilePath, content: str) -> str:
-        """Write content to file and return checksum.
+        """Write text with platform newline handling and return the stored checksum."""
+        return await self._write_and_checksum(path, content)
 
-        Handles both absolute and relative paths. Relative paths are resolved
-        against base_path.
+    async def write_file_bytes(self, path: FilePath, content: bytes) -> str:
+        """Write exact bytes without newline translation and return the stored checksum."""
+        return await self._write_and_checksum(path, content)
 
-        Args:
-            path: Where to write (Path or string)
-            content: Content to write
+    async def _write_and_checksum(self, path: FilePath, content: str | bytes) -> str:
+        full_path = self.base_path / path
+        await self._persist_file(full_path, content)
+        try:
+            # Text-mode writes can translate newlines. Hash the actual stored bytes.
+            return await self.compute_checksum(full_path)
+        except FileError as error:
+            raise FileOperationError(f"Failed to write file: {error}") from error
 
-        Returns:
-            Checksum of the written file
-
-        Raises:
-            FileOperationError: If write fails
-        """
-        # Convert string to Path if needed
-        path_obj = self.base_path / path if isinstance(path, str) else path
-        full_path = path_obj if path_obj.is_absolute() else self.base_path / path_obj
-
+    async def _persist_file(self, path: Path, content: str | bytes) -> None:
+        """Write atomically. The caller chooses whether to stream a hash or read back the file."""
+        action = "write_bytes" if isinstance(content, bytes) else "write"
         try:
             with logfire.span(
-                "file_service.write",
-                domain="file_service",
-                action="write",
-                phase="write",
+                f"file_service.{action}", domain="file_service", action=action, phase="write"
             ):
-                await self.ensure_directory(full_path.parent)
-
-                logger.debug(
-                    "Writing file: "
-                    f"path={path_obj}, "
-                    f"content_length={len(content)}, "
-                    f"is_markdown={full_path.suffix.lower() == '.md'}"
-                )
-
-                await file_utils.write_file_atomic(full_path, content)
-
-                # Trigger: platform-specific text writers can change the
-                # persisted bytes even when the logical content string is the same.
-                # Why: sync and move detection compare against on-disk checksums, not
-                #      the pre-write Python string.
-                # Outcome: return the checksum of the actual stored file so callers do
-                #          not record a hash that immediately disagrees with the file.
-                checksum = await self.compute_checksum(full_path)
-                logger.debug(f"File write completed path={full_path}, {checksum=}")
-                return checksum
-
-        except Exception as e:
-            logger.exception("File write error", path=str(full_path), error=str(e))
-            raise FileOperationError(f"Failed to write file: {e}")
+                await self.ensure_directory(path.parent)
+                if isinstance(content, bytes):
+                    await file_utils.write_file_atomic_bytes(path, content)
+                else:
+                    await file_utils.write_file_atomic(path, content)
+        except Exception as error:
+            logger.exception("File write error", path=str(path))
+            raise FileOperationError(f"Failed to write file: {error}") from error
 
     async def read_file_content(self, path: FilePath) -> str:
         """Read file content using true async I/O with aiofiles.
@@ -518,15 +499,18 @@ class FileService:
         full_path = path_obj if path_obj.is_absolute() else self.base_path / path_obj
 
         try:
-            # Read current content using aiofiles
-            async with aiofiles.open(full_path, mode="r", encoding="utf-8") as f:
-                content = await f.read()
+            # Read the stored bytes: a text-mode read applies universal newlines, so
+            # a CRLF or mixed-ending body would be reflowed to LF before it is written
+            # back. The body is canonical note content and must survive byte-exact.
+            content = (await self.read_file_bytes(full_path)).decode("utf-8")
 
             # Parse current frontmatter with proper error handling for malformed YAML
             # The body is canonical note content: only the frontmatter block is rewritten.
             # A note that already has frontmatter keeps the exact bytes after its closing
             # fence, blank-line separator included; a note without one gets the
-            # conventional blank line before its untouched body (#2125).
+            # conventional blank line before its untouched body (#2125). The regenerated
+            # header itself is always LF-terminated, so a CRLF note ends up with an LF
+            # header in front of its unchanged CRLF body.
             current_fm = {}
             body_separator = "\n"
             if file_utils.has_frontmatter(content):
@@ -556,18 +540,12 @@ class FileService:
                 "Updating frontmatter", path=str(full_path), update_keys=list(updates.keys())
             )
 
-            await file_utils.write_file_atomic(full_path, final_content)
-
-            # Trigger: frontmatter normalization may persist bytes that differ from the
-            # in-memory string because of platform newline handling.
-            # Why: generation publication must parse the same bytes whose checksum and
-            #   note_content generation are claimed; an LF payload paired with CRLF disk
-            #   bytes is not one coherent snapshot.
-            # Outcome: one binary read supplies both the exact decoded payload and checksum.
-            persisted_bytes = await self.read_file_bytes(full_path)
+            await self._persist_file(full_path, final_content.encode("utf-8"))
+            # One read keeps the journal payload and its checksum on the same revision.
+            stored = await self.read_stored_file(full_path)
             return FrontmatterUpdateResult(
-                checksum=await file_utils.compute_checksum(persisted_bytes),
-                content=persisted_bytes.decode("utf-8"),
+                checksum=stored.checksum,
+                content=stored.content.decode("utf-8"),
             )
 
         except FileOperationError:
@@ -620,7 +598,7 @@ class FileService:
 
             except Exception as e:  # pragma: no cover
                 logger.error("Failed to compute checksum", path=str(full_path), error=str(e))
-                raise FileError(f"Failed to compute checksum for {path}: {e}")
+                raise FileError(f"Failed to compute checksum for {path}: {e}") from e
 
     async def get_file_metadata(self, path: FilePath) -> FileMetadata:
         """Return file metadata for a given path.

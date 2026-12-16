@@ -81,10 +81,24 @@ def _retrieval_modes(combo: SearchCombo) -> list[SearchRetrievalMode]:
 # --- Parameterized test ---
 
 
+# Trigger: postgres-fastembed seeds 240 notes and runs 48 queries through Postgres and
+# FastEmbed, the heaviest combo in this suite.
+# Why: it outlasts the suite-wide 120 s default (pyproject.toml), and pytest-timeout's
+# thread method then kills the xdist worker ("worker crashed while running", no assertion
+# failure, passes on rerun).
+# Outcome: a 300 s ceiling for this parameter only; the other four keep the default.
+QUALITY_PARAMS = [
+    pytest.param(combo, marks=pytest.mark.timeout(300))
+    if combo.name == "postgres-fastembed"
+    else combo
+    for combo in ALL_COMBOS
+]
+
+
 @pytest.mark.asyncio
 @pytest.mark.semantic
 @pytest.mark.benchmark
-@pytest.mark.parametrize("combo", ALL_COMBOS, ids=[c.name for c in ALL_COMBOS])
+@pytest.mark.parametrize("combo", QUALITY_PARAMS, ids=[c.name for c in ALL_COMBOS])
 async def test_semantic_quality(
     combo: SearchCombo,
     sqlite_engine_factory,

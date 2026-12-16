@@ -1171,6 +1171,22 @@ async def test_relative_path_resolution_uses_unique_filename_alias(relative_path
 
 
 @pytest.mark.asyncio
+async def test_literal_path_resolves_a_source_relative_alias(relative_path_resolver):
+    """A literal link takes the unique nearby alias spelling, not only the exact path."""
+    match = await relative_path_resolver.match_entity(
+        "nested/Under-Score.md",
+        source_path="testing/link-test.md",
+        strict=True,
+        literal_path=True,
+        load_relations=False,
+    )
+
+    assert match is not None
+    assert match.entity.file_path == "testing/nested/under_score.md"
+    assert match.exact is True
+
+
+@pytest.mark.asyncio
 async def test_exact_permalink_wins_over_relative_filename_alias(relative_path_resolver):
     """A note owning the exact permalink beats a source-relative alias spelling."""
     result = await relative_path_resolver.resolve_link(

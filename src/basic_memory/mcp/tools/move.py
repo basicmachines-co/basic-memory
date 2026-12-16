@@ -1,10 +1,10 @@
 """bm_move: move or rename a note or a directory within a project.
 
-`identifier` names a note and `path` a directory. A trailing '/' on `destination`
-moves into that folder under the current name. `destination_project` moves into
-another project: a write there, then a delete here (see cross_project_move). A
-destination whose first folder names another project is refused, since it would
-otherwise silently become a folder of that name.
+`identifier` names a note and `path` a directory; both are paths inside
+`project`, so a leading folder is always a folder. A trailing '/' on
+`destination` moves into that folder under the current name. `destination` is
+also a path inside `project`; `destination_project` is how a move crosses into
+another project: a write there, then a delete here (see cross_project_move).
 """
 
 from pathlib import PurePosixPath, PureWindowsPath
@@ -17,7 +17,6 @@ from pydantic import AliasChoices, Field
 from basic_memory.mcp.async_client import local_project_path
 from basic_memory.mcp.clients import KnowledgeClient
 from basic_memory.mcp.cross_project_move import move_directory_across, move_note_across
-from basic_memory.mcp.move_destinations import project_named_by_destination
 from basic_memory.mcp.note_targets import (
     ProjectTarget,
     open_project_target,
@@ -34,20 +33,23 @@ from basic_memory.utils import generate_permalink, validate_project_path
 
 @mcp.tool(
     name="bm_move",
-    title="Move note",
+    title="Move note or folder",
     description=(
         "Move or rename a Basic Memory note (`identifier`) or a directory (`path`) within "
-        "its project. `destination` is the new project-relative path; ending it with '/' "
-        "moves into that folder under the current name ('archive/'). A note keeps "
+        "its project. A trailing '/' on `destination` keeps the current name. "
+        "For example, `bm_move(path='drafts', destination='archive/', project='demo')` "
+        "moves the folder and its contents to `archive/drafts`. A note keeps "
         "its file extension ('.markdown' may become '.md'). Pass `expected_checksum` (from "
         "bm_read) to move a note only if it is still the revision you read. "
         "`destination_project` moves into another project: the note is written there as a "
         "new note (new id and permalink, its own history, links not rewritten) and deleted "
-        "here; a directory moves note by note."
+        "here; a directory moves note by note. `output_format='json'` returns action, title, "
+        "permalink, file_path, checksum and previous_file_path; a directory move returns "
+        "path, destination, total_files, moved_files and failed instead."
     ),
     tags={"notes", WRITES_TAG},
     annotations={
-        "title": "Move note",
+        "title": "Move note or folder",
         "readOnlyHint": False,
         # A cross-project move writes a new note (new id, no history, links not
         # rewritten) and deletes the original, which is hard to reverse.
@@ -65,8 +67,10 @@ async def bm_move(
                 "destination", "destination_path", "destination_folder", "to", "new_path"
             ),
             description=(
-                "New path, e.g. 'archive/plan.md'. A trailing '/' ('archive/') moves the note "
-                "or directory into that folder under its current name."
+                "New path inside `project`, e.g. 'archive/plan.md'. A leading folder is "
+                "always a folder, even one named like a project. A trailing '/' "
+                "('archive/') moves the note or directory into that folder under its "
+                "current name. To move into another project, pass `destination_project`."
             ),
         ),
     ],
@@ -83,7 +87,7 @@ async def bm_move(
         Field(
             min_length=1,
             validation_alias=AliasChoices("path", "dir_name", "folder"),
-            description="The directory to move, with everything in it, e.g. 'drafts/2025'.",
+            description="The directory to move, a path inside `project`, e.g. 'drafts/2025'.",
         ),
     ] = None,
     expected_checksum: Annotated[
@@ -141,20 +145,6 @@ async def bm_move(
                 context,
             )
         destination_path = _project_relative_destination(target, destination, output_format)
-        other_project = await project_named_by_destination(
-            target.client, destination_path, target.project
-        )
-        if other_project is not None:
-            raise refusal(
-                "UNSUPPORTED",
-                f"'{destination}' starts with the project '{other_project}'; moves stay inside "
-                f"project '{target.project.name}'.",
-                try_instead=(
-                    f"bm_move(..., destination_project={other_project!r}) with the path "
-                    "inside that project"
-                ),
-                output_format=output_format,
-            )
         if identifier is not None:
             return await _move_note(
                 target, identifier, destination_path, expected_checksum, output_format
@@ -194,11 +184,11 @@ async def _move_across(
 def _project_relative_destination(
     target: ProjectTarget, destination: str, output_format: OutputFormat
 ) -> str:
-    """The destination as a project-relative path, keeping a trailing '/'.
+    """The destination as a path inside the project, keeping a trailing '/'.
 
-    A caller who addressed the source as '<project>/path' gets paths back in that
-    form, so a destination spelled the same way names the same project and drops
-    its prefix here.
+    A supplied project settles the call, so the destination is used as written.
+    Only an omitted-project route can still carry a project prefix; when it does,
+    the prefix is the project that route selected and is dropped here.
     """
     # Path normalization drops a trailing separator, which is meaningful here.
     into_folder = destination.endswith(("/", "\\"))

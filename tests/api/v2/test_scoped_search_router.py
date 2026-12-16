@@ -599,6 +599,70 @@ async def test_api_pagination_and_empty_later_page(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [SearchRetrievalMode.VECTOR, SearchRetrievalMode.HYBRID])
+async def test_the_route_probes_one_row_past_the_page_and_hydrates_only_the_page(
+    corpus: Corpus,
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: SearchRetrievalMode,
+) -> None:
+    """A page of one reads two rows and asks for text on one of them (#1746).
+
+    The probe row only answers ``has_more``; the route slices it away before results
+    are shaped, so hydrating it read a snippet and excerpts nothing returned. Pages,
+    counts and the ranked rows are unchanged: pages 1 and 2 are the leading rows of
+    a larger page.
+    """
+    calls: list[tuple[int, int, int | None]] = []
+    real_search = ScopedSearchService.search
+
+    async def recording_search(self, query, *, limit, offset, display_limit=None):
+        calls.append((limit, offset, display_limit))
+        return await real_search(
+            self, query, limit=limit, offset=offset, display_limit=display_limit
+        )
+
+    monkeypatch.setattr(ScopedSearchService, "search", recording_search)
+    body = {"project_ids": corpus.ids(3), "text": "nebula", "retrieval_mode": mode.value}
+
+    complete = await client.request("QUERY", "/v2/search/", json=body, params={"page_size": 10})
+    assert complete.status_code == 200, complete.text
+    pages = [
+        (
+            await client.request(
+                "QUERY", "/v2/search/", json=body, params={"page": page, "page_size": 1}
+            )
+        ).json()
+        for page in (1, 2)
+    ]
+    past_end = await client.request(
+        "QUERY", "/v2/search/", json=body, params={"page": 100, "page_size": 1}
+    )
+
+    # One row past the page, and text for the page only. FTS reads a page's text in
+    # its ranking statement, so it is the only mode whose page size is not forwarded.
+    assert calls[0] == (11, 0, 10)
+    assert calls[1:] == [(2, 0, 1), (2, 1, 1), (2, 99, 1)]
+    assert len(complete.json()["results"]) == 9
+    ranked = [
+        (result["type"], result["permalink"], result["matched_chunk"])
+        for result in complete.json()["results"][:2]
+    ]
+    assert [
+        (result["type"], result["permalink"], result["matched_chunk"])
+        for page in pages
+        for result in page["results"]
+    ] == ranked
+    assert [len(page["results"]) for page in pages] == [1, 1]
+    assert [page["has_more"] for page in pages] == [True, True]
+    assert [page["total"] for page in pages] == [1, 2]
+    # A page past the end reports nothing, and proves nothing about the offset it skipped.
+    assert past_end.status_code == 200, past_end.text
+    assert past_end.json()["results"] == []
+    assert (past_end.json()["total"], past_end.json()["has_more"]) == (0, False)
+
+
+@pytest.mark.asyncio
 async def test_project_route_results_carry_project_identity(
     corpus: Corpus, client: AsyncClient
 ) -> None:

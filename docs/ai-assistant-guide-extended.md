@@ -27,9 +27,12 @@ await bm_project_list(output_format="json")
 
 Pass a project name, `workspace/project`, or a returned `external_id` UUID through
 one parameter: `project`. Use a qualified name or UUID when names collide across
-Cloud workspaces. A project-qualified file path also routes a call; an explicit
-`project` must agree with that prefix. Do not assume that a previous call selected
-a project for later calls. Note-addressing tools can refuse unqualified identifiers
+Cloud workspaces. Do not assume that a previous call selected a project for later
+calls. Without `project`, a leading segment that names a project routes the call to
+it; with `project`, the whole path is inside that project, so drop a redundant
+prefix. `bm_read(identifier="main/specs/x.md", project="main")` addresses the
+nested folder `main/specs`, and a write with that spelling creates a doubled folder
+and permalink. Note-addressing tools can refuse unqualified identifiers
 when several projects are available, even if a default is configured.
 
 ```python
@@ -237,6 +240,11 @@ Choose an explicit older date when historical context matters. Context defaults 
 JSON, accepts up to 50 primary results per page, and uses `max_related` to cap related
 results. Compact mode omits bodies and observations while preserving graph shape;
 read the selected notes before quoting their contents.
+
+`relations_pending` in a context result means an incoming link to a returned note
+was written but is not resolved yet, so an empty backlink list is not evidence
+that none exist; call `bm_context` again shortly rather than concluding. It is
+not pagination (`has_more`) and not readiness, so do not sleep or reindex for it.
 
 For continuity, search for the thread, read its latest checkpoint, follow relevant
 relations, and verify unresolved claims against current evidence.

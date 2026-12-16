@@ -169,6 +169,10 @@ class AcceptedProjectNoteChange(Base):
     actor_user_profile_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     actor_kind: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     actor_name: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    # The server-authenticated display label of the person who made the change, the
+    # same label the note's `updated_by` frontmatter carries. NULL when no person
+    # signed in, and on every row recorded before the journal kept it.
+    author: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     materialized_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True),
         nullable=True,

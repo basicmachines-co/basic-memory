@@ -115,13 +115,13 @@ def test_in_process_cli_fails_open_with_empty_home(tmp_path: Path) -> None:
     assert result.returncode == 0
 
 
-def test_dependency_floor_matches_package_version() -> None:
+def test_dependency_pin_matches_package_version() -> None:
     # scripts/update_versions.py bumps this line at release; drift between the
-    # script floor and the package version fails here, before a release lands.
+    # script pin and the package version fails here, before a release lands.
     text = SCRIPT.read_text(encoding="utf-8")
-    floors = re.findall(r'^#     "basic-memory>=([^"]+)",$', text, re.MULTILINE)
+    pins = re.findall(r'^#     "basic-memory==([^"]+)",$', text, re.MULTILINE)
 
-    assert floors == [__version__]
+    assert pins == [__version__]
 
 
 def test_metadata_block_shape() -> None:
@@ -131,4 +131,4 @@ def test_metadata_block_shape() -> None:
     assert re.search(r'^# requires-python = ">=3\.12"$', text, re.MULTILINE)
     # The version updater's anchored pattern assumes exactly one basic-memory
     # spec in the whole file.
-    assert len(re.findall(r"basic-memory>=", text)) == 1
+    assert len(re.findall(r"basic-memory==", text)) == 1

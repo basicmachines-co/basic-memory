@@ -8,12 +8,18 @@ from pathlib import Path
 from typing import override, TYPE_CHECKING, Annotated, Any, ClassVar, Dict, Literal, Optional, List
 
 from loguru import logger
-from pydantic import AliasChoices, BaseModel, Field, TypeAdapter, model_validator
+from pydantic import AliasChoices, BaseModel, Field, TypeAdapter, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from basic_memory.config_migrations import (
     migrate_legacy_projects,
     migrate_legacy_sync_fields,
+)
+from basic_memory.embedding_models import (
+    DEFAULT_FASTEMBED_EMBEDDING_MODEL,
+    DEFAULT_SEMANTIC_MIN_SIMILARITY,
+    MIN_SIMILARITY_BY_MODEL,
+    normalized_embedding_model_name,
 )
 from basic_memory.utils import generate_permalink
 
@@ -228,8 +234,24 @@ class BasicMemoryConfig(BaseSettings):
     )
     default_project: Optional[str] = Field(
         default=None,
-        description="Name of the default project to use. When set, acts as fallback when no project parameter is specified. Set to null to disable automatic project resolution.",
+        description=(
+            "Name of the project to use when a call omits one. Only a value the user "
+            "configured locally is honored; nothing is selected automatically, and null "
+            "means a call without a project fails with a project selection error."
+        ),
     )
+
+    @field_validator("default_project", mode="before")
+    @classmethod
+    def _normalize_blank_default_project(cls, value: Any) -> Any:
+        """Read a blank default as "no default" rather than an unaddressable name."""
+        # Trigger: default_project is an empty or whitespace-only string.
+        # Why: a blank value can never name a project, and leaving it in place would
+        #      surface as a lookup miss instead of an honest "no default configured".
+        # Outcome: blank loads as None; a non-blank stale name is left untouched.
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     # overridden by ~/.basic-memory/config.json
     log_level: str = "INFO"
@@ -324,7 +346,7 @@ class BasicMemoryConfig(BaseSettings):
         description="Embedding provider for local semantic indexing/search.",
     )
     semantic_embedding_model: str = Field(
-        default="bge-small-en-v1.5",
+        default=DEFAULT_FASTEMBED_EMBEDDING_MODEL,
         description="Embedding model identifier used by the local provider.",
     )
     semantic_embedding_api_base: str | None = Field(
@@ -459,8 +481,8 @@ class BasicMemoryConfig(BaseSettings):
         gt=0,
     )
     semantic_min_similarity: float = Field(
-        default=0.55,
-        description="Minimum similarity score for vector search results. Results below this threshold are filtered out. 0.0 disables filtering.",
+        default=DEFAULT_SEMANTIC_MIN_SIMILARITY,
+        description="Minimum similarity score for vector search results. Results below this threshold are filtered out. 0.0 disables filtering. When unset, a model with a calibrated floor uses that floor instead.",
         ge=0.0,
         le=1.0,
     )
@@ -974,6 +996,11 @@ class BasicMemoryConfig(BaseSettings):
         cls,
         database_url: str,
         projects: Optional[Dict[str, "ProjectEntry"]] = None,
+        *,
+        semantic_embedding_model: str | None = None,
+        semantic_embedding_dimensions: int | None = None,
+        semantic_embedding_query_prefix: str | None = None,
+        semantic_embedding_document_prefix: str | None = None,
     ) -> "BasicMemoryConfig":
         """Create config for cloud tenant - no config.json, database is source of truth.
 
@@ -987,15 +1014,37 @@ class BasicMemoryConfig(BaseSettings):
         Args:
             database_url: Postgres connection URL for tenant database
             projects: Optional project mapping (usually empty, discovered from DB)
+            semantic_embedding_model: Embedding model for this tenant, overriding the
+                environment default
+            semantic_embedding_dimensions: Fixed vector dimensions for that model
+            semantic_embedding_query_prefix: Literal text prefixed to embedded queries
+            semantic_embedding_document_prefix: Literal text prefixed to embedded documents
 
         Returns:
             BasicMemoryConfig configured for cloud mode
         """
-        return cls(  # pragma: no cover
+        # Trigger: a caller passes embedding settings explicitly (a tenant whose model
+        # differs from the environment default).
+        # Why: ``None`` means "keep the environment/default value", so only supplied
+        # arguments may appear in the overrides; passing ``None`` through would clobber
+        # the environment default with ``None``.
+        # Outcome: exactly the requested fields change, and every other field resolves
+        # as it did before this parameter existed.
+        overrides: Dict[str, Any] = {}
+        if semantic_embedding_model is not None:
+            overrides["semantic_embedding_model"] = semantic_embedding_model
+        if semantic_embedding_dimensions is not None:
+            overrides["semantic_embedding_dimensions"] = semantic_embedding_dimensions
+        if semantic_embedding_query_prefix is not None:
+            overrides["semantic_embedding_query_prefix"] = semantic_embedding_query_prefix
+        if semantic_embedding_document_prefix is not None:
+            overrides["semantic_embedding_document_prefix"] = semantic_embedding_document_prefix
+        return cls(
             database_backend=DatabaseBackend.POSTGRES,
             database_url=database_url,
             projects=projects or {},
             skip_initialization_sync=True,
+            **overrides,
         )
 
     model_config = SettingsConfigDict(
@@ -1014,7 +1063,11 @@ class BasicMemoryConfig(BaseSettings):
 
     @override
     def model_post_init(self, __context: Any) -> None:
-        """Ensure configuration is valid after initialization."""
+        """Ensure configuration is valid after initialization.
+
+        No default project is ever chosen here: the preference is opt-in and
+        local, so an unconfigured config simply has none.
+        """
         # Skip default-project seeding only for cloud/stateless deployments, where
         # projects are discovered from the database per tenant. See
         # skip_local_initialization for why this is not gated on the Postgres
@@ -1022,27 +1075,6 @@ class BasicMemoryConfig(BaseSettings):
         # (missed BASIC_MEMORY_CLOUD_MODE deployments).
         if self.skip_local_initialization:
             return
-
-        # Trigger: no projects configured (fresh install or empty config)
-        # Why: every config needs at least one project to be functional
-        # Outcome: creates "main" project using BASIC_MEMORY_HOME or ~/basic-memory
-        if not self.projects:
-            self.projects["main"] = ProjectEntry(
-                path=str(Path(os.getenv("BASIC_MEMORY_HOME", Path.home() / "basic-memory")))
-            )
-
-        # Trigger: default_project was not explicitly provided in the input data
-        #          (config file omitted the key, or BasicMemoryConfig() called with no args)
-        # Why: callers like get_project_config() expect a valid project name;
-        #      but explicit None (discovery mode) must be preserved
-        # Outcome: sets default_project to the first available project
-        if "default_project" not in self.model_fields_set:
-            self.default_project = next(iter(self.projects.keys()))
-        # Trigger: default_project was explicitly set but references a non-existent project
-        # Why: project may have been removed or renamed since config was saved
-        # Outcome: corrects to the first available project
-        elif self.default_project is not None and self.default_project not in self.projects:
-            self.default_project = next(iter(self.projects.keys()))
 
     @property
     def app_database_path(self) -> Path:
@@ -1187,3 +1219,44 @@ class BasicMemoryConfig(BaseSettings):
         if self.semantic_embedding_sync_batch_size is not None:
             return self.semantic_embedding_sync_batch_size
         return self._default_provider_embedding_batch_size()
+
+    def resolved_semantic_min_similarity(self) -> float:
+        """Return the vector similarity floor this config's embedding model implies.
+
+        ``DEFAULT_SEMANTIC_MIN_SIMILARITY`` was measured on the default model, and
+        another model's scores sit on a different scale, so a model with a
+        calibrated floor gets that floor. A per-query ``query.min_similarity``
+        still wins over this value: ``SearchService.prepare_query`` applies it.
+        """
+        # Trigger: the configured floor differs from the default, whether it came from
+        # a constructor argument, config.json, or an assignment after construction.
+        # Why: an explicit floor is the user's measurement of their own model and must
+        # never be overridden. Presence in model_fields_set cannot mean "explicit" here:
+        # every save writes the full dump, so a loaded config always carries the field
+        # even when the user never chose a value.
+        # Outcome: the configured value applies unchanged.
+        if self.semantic_min_similarity != DEFAULT_SEMANTIC_MIN_SIMILARITY:
+            return self.semantic_min_similarity
+        if self.semantic_embedding_provider.strip().lower() != "fastembed":
+            return self.semantic_min_similarity
+        return MIN_SIMILARITY_BY_MODEL.get(
+            normalized_embedding_model_name(self.semantic_embedding_model),
+            self.semantic_min_similarity,
+        )
+
+
+def bootstrap_default_project(config: BasicMemoryConfig) -> None:
+    """Seed the ``main`` project into a config that has no projects at all.
+
+    A first run needs somewhere to write notes, so ``main`` is created from
+    BASIC_MEMORY_HOME (or ``~/basic-memory``). This is deliberately not part of
+    ``model_post_init``: doing it there would resurrect ``main`` on the next load
+    after a person deleted their last project. Only the no-config-file bootstrap
+    in ``ConfigManager.load_config`` seeds it, and the seeded config carries no
+    default project.
+    """
+    if config.projects:
+        return
+    config.projects["main"] = ProjectEntry(
+        path=str(Path(os.getenv("BASIC_MEMORY_HOME", Path.home() / "basic-memory")))
+    )

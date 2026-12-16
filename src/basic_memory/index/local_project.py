@@ -102,7 +102,11 @@ from basic_memory.runtime.jobs import (
     RuntimeProjectIndexJobRequest,
 )
 from basic_memory.runtime.projects import ProjectRuntimeReference
-from basic_memory.runtime.storage import RuntimeFilePath
+from basic_memory.runtime.storage import (
+    RUNTIME_MARKDOWN_CONTENT_TYPE,
+    RuntimeFilePath,
+    runtime_file_path_is_markdown_note,
+)
 from basic_memory.schemas.project_index import ProjectIndexRunResponse
 from basic_memory.schemas.v2.project_index import (
     ProjectIndexResponse,
@@ -560,6 +564,7 @@ class LocalProjectIndexRuntime:
     search_row_repairer: ProjectIndexSearchRowRepairer | None = None
     index_completion_recorder: ProjectIndexCompletionRecorder | None = None
     batch_size: int = 100
+    batch_max_bytes: int | None = None
     coordinator_job_id: RuntimeJobId | None = None
     read_cache: ReadCacheInvalidator | None = None
 
@@ -653,9 +658,25 @@ class LocalIndexFileBatchReader(IndexFileBatchReader[IndexInputFile]):
         file_path: str,
     ) -> IndexFileBatchReadOutcome[IndexInputFile]:
         try:
-            file_bytes = await self.file_service.read_file_bytes(file_path)
+            # Trigger: the planned file is not a markdown note (a PDF, image, or other asset).
+            # Why: metadata-only indexing needs only the checksum, while reading the whole
+            # binary kept every planned file alive at once through the batch gather (#382).
+            # Outcome: the checksum streams in 64 KiB chunks and `content` stays None, the
+            # shape the batch indexer already accepts for regular files.
+            content_type = self.file_service.content_type(file_path)
+            if content_type == RUNTIME_MARKDOWN_CONTENT_TYPE and runtime_file_path_is_markdown_note(
+                file_path
+            ):
+                file_bytes = await self.file_service.read_file_bytes(file_path)
+                content = file_bytes
+                checksum = await compute_checksum(file_bytes)
+            else:
+                content = None
+                checksum = await self.file_service.compute_checksum(file_path)
             file_metadata = await self.file_service.get_file_metadata(file_path)
-        except FileOperationError as exc:
+        except (FileOperationError, FileError) as exc:
+            # A vanished file surfaces as a chained FileNotFoundError from either read;
+            # anything else is a real failure the batch runner must see.
             if isinstance(exc.__cause__, FileNotFoundError):
                 return IndexFileBatchReadOutcome.terminal(
                     IndexFileJobResult(
@@ -676,11 +697,11 @@ class LocalIndexFileBatchReader(IndexFileBatchReader[IndexInputFile]):
             IndexInputFile(
                 path=file_path,
                 size=file_metadata.size,
-                checksum=await compute_checksum(file_bytes),
-                content_type=self.file_service.content_type(file_path),
+                checksum=checksum,
+                content_type=content_type,
                 last_modified=file_metadata.modified_at,
                 created_at=file_metadata.created_at,
-                content=file_bytes,
+                content=content,
             )
         )
 
@@ -733,9 +754,17 @@ class LocalProjectIndexRuntimeFactory:
     read_max_concurrent: int = 8
     index_max_concurrent: int = 8
     read_cache: ReadCacheInvalidator | None = None
+    # Trigger: the composition root already serves requests on its own session maker.
+    # Why: the runtime must read the database the caller wrote to, not a second engine
+    # rebuilt from config (see build_local_index_project_dependencies).
+    # Outcome: forwarded to the provider; None keeps the config-derived engine.
+    session_maker: async_sessionmaker[AsyncSession] | None = None
 
     async def dependencies_for_project(self, project: Project) -> LocalIndexProjectDependencies:
-        return await self.dependency_provider.dependencies_for_project(project)
+        return await self.dependency_provider.dependencies_for_project(
+            project,
+            session_maker=self.session_maker,
+        )
 
     def runtime_from_dependencies(
         self,
@@ -841,6 +870,7 @@ class LocalProjectIndexRuntimeFactory:
                 project_id=dependencies.project_id,
             ),
             batch_size=self.batch_size,
+            batch_max_bytes=dependencies.index_batch_max_bytes,
             read_cache=self.read_cache,
         )
 
@@ -976,6 +1006,7 @@ async def run_local_project_index(
             batch_enqueuer=runtime.batch_enqueuer,
             fanout_failure_recorder=runtime.fanout_failure_recorder,
             batch_size=runtime.batch_size,
+            batch_max_bytes=runtime.batch_max_bytes,
             embedding_vector_sync=runtime.embedding_vector_sync,
             deferred_embedding_targets=runtime.deferred_embedding_targets,
             search_row_repairer=runtime.search_row_repairer,

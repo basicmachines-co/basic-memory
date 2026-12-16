@@ -1,15 +1,26 @@
 """Repository for managing Observation objects."""
 
+import hashlib
+import json
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
+from datetime import datetime
+from itertools import batched
 from typing import override, Dict, List, Sequence
 
-from sqlalchemy import select
+from sqlalchemy import select, func, text, tuple_, cast
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import contains_eager
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from sqlalchemy.orm.interfaces import LoaderOption
 
-from basic_memory.models import Observation
-from basic_memory.models.knowledge import observation_permalink_tail
+from basic_memory import db
+from basic_memory.models import Observation, Entity
+from basic_memory.schemas.observations import ObservationQuery
+from basic_memory.repository.search_scope import ProjectScope
+from basic_memory.repository.temporal_filters import build_temporal_predicate
+from basic_memory.models.knowledge import OBSERVATION_DEFAULT_CATEGORY, observation_permalink_tail
 from basic_memory.repository.relation_repository import current_relation_generation_statement
 from basic_memory.repository.repository import Repository
 from basic_memory.temporal import TemporalAssertion
@@ -34,14 +45,23 @@ class AcceptedObservationWrite:
     tags: list[str] | None
     temporal: tuple[TemporalAssertion, ...] = ()
 
+    @property
+    def stored_category(self) -> str:
+        return self.category if self.category is not None else OBSERVATION_DEFAULT_CATEGORY
+
+    def source_hash(self) -> str:
+        """Hash the persisted fact. Its position and valid time are published separately."""
+        # Legacy rows can store empty metadata where the Markdown parser returns None.
+        fields = (self.stored_category, self.content, self.context or None, self.tags or None)
+        return hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
+
 
 @dataclass(frozen=True, slots=True)
 class ObservationGenerationWriteResult:
     """Whether a guarded observation replacement still owned its source generation.
 
-    ``observation_ids`` are the freshly minted row ids in document order, aligned
-    with the sequence that was written. The temporal projection addresses those
-    rows, and they only exist once the insert has flushed.
+    ``observation_ids`` pairs retained and new rows with temporal assertions in
+    document order, independent of database insertion order.
     """
 
     generation_is_current: bool
@@ -79,7 +99,7 @@ class ObservationRepository(Repository[Observation]):
         return result.scalars().all()
 
     async def find_by_category(self, session: AsyncSession, category: str) -> Sequence[Observation]:
-        """Find observations with a specific context."""
+        """Find observations with a specific category."""
         query = self.select().filter(Observation.category == category)
         result = await self.execute_query(session, query)
         return result.scalars().all()
@@ -128,6 +148,7 @@ class ObservationRepository(Repository[Observation]):
         observations: Sequence[AcceptedObservationWrite],
     ) -> ObservationGenerationWriteResult:
         """Replace observations only while the accepted content generation is current."""
+        await db.begin_sqlite_projection_write(session)
         # This helper is a shared note_content fence despite its historical relation name.
         current_generation = await session.scalar(
             current_relation_generation_statement(
@@ -142,39 +163,136 @@ class ObservationRepository(Repository[Observation]):
         if current_generation is None:
             return ObservationGenerationWriteResult(generation_is_current=False)
 
-        await self.delete_by_fields(session, entity_id=entity_id)
-        # A note may say the same thing twice and mean two different things -- most
-        # sharply when a temporal qualifier or a (context) is what separates them, since
-        # both are peeled off before the content reaches this row. The permalink is built
-        # from what survives that peel, so those twins would address one row, and the
-        # permalink-keyed search index would keep only the first (SPEC-82).
-        #
-        # This is the one place that sees a note's whole observation set in document
-        # order, so it is where the ordinal that separates them can be counted at all.
-        # `observation_permalink_tail` is shared with `Observation.permalink` so the
-        # count is taken over exactly the identity the address is built from.
-        duplicates_seen: dict[str, int] = {}
-        rows = []
-        for obs in observations:
-            identity = observation_permalink_tail(obs.category, obs.content)
-            duplicate_index = duplicates_seen.get(identity, 0)
-            duplicates_seen[identity] = duplicate_index + 1
-            rows.append(
-                Observation(
-                    project_id=self.project_id,
-                    entity_id=entity_id,
-                    content=obs.content,
-                    category=obs.category,
-                    context=obs.context,
-                    tags=obs.tags,
-                    duplicate_index=duplicate_index,
+        # The hash finds candidates. A repair must still restore damaged fields
+        # even if their cached hash survived. Recover legacy identities without redating them.
+        query = (
+            self.select()
+            .where(Observation.entity_id == entity_id)
+            .execution_options(populate_existing=True)
+            .order_by(Observation.duplicate_index, Observation.id)
+        )
+        existing: dict[str, deque[Observation]] = defaultdict(deque)
+        stored = (await session.scalars(query)).all()
+        # Snapshot inferred dates once. A later correction to the note's creation
+        # date should not move already published observations on the timeline.
+        initial = generation == 1
+        seed = None
+        if (initial and observations) or any(row.created_at is None for row in stored):
+            seed = await session.scalar(
+                select(Entity.created_at).where(
+                    Entity.project_id == self.project_id, Entity.id == entity_id
                 )
             )
-        await self.add_all_no_return(session, rows)
-        # add_all_no_return flushes, so every row now carries its database id.
-        # Reading them here, inside the same transaction, is what lets the temporal
-        # projection address these exact rows.
+        for row in stored:
+            if row.created_at is None:
+                row.created_at = seed
+                row.created_at_inferred = True
+            if row.source_hash is None:
+                row.source_hash = AcceptedObservationWrite(
+                    row.content, row.category, row.context, row.tags
+                ).source_hash()
+            existing[row.source_hash].append(row)
+        recorded_at = seed if initial else datetime.now().astimezone()
+
+        # Two facts can share a permalink tail but differ in context or tags.
+        # Match by the full fact, then assign its address in the new document.
+        duplicates_seen: Counter[str] = Counter()
+        rows: list[Observation] = []
+        for obs in observations:
+            identity = observation_permalink_tail(obs.category, obs.content)
+            duplicate_index = duplicates_seen[identity]
+            duplicates_seen[identity] += 1
+            source_hash = obs.source_hash()
+            if matches := existing.get(source_hash):
+                row = matches.popleft()
+            else:
+                row = Observation(
+                    project_id=self.project_id,
+                    entity_id=entity_id,
+                    source_hash=source_hash,
+                    created_at=recorded_at,
+                    created_at_inferred=initial,
+                )
+                session.add(row)
+            # SQLAlchemy flushes only the fields that differ from the loaded values.
+            row.content = obs.content
+            row.category = obs.stored_category
+            row.context = obs.context
+            row.tags = obs.tags
+            row.duplicate_index = duplicate_index
+            rows.append(row)
+
+        removed = (row.id for group in existing.values() for row in group)
+        for ids in batched(removed, 500):
+            await self.delete_by_ids(session, list(ids))
+        await session.flush()
         return ObservationGenerationWriteResult(
             generation_is_current=True,
             observation_ids=tuple(row.id for row in rows),
         )
+
+    async def by_rank(self, session: AsyncSession, ids: Sequence[int]) -> list[Observation]:
+        """Hydrate one ranked page, skipping facts removed since retrieval."""
+        if not ids:
+            return []
+        stmt = (
+            select(Observation)
+            .join(Observation.entity)
+            .options(contains_eager(Observation.entity))
+            .where(Observation.project_id == self.project_id, Observation.id.in_(ids))
+        )
+        by_id = {row.id: row for row in await session.scalars(stmt)}
+        return [by_id[key] for key in ids if key in by_id]
+
+    async def timeline(
+        self, session: AsyncSession, query: ObservationQuery
+    ) -> Sequence[Observation]:
+        """Page by fact time, with one stable tie breaker for a batch of facts."""
+        recorded = func.coalesce(Observation.created_at, Entity.created_at)
+        stmt = (
+            select(Observation)
+            .join(Observation.entity)
+            .options(contains_eager(Observation.entity))
+            .where(Observation.project_id == self.project_id, Entity.project_id == self.project_id)
+        )
+        if query.identifier is not None:
+            stmt = stmt.where(Entity.external_id == query.identifier)
+        if query.path and query.path.strip("/"):
+            stmt = stmt.where(
+                Entity.file_path.startswith(query.path.strip("/") + "/", autoescape=True)
+            )
+        if query.categories:
+            stmt = stmt.where(Observation.category.in_(query.categories))
+        if query.query:
+            stmt = stmt.where(Observation.content.icontains(query.query, autoescape=True))
+        if query.tags:
+            # Tags are stored as JSON on both backends. Each requested tag must match.
+            if session.get_bind().dialect.name == "postgresql":
+                # JSON null is valid for an untagged observation.
+                stmt = stmt.where(cast(Observation.tags, JSONB).contains(query.tags))
+            else:
+                values = func.json_each(Observation.tags).table_valued("value")
+                for tag in query.tags:
+                    stmt = stmt.where(
+                        select(1).select_from(values).where(values.c.value == tag).exists()
+                    )
+        # SQLite stores local wall times. PostgreSQL compares aware instants.
+        if query.since:
+            stmt = stmt.where(recorded >= query.since.astimezone())
+        if query.until:
+            stmt = stmt.where(recorded < query.until.astimezone())
+        if boundary := query.boundary:
+            stmt = stmt.where(
+                tuple_(recorded, Observation.id) < (boundary[0].astimezone(), boundary[1])
+            )
+        if temporal := query.temporal:
+            params = {}
+            predicate = build_temporal_predicate(
+                temporal, params, scope=ProjectScope.single(self.project_id), observations=True
+            )
+            stmt = stmt.where(text(predicate).bindparams(**params))
+        return (
+            await session.scalars(
+                stmt.order_by(recorded.desc(), Observation.id.desc()).limit(query.limit + 1)
+            )
+        ).all()

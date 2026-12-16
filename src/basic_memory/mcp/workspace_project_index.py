@@ -61,6 +61,11 @@ class WorkspaceProjectIndex:
     entries_by_permalink: dict[str, tuple[WorkspaceProjectEntry, ...]]
     entries_by_external_id: dict[str, WorkspaceProjectEntry] = field(default_factory=dict)
     failed_workspaces: tuple[FailedWorkspace, ...] = ()
+    # The one workspace this snapshot's entries cover when discovery was scoped
+    # to a '<workspace>/<project>' spelling. None means the whole account. A
+    # scoped snapshot answers workspace-local readings only; see
+    # resolve_workspace_project_from_index.
+    scoped_workspace: Optional[WorkspaceInfo] = None
 
     def failure_for(self, workspace: WorkspaceInfo) -> FailedWorkspace | None:
         return next(
@@ -97,13 +102,11 @@ async def set_cached_active_project(
     context: Optional[Context],
     active_project: ProjectItem,
 ) -> None:
-    """Persist the active project and known default-project metadata in context."""
+    """Persist the active project in context."""
     if not context:
         return
 
     await context.set_state("active_project", active_project.model_dump())
-    if active_project.is_default:
-        await context.set_state("default_project_name", active_project.name)
 
 
 async def clear_cached_active_project(context: Optional[Context]) -> None:
@@ -112,7 +115,6 @@ async def clear_cached_active_project(context: Optional[Context]) -> None:
         return
 
     await context.set_state("active_project", None)
-    await context.set_state("default_project_name", None)
 
 
 async def get_cached_active_workspace(context: Optional[Context]) -> Optional[WorkspaceInfo]:
@@ -151,17 +153,6 @@ async def clear_cached_active_workspace_for_local_route(
         return
 
     await context.set_state("active_workspace", None)
-
-
-async def get_cached_default_project(context: Optional[Context]) -> Optional[str]:
-    """Return the cached default project name from context when available."""
-    if not context:
-        return None
-
-    cached_default = await context.get_state("default_project_name")
-    if isinstance(cached_default, str):
-        return cached_default
-    return None
 
 
 def workspace_project_index_from_state(raw: object) -> WorkspaceProjectIndex | None:
@@ -239,6 +230,7 @@ def build_workspace_project_index(
     entries: tuple[WorkspaceProjectEntry, ...],
     *,
     failed_workspaces: tuple[FailedWorkspace, ...] = (),
+    scoped_workspace: Optional[WorkspaceInfo] = None,
 ) -> WorkspaceProjectIndex:
     """Build permalink and external_id lookup tables for workspace-project entries."""
     grouped: dict[str, list[WorkspaceProjectEntry]] = {}
@@ -256,6 +248,7 @@ def build_workspace_project_index(
         },
         entries_by_external_id=by_external_id,
         failed_workspaces=failed_workspaces,
+        scoped_workspace=scoped_workspace,
     )
 
 
@@ -361,6 +354,22 @@ async def resolve_workspace_project_from_index(
         for entry in index.entries_by_permalink.get(generate_permalink(project_identifier), ())
     )
     if not qualified_hit and whole_permalink in index.entries_by_permalink:
+        # Trigger: the qualified reading misses, but the whole identifier spells
+        #   a project permalink that exists.
+        # Why: that reading is workspace-agnostic - it resolves to whichever
+        #   workspace holds the project, with the default workspace breaking a
+        #   tie - so a one-workspace snapshot cannot decide it. 'ws/main' would
+        #   resolve inside 'ws' on a scoped read and jump to the default
+        #   workspace's same-named project on a full one, silently, for the same
+        #   command (#2305 review).
+        # Outcome: report a miss; the caller widens to the full index and only
+        #   then accepts the fallback, so default selection and ambiguity are
+        #   decided over every workspace.
+        if index.scoped_workspace is not None:
+            raise WorkspaceProjectLookupMiss(
+                f"Project '{project}' may name a whole project permalink, "
+                "which needs every workspace to decide."
+            )
         workspace_identifier, project_identifier = None, project
 
     project_permalink = generate_permalink(project_identifier)

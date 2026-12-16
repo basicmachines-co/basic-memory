@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.exc import IntegrityError
 
 from basic_memory import db
+from basic_memory.utils import ensure_timezone_aware
 from basic_memory.models import Entity, NoteContent, Observation, Project
 from basic_memory.repository.observation_repository import (
     AcceptedObservationWrite,
@@ -811,3 +812,68 @@ async def test_replace_observations_for_generation_is_project_scoped(
     async with db.scoped_session(session_maker) as session:
         observations = await other_repository.find_by_entity(session, other_entity_id)
     assert [observation.content for observation in observations] == ["other current"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_observations_returns_surviving_ids_in_document_order(
+    observation_repository: ObservationRepository,
+    sample_entity: Entity,
+    session_maker: async_sessionmaker[AsyncSession],
+):
+    await _add_note_content_generation(session_maker, sample_entity, generation=1)
+
+    async def publish(*items: AcceptedObservationWrite) -> tuple[int, ...]:
+        async with db.scoped_session(session_maker) as session:
+            result = await observation_repository.replace_observations_for_generation(
+                session, entity_id=sample_entity.id, generation=1, observations=items
+            )
+            return result.observation_ids
+
+    a = AcceptedObservationWrite("Same", None, "first", ["tag"])
+    b = AcceptedObservationWrite("Same", "note", "second", ["tag"])
+    c = AcceptedObservationWrite("Other", "fact", None, None)
+    first, second, duplicate, other = await publish(a, b, a, c)
+    assert await publish(c, a, a, b) == (other, first, duplicate, second)
+    assert await publish(b, c) == (second, other)
+    async with db.scoped_session(session_maker) as session:
+        rows = await observation_repository.find_by_entity(session, sample_entity.id)
+        assert {row.id: row.duplicate_index for row in rows} == {second: 0, other: 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tags", "context"), [([], None), (None, "")])
+async def test_legacy_observation_acquires_hash_on_publication(
+    observation_repository: ObservationRepository,
+    sample_entity: Entity,
+    session_maker: async_sessionmaker[AsyncSession],
+    tags: list[str] | None,
+    context: str | None,
+) -> None:
+    """An edit after upgrade must not make an unchanged fact look newly recorded."""
+    await _add_note_content_generation(session_maker, sample_entity, generation=2)
+    async with db.scoped_session(session_maker) as session:
+        legacy = Observation(
+            project_id=sample_entity.project_id,
+            entity_id=sample_entity.id,
+            content="Keep a backup",
+            category="decision",
+            tags=tags,
+            context=context,
+        )
+        session.add(legacy)
+        await session.flush()
+        legacy_id = legacy.id
+
+    fact = AcceptedObservationWrite("Keep a backup", "decision", None, None)
+    async with db.scoped_session(session_maker) as session:
+        result = await observation_repository.replace_observations_for_generation(
+            session, entity_id=sample_entity.id, generation=2, observations=[fact]
+        )
+    assert result.observation_ids == (legacy_id,)
+    async with db.scoped_session(session_maker) as session:
+        [stored] = await observation_repository.find_by_entity(session, sample_entity.id)
+        assert stored.id == legacy_id
+        assert stored.created_at_inferred is True
+        assert stored.created_at is not None
+        assert ensure_timezone_aware(stored.created_at) == sample_entity.created_at
+        assert stored.source_hash == fact.source_hash()

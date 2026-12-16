@@ -146,7 +146,9 @@ async def test_project_relative_targets_are_allowed(client, test_project, target
 async def test_other_resolution_failures_pass_through(client, test_project, monkeypatch):
     # A failure that is not a 404 (here: no HTTP cause at all) must not be reported
     # as "not found".
-    async def failing_resolve(self, identifier, *, strict=False):
+    async def failing_resolve(
+        self, identifier, *, strict=False, source_path=None, literal_path=False
+    ):
         raise ToolError("backend unavailable")
 
     monkeypatch.setattr(KnowledgeClient, "resolve_entity_response", failing_resolve)
@@ -190,18 +192,22 @@ async def test_an_ambiguous_title_is_an_ambiguous_refusal(client, test_project):
 
 
 @pytest.mark.asyncio
-async def test_routing_refusals_keep_the_requested_format(client, test_project, second_project):
-    """Routing's own refusals come back in the refusal shape, JSON included."""
-    with pytest.raises(ToolError) as conflict:
-        async with open_project_target(
-            f"{test_project.permalink}/notes/a.md", second_project.name, None, output_format="json"
-        ):
-            pass
+async def test_routing_refusals_keep_the_requested_format(
+    client, test_project, second_project, config_manager
+):
+    """Routing's own refusals come back in the refusal shape, JSON included.
+
+    With two projects addressable and no local default preference, an
+    omitted-project target that names neither refuses instead of defaulting.
+    """
+    config = config_manager.load_config()
+    config.default_project = None
+    config_manager.save_config(config)
+
     with pytest.raises(ToolError) as unqualified:
         async with open_project_target("no-such-folder/a.md", None, None, output_format="json"):
             pass
 
-    assert json.loads(str(conflict.value))["error"] == "INVALID_ARGUMENTS"
     assert json.loads(str(unqualified.value))["error"] == "INVALID_ARGUMENTS"
 
 

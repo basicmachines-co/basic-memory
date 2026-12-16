@@ -14,6 +14,7 @@ from fastmcp import Client
 from httpx import AsyncClient
 
 from basic_memory import db
+import basic_memory.services.note_target_writability as note_target_writability
 from basic_memory.index.local_project import (
     LocalProjectIndexRuntimeFactory,
     run_local_project_index_for_project,
@@ -1356,21 +1357,19 @@ async def test_move_note_using_different_identifier_formats(mcp_server, app, tes
 
 
 @pytest.mark.asyncio
-async def test_move_note_cross_project_detection(mcp_server, app, test_project):
-    """Test cross-project move detection and helpful error messages."""
+async def test_move_note_into_folder_named_like_another_project(
+    mcp_server, app, test_project, project_config, tmp_path_factory
+):
+    """A leading folder is a folder, even when it spells another project's name (#2293).
+
+    The move stays inside the selected project: 'test-project-b/moved-note.md' is a
+    nested folder, the sibling project receives nothing, and the note reads back by
+    that same path with the same `project`.
+    """
+    sibling_home = tmp_path_factory.mktemp("test-project-b")
 
     async with Client(mcp_server) as client:
-        # Create a test project to simulate cross-project scenario
-        await client.call_tool(
-            "bm_project_create",
-            {
-                "name": "test-project-b",
-                "path": "/tmp/test-project-b",
-                "set_default": False,
-            },
-        )
-
-        # Create a note in the default project
+        await _create_sibling_project(client, "test-project-b", sibling_home)
         await client.call_tool(
             "bm_write",
             {
@@ -1382,7 +1381,6 @@ async def test_move_note_cross_project_detection(mcp_server, app, test_project):
             },
         )
 
-        # Try to move to a path that contains the other project name
         move_result = await client.call_tool(
             "bm_move",
             {
@@ -1393,12 +1391,19 @@ async def test_move_note_cross_project_detection(mcp_server, app, test_project):
             raise_on_error=False,
         )
 
-        # Should detect cross-project attempt and provide helpful guidance
-        assert len(move_result.content) == 1
-        error_message = move_result.content[0].text
-        assert "UNSUPPORTED" in error_message
-        assert "test-project-b" in error_message
-        assert "destination_project='test-project-b'" in error_message
+        assert "Moved " in move_result.content[0].text
+        assert (project_config.home / "test-project-b/moved-note.md").exists()
+        assert not list(sibling_home.iterdir())
+
+        read_result = await client.call_tool(
+            "bm_read",
+            {
+                "project": test_project.name,
+                "identifier": "test-project-b/moved-note.md",
+                "include_frontmatter": False,
+            },
+        )
+        assert "This note is in the default project." in read_result.content[0].text
 
 
 @pytest.mark.asyncio
@@ -1639,22 +1644,18 @@ async def test_move_note_unknown_workspace_shaped_path_allowed(mcp_server, app, 
 
 
 @pytest.mark.asyncio
-async def test_move_note_destination_folder_boundary_rejected(mcp_server, app, test_project):
-    """The destination_folder bypass (#881 Gap 3) must now be detected honestly.
+async def test_move_note_destination_folder_named_like_another_project(
+    mcp_server, app, test_project, project_config, tmp_path_factory
+):
+    """A destination_folder that spells another project's name is a nested folder (#2293).
 
-    Previously the cross-boundary guard ran before destination_folder was resolved into
-    destination_path, so a boundary-shaped folder slipped through and reported success.
+    The whole destination is inside the selected project, so the note lands in the
+    'boundary-target-project' folder there and the sibling project receives nothing.
     """
+    sibling_home = tmp_path_factory.mktemp("boundary-target-project")
 
     async with Client(mcp_server) as client:
-        await client.call_tool(
-            "bm_project_create",
-            {
-                "name": "boundary-target-project",
-                "path": "/tmp/boundary-target-project",
-                "set_default": False,
-            },
-        )
+        await _create_sibling_project(client, "boundary-target-project", sibling_home)
 
         await client.call_tool(
             "bm_write",
@@ -1662,35 +1663,36 @@ async def test_move_note_destination_folder_boundary_rejected(mcp_server, app, t
                 "project": test_project.name,
                 "title": "Folder Boundary Note",
                 "directory": "source",
-                "content": "# Folder Boundary Note\n\nFolder bypass should be caught.",
+                "content": "# Folder Boundary Note\n\nThe folder stays local.",
             },
         )
 
-        # destination_folder names another project — resolved path routes cross-project.
         move_result = await client.call_tool(
             "bm_move",
             {
                 "project": test_project.name,
                 "identifier": "Folder Boundary Note",
-                "destination": ("boundary-target-project").rstrip("/") + "/",
+                "destination": "boundary-target-project/",
+                "output_format": "json",
             },
             raise_on_error=False,
         )
 
-        error_message = move_result.content[0].text
-        assert "UNSUPPORTED" in error_message
-        assert "boundary-target-project" in error_message
+        data = json.loads(move_result.content[0].text)
+        assert data["action"] == "moved"
+        assert data["file_path"] == "boundary-target-project/Folder Boundary Note.md"
+        assert (project_config.home / data["file_path"]).exists()
+        assert not list(sibling_home.iterdir())
 
-        # Note stays put.
-        read_original = await client.call_tool(
+        read_moved = await client.call_tool(
             "bm_read",
             {
                 "project": test_project.name,
-                "identifier": "Folder Boundary Note",
+                "identifier": data["file_path"],
                 "include_frontmatter": False,
             },
         )
-        assert "Folder bypass should be caught" in read_original.content[0].text
+        assert "The folder stays local." in read_moved.content[0].text
 
 
 @pytest.mark.asyncio
@@ -1827,33 +1829,36 @@ async def _create_sibling_project(client: Client[Any], name: str, project_path: 
 
 
 @pytest.mark.asyncio
-async def test_move_directory_into_project_named_folder_rejected(
-    mcp_server, app, test_project, tmp_path_factory
+async def test_move_directory_into_project_named_folder(
+    mcp_server, app, test_project, project_config, tmp_path_factory
 ):
-    """A directory move gets the same cross-project verdict a file move gets (#1607).
+    """File and directory moves into a project-named folder stay local (#1607, #2293).
 
-    The guard used to run only on the file path, so `work/moved` was refused for a note
-    and accepted for a directory.
+    Both moves used to be refused as cross-project. A leading folder is a folder, so
+    the note and the directory land under the selected project and the project named
+    'work' receives nothing.
     """
+    sibling_home = tmp_path_factory.mktemp("work")
 
     async with Client(mcp_server) as client:
-        await _create_sibling_project(client, "work", tmp_path_factory.mktemp("work"))
-        await client.call_tool(
-            "bm_write",
-            {
-                "project": test_project.name,
-                "title": "Scratch Dir Note",
-                "directory": "worknot/scratch",
-                "content": "# Scratch Dir Note\n\nStays put.",
-            },
-        )
+        await _create_sibling_project(client, "work", sibling_home)
+        for title in ("Scratch Dir Note", "Scratch Dir Two"):
+            await client.call_tool(
+                "bm_write",
+                {
+                    "project": test_project.name,
+                    "title": title,
+                    "directory": "worknot/scratch",
+                    "content": f"# {title}\n\nStays put.",
+                },
+            )
 
         file_result = await client.call_tool(
             "bm_move",
             {
                 "project": test_project.name,
                 "identifier": "Scratch Dir Note",
-                "destination": ("work/scratch").rstrip("/") + "/",
+                "destination": "work/scratch/",
                 "output_format": "json",
             },
             raise_on_error=False,
@@ -1871,26 +1876,23 @@ async def test_move_directory_into_project_named_folder_rejected(
 
         file_data = json.loads(file_result.content[0].text)
         dir_data = json.loads(dir_result.content[0].text)
-        assert file_data["error"] == "UNSUPPORTED"
-        assert dir_data["error"] == "UNSUPPORTED"
-        assert "work/moved" in dir_data["message"]
+        assert file_data["action"] == "moved"
+        assert file_data["file_path"] == "work/scratch/Scratch Dir Note.md"
+        assert dir_data["action"] == "moved"
+        assert dir_data["total_files"] == 1
+        assert (project_config.home / "work/scratch/Scratch Dir Note.md").exists()
+        assert (project_config.home / "work/moved/Scratch Dir Two.md").exists()
+        assert not list(sibling_home.iterdir())
 
-        text_result = await client.call_tool(
-            "bm_move",
-            {"project": test_project.name, "path": "worknot/scratch", "destination": "work/moved"},
-            raise_on_error=False,
-        )
-        assert "UNSUPPORTED" in text_result.content[0].text
-
-        read_original = await client.call_tool(
+        read_moved = await client.call_tool(
             "bm_read",
             {
                 "project": test_project.name,
-                "identifier": "worknot/scratch/Scratch Dir Note.md",
+                "identifier": "work/moved/Scratch Dir Two.md",
                 "include_frontmatter": False,
             },
         )
-        assert "Stays put." in read_original.content[0].text
+        assert "Stays put." in read_moved.content[0].text
 
 
 @pytest.mark.asyncio
@@ -1993,3 +1995,60 @@ async def test_move_into_existing_local_folder_named_after_project_succeeds(
             },
         )
         assert "Body of Incoming Dir Note." in read_moved.content[0].text
+
+
+@pytest.mark.asyncio
+async def test_move_note_to_an_unwritable_destination_is_refused(
+    mcp_server, app, test_project, monkeypatch
+):
+    """A move into an unwritable destination keeps the source note and its file."""
+
+    def refuse(base_path: Path, file_path: str) -> str:
+        return (
+            f"Cannot write '{base_path / file_path}': '{base_path}' is not writable by this process"
+        )
+
+    async with Client(mcp_server) as client:
+        created = await client.call_tool(
+            "bm_write",
+            {
+                "project": test_project.name,
+                "title": "Move Guard Note",
+                "directory": "source",
+                "content": "# Move Guard Note\n\nThis note stays where it is.",
+                "output_format": "json",
+            },
+        )
+        note = json.loads(created.content[0].text)
+        source = Path(test_project.path) / note["file_path"]
+        original = source.read_text(encoding="utf-8")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(note_target_writability, "note_target_unwritable_reason", refuse)
+            moved = await client.call_tool(
+                "bm_move",
+                {
+                    "project": test_project.name,
+                    "identifier": note["permalink"],
+                    "destination": "locked/moved-note.md",
+                },
+                raise_on_error=False,
+            )
+
+        assert moved.is_error is True
+        text = moved.content[0].text
+        assert text.startswith("FORBIDDEN:"), text
+        assert text.splitlines()[0].endswith("Nothing was moved."), text
+        # The source is intact and the destination was never created.
+        assert source.exists()
+        assert source.read_text(encoding="utf-8") == original
+        assert not (Path(test_project.path) / "locked" / "moved-note.md").exists()
+        read = await client.call_tool(
+            "bm_read",
+            {
+                "project": test_project.name,
+                "identifier": note["permalink"],
+                "include_frontmatter": False,
+            },
+        )
+        assert "This note stays where it is." in read.content[0].text

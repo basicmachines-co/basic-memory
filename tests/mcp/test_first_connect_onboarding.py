@@ -41,6 +41,22 @@ def test_server_sets_first_connect_instructions():
     assert "bm_find" in instructions
 
 
+def test_server_instructions_state_which_observation_categories_are_unconfirmed():
+    """The instructions say which observations are proposals, so a proposal stays one.
+
+    Some MCP clients hide server instructions, so the tool descriptions carry the same
+    guidance. The approved sentence is pinned below as a literal: comparing it with the
+    constant that builds it would pass for any reword, which is what this test exists to
+    catch.
+    """
+    instructions = mcp.instructions
+    assert instructions is not None
+    assert (
+        "Present idea, hypothesis, question, assumption and open-loop observations "
+        "as ideas or open questions, not as facts or decisions."
+    ) in instructions
+
+
 # --- recent_activity empty-state (lever 1b, primary) ---
 
 

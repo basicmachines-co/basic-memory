@@ -1,5 +1,163 @@
 # CHANGELOG
 
+## Unreleased
+
+### Ask when you learned something and when it happened
+
+With `bm_observations` (#2355), you can ask about two dates in the same call.
+`since` and `until` filter when you recorded an observation. `valid_at` and
+`valid_overlaps` filter the dates you wrote in Markdown. The tool searches
+observations still in your notes, so keep earlier decisions with their effective
+dates if you want to look them up later.
+
+These examples ran on December 14, 2026 in `test-project`. We started with two
+decisions in `decisions/Cache.md` and added the last three lines that day.
+
+```markdown
+- [decision] @effective[2026-06-10,2026-07-27) Use Redis #storage
+- [decision] @effective[2026-07-27,) Use Memcached #storage
+- [learning] Cold starts account for most cache misses.
+- [requirement] Encrypt cached records at rest.
+- [learning] @occurred[2025-11-08,2025-11-09) A cold start caused the November outage.
+```
+
+The default output is text. The last example requests JSON and shows selected
+fields.
+
+#### What have I learned about this project recently?
+
+The last seven days of learning include two observations. Only one has an event
+date.
+
+```python
+await bm_observations(
+    project="test-project",
+    categories=["learning"],
+    since="7d",
+)
+```
+
+```text
+2026-12-14T14:59:32.949444-06:00 [learning] @occurred[2025-11-08,2025-11-09) A cold start caused the November outage. — decisions/Cache.md entity_external_id=3ea57e51-5467-441e-89fe-7862643d5b6f
+2026-12-14T14:59:32.949444-06:00 [learning] Cold starts account for most cache misses. — decisions/Cache.md entity_external_id=3ea57e51-5467-441e-89fe-7862643d5b6f
+```
+
+#### What decisions were in effect when we shipped that release?
+
+We shipped on July 27. The Redis period ends just before that date and the
+Memcached period includes it. The recorded time is inferred from the note’s
+creation time.
+
+```python
+await bm_observations(
+    project="test-project",
+    categories=["decision"],
+    time_kind="effective",
+    valid_at="2026-07-27",
+)
+```
+
+```text
+2026-12-14T14:59:32.872249-06:00 (inferred) [decision] @effective[2026-07-27,) Use Memcached #storage — decisions/Cache.md entity_external_id=3ea57e51-5467-441e-89fe-7862643d5b6f
+```
+
+#### Which requirements were added since our last planning meeting?
+
+Use the meeting time as the inclusive start of the search.
+
+```python
+await bm_observations(
+    project="test-project",
+    categories=["requirement"],
+    since="2026-12-10T15:00:00Z",
+)
+```
+
+```text
+2026-12-14T14:59:32.949444-06:00 [requirement] Encrypt cached records at rest. — decisions/Cache.md entity_external_id=3ea57e51-5467-441e-89fe-7862643d5b6f
+```
+
+#### What did we learn this week about something that happened last year?
+
+Combine the last seven days of recorded observations with events that overlap
+2025. The outage lasted one day in November 2025. We recorded its cause in
+December 2026.
+
+```python
+await bm_observations(
+    project="test-project",
+    categories=["learning"],
+    since="7d",
+    time_kind="occurred",
+    valid_overlaps="[2025-01-01,2026-01-01)",
+    output_format="json",
+)
+```
+
+```json
+{
+  "observations": [
+    {
+      "entity_external_id": "3ea57e51-5467-441e-89fe-7862643d5b6f",
+      "file_path": "decisions/Cache.md",
+      "category": "learning",
+      "content": "A cold start caused the November outage.",
+      "created_at": "2026-12-14T14:59:32.949444-06:00",
+      "inferred": false,
+      "temporal": [
+        {
+          "kind": "occurred",
+          "source_text": "@occurred[2025-11-08,2025-11-09)"
+        }
+      ]
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+#### Read the source note for context
+
+Each result includes the source note’s UUID as `entity_external_id` in both
+text and JSON. Pass it to `bm_read` as `identifier` in the same project.
+
+```python
+await bm_read(
+    project="test-project",
+    identifier="3ea57e51-5467-441e-89fe-7862643d5b6f",
+)
+```
+
+This returns the full Cache note shown above, including both decisions and the
+encryption requirement.
+
+### Which recent decisions could reduce infrastructure costs?
+
+Use `mode="semantic"` to find related ideas even when the wording differs.
+Use `mode="hybrid"` to include keyword matches too. Both return a relevance
+score and the source note UUID. Omit `mode` to keep literal substring matching
+and newest-first ordering.
+
+```python
+await bm_observations(
+    project="work",
+    query="reducing infrastructure costs",
+    mode="semantic",
+    categories=["decision"],
+    since="30d",
+)
+```
+
+### Features
+
+- **`bm_recent` leaves out the wiki projector's own `index.md` and `log.md` by
+  default.** The projector rewrites them after every accepted change, so they filled
+  the recent list and made a project with no new notes look like the busiest one
+  (#2146). A file is left out only when it is the projector's (a reserved name plus the
+  projector's `generated` and `bm` frontmatter), so a note you named `index.md` still
+  appears. Pass `include_system=True` to `bm_recent` (or `include_system=true` to
+  `GET /v2/projects/{id}/memory/recent`) to list them as before.
+
 ## v1.1.0 (2026-12-06)
 
 Basic Memory 1.1 gives every MCP tool one operation: `bm_project` and `bm_schema` are

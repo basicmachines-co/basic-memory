@@ -21,14 +21,6 @@ from basic_memory.schemas.search import SearchRetrievalMode
 class TestKnowledgeClient:
     """Tests for KnowledgeClient."""
 
-    def test_init(self):
-        """Test client initialization."""
-        mock_http = MagicMock()
-        client = KnowledgeClient(mock_http, "project-123")
-        assert client.http_client is mock_http
-        assert client.project_id == "project-123"
-        assert client._base_path == "/v2/projects/project-123/knowledge"
-
     @pytest.mark.asyncio
     async def test_create_entity(self, monkeypatch):
         """Test create_entity calls correct endpoint."""
@@ -241,14 +233,6 @@ class TestKnowledgeClient:
 class TestSearchClient:
     """Tests for SearchClient."""
 
-    def test_init(self):
-        """Test client initialization."""
-        mock_http = MagicMock()
-        client = SearchClient(mock_http, "project-123")
-        assert client.http_client is mock_http
-        assert client.project_id == "project-123"
-        assert client._base_path == "/v2/projects/project-123/search"
-
     @pytest.mark.asyncio
     async def test_search(self, monkeypatch):
         """Test search calls correct endpoint."""
@@ -336,14 +320,6 @@ class TestSearchClient:
 class TestMemoryClient:
     """Tests for MemoryClient."""
 
-    def test_init(self):
-        """Test client initialization."""
-        mock_http = MagicMock()
-        client = MemoryClient(mock_http, "project-123")
-        assert client.http_client is mock_http
-        assert client.project_id == "project-123"
-        assert client._base_path == "/v2/projects/project-123/memory"
-
     @pytest.mark.asyncio
     async def test_build_context(self, monkeypatch):
         """Test build_context calls correct endpoint."""
@@ -429,14 +405,6 @@ class TestMemoryClient:
 class TestDirectoryClient:
     """Tests for DirectoryClient."""
 
-    def test_init(self):
-        """Test client initialization."""
-        mock_http = MagicMock()
-        client = DirectoryClient(mock_http, "project-123")
-        assert client.http_client is mock_http
-        assert client.project_id == "project-123"
-        assert client._base_path == "/v2/projects/project-123/directory"
-
     @pytest.mark.asyncio
     async def test_list(self, monkeypatch):
         """Test list calls correct endpoint."""
@@ -510,14 +478,6 @@ class TestDirectoryClient:
 class TestResourceClient:
     """Tests for ResourceClient."""
 
-    def test_init(self):
-        """Test client initialization."""
-        mock_http = MagicMock()
-        client = ResourceClient(mock_http, "project-123")
-        assert client.http_client is mock_http
-        assert client.project_id == "project-123"
-        assert client._base_path == "/v2/projects/project-123/resource"
-
     @pytest.mark.asyncio
     async def test_read(self, monkeypatch):
         """Test read calls correct endpoint."""
@@ -539,12 +499,6 @@ class TestResourceClient:
 
 class TestProjectClient:
     """Tests for ProjectClient."""
-
-    def test_init(self):
-        """Test client initialization."""
-        mock_http = MagicMock()
-        client = ProjectClient(mock_http)
-        assert client.http_client is mock_http
 
     @pytest.mark.asyncio
     async def test_list_projects(self, monkeypatch):
@@ -632,3 +586,43 @@ async def test_knowledge_client_resolve_link_raises_other_failures():
             await KnowledgeClient(http_client, "project-123").resolve_link(
                 "[[x]]", source_path="notes/New.md"
             )
+
+
+@pytest.mark.asyncio
+async def test_knowledge_client_get_entity_opts_into_metadata_only():
+    """include_content=false travels as a query param; the default request is unchanged.
+
+    An older server ignores the undeclared param and answers the full body, which the
+    client still validates, so the metadata read keeps its compatibility story.
+    """
+    full_body = {
+        "id": 7,
+        "external_id": "entity-uuid-123",
+        "title": "Plan",
+        "permalink": "notes/plan",
+        "file_path": "notes/Plan.md",
+        "note_type": "note",
+        "content_type": "text/markdown",
+        "content": "# Plan\n\nbody\n",
+        "db_checksum": "d" * 64,
+        "observations": [],
+        "relations": [],
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    }
+    seen: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.url.params))
+        return httpx.Response(200, json=full_body)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://example.test"
+    ) as http_client:
+        client = KnowledgeClient(http_client, "project-123")
+        metadata = await client.get_entity("entity-uuid-123", include_content=False)
+        await client.get_entity("entity-uuid-123")
+
+    assert seen[0] == {"include_content": "false"}
+    assert seen[1] == {}
+    assert metadata.content == "# Plan\n\nbody\n"

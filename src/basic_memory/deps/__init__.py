@@ -32,6 +32,9 @@ from basic_memory.deps.db import (
 from basic_memory.deps.projects import (
     get_project_repository,
     ProjectRepositoryDep,
+    ValidatedProject,
+    ValidatedProjectDep,
+    get_validated_project,
     validate_project_external_id,
     ProjectExternalIdPathDep,
     get_project_config_v2_external,
@@ -128,6 +131,9 @@ __all__ = [
     # Projects
     "get_project_repository",
     "ProjectRepositoryDep",
+    "ValidatedProject",
+    "ValidatedProjectDep",
+    "get_validated_project",
     "validate_project_external_id",
     "ProjectExternalIdPathDep",
     "get_project_config_v2_external",

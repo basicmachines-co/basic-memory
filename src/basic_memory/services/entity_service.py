@@ -162,15 +162,14 @@ class EntityService(BaseService[EntityModel]):
 
     async def _read_persisted_write_snapshot(
         self,
-        file_path: Path,
+        prepared: PreparedEntityWrite,
     ) -> tuple[EntityMarkdown, str, str]:
-        """Read and parse the stored markdown exactly as it landed on disk."""
-        # Trigger: platform-specific text writes can change the stored markdown
-        # after prepare accepted the request.
-        # Why: responses, search, and relation generations must all describe the same bytes that
-        #      landed on disk, not the pre-write parse paired with a later file snapshot.
-        # Outcome: callers publish relations reparsed from the exact persisted markdown.
+        """Reuse the prepared graph only when storage preserved the complete document."""
+        file_path = prepared.file_path
         persisted_content = await self.file_service.read_file_content(file_path)
+        if persisted_content == prepared.markdown_content:
+            return prepared.entity_markdown, persisted_content, prepared.search_content
+        # Storage can normalize line endings or otherwise change the written bytes.
         persisted_markdown = await self.entity_parser.parse_markdown_content(
             file_path=file_path,
             content=persisted_content,
@@ -512,7 +511,7 @@ class EntityService(BaseService[EntityModel]):
             persisted_markdown,
             persisted_content,
             search_content,
-        ) = await self._read_persisted_write_snapshot(prepared.file_path)
+        ) = await self._read_persisted_write_snapshot(prepared)
         updated = await self._publish_markdown_graph(
             entity=updated,
             markdown=persisted_markdown,
@@ -585,7 +584,7 @@ class EntityService(BaseService[EntityModel]):
             persisted_markdown,
             persisted_content,
             search_content,
-        ) = await self._read_persisted_write_snapshot(prepared.file_path)
+        ) = await self._read_persisted_write_snapshot(prepared)
         updated = await self._publish_markdown_graph(
             entity=updated,
             markdown=persisted_markdown,
@@ -865,7 +864,7 @@ class EntityService(BaseService[EntityModel]):
             persisted_markdown,
             persisted_content,
             search_content,
-        ) = await self._read_persisted_write_snapshot(file_path)
+        ) = await self._read_persisted_write_snapshot(prepared)
         updated = await self._publish_markdown_graph(
             entity=updated,
             markdown=persisted_markdown,

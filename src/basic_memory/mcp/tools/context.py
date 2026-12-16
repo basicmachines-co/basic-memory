@@ -14,6 +14,7 @@ from pydantic import AliasChoices, Field
 from basic_memory.config import ConfigManager
 from basic_memory.mcp.clients import MemoryClient
 from basic_memory.mcp.note_targets import open_project_target
+from basic_memory.mcp.observation_categories import NON_ASSERTION_CONTEXT_CLAUSE
 from basic_memory.mcp.project_context_identifiers import canonical_memory_path_for_active_route
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.refusals import refusal
@@ -171,6 +172,20 @@ def _format_context_markdown(graph: GraphContext, project: str, *, compact: bool
         f" | depth={meta.depth} | project: {project}*"
     )
 
+    # Trigger: the graph reported an unwired incoming link to a rendered note.
+    # Why: an empty Relations/Related block above then means "not yet", and a
+    #   caller that reads it as "none" concludes from a gap in derived state.
+    # Outcome: retry guidance, kept out of the pagination footer so a page with
+    #   has_more still says it.
+    if graph.relations_pending:
+        parts.append("")
+        parts.append(
+            "**Graph still settling:** at least one note that links here has not been "
+            "resolved yet, so a missing backlink above does not mean this note has "
+            "none. Call bm_context again in a moment before concluding anything about "
+            "incoming links."
+        )
+
     return "\n".join(parts)
 
 
@@ -181,8 +196,14 @@ def _format_context_markdown(graph: GraphContext, project: str, *, compact: bool
         "Follow the Basic Memory knowledge graph from a note: the note, its observations, "
         "and the notes its relations reach, up to `depth` hops (1-5). `identifier` is a "
         "path, permalink, memory:// URL, or a pattern such as 'specs/*'. `since` limits "
-        "related results to recent changes. `compact` returns the graph without note "
-        "bodies; read chosen notes with bm_read."
+        "related results to recent changes; all_time removes the time filter. "
+        "`compact` returns the graph without note "
+        "bodies; read chosen notes with bm_read. When `relations_pending` is true, a "
+        "link that names a returned note has been written but not resolved yet: a "
+        "missing backlink is not proof the note has none. Retry shortly instead of "
+        "concluding or sleeping. `output_format='json'`, the default, returns results (each "
+        "primary result with its observations, relations and related results), the metadata "
+        "block, has_more and relations_pending. " + NON_ASSERTION_CONTEXT_CLAUSE
     ),
     tags={"navigation"},
     annotations={
@@ -201,20 +222,24 @@ async def bm_context(
             validation_alias=AliasChoices("identifier", "url"),
             description=(
                 "Where to start: a note path, permalink, memory:// URL, or a pattern such "
-                "as 'specs/*'."
+                "as 'specs/*'. A path or pattern is inside the project you name, so do "
+                "not repeat the project name in it."
             ),
         ),
     ],
     depth: Annotated[
-        int, Field(ge=1, le=MAX_CONTEXT_DEPTH, description="Relation hops to follow (1-5).")
+        int, Field(ge=1, le=MAX_CONTEXT_DEPTH, description="Relation hops to follow.")
     ] = 1,
     since: Since = "7d",
+    all_time: Annotated[
+        bool, Field(description="Ignore since and include older connections.")
+    ] = False,
     max_related: Annotated[
         int,
         Field(
             ge=0,
             le=MAX_CONTEXT_RELATED_RESULTS,
-            description="Most related results to return (0-100).",
+            description="Most related results to return; 0 returns none.",
         ),
     ] = 10,
     compact: Annotated[
@@ -228,7 +253,7 @@ async def bm_context(
             ge=1,
             le=MAX_CONTEXT_PAGE_SIZE,
             validation_alias=AliasChoices("page_size", "limit", "per_page"),
-            description=f"Primary results per page (1-{MAX_CONTEXT_PAGE_SIZE}).",
+            description="Primary results per page.",
         ),
     ] = 10,
     output_format: OutputFormat = "json",
@@ -249,20 +274,23 @@ async def bm_context(
         # Trigger: every starting point, exact path or pattern.
         # Why: the context API matches permalinks in their index form, which carries
         #      the project prefix when permalinks_include_project is on (and the
-        #      workspace form in Cloud). Routing has already stripped a project
-        #      prefix the caller wrote, and a relative pattern such as 'specs/*'
-        #      matches no index-form permalink.
+        #      workspace form in Cloud). A supplied project makes the target a path
+        #      inside it, used as written (a leading folder is a folder), so a plain
+        #      identifier or pattern is project-relative and must gain the prefix
+        #      even when it starts with the project's own name. A memory:// URL stays
+        #      a stored-permalink identity and keeps its own qualification.
         # Outcome: the path is put back into index form, as memory:// reads are.
         index_path = canonical_memory_path_for_active_route(
             target.project,
             memory_url_path(target.route.path),
             include_project=ConfigManager().config.permalinks_include_project,
+            project_relative=not identifier.strip().startswith("memory://"),
             cached_workspace=await get_cached_active_workspace(context),
         )
         graph = await MemoryClient(target.client, target.project.external_id).build_context(
             index_path,
             depth=depth,
-            timeframe=since,
+            timeframe=None if all_time else since,
             page=page,
             page_size=page_size,
             max_related=max_related,
@@ -283,7 +311,8 @@ async def bm_context(
             {
                 "identifier": identifier,
                 "depth": depth,
-                "since": since,
+                "since": since if not all_time else None,
+                "all_time": all_time or None,
                 "max_related": max_related,
                 "compact": compact or None,
                 "output_format": output_format,

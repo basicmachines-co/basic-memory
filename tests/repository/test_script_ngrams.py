@@ -7,9 +7,13 @@ import pytest
 from basic_memory import db
 from basic_memory.models import Entity
 from basic_memory.repository.script_ngrams import (
+    ScriptExpressionOperator,
     analyze_script_query,
     build_script_ngrams,
+    contains_non_latin_text,
+    parse_script_expression,
     script_ngram_inputs,
+    script_query_token_groups,
     script_run_grams,
     script_runs,
 )
@@ -36,6 +40,24 @@ def test_script_runs_cover_cjk_scripts_and_normalize_width(
     expected: tuple[tuple[str, ...], ...],
 ) -> None:
     assert script_runs(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("привет мир", True),
+        ("适者生存", True),
+        ("مرحبا بالعالم", True),
+        ("sourdough recipe", False),
+        ("café résumé", False),
+        ("hello мир", True),
+    ],
+)
+def test_contains_non_latin_text_matches_only_non_latin_scripts(
+    text: str,
+    expected: bool,
+) -> None:
+    assert contains_non_latin_text(text) is expected
 
 
 def test_script_run_grams_preserve_order_and_single_character_queries() -> None:
@@ -164,6 +186,91 @@ def test_analyze_script_query_preserves_punctuation_only_text(text: str) -> None
 
     assert query.word_text == text
     assert query.gram_phrases == ()
+
+
+def test_parse_script_expression_accepts_a_quoted_run_as_one_operand() -> None:
+    assert parse_script_expression('"適者生存"') == (("適者", "者生", "生存"),)
+
+
+def test_parse_script_expression_keeps_grouping_in_source_order() -> None:
+    assert parse_script_expression("(適者 OR 天擇) AND 生存") == (
+        ScriptExpressionOperator.LPAREN,
+        ("適者",),
+        ScriptExpressionOperator.OR,
+        ("天擇",),
+        ScriptExpressionOperator.RPAREN,
+        ScriptExpressionOperator.AND,
+        ("生存",),
+    )
+
+
+def test_parse_script_expression_spells_and_not_as_binary_not() -> None:
+    # FTS5 has no "AND NOT": its binary NOT already means "left operand, not right".
+    assert parse_script_expression("適者 AND NOT 天擇") == (
+        ("適者",),
+        ScriptExpressionOperator.NOT,
+        ("天擇",),
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "",
+        "NOT 適者",
+        "適者 OR",
+        "適者 天擇",
+        "(適者 OR 天擇",
+        "適者 OR 天擇)",
+        "(適者) 天擇",
+        "適者 (天擇)",
+        "() OR 適者",
+        '"適者 生存"',
+        '"適者，生存"',
+        '"適者',
+        '"" OR 適者',
+        "適者* OR 天擇",
+        "foo適者 OR 天擇",
+        "適者 OR 天擇\u200c",
+    ],
+)
+def test_parse_script_expression_rejects_ambiguous_input(text: str) -> None:
+    assert parse_script_expression(text) is None
+
+
+def test_analyze_script_query_parses_an_all_script_boolean_expression() -> None:
+    query = analyze_script_query("適者 OR 天擇")
+
+    assert query.word_text is None
+    assert query.gram_phrases == (("適者",), ("天擇",))
+    assert query.expression == (
+        ("適者",),
+        ScriptExpressionOperator.OR,
+        ("天擇",),
+    )
+
+
+def test_analyze_script_query_keeps_one_phrase_per_expression_operand() -> None:
+    query = analyze_script_query("適者 OR 適者")
+
+    assert query.gram_phrases == (("適者",),)
+    assert query.expression == (("適者",), ScriptExpressionOperator.OR, ("適者",))
+
+
+@pytest.mark.parametrize("text", ["適者 OR OpenAI", "適者 OR 天擇*", "NOT 適者"])
+def test_analyze_script_query_keeps_unsupported_expressions_on_the_word_path(
+    text: str,
+) -> None:
+    query = analyze_script_query(text)
+
+    assert query.word_text == text
+    assert query.gram_phrases == ()
+    assert query.expression is None
+
+
+def test_script_query_token_groups_leave_parsed_expressions_alone() -> None:
+    assert script_query_token_groups("適者 OR 天擇") == ()
+    assert script_query_token_groups("適者 天擇") == ((("適者",),), (("天擇",),))
 
 
 @pytest.mark.asyncio
@@ -949,6 +1056,352 @@ async def test_sqlite_bulk_index_dedupes_truncated_long_body_while_keeping_tail(
     assert stored.count("尾端") == 1
     assert [result.id for result in await search_repository.search("前端詞彙")] == [1331]
     assert [result.id for result in await search_repository.search("尾端詞彙")] == [1331]
+
+
+@pytest.mark.asyncio
+async def test_quoted_cjk_phrase_matches_contiguous_substring(search_repository) -> None:
+    """A quoted all-script phrase asks the script channel for a contiguous substring.
+
+    Both backends read an unsegmented run as one whole token, so quoting only matched a
+    run that started with the phrase. The quote now parses as one script operand, which
+    keeps the substring semantics an unquoted run already has mid-run and as a suffix.
+    """
+    now = datetime.now(timezone.utc)
+    rows = [
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1332,
+            type="entity",
+            file_path="notes/quoted-mid-run.md",
+            title="Quoted mid run",
+            content_stems="演化適者生存理論",
+            content_snippet="演化適者生存理論",
+            permalink="notes/quoted-mid-run",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1333,
+            type="entity",
+            file_path="notes/quoted-separated.md",
+            title="Quoted separated",
+            content_stems="演化適者與生存理論",
+            content_snippet="演化適者與生存理論",
+            permalink="notes/quoted-separated",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1334,
+            type="entity",
+            file_path="notes/quoted-reordered.md",
+            title="Quoted reordered",
+            content_stems="生存適者",
+            content_snippet="生存適者",
+            permalink="notes/quoted-reordered",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1335,
+            type="entity",
+            file_path="notes/quoted-punctuated.md",
+            title="Quoted punctuated",
+            content_stems="適者，生存",
+            content_snippet="適者，生存",
+            permalink="notes/quoted-punctuated",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1336,
+            type="entity",
+            file_path="notes/quoted-run-suffix.md",
+            title="Quoted run suffix",
+            content_stems="黑貓適者生存",
+            content_snippet="黑貓適者生存",
+            permalink="notes/quoted-run-suffix",
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+    await search_repository.bulk_index_items(rows)
+
+    results = await search_repository.search('"適者生存"')
+
+    assert {result.id for result in results} == {1332, 1336}
+
+
+@pytest.mark.asyncio
+async def test_quoted_single_character_operand_matches_inside_a_run(search_repository) -> None:
+    now = datetime.now(timezone.utc)
+    row = SearchIndexRow(
+        project_id=search_repository.project_id,
+        id=1337,
+        type="entity",
+        file_path="notes/quoted-single-character.md",
+        title="Quoted single character",
+        content_stems="進化論",
+        content_snippet="進化論",
+        permalink="notes/quoted-single-character",
+        created_at=now,
+        updated_at=now,
+    )
+    await search_repository.index_item(row)
+
+    results = await search_repository.search('"化"')
+
+    assert [result.id for result in results] == [1337]
+
+
+@pytest.mark.asyncio
+async def test_script_or_expression_matches_either_operand(search_repository) -> None:
+    now = datetime.now(timezone.utc)
+    rows = [
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1338,
+            type="entity",
+            file_path="notes/or-first.md",
+            title="Or first",
+            content_stems="適者",
+            content_snippet="適者",
+            permalink="notes/or-first",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1339,
+            type="entity",
+            file_path="notes/or-second.md",
+            title="Or second",
+            content_stems="天擇",
+            content_snippet="天擇",
+            permalink="notes/or-second",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1340,
+            type="entity",
+            file_path="notes/or-neither.md",
+            title="Or neither",
+            content_stems="生存",
+            content_snippet="生存",
+            permalink="notes/or-neither",
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+    await search_repository.bulk_index_items(rows)
+
+    results = await search_repository.search("適者 OR 天擇")
+
+    assert {result.id for result in results} == {1338, 1339}
+
+
+@pytest.mark.asyncio
+async def test_script_and_expression_requires_every_operand(search_repository) -> None:
+    now = datetime.now(timezone.utc)
+    rows = [
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1341,
+            type="entity",
+            file_path="notes/and-both.md",
+            title="And both",
+            content_stems="適者 生存",
+            content_snippet="適者 生存",
+            permalink="notes/and-both",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1342,
+            type="entity",
+            file_path="notes/and-first-only.md",
+            title="And first only",
+            content_stems="適者",
+            content_snippet="適者",
+            permalink="notes/and-first-only",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1343,
+            type="entity",
+            file_path="notes/and-second-only.md",
+            title="And second only",
+            content_stems="生存",
+            content_snippet="生存",
+            permalink="notes/and-second-only",
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+    await search_repository.bulk_index_items(rows)
+
+    results = await search_repository.search("適者 AND 生存")
+
+    assert [result.id for result in results] == [1341]
+
+
+@pytest.mark.asyncio
+async def test_script_not_expression_excludes_its_operand(search_repository) -> None:
+    now = datetime.now(timezone.utc)
+    rows = [
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1344,
+            type="entity",
+            file_path="notes/not-kept.md",
+            title="Not kept",
+            content_stems="適者",
+            content_snippet="適者",
+            permalink="notes/not-kept",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1345,
+            type="entity",
+            file_path="notes/not-excluded.md",
+            title="Not excluded",
+            content_stems="適者 天擇",
+            content_snippet="適者 天擇",
+            permalink="notes/not-excluded",
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+    await search_repository.bulk_index_items(rows)
+
+    results = await search_repository.search("適者 NOT 天擇")
+
+    assert [result.id for result in results] == [1344]
+
+
+@pytest.mark.asyncio
+async def test_script_grouped_expression_applies_parentheses(search_repository) -> None:
+    now = datetime.now(timezone.utc)
+    rows = [
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1346,
+            type="entity",
+            file_path="notes/grouped-first.md",
+            title="Grouped first",
+            content_stems="適者 生存",
+            content_snippet="適者 生存",
+            permalink="notes/grouped-first",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1347,
+            type="entity",
+            file_path="notes/grouped-second.md",
+            title="Grouped second",
+            content_stems="天擇 生存",
+            content_snippet="天擇 生存",
+            permalink="notes/grouped-second",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1348,
+            type="entity",
+            file_path="notes/grouped-without-survival.md",
+            title="Grouped without survival",
+            content_stems="適者 天擇",
+            content_snippet="適者 天擇",
+            permalink="notes/grouped-without-survival",
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+    await search_repository.bulk_index_items(rows)
+
+    results = await search_repository.search("(適者 OR 天擇) AND 生存")
+
+    assert {result.id for result in results} == {1346, 1347}
+
+
+@pytest.mark.asyncio
+async def test_quoted_script_operands_keep_substring_semantics_in_an_expression(
+    search_repository,
+) -> None:
+    now = datetime.now(timezone.utc)
+    rows = [
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1349,
+            type="entity",
+            file_path="notes/expression-substring.md",
+            title="Expression substring",
+            content_stems="演化適者生存理論",
+            content_snippet="演化適者生存理論",
+            permalink="notes/expression-substring",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1350,
+            type="entity",
+            file_path="notes/expression-other-operand.md",
+            title="Expression other operand",
+            content_stems="演化天擇理論",
+            content_snippet="演化天擇理論",
+            permalink="notes/expression-other-operand",
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+    await search_repository.bulk_index_items(rows)
+
+    results = await search_repository.search('"適者生存" OR "天擇"')
+
+    assert {result.id for result in results} == {1349, 1350}
+
+
+@pytest.mark.asyncio
+async def test_not_expression_excludes_an_operand_from_a_later_chunk(search_repository) -> None:
+    """An excluded operand applies to the whole note, not to the parent's bounded text.
+
+    Postgres indexes the tail of a long body only in its chunk index, so a negation has
+    to read every chunk. Reading one row's tsquery would call the excluded run absent.
+    """
+    if not isinstance(search_repository, PostgresSearchRepository):
+        pytest.skip("SQLite indexes the whole body in one row")
+
+    now = datetime.now(timezone.utc)
+    row = SearchIndexRow(
+        project_id=search_repository.project_id,
+        id=1352,
+        type="entity",
+        file_path="notes/not-in-later-chunk.md",
+        title="Not in a later chunk",
+        content_stems="適者",
+        content_snippet=f"{'x' * 9_000} 天擇",
+        permalink="notes/not-in-later-chunk",
+        created_at=now,
+        updated_at=now,
+    )
+    await search_repository.index_item(row)
+
+    assert await search_repository.search("適者 NOT 天擇") == []
 
 
 def test_script_ngram_inputs_edge_cases() -> None:

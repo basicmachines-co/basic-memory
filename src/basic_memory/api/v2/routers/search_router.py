@@ -10,6 +10,7 @@ import logfire
 from basic_memory import db
 from basic_memory.api.v2.utils import (
     load_temporal_metadata,
+    temporal_result_metadata,
     search_error_boundary,
     to_search_results,
 )
@@ -18,6 +19,7 @@ from basic_memory.read_cache.policy import SEARCH_READ_CACHE_TTL_SECONDS
 from basic_memory.read_cache.routes import ReadCacheRoute, cached_read, content_group
 from basic_memory.deps import (
     AppConfigDep,
+    ObservationRepositoryV2ExternalDep,
     EntityServiceV2ExternalDep,
     MemoryTimeIndexRepositoryV2ExternalDep,
     ProjectExternalIdPathDep,
@@ -26,9 +28,14 @@ from basic_memory.deps import (
     SessionMakerDep,
 )
 from basic_memory.repository.metadata_filters import parse_metadata_filters
+from basic_memory.repository.search_repository import create_search_repository
 from basic_memory.repository.search_scope import ProjectScope
+from basic_memory.repository.semantic_errors import SemanticSearchDisabledError
+from basic_memory.repository.semantic_runtime import semantic_runtime_available
 from basic_memory.repository.semantic_index_freshness import semantic_index_current_as_of
-from basic_memory.schemas.search import SearchQuery, SearchResponse
+from basic_memory.schemas.search import SearchQuery, SearchResponse, TemporalResultMetadata
+from basic_memory.schemas.observations import ObservationQuery, ObservationPage, TimelineObservation
+from basic_memory.utils import ensure_timezone_aware
 from basic_memory.services.search_guidance import unspaced_script_query_hint
 
 # App registration mounts this router at /v2/projects/{project_id}.
@@ -127,7 +134,15 @@ async def search(
                 page=page,
                 page_size=page_size,
             ):
-                results = await search_service.search(query, limit=page_size + 1, offset=offset)
+                # Trigger: every paged search reads one row past its page.
+                # Why: the probe row only proves has_more; the route slices it away
+                #   before shaping results, so its snippet and excerpts would be read
+                #   and then discarded -- the largest per-row cost after ranking (#1746).
+                # Outcome: retrieval reads limit=page_size + 1 rows as before, and
+                #   hydrates preview text for the page_size rows that are returned.
+                results = await search_service.search(
+                    query, limit=page_size + 1, offset=offset, display_limit=page_size
+                )
 
         with logfire.span(
             "api.search.search.paginate_results",
@@ -221,3 +236,80 @@ async def reindex(
     """
     search_reindex_scheduler.schedule_search_reindex(project_id=project_id)
     return {"status": "ok", "message": "Reindex initiated"}
+
+
+@router.api_route("/search/observations", methods=["QUERY"], include_in_schema=False)
+async def observation_timeline(
+    query: ObservationQuery,
+    repository: ObservationRepositoryV2ExternalDep,
+    app_config: AppConfigDep,
+    temporal_repository: MemoryTimeIndexRepositoryV2ExternalDep,
+    session_maker: SessionMakerDep,
+) -> ObservationPage:
+    """List current observations with their recorded date and authored assertions."""
+    scores: dict[int, float | None] = {}
+    cursor = None
+    truncated = False
+    if query.mode != "literal":
+        # Retrieval owns its sessions. Acquire the hydration session only after it returns.
+        with search_error_boundary():
+            if not semantic_runtime_available(app_config):
+                raise SemanticSearchDisabledError(
+                    "Semantic search is unavailable. Use mode='literal' for substring matching."
+                )
+            search = create_search_repository(session_maker, repository.project_id, app_config)
+            hits = await search.ranked_observations(query)
+        scores = {hit.id: hit.score for hit in hits[: query.limit]}
+        if len(hits) > query.limit:
+            next_offset = query.rank_offset + query.limit
+            if next_offset > query.max_rank_offset:
+                truncated = True
+            else:
+                cursor = f"{query.mode}|{next_offset}"
+
+    async with db.scoped_session(session_maker) as session:
+        current_as_of = None
+        if query.mode == "literal":
+            rows = await repository.timeline(session, query)
+            page = rows[: query.limit]
+            if len(rows) > query.limit:
+                last = page[-1]
+                recorded = ensure_timezone_aware(last.created_at or last.entity.created_at)
+                cursor = f"{recorded.isoformat()}|{last.id}"
+        else:
+            page = await repository.by_rank(session, list(scores))
+            current_as_of = await semantic_index_current_as_of(
+                session_maker,
+                app_config,
+                ProjectScope.single(repository.project_id),
+                session=session,
+            )
+        assertions = await temporal_repository.find_for_sources(
+            session, [("observation", row.id) for row in page]
+        )
+        by_id: dict[int, list[TemporalResultMetadata]] = {}
+        for assertion in assertions:
+            by_id.setdefault(assertion.source_id, []).append(temporal_result_metadata(assertion))
+        items = [
+            TimelineObservation(
+                entity_external_id=row.entity.external_id,
+                title=row.entity.title,
+                file_path=row.entity.file_path,
+                permalink=row.permalink,
+                category=row.category,
+                content=row.content,
+                context=row.context,
+                tags=row.tags or [],
+                created_at=ensure_timezone_aware(row.created_at or row.entity.created_at),
+                score=scores.get(row.id),
+                inferred=row.created_at is None or bool(row.created_at_inferred),
+                temporal=by_id.get(row.id, []),
+            )
+            for row in page
+        ]
+        return ObservationPage(
+            observations=items,
+            next_cursor=cursor,
+            truncated=truncated,
+            semantic_index_current_as_of=current_as_of,
+        )

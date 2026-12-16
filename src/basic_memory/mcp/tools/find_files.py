@@ -47,7 +47,10 @@ MAX_FIND_DEPTH = 10
         "against a glob ('*meeting*'). With `filters`, match notes by frontmatter, e.g. "
         '{"status": "active"} or {"priority": {"$in": ["high"]}}, and with `fields` return '
         "just those frontmatter values per note. `path` limits the search to a folder. "
-        "For ranked text or meaning search, use bm_search."
+        "For ranked text or meaning search, use bm_search. `output_format='json'` returns "
+        "nodes (each a folder or a file, with its path, title and id), total, page, "
+        "page_size and has_more, or one row per matching note with the `fields` it was "
+        "asked for."
     ),
     tags={"navigation"},
     annotations={
@@ -75,7 +78,7 @@ async def bm_find(
         ),
     ] = None,
     depth: Annotated[
-        int, Field(ge=1, le=MAX_FIND_DEPTH, description="Folder levels to search (1-10).")
+        int, Field(ge=1, le=MAX_FIND_DEPTH, description="Folder levels to search.")
     ] = MAX_FIND_DEPTH,
     page: Page = 1,
     page_size: PageSize = 10,
@@ -146,7 +149,7 @@ async def bm_find(
             return _format_hits(hits, path, next_call=next_call)
 
         # --- Listing arm ---
-        list_path = f"/{target.route.path}" if target.route.stripped else path
+        list_path = path
         listing = await DirectoryClient(target.client, target.project.external_id).list(
             list_path,
             depth=depth,
@@ -184,6 +187,9 @@ def _format_hits(hits: dict[str, Any], path: str, *, next_call: str | None) -> s
     """One line per matching note: its path and title, then any projected fields."""
     results = hits["results"]
     if not results:
+        page = hits["current_page"]
+        if page > 1:
+            return f"No results on page {page}. Try page 1."
         return f"No notes under '{path}' match the filters."
     lines = [f"{hits.get('total', len(results))} notes under '{path}' match:", ""]
     for row in results:

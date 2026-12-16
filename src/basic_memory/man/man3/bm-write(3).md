@@ -29,10 +29,17 @@ bm_write(content, project, identifier=None, title=None, directory=None,
 Writes a whole note. Give the file path as `identifier` (`notes/plan.md`), or a
 `title` plus a `directory`. With a path the file lands exactly there.
 
+When you supply `project`, give the path within that project. Do not prepend the
+project name or ID: a leading folder is always a folder, even when it matches a
+project, so `project="main"` with `main/notes/x.md` creates a nested folder
+`main` (and a doubled permalink) rather than `notes/x.md`. Drop the redundant
+prefix, especially in writes.
+
 The title comes from the content's frontmatter `title:`, then the `title`
 argument, then the file name. A `# Heading` in the content does not set it.
 
-Writing over an existing note is an `ALREADY_EXISTS` error unless
+Without overwrite, an exact match returns `unchanged` and the existing checksum.
+Different Markdown at the same path raises `ALREADY_EXISTS` unless
 `overwrite=true`. Pass `expected_checksum` (from bm_read) to replace a note only
 if it is still the revision you read. To change part of a note, use bm_edit.
 
@@ -55,8 +62,8 @@ observations and relations with bm_context.
 ## PARAMETERS
 
 - **content** (string, required) — The note's Markdown; it may start with frontmatter. On overwrite, frontmatter keys the note already has are kept unless this content sets them or `replace_frontmatter` is true.
-- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). Paths are relative to this project; a qualified path must agree with it.
-- **identifier** (string | null, optional, default: None) — File path for the note, e.g. 'notes/plan.md'; '.md' is added when missing. '<project>/path' writes into another project. Use instead of title + directory.
+- **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule. A server started with --project and --strict-project refuses a value that is not provably that project: pass the pinned name or external id. To use another project, start the server pinned to it (`bm mcp --project <that project>`) or without `--project`.
+- **identifier** (string | null, optional, default: None) — File path for the note inside `project`, e.g. 'notes/plan.md'; '.md' is added when missing. A leading folder is always a folder, even one named like the project. Use instead of title + directory.
 - **title** (string | null, optional, default: None) — Note title. With `directory`, it also names the file. With `identifier`, it is used when the content has no frontmatter title.
 - **directory** (string | null, optional, default: None) — Folder for a note addressed by title, e.g. 'meetings'; '/' is the root.
 - **note_type** (string, optional, default: "note") — Frontmatter `type:`. A `type:` in the content wins.
@@ -65,7 +72,7 @@ observations and relations with bm_context.
 - **overwrite** (boolean | null, optional, default: None) — Replace the body of a note that already exists, keeping frontmatter keys the new content does not set. Default: the write_note_overwrite_default setting (false unless changed).
 - **expected_checksum** (string | null, optional, default: None) — Replace the note only while it is still this revision (the checksum from bm_read). Implies overwrite=true.
 - **replace_frontmatter** (boolean, optional, default: False) — On overwrite, write exactly the frontmatter that `content`, `tags`, `note_type` and `metadata` supply, dropping keys the note already has. Title, type and permalink are always written. Default false: merge.
-- **output_format** (optional, default: "text")
+- **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 
 ## EXAMPLES
 
@@ -85,8 +92,8 @@ bm_write(title="Release Checklist", directory="plans",
 
 bm_write(identifier="plans/launch-plan.md", content="# again", project="demo")
 # → error: ALREADY_EXISTS: A note already exists at 'plans/launch-plan.md'. Nothing was written.
-#   Try instead: bm_edit(identifier='plans/launch-plan.md', command='append', content='...', project='demo')
-#   to add to it, or bm_write(..., project='demo', overwrite=true) to replace it
+#   Try instead: bm_read(identifier='plans/launch-plan.md', project='demo') to check
+#   what was saved before editing or replacing it with expected_checksum
 ```
 
 ## GOTCHAS
@@ -97,7 +104,7 @@ bm_write(identifier="plans/launch-plan.md", content="# again", project="demo")
   (`Release Checklist.md`); its permalink is the slug (`release-checklist`).
 - A folder name the model would rewrite (unsupported characters) is refused
   rather than silently changed.
-- `replace_frontmatter` does not imply `overwrite`. Without it, an existing note
+- `replace_frontmatter` does not imply `overwrite`. Without it, a differing note
   is still an `ALREADY_EXISTS` error; on a new note the flag changes nothing.
 
 ## SEE ALSO
