@@ -60,7 +60,7 @@ permalink: custom-path     # optional — auto-generated from title if omitted
 - The `title` must match the `# Heading` in the body
 - Tags are searchable and help with discovery
 - Custom `type` values (Task, Meeting, Person, etc.) work with the schema system. See the **memory-schema** skill for defining schemas, validating notes against them, and detecting drift.
-- The `permalink` is auto-generated from the `title` and `directory`. For example, title "API Design Decisions" in directory "specs" produces permalink `specs/api-design-decisions` and memory URL `memory://specs/api-design-decisions`. If no directory is specified, the permalink is just the kebab-cased title. By default permalinks stay stable across file moves (unless the project enables `update_permalinks_on_move`). You rarely need to set one manually.
+- The `permalink` is auto-generated from the `title` and `directory`. For example, title "API Design Decisions" in directory "specs" produces permalink `specs/api-design-decisions` and memory URL `memory://specs/api-design-decisions`. If no directory is specified, the permalink is just the kebab-cased title. By default a permalink stays the same when the file moves, unless the project enables `update_permalinks_on_move`: that keeps `memory://` URLs and `[[wiki]]` targets resolving. A move does not rewrite ordinary relative Markdown links to the note in other files. You rarely need to set one manually.
 
 > **Note:** `bm_write` accepts an exact file path as `identifier`, or `title` + `directory`. `content` may include YAML frontmatter; alternatively, supply `title`, `tags`, `note_type`, and `metadata` separately and let Basic Memory generate it. For an overwrite, use the `file_path` returned by `bm_read` as `identifier` and pass its `checksum` as `expected_checksum`.
 
@@ -396,9 +396,33 @@ bm_edit(
 )
 ```
 
-A checksum conflict means someone changed the note after you read it. Read it
-again and redo the edit against the new text. `bm_write(overwrite=True, project="<project>")` takes
-`expected_checksum` the same way.
+`bm_write(overwrite=True, project="<project>")` takes `expected_checksum` the same way.
+
+### Checksum Conflicts Versus Disk Conflicts
+
+A stale `expected_checksum` refuses the requested mutation: `bm_edit`, `bm_write`,
+`bm_move` and `bm_delete` return `REVISION_CONFLICT` and apply nothing. The local
+runtime freshens a note from disk before one of these mutations, so the refusal
+covers this request only: an external edit may already have been imported, so reread
+the file as well as the note. Read it again with `bm_read(output_format="json")`,
+take the new `checksum`, and redo the edit only if it is still what you want.
+
+A successful edit that conflicts with the disk afterwards is different. The accepted
+text is stored and stays readable, and the call can report success, but the file
+already held someone else's bytes, so materialization keeps those bytes and flags the
+note instead of overwriting them. The stored row is then newer than the file, and
+`bm_read` keeps returning the accepted text with no conflict shown.
+
+The checksum guards the accepted revision in the store (compare-and-swap), not an OS
+file lock: another process or editor can change the file after a guarded write lands.
+To see it, run `bm inspect chunks <identifier> --project <project> --local`; a
+`rows_behind_file` freshness with `File write status: external_change_detected` means
+the stored row and the file disagree. `bm doctor --project <project>` also reports a
+save that did not reach its file.
+
+When the note you read and the file on disk disagree, preserve both, pause automatic
+writes to that note, and ask the user to reconcile. Never retry blindly, delete either
+version, or turn the protection off.
 
 ### Moving a Note
 
@@ -412,7 +436,35 @@ bm_move(
 )
 ```
 
-By default the permalink stays the same after a move, so links keep resolving. Projects with `update_permalinks_on_move` enabled rewrite it from the new path.
+By default the permalink stays the same after a move, so `[[wiki]]` targets and
+`memory://` URLs keep resolving. Projects with `update_permalinks_on_move` enabled
+rewrite it from the new path, and then the old generated permalink stops resolving.
+Either way, a move does not rewrite literal references: an ordinary relative Markdown
+link in another file, or path text in frontmatter or metadata, still spells out the
+old location.
+
+```
+# before: notes/active/launch.md links to ../plans/launch-plan.md
+# after bm_move to plans/launch-plan.md that literal path is unchanged,
+# so a reader's link breaks even though [[Launch Plan]] still resolves
+```
+
+Before moving or deleting a note, list the inbound references you know about and note
+the literal paths that will need repair. Change another file only after the move
+succeeds, and only if the user authorized the edit.
+
+```python
+bm_context(identifier="memory://<permalink>", project="<project>", all_time=True)
+```
+
+`bm_context` returns notes that link to this one as related results. Use `all_time=True`
+to include links older than seven days. Related results are capped at 10 by default.
+Raise `max_related` (up to 100) for a wider check. `has_more` and `page` apply only to
+the starting notes.
+`bm grep "<file-name-or-title>" --project <project>` finds prose and path mentions. A
+`relations_pending: true` result means a known link has not resolved yet, not that
+there are none. Both are best-effort: you cannot promise to have found every
+reference.
 
 ## Best Practices
 
