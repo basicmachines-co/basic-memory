@@ -138,7 +138,7 @@ from both sources separately, so a lost side shows up:
 ```bash
 for m in '<accepted-side line>' '<human-edit line>' '<merge line>'; do
   jq -r .content ~/note-recovery/conflict.after.json | grep -F -- "$m"
-  grep -F -- "$m" ~/basic_memory/notes/conflict.md
+  grep -F -- "$m" ~/basic-memory/notes/conflict.md
 done
 ```
 
