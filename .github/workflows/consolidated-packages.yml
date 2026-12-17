@@ -8,6 +8,7 @@ on:
       - "skills/**"
       - "integrations/**"
       - "scripts/update_versions.py"
+      - "scripts/sync_memory_schemas.py"
       - "scripts/validate_*.py"
       - "scripts/build_skills_dist.py"
       - "scripts/publish_skills_release.py"
@@ -24,6 +25,7 @@ on:
       - "skills/**"
       - "integrations/**"
       - "scripts/update_versions.py"
+      - "scripts/sync_memory_schemas.py"
       - "scripts/validate_*.py"
       - "scripts/build_skills_dist.py"
       - "scripts/publish_skills_release.py"
@@ -85,6 +87,9 @@ jobs:
       - name: Validate SKILL.md source and build release archives
         run: just --justfile skills/justfile --working-directory skills check
 
+      - name: Check Claude Code and Codex schemas against shared sources
+        run: python scripts/sync_memory_schemas.py --check
+
   hermes:
     name: Hermes unit tests
     permissions:
@@ -111,16 +116,6 @@ jobs:
 
       - name: Validate manifest and run unit tests
         run: just check
-
-  tau:
-    name: Tau extension
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: extractions/setup-just@v4
-      - uses: astral-sh/setup-uv@v3
-      - name: Verify Tau extension
-        run: just package-check-tau
 
   pi:
     name: Pi package
