@@ -156,6 +156,10 @@ def read(
     include_content: Annotated[
         bool, typer.Option(help="False returns only metadata and the checksum")
     ] = True,
+    checklists_only: Annotated[
+        bool,
+        typer.Option("--checklists-only", help="List Markdown checklists instead of the note text"),
+    ] = False,
     project: ProjectOption = None,
     json_output: JsonOption = False,
     local: LocalOption = False,
@@ -168,6 +172,7 @@ def read(
     bm tool read notes/plan.md
     bm tool read "Q4 Plan" --section Decisions
     bm tool read notes/plan.md --start-line 1 --end-line 40
+    bm tool read notes/plan.md --checklists-only
     """
     from basic_memory.mcp.tools import bm_read
 
@@ -181,6 +186,7 @@ def read(
         max_tokens=max_tokens,
         include_frontmatter=include_frontmatter,
         include_content=include_content,
+        checklists_only=checklists_only,
         project=project,
         json_output=json_output,
         local=local,

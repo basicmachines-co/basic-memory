@@ -50,6 +50,7 @@ EXPECTED_TOOL_SIGNATURES: dict[str, list[str]] = {
         "max_tokens",
         "include_frontmatter",
         "include_content",
+        "checklists_only",
         "output_format",
         "project",
         "source_path",
@@ -382,6 +383,16 @@ BM_READ_SLICE_KEYS = BM_READ_JSON_KEYS | {
     "next_end_line",
 }
 BM_READ_METADATA_KEYS = {"title", "permalink", "file_path", "checksum", "updated_at"}
+BM_READ_CHECKLIST_KEYS = {
+    "title",
+    "permalink",
+    "file_path",
+    "checksum",
+    "section",
+    "total",
+    "completed",
+    "checklist_items",
+}
 
 
 def _input_descriptions(tool: Any) -> dict[str, str]:
@@ -481,10 +492,12 @@ async def test_bm_read_json_results_match_its_description(client, test_project):
         whole = await mcp_client.call_tool("bm_read", call)
         sliced = await mcp_client.call_tool("bm_read", {**call, "start_line": 1, "end_line": 2})
         metadata = await mcp_client.call_tool("bm_read", {**call, "include_content": False})
+        checklists = await mcp_client.call_tool("bm_read", {**call, "checklists_only": True})
 
     assert set(whole.structured_content or {}) == BM_READ_JSON_KEYS
     assert set(sliced.structured_content or {}) == BM_READ_SLICE_KEYS
     assert set(metadata.structured_content or {}) == BM_READ_METADATA_KEYS
+    assert set(checklists.structured_content or {}) == BM_READ_CHECKLIST_KEYS
 
 
 @pytest.mark.asyncio
