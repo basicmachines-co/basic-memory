@@ -75,6 +75,63 @@ await bm_read(
     "text": "announce later", "headings": ["Steps"]}]}
 ```
 
+### Opt-in schema enforcement on writes
+
+A schema could always report on notes. Now it can refuse a write that would break it, by
+opting in on the schema note:
+
+```yaml
+settings:
+  validation: warn
+  enforce_on_write: true
+  frontmatter:
+    description: string
+    status(enum): [stable, draft]
+```
+
+`settings.validation` stays a report setting: `warn` and `strict` only decide whether a
+finding is a warning or an error, and neither refuses a write. `enforce_on_write` is off by
+default; when it is on, a create, edit or overwrite that would leave a covered note with any
+finding — a missing required field, an invalid enum value or a missing required heading
+(`settings.sections`) — is refused with a 400 before anything is stored. Nothing changes: the
+note keeps its last accepted revision and its file bytes.
+
+Tightening a schema never touches existing notes. In `demo` we wrote `schema/Pilot.md` with
+`validation: strict` and a `Pilot` note that satisfied it, then added a required `owner`
+field to the schema:
+
+- The `Pilot` note kept its revision, checksum and file bytes, and still read and searched
+  normally. `bm_schema_validate(identifier="notes/pilot-one", project="demo")` reported
+  `passed: false` with `Missing required frontmatter key: owner`.
+- `strict` alone still accepted an unrelated append to that note — severity is a report
+  setting, not a gate.
+- Adding `enforce_on_write: true` to the schema, the same unrelated append was refused with
+  `INVALID_ARGUMENTS`, naming `owner` and saying nothing was written. The note's checksum,
+  version, file bytes and the project's journal head were unchanged.
+- One edit that added the paragraph **and** `owner: sam` succeeded, so the way out is always
+  a single write that leaves the whole note valid.
+- A note's own inline `schema:` is advisory unless it sets `enforce_on_write: true`: if it
+  cannot be parsed it is skipped, and the note is still judged by its `type:`'s schema note,
+  so a typo in an inline schema cannot neutralise an enforcing type schema. An inline
+  `enforce_on_write: true` — or a non-boolean value — fails closed as a 400.
+
+A write that removes or switches `type:`/`schema:` is still judged by the schema that governed
+the note before, so retyping does not bypass enforcement: fix the note in that same write, or
+delete it. Files indexed from disk, imports and `index-file` are not gated; only note-content
+writes through the API, CLI and MCP tools are. `bm_schema_validate` reports the same problems
+without blocking anything.
+
+A locked note is solved by hand, never by the system. If a tightened schema refuses a note you
+have locked, the schema would refuse the unlock too, and the repair cannot ride along with it.
+So exactly one write is exempt: a verified person's unlock from the Basic Memory web app that
+changes nothing else. It is not judged by the schema, and it repairs nothing — the note is
+exactly as invalid as before and `bm_schema_validate` still reports it. The repair lands in
+the next content edit. Agents cannot unlock, an ordinary edit of a locked note is still
+refused, and an unlock that also edits is refused. Nothing repairs a note automatically: no
+write, index pass or scheduled job rewrites content to satisfy a schema.
+
+Closes #2203.
+
 ### Require a checksum on existing notes
 
 `require_note_checksum` (env `BASIC_MEMORY_REQUIRE_NOTE_CHECKSUM`, default off)

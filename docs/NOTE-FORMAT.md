@@ -371,7 +371,8 @@ A human individual in the knowledge graph.
 | `entity` | Yes | The entity type this schema describes (e.g., `Person`) |
 | `version` | No | Schema version number (default: `1`) |
 | `schema` | Yes | Picoschema dict defining the fields |
-| `settings.validation` | No | Validation mode (default: `warn`) |
+| `settings.validation` | No | Report severity: `warn` or `strict` (default: `warn`) |
+| `settings.enforce_on_write` | No | `true` refuses a create, edit or overwrite that would leave a covered note invalid (default: `false`) |
 
 Schema notes are regular notes — they show up in search, can have observations and relations, and participate in the knowledge graph.
 
@@ -379,11 +380,57 @@ Schema notes are regular notes — they show up in search, can have observations
 
 | Mode | Behavior |
 |------|----------|
-| `warn` | Warnings in output, doesn't block (default) |
-| `strict` | Errors that block sync, for CI/CD enforcement |
+| `warn` | Findings are reported as warnings (default) |
+| `strict` | Findings are reported as errors |
 
-`strict` is the canonical enforcing mode. `error` is accepted as a compatibility alias and is
-normalized to `strict`. Any other value is rejected when the schema definition is parsed.
+Severity only changes the report: neither mode refuses a write. `error` is accepted as a
+compatibility alias of `strict` and is normalized to it. Any other value is rejected when
+the schema definition is parsed. To refuse writes, opt in with
+[`settings.enforce_on_write`](#enforcing-on-write).
+
+#### Enforcing on Write
+
+`settings.validation` decides how a finding is *reported*. A schema that should refuse
+writes opts in with `settings.enforce_on_write: true` (off by default):
+
+```yaml
+settings:
+  validation: warn
+  enforce_on_write: true
+```
+
+With that set, a create, edit or overwrite that would leave a covered note with any
+finding — a missing required field or an invalid enum value — is refused with a 400, and
+the note keeps its last accepted revision and file bytes. The rule judges the whole note
+the write would leave behind:
+
+- **Existing notes are untouched.** Tightening a schema leaves notes readable and
+  searchable; `bm_schema_validate` reports them instead.
+- **The next write must leave the entire note valid**, even when it only changes an
+  unrelated paragraph. Add the newly required field in that same write. A key declared
+  under `settings.frontmatter` must be in the note's YAML frontmatter; an observation does
+  not satisfy it.
+- **A schema note that cannot be parsed** — say `settings: {validation: off}` (YAML
+  resolves `off` to `False`) or a missing `schema:` dict — is skipped when it never asked to
+  enforce, so it cannot block writes of its type. If it sets `enforce_on_write: true`, or its
+  `enforce_on_write` value is not a boolean, the parse error comes back as a 400 on the next
+  write instead, so a typo in an enforcing schema cannot silently switch enforcement off.
+- **A note's own inline `schema:` is advisory** unless it sets `enforce_on_write: true`. When
+  it cannot be parsed it is skipped and the note is still judged by its `type:`'s schema note,
+  so a typo in an inline schema cannot neutralise an enforcing type schema; an inline
+  `enforce_on_write: true` — or a non-boolean value — fails closed as a 400 instead.
+- **Retyping is not a way out.** A write that removes or switches `type:`/`schema:` is
+  still judged by the schema that governed the note before, so fix the note in that write
+  (or delete it).
+- **A locked note is unlocked first, then repaired.** A note a tightened schema now refuses
+  cannot be fixed while it is locked: a person unlocks it in the Basic Memory web app, in a
+  save that changes nothing else. That unlock is not judged by the schema and repairs
+  nothing, agents cannot unlock, and an unlock that also edits is refused — the repair is
+  the next content write. A missing required heading (`settings.sections`) is enforced the
+  same way and is no more a way out of the lock.
+- `validation: strict` on its own never refuses a write.
+- Files indexed from disk, imports and `index-file` are not gated; only note-content
+  writes through the API, CLI and MCP tools are.
 
 ### Validation Output
 

@@ -253,6 +253,7 @@ def _no_schema_guidance(note_type: str, operation: Literal["validate", "diff"]) 
         f"  role?: string, job title\n"
         f"settings:\n"
         f"  validation: warn\n"
+        f"  enforce_on_write: false  # true refuses a write that would leave a note invalid\n"
         f"---\n"
         f"```\n\n"
         f"Schema fields use Picoschema notation:\n"
@@ -453,7 +454,10 @@ SCHEMA_ANNOTATIONS = {
         "schema is a note with type: schema whose `entity` field names the note type it "
         "describes. Returns how many notes were checked and how many are valid, with "
         "each note's warnings and errors; a project with no schema, no notes of the "
-        "type, or no schema for it is a NOT_FOUND refusal with guidance instead."
+        "type, or no schema for it is a NOT_FOUND refusal with guidance instead. A "
+        "schema with settings.enforce_on_write: true refuses the next create, edit or "
+        "overwrite that would leave a note invalid; this tool reports the same problems "
+        "without blocking."
     ),
     tags={"schema"},
     annotations={"title": "Validate notes", **SCHEMA_ANNOTATIONS},

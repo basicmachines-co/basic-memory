@@ -9,6 +9,7 @@ import re
 import shlex
 import sys
 import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -910,6 +911,21 @@ def file_path_conflict_keys(file_path: str) -> FilePathConflictKeys:
         path_key=normalize_file_path_for_comparison(file_path),
         permalink=generate_permalink(file_path),
     )
+
+
+def directories_from_file_paths(file_paths: Iterable[str]) -> List[str]:
+    """Every folder implied by a note's file path, sorted.
+
+    Folders come from indexed file paths rather than from asking storage, so local and
+    cloud runtimes resolve them identically (#1326); see resolve_directory_casing.
+    """
+    directories = set()
+    for file_path in file_paths:
+        parts = [part for part in file_path.split("/") if part]
+        # Add all parent directories (exclude filename which is the last part)
+        for index in range(len(parts) - 1):
+            directories.add("/".join(parts[: index + 1]))
+    return sorted(directories)
 
 
 def resolve_directory_casing(directory: str, existing_directories: List[str]) -> str:

@@ -94,10 +94,98 @@ Relations create edges in the knowledge graph, linking notes together.
 
 ```yaml
 settings:
-  validation: warn    # warn (log issues) or strict (errors)
+  validation: warn    # warn (report as warnings) or strict (report as errors)
 ```
 
-Use `strict` as the canonical enforcing mode. `error` is accepted only as a compatibility alias.
+`validation` sets the **report** severity only: `warn` files findings as warnings,
+`strict` files the same findings as errors. Neither refuses a write. `error` is accepted
+as a compatibility alias of `strict`.
+
+### Enforcing on write
+
+Add `settings.enforce_on_write: true` when the schema should refuse writes, not just
+report on them:
+
+```yaml
+---
+title: Pilot
+type: schema
+entity: Pilot
+version: 1
+schema:
+  role: string
+settings:
+  validation: strict
+  enforce_on_write: true
+  frontmatter:
+    description: string
+    status(enum): [stable, draft]
+---
+```
+
+With that in place, `bm_write` and `bm_edit` refuse a create, edit or overwrite that
+would leave a `Pilot` note with any finding — a missing required field or an invalid
+enum value — returning `INVALID_ARGUMENTS` with the schema's own messages.
+
+Enforcement does not need `strict`: a `warn` schema with `enforce_on_write: true` refuses
+exactly the same writes, and `bm_schema_validate` reports its findings as warnings
+(`Valid: 1 | Warnings: 1`) rather than errors. This example uses `strict` so the report
+below shows the same problem as an error.
+
+**A note's own inline `schema:` is advisory** unless it sets `enforce_on_write: true`. If it
+cannot be parsed it is skipped and the note is still judged by its `type:`'s schema note, so a
+typo in an inline schema cannot switch enforcement off; an inline `enforce_on_write: true` —
+or a non-boolean value — fails closed as a 400 instead.
+
+**Existing notes are not touched.** Tightening a schema leaves notes as they are: they
+still read and search normally. The rule applies to the **next** write:
+
+1. The schema is tightened to require `owner`. The existing `Pilot` note keeps its
+   revision and bytes, and `bm_schema_validate` reports it as INVALID.
+2. An unrelated edit (fixing a typo in a paragraph) is **refused**, because the whole
+   note would still lack `owner`.
+3. One edit that fixes the typo **and** adds `owner: sam` succeeds. `owner` is declared
+   under `settings.frontmatter`, so it must land in the note's YAML frontmatter — with
+   `bm_edit` that is `metadata={"owner": "sam"}`. A `- [owner] sam` observation does not
+   satisfy a `settings.frontmatter` rule.
+
+**A locked note is unlocked first, then repaired.** A note a schema now refuses cannot be
+fixed while it is locked: a person must unlock it in the Basic Memory web app, in a change
+that alters nothing else. That unlock-only save is not judged by the schema, so it always
+goes through, and it repairs nothing — the note is exactly as invalid as before and
+`bm_schema_validate` still reports it. Agents cannot unlock, and an unlock that also edits
+is refused, so the repair is always the **next** content edit. A required heading
+(`settings.sections`) is enforced the same way, and is not a way out of the lock either.
+
+A real call, and exactly what it prints:
+
+```text
+bm_schema_validate(identifier="notes/Pilot One.md", project="demo")
+
+# Schema Validation: Pilot
+
+Notes: 1 | Valid: 0 | Warnings: 0 | Errors: 1
+
+- **Pilot One** — INVALID
+  - error: Missing required frontmatter key: owner
+```
+
+Changing a schema leaves existing notes untouched. You can still read and search them.
+When enforcement is enabled, the next edit or overwrite must leave the entire note valid
+under the current schema, even if you only change an unrelated paragraph. If the schema
+now requires status, add a valid status in the same edit. A rejected write leaves the
+original note unchanged. Use bm_schema_validate to find notes that need attention.
+
+Enforcement is off unless a schema opts in, and `validation: strict` on its own never
+rejects a write. A schema note that cannot be parsed is skipped when it never asked to
+enforce, so a stray `validation: off` (YAML `off` is `false`) cannot take writes of its
+type down; but if it has `settings.enforce_on_write: true`, or its `enforce_on_write`
+value is not a boolean, the parse error surfaces as a 400 on the next write, so a typo
+cannot silently switch enforcement off. Only the note-content boundary is gated: files
+indexed from disk, imports and `index-file` are not. A write that removes or switches
+`type:`/`schema:` is still judged by the schema that governed the note before, so the way
+out of an enforcing schema is to fix the note in that same write (or delete it) — and out
+of a locked one, to have a person unlock it first.
 
 ### Required headings
 
@@ -115,6 +203,7 @@ Each listed name must appear at least once as a Markdown heading anywhere in the
 - **Matching is exact and case-sensitive**, so `- decisions` does not satisfy `Decisions`.
 - **Mode decides severity.** A missing heading is a warning in `warn` and an error in `strict`.
 - **Repeats collapse**, and a `sections` key inside `schema:` is still an ordinary field declaration — only `settings.sections` requires headings.
+- **Enforcement covers headings too.** With `enforce_on_write: true`, a missing required heading refuses the write exactly as a missing field does, so one write has to satisfy both. A locked note still has to be unlocked by a person before that write can land.
 
 ### Complete Example
 
@@ -189,7 +278,8 @@ Schema for meeting notes.
 - **`note_type="schema"`** marks it as a schema definition
 - **`entity: Meeting`** in metadata names the type it applies to
 - **`version: 1`** in metadata — increment when making breaking changes
-- **`settings.validation: warn`** is recommended to start — it logs issues without blocking writes
+- **`settings.validation: warn`** is recommended to start — it reports issues without blocking writes
+- **`settings.enforce_on_write: true`** only when the schema must refuse a write — it gates the next create, edit or overwrite, not existing notes
 
 ## Validating Notes
 
@@ -208,8 +298,10 @@ bm_schema_validate(identifier="meetings/2026-02-10-standup", project="<project>"
 Validation reports **missing required fields** (as observation categories, or relations
 for entity-reference fields), **invalid enum values**, and **missing required headings**
 from `settings.sections`. Undeclared observation categories
-and relations are listed as informational "unmatched" items. Scalar values are not
-type-checked.
+and relations are listed as informational "unmatched" items. Frontmatter values are also
+scalar- and array-type-checked against `settings.frontmatter`, so `description: 123` does
+not satisfy `description: string`; empty values and cardinality are not checked, except
+that a `tags` value naming no tags counts as a missing key.
 
 ### Handling Validation Results
 
