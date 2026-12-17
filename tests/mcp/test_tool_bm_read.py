@@ -372,6 +372,48 @@ async def test_a_line_range_on_a_hash_note_is_not_a_section_conflict(client, tes
 
 
 @pytest.mark.asyncio
+async def test_a_slug_neighbour_does_not_steal_the_heading(client, test_project):
+    """`Plan#Budget` reads note `Plan`: `Plan Budget`'s permalink is its slug (#135)."""
+    await _write(test_project.name, "Plan", "# Plan\n\n## Budget\n\ntwo engineers\n", directory="")
+    await _write(
+        test_project.name, "Plan Budget", "# Plan Budget\n\nwhole note prose\n", directory=""
+    )
+
+    payload = await read_json("Plan#Budget", project=test_project.name)
+
+    assert payload["section"] == "Plan/Budget"
+    assert "two engineers" in payload["content"]
+    assert "whole note prose" not in payload["content"]
+    by_heading = await read_text("Plan#Budget", project=test_project.name)
+    by_section = await read_text("Plan", project=test_project.name, section="Budget")
+    assert by_heading == by_section
+
+
+@pytest.mark.asyncio
+async def test_a_heading_with_a_project_separator_reads_that_heading(client, test_project):
+    """`::` inside a heading is heading text, not project routing (#135)."""
+    await _write(
+        test_project.name,
+        "C++ Plan",
+        "# C++ Plan\n\n## std::vector\n\ncontiguous storage\n",
+    )
+
+    payload = await read_json("C++ Plan#std::vector", project=test_project.name)
+
+    assert payload["section"] == "C++ Plan/std::vector"
+    assert "contiguous storage" in payload["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_missing_note_part_is_not_the_slug_neighbour(client, test_project):
+    """Only `Absent Budget` exists, so `Absent#Budget` names a missing note (#135)."""
+    await _write(test_project.name, "Absent Budget", "# Absent Budget\n\nprose\n", directory="")
+
+    with pytest.raises(ToolError, match="^NOT_FOUND: .*Absent#Budget"):
+        await bm_read("Absent#Budget", project=test_project.name)
+
+
+@pytest.mark.asyncio
 async def test_an_ambiguous_hash_identifier_rereaises_instead_of_retrying(
     client, test_project, test_files, project_repository, session_maker
 ):

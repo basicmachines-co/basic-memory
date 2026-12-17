@@ -51,10 +51,20 @@ class RelationTargetReference:
                 explicitly_qualified=False,
                 source_path=source_path,
             )
+        # Trigger: the target may carry a `#Heading` fragment (#135) whose text has `::`.
+        # Why: `::` is the cross-project marker, and `[[Plan#std::vector]]` carries one
+        #   only inside its heading. Reading the marker from the whole spelling marks the
+        #   target qualified with a project named 'Plan#std', so the relation is dropped.
+        # Outcome: only the note part may qualify a lookup; an unqualified note part keeps
+        #   the spelling intact for the literal lookup the snapshot tries first.
+        note_text, heading = split_heading_fragment(clean_text)
+        explicitly_qualified = "::" in (note_text if heading is not None else clean_text)
         return cls(
             original=link_text,
-            identifier=normalize_project_reference(clean_text),
-            explicitly_qualified="::" in clean_text,
+            identifier=normalize_project_reference(clean_text)
+            if explicitly_qualified
+            else clean_text,
+            explicitly_qualified=explicitly_qualified,
         )
 
     @classmethod
@@ -216,11 +226,20 @@ class ProjectEntityIdentityIndex:
         title_matches = self.by_title.get(identifier, ())
         ambiguous_title = len(title_matches) > 1
         exact_identifier = normalize_project_reference(identifier).strip("/")
+        # Trigger: the target carries an authored `#Heading` fragment (#135).
+        # Why: `generate_permalink('Plan#Budget')` is `plan-budget`, the permalink of an
+        #   unrelated `Plan Budget`, so any derived candidate would let the fragment
+        #   steal that note.
+        # Outcome: only the caller's verbatim spelling may match in the permalink step;
+        #   the title and file-path steps below still compare the spelling exactly.
+        heading_fragment = split_heading_fragment(identifier)[1] is not None
 
         for candidate_permalink in permalink_candidates:
             entity = self.by_permalink.get(candidate_permalink)
             if entity is None:
                 continue
+            if heading_fragment and candidate_permalink != exact_identifier:
+                break
             if ambiguous_title and candidate_permalink != exact_identifier:
                 break
             # Same rule as LinkResolver: a `.md` file path whose slug is another note's

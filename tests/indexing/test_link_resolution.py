@@ -163,6 +163,24 @@ def test_resolve_link_texts_resolves_the_note_a_heading_fragment_names() -> None
     }
 
 
+def test_resolve_link_texts_does_not_lend_the_fragment_to_a_slug_neighbour() -> None:
+    """`Plan#Budget` is `Plan`: its slug is unrelated `Plan Budget`'s permalink (#135)."""
+    resolved = resolve_link_texts(
+        ["Plan#Budget", "Plan Budget"],
+        [
+            LinkResolutionTarget(entity_id=7, permalink="plan", title="Plan", file_path="Plan.md"),
+            LinkResolutionTarget(
+                entity_id=8,
+                permalink="plan-budget",
+                title="Plan Budget",
+                file_path="Plan Budget.md",
+            ),
+        ],
+    )
+
+    assert resolved == {"Plan#Budget": 7, "Plan Budget": 8}
+
+
 def test_resolve_link_texts_prefers_a_note_named_with_a_hash() -> None:
     """The literal spelling is looked up before any heading split (#135)."""
     resolved = resolve_link_texts(

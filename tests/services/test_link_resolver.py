@@ -685,6 +685,31 @@ async def test_cross_project_link_resolution(
     assert resolved.id == target.id
     assert resolved.project_id == other_project.id
 
+    # A heading after the qualified note part still resolves to that note: the
+    # note part carries the routing, and the fragment stays authored navigation.
+    by_heading = await resolver.resolve_link(
+        "other-project::Cross Project Note#Decisions", strict=True
+    )
+    assert by_heading is not None
+    assert by_heading.id == target.id
+
+
+@pytest.mark.asyncio
+async def test_a_project_separator_in_the_heading_does_not_qualify_the_link(
+    link_resolver, test_entities
+):
+    """`::` inside a heading is heading text, not the cross-project marker (#135).
+
+    Reading it as routing sent the lookup to a project named 'Auth Service#std',
+    which does not exist, so the spelling resolved only through the note-part retry.
+    """
+    auth_service = test_entities[2]
+
+    for kwargs in ({"strict": True}, {"use_search": False}):
+        result = await link_resolver.resolve_link("Auth Service#std::vector", **kwargs)
+        assert result is not None, kwargs
+        assert result.id == auth_service.id, kwargs
+
 
 # ============================================================================
 # Context-aware resolution tests (source_path parameter)
@@ -1340,6 +1365,50 @@ async def test_resolve_link_leaves_a_block_anchor_and_a_plain_link_alone(
 
     plain = await link_resolver.resolve_link("Auth Service")
     assert plain is not None and plain.id == test_entities[2].id
+
+
+@pytest.mark.asyncio
+async def test_a_slug_of_the_fragment_does_not_steal_another_note(
+    entity_repository, session_maker, link_resolver, project_prefix
+):
+    """`Plan#Budget` is `Plan`: its slug is unrelated `Plan Budget`'s permalink (#135)."""
+    now = datetime.now(timezone.utc)
+    project_id = entity_repository.project_id
+    assert project_id is not None
+    plan = EntityModel(
+        title="Plan",
+        note_type="note",
+        content_type="text/markdown",
+        file_path="Plan.md",
+        permalink=f"{project_prefix}/plan",
+        created_at=now,
+        updated_at=now,
+        project_id=project_id,
+    )
+    plan_budget = EntityModel(
+        title="Plan Budget",
+        note_type="note",
+        content_type="text/markdown",
+        file_path="Plan Budget.md",
+        permalink=f"{project_prefix}/plan-budget",
+        created_at=now,
+        updated_at=now,
+        project_id=project_id,
+    )
+    async with db.scoped_session(session_maker) as session:
+        await entity_repository.add(session, plan)
+        await entity_repository.add(session, plan_budget)
+
+    for kwargs in ({"use_search": False}, {"strict": True}, {}):
+        result = await link_resolver.resolve_link("Plan#Budget", **kwargs)
+        assert result is not None, kwargs
+        assert result.id == plan.id, kwargs
+    # The same spelling from a known source note takes the source-relative branch
+    # first, whose permalink gather step carries the same guard.
+    nearby = await link_resolver.resolve_link(
+        "Plan#Budget", source_path="notes/Source.md", use_search=False
+    )
+    assert nearby is not None and nearby.id == plan.id
 
 
 # ============================================================================

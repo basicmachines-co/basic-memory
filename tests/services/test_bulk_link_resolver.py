@@ -343,6 +343,7 @@ async def test_bulk_resolution_routes_cross_project_targets(
                         RelationTargetRequest(link_text)
                         for link_text in (
                             "other project::Cross Project Note",
+                            "other project::Cross Project Note#Decisions",
                             "Other Project/docs/cross-project-note",
                             "missing::Cross Project Note",
                         )
@@ -358,6 +359,8 @@ async def test_bulk_resolution_routes_cross_project_targets(
     assert path_result is not None
     assert explicit_result.id == target.id
     assert path_result.id == target.id
+    # A heading after the qualified note part still routes to that project.
+    assert results["other project::Cross Project Note#Decisions"] == explicit_result
     assert results["missing::Cross Project Note"] is None
 
 
@@ -667,3 +670,79 @@ async def test_heading_split_prefers_a_note_named_with_a_hash(
 
     resolved = results[RelationTargetRequest("C# Notes")]
     assert resolved is not None and resolved.id == hash_note.id
+
+
+@pytest.mark.asyncio
+async def test_a_slug_of_the_fragment_does_not_steal_another_note(
+    entity_repository: EntityRepository,
+    search_service,
+    session_maker,
+    app_config: BasicMemoryConfig,
+    test_project: Project,
+) -> None:
+    """`Plan#Budget` resolves to `Plan`, not to its slug neighbour `Plan Budget` (#135).
+
+    `generate_permalink('Plan#Budget')` is `plan-budget`, the permalink of the
+    unrelated `Plan Budget`, so the derived permalink candidate must not match.
+    """
+    now = datetime.now(timezone.utc)
+    plan = Entity(
+        title="Plan",
+        note_type="note",
+        content_type="text/markdown",
+        file_path="Plan.md",
+        permalink=note_permalink(test_project, "plan", app_config),
+        created_at=now,
+        updated_at=now,
+        project_id=test_project.id,
+    )
+    plan_budget = Entity(
+        title="Plan Budget",
+        note_type="note",
+        content_type="text/markdown",
+        file_path="Plan Budget.md",
+        permalink=note_permalink(test_project, "plan-budget", app_config),
+        created_at=now,
+        updated_at=now,
+        project_id=test_project.id,
+    )
+    async with db.scoped_session(session_maker) as session:
+        await entity_repository.add(session, plan)
+        await entity_repository.add(session, plan_budget)
+
+    request = RelationTargetRequest("Plan#Budget")
+    async with db.scoped_session(session_maker) as session:
+        results = await BulkLinkResolver(entity_repository, app_config).resolve_relation_targets(
+            [request], session=session
+        )
+        bulk_result = results[request]
+        assert bulk_result is not None and bulk_result.id == plan.id
+
+        regular = await LinkResolver(
+            entity_repository, search_service, session_maker, app_config
+        ).resolve_link("Plan#Budget", strict=True, load_relations=False, session=session)
+        assert regular is not None and regular.id == plan.id
+
+
+@pytest.mark.asyncio
+async def test_a_project_separator_in_the_heading_does_not_qualify_the_link(
+    entity_repository: EntityRepository,
+    app_config: BasicMemoryConfig,
+    session_maker,
+    bulk_entities: list[Entity],
+) -> None:
+    """`[[Auth Service#std::vector]]` is a heading, not a project reference (#135).
+
+    Marking the target qualified routed it through a project named 'Auth Service#std',
+    which does not exist, so the relation was dropped until a reindex repaired it.
+    """
+    request = RelationTargetRequest("Auth Service#std::vector")
+
+    async with db.scoped_session(session_maker) as session:
+        results = await BulkLinkResolver(entity_repository, app_config).resolve_relation_targets(
+            [request], session=session
+        )
+
+    bulk_result = results[request]
+    assert bulk_result is not None
+    assert bulk_result.id == bulk_entities[0].id
