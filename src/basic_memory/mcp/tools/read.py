@@ -168,15 +168,13 @@ async def bm_read(
 
     # Trigger: the identifier carries a `#Heading` fragment (#135).
     # Why: `identifier` names the section the way `section` does, but a note may
-    #      genuinely be named with a `#` ('C# Notes'). The literal spelling is asked
-    #      first and wins; a `memory://` URL is a stored permalink, which can never
-    #      contain one, so it never pays for that extra resolve.
+    #      genuinely be named with a `#` ('C# Notes'). A `memory://` URL is also an
+    #      accepted path spelling ('memory://notes/C# Notes.md'), and a file path can
+    #      contain `#`, so the literal spelling is asked first and wins for every
+    #      spelling: the two spellings of one note must agree.
     # Outcome: `applies` decides whether the fragment is the section to read.
-    applies = heading is not None and (
-        is_memory_url
-        or not await _names_a_note_literally(
-            identifier, project, context, source_path, output_format
-        )
+    applies = heading is not None and not await _names_a_note_literally(
+        identifier, project, context, source_path, output_format
     )
     if applies and section is not None and section.strip() != heading:
         raise refusal(
@@ -348,7 +346,7 @@ async def bm_read(
                 resource_client=resource_client,
                 entity_external_id=note.external_id,
                 include_frontmatter=True,
-                section=section,
+                section=effective_section,
             )
             items = extract_checklists(
                 checklist_payload["content"], first_line=checklist_payload.get("start_line", 1)
@@ -425,10 +423,11 @@ async def _names_a_note_literally(
 ) -> bool:
     """Whether the whole identifier spells a note's own name, not `Note#Heading`.
 
-    A note may genuinely be named with a `#` (`C# Notes`), so the literal spelling
-    is asked first. Any other answer than NOT_FOUND is the caller's real one -- an
-    ambiguous title, a project that does not exist -- and re-raises rather than
-    turning into a retry as the note part.
+    A note may genuinely be named with a `#` (`C# Notes`), and every accepted spelling
+    of it -- title, path, and a `memory://` URL, which is a path spelling too -- can
+    carry one, so the literal spelling is asked first for all of them. Any other answer
+    than NOT_FOUND is the caller's real one -- an ambiguous title, a project that does
+    not exist -- and re-raises rather than turning into a retry as the note part.
     """
     try:
         async with open_project_target(

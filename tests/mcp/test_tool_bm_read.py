@@ -253,12 +253,27 @@ async def test_a_heading_the_note_does_not_have_lists_the_available_ones(client,
 
 @pytest.mark.asyncio
 async def test_a_memory_url_fragment_reads_the_heading(client, test_project):
-    """A `memory://` target never probes a literal spelling: a permalink has no '#'."""
+    """The URL reads the heading when no note carries that literal path spelling."""
     await _write(test_project.name, "Weekly", NESTED_NOTE)
 
     by_url = await read_text("memory://notes/Weekly#Architecture", project=test_project.name)
 
     assert "SQLite is the default backend." in by_url
+    assert "Two engineers." not in by_url
+
+
+@pytest.mark.asyncio
+async def test_a_qualified_memory_url_reads_the_heading(client, test_project):
+    """Removing the fragment re-routes the note part, project prefix and all."""
+    await _write(test_project.name, "Project Plan", NESTED_NOTE)
+
+    by_url = await read_text(
+        f"memory://{test_project.name}/notes/Project Plan.md#Architecture",
+        project=test_project.name,
+    )
+
+    assert "SQLite is the default backend." in by_url
+    assert "Full text before embeddings." in by_url
     assert "Two engineers." not in by_url
 
 
@@ -326,6 +341,24 @@ async def test_a_note_named_with_a_hash_reads_whole(client, test_project):
     assert "section" not in payload
     assert "records and unions" in payload["content"]
     assert "two engineers" in payload["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_memory_url_path_reads_a_hash_named_note_whole(client, test_project):
+    """A `memory://` URL is a path spelling, so a `#` note name wins there too (#135).
+
+    The two spellings of one note must agree: `notes/C# Notes.md` reads the note whole,
+    so `memory://notes/C# Notes.md` does too, not note `C` plus heading `Notes.md`.
+    """
+    await _write(test_project.name, "C# Notes", "# C# Notes\n\nrecords and unions\n")
+    whole = await read_json("C# Notes", project=test_project.name)
+
+    by_url = await read_json(f"memory://{whole['file_path']}", project=test_project.name)
+
+    assert by_url["file_path"] == whole["file_path"]
+    assert by_url["content"] == whole["content"]
+    assert "records and unions" in by_url["content"]
+    assert "section" not in by_url
 
 
 @pytest.mark.asyncio
@@ -1192,6 +1225,20 @@ async def test_checklists_only_scopes_to_the_named_section(client, test_project)
     # A section slice carries only the section's own heading tree, so the parent
     # heading outside the slice is not part of the path; `section` names it instead.
     assert [item["headings"] for item in payload["checklist_items"]] == [["Goals"]] * 4
+
+
+@pytest.mark.asyncio
+async def test_a_heading_in_the_identifier_scopes_a_checklist_read(client, test_project):
+    """`checklists_only` counts the section the identifier names, not the whole note."""
+    await _write(test_project.name, "Launch", CHECKLIST_NOTE)
+
+    payload = await read_json("Launch#Goals", project=test_project.name, checklists_only=True)
+
+    assert set(payload) == CHECKLIST_KEYS
+    assert payload["section"] == "Launch/Goals"
+    assert (payload["total"], payload["completed"]) == (4, 1)
+    assert "first notes" not in [item["text"] for item in payload["checklist_items"]]
+    assert "second notes" not in [item["text"] for item in payload["checklist_items"]]
 
 
 @pytest.mark.asyncio

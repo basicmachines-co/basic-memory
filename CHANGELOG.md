@@ -13,7 +13,10 @@ Wikilinks follow: `[[Weekly Meeting#Budget Discussion]]` links the note
 `Weekly Meeting`, so relations and backlinks stay on that note while the fragment
 stays as written in your Markdown and in the target the graph stores. A note
 genuinely named with a `#` still wins, and `[[#Heading]]` same-note links are
-unchanged.
+unchanged. It wins for its path and `memory://` spellings too, so
+`memory://notes/C# Notes.md` reads `C# Notes` whole rather than note `C` at
+heading `Notes.md`. A heading in the identifier scopes a `checklists_only` read
+the same way `section` does.
 
 Not covered: block anchors (`Note#^block-id`) name no note, and the write tools
 (`bm_write`, `bm_edit`, `bm_move`, `bm_delete`) do not take a heading.
