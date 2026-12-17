@@ -338,6 +338,28 @@ async def test_a_line_range_on_a_hash_note_is_not_a_section_conflict(client, tes
     assert text.startswith("Lines 1-1 of ")
 
 
+@pytest.mark.asyncio
+async def test_an_ambiguous_hash_identifier_rereaises_instead_of_retrying(
+    client, test_project, test_files, project_repository, session_maker
+):
+    """Only NOT_FOUND falls back to `Note#Heading`: a real refusal is the answer (#135).
+
+    Two notes titled `Twin#Goals` make the literal spelling ambiguous. If the probe
+    swallowed that, `bm_read("Twin#Goals")` would retry as note `Twin` and quietly read
+    a section the caller never proved.
+    """
+    project_dir = test_files["image"].parent
+    (project_dir / "Twin.md").write_text("# Twin\n\n## Goals\n\nprose nobody linked\n")
+    (project_dir / "first.md").write_text("---\ntitle: Twin#Goals\n---\n\nfirst copy\n")
+    (project_dir / "second.md").write_text("---\ntitle: Twin#Goals\n---\n\nsecond copy\n")
+    await LocalProjectIndexRunner(
+        project_repository=project_repository, session_maker=session_maker
+    ).index_project(test_project.id, force_full=True)
+
+    with pytest.raises(ToolError, match="^AMBIGUOUS:"):
+        await bm_read("Twin#Goals", project=test_project.name)
+
+
 # --- Metadata only ---
 
 
