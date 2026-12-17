@@ -157,6 +157,13 @@ await bm_observations(
   projector's `generated` and `bm` frontmatter), so a note you named `index.md` still
   appears. Pass `include_system=True` to `bm_recent` (or `include_system=true` to
   `GET /v2/projects/{id}/memory/recent`) to list them as before.
+- **Schemas can require Markdown headings.** A schema's `settings.sections` lists
+  headings a note must contain, and each listed name must appear at least once
+  anywhere in the note body. Nested and repeated headings count, and level and order
+  are free. A missing heading is a warning in `warn` mode and an error in `strict`
+  mode, reported through the same `warnings`/`errors` that `bm_schema_validate` and
+  `bm schema validate` already show. Headings inside fenced code do not count, and
+  matching is exact and case-sensitive (#547).
 
 ## v1.1.0 (2026-12-06)
 
