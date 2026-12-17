@@ -47,6 +47,13 @@ or `max_tokens`. Line numbers count the whole file, frontmatter included, so
 they match `cat -n`. A partial read says which lines it returned and where to
 continue.
 
+A heading can also ride in the identifier: `plans/launch-plan.md#Decisions` reads
+that section, as does `memory://main/plans/launch-plan.md#Budget%20Discussion`
+with its percent-encoded fragment. The heading rules are `section`'s: child
+subsections come along, and `Decisions[1]` picks the second one. A note genuinely
+named with a `#` (`C# Notes`) is read whole instead, so name the section with
+`section` when that is what you meant.
+
 `include_content=false` returns only the title, paths, checksum and
 `updated_at`. The checksum is the `expected_checksum` that bm_write, bm_edit,
 bm_move and bm_delete take to guard a change.
@@ -102,6 +109,13 @@ bm_read(identifier="plans/launch-plan.md", project="demo")
 #   ...
 
 bm_read(identifier="plans/launch-plan.md", section="Decisions", project="demo")
+# → Lines 15-18 of 21 (document, including frontmatter); next: start_line=19, end_line=21
+#   15: ## Decisions
+#   16:
+#   17: - [decision] one PR per tool group
+#   18:
+
+bm_read(identifier="plans/launch-plan.md#Decisions", project="demo")
 # → Lines 15-18 of 21 (document, including frontmatter); next: start_line=19, end_line=21
 #   15: ## Decisions
 #   16:

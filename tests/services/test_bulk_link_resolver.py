@@ -572,3 +572,98 @@ async def test_bulk_resolution_matches_regular_for_markdown_paths_that_slug_alik
             bulk_result = bulk_results[RelationTargetRequest(link_text)]
             assert regular_result is not None and regular_result.id == entity.id, link_text
             assert bulk_result is not None and bulk_result.id == entity.id, link_text
+
+
+@pytest.mark.asyncio
+async def test_heading_fragment_resolves_to_its_note(
+    entity_repository: EntityRepository,
+    search_service,
+    session_maker,
+    app_config: BasicMemoryConfig,
+    bulk_entities: list[Entity],
+) -> None:
+    """`[[Note#Heading]]` points at the note; the fragment is authored navigation (#135).
+
+    Both resolvers agree on the spelling. A path target keeps carrying its fragment
+    and still resolves the file it names, and a block anchor names nothing.
+    """
+    auth_service = bulk_entities[0]
+    fragments = {
+        "components/Auth Service.md#Budget Discussion": auth_service.id,
+        "Auth Service#Budget Discussion": auth_service.id,
+        "./components/Auth Service.md#Budget": auth_service.id,
+        "Auth Service#^block-id": None,
+        "Missing Note#Heading": None,
+    }
+    requests = [
+        RelationTargetRequest(
+            link_text, source_path="Source.md" if link_text.startswith("./") else None
+        )
+        for link_text in fragments
+    ]
+
+    bulk_resolver = BulkLinkResolver(entity_repository, app_config)
+    regular_resolver = LinkResolver(entity_repository, search_service, session_maker, app_config)
+
+    async with db.scoped_session(session_maker) as session:
+        bulk_results = await bulk_resolver.resolve_relation_targets(requests, session=session)
+        for request in requests:
+            expected_id = fragments[request.link_text]
+            bulk_result = bulk_results[request]
+            assert (bulk_result.id if bulk_result else None) == expected_id, request.link_text
+            regular_result = await regular_resolver.resolve_link(
+                request.link_text,
+                strict=True,
+                source_path=request.source_path,
+                load_relations=False,
+                session=session,
+            )
+            assert (regular_result.id if regular_result else None) == expected_id, request.link_text
+
+
+@pytest.mark.asyncio
+async def test_heading_split_prefers_a_note_named_with_a_hash(
+    entity_repository: EntityRepository,
+    session_maker,
+    app_config: BasicMemoryConfig,
+    test_project: Project,
+) -> None:
+    """A note genuinely named with a '#' wins over reading it as note plus heading (#135).
+
+    The literal spelling is looked up first, so `C# Notes` is that note even though
+    its first '#' could have been read as the start of a heading.
+    """
+    now = datetime.now(timezone.utc)
+    hash_note = Entity(
+        title="C# Notes",
+        note_type="note",
+        content_type="text/markdown",
+        file_path="C# Notes.md",
+        permalink=note_permalink(test_project, "c-notes", app_config),
+        created_at=now,
+        updated_at=now,
+        project_id=test_project.id,
+    )
+    single_letter_note = Entity(
+        title="C",
+        note_type="note",
+        content_type="text/markdown",
+        file_path="C.md",
+        permalink=note_permalink(test_project, "c", app_config),
+        created_at=now,
+        updated_at=now,
+        project_id=test_project.id,
+    )
+    async with db.scoped_session(session_maker) as session:
+        await entity_repository.add(session, hash_note)
+        await entity_repository.add(session, single_letter_note)
+
+    resolver = BulkLinkResolver(entity_repository, app_config)
+
+    async with db.scoped_session(session_maker) as session:
+        results = await resolver.resolve_relation_targets(
+            [RelationTargetRequest("C# Notes")], session=session
+        )
+
+    resolved = results[RelationTargetRequest("C# Notes")]
+    assert resolved is not None and resolved.id == hash_note.id

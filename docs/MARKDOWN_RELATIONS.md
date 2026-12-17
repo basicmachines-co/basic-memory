@@ -25,6 +25,13 @@ Wikilinks spelled as explicit paths follow the same rule: `[[../guides/Getting
 Started.md]]` and `[[./same.md]]` resolve relative to the note and only to that
 exact file. Other wikilinks keep their title, permalink, and alias resolution.
 
+A wikilink may also carry a heading: `[[Weekly Meeting#Budget Discussion]]` links
+the note `Weekly Meeting`. The fragment stays as written in the note's Markdown and
+in the target text the graph stores, and resolution drops it, so relations and
+backlinks stay on the note. A note genuinely named with a `#` wins over that split:
+`[[C# Notes]]` links that note. `[[#Heading]]` same-note links and `#^block-id`
+anchors are unchanged and point at no other note.
+
 External URLs, `mailto:` and `file:` links, fragment-only links, paths that escape
 the project, images, and links inside code do not create relations. Wikilinks count
 as fragment-only when their body starts with `#`: `[[#Heading]]`, `[[#^block-id]]`

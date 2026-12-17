@@ -1,7 +1,7 @@
 """Bulk exact link resolution for project relation repair."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 import uuid as uuid_mod
@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from basic_memory.config import BasicMemoryConfig
 from basic_memory.indexing.models import RelationTargetRequest
+from basic_memory.markdown.note_fragments import split_heading_fragment
 from basic_memory.markdown.path_links import is_path_target, resolve_project_path
 from basic_memory.models import Project
 from basic_memory.repository.entity_repository import EntityRepository
@@ -73,6 +74,18 @@ class RelationTargetReference:
         if not project_prefix or not remainder:
             return None, self.identifier
         return project_prefix, remainder
+
+    def without_heading_fragment(self) -> "RelationTargetReference | None":
+        """The same target with its ``#Heading`` fragment dropped, or None when it has none.
+
+        The fragment is authored navigation; the note part is the identity an edge
+        points at (#135). Everything routing reads -- the original spelling, the
+        explicitness mark, the source path -- stays as the author's.
+        """
+        note, heading = split_heading_fragment(self.identifier)
+        if heading is None:
+            return None
+        return replace(self, identifier=note)
 
 
 # --- Snapshot indexes ---
@@ -287,7 +300,20 @@ class BulkLinkResolutionSnapshot:
     workspace_permalink: str | None
 
     def resolve(self, target: RelationTargetReference) -> LinkTargetIdentity | None:
-        """Resolve one parsed target without additional I/O."""
+        """Resolve one parsed target without additional I/O.
+
+        The literal spelling goes first, so a note genuinely named ``C# Notes``
+        wins; only then does a ``#Heading`` fragment (#135) fall back to the note
+        part, which is the identity the edge points at.
+        """
+        identity = self._resolve_identity(target)
+        if identity is not None:
+            return identity
+        note_target = target.without_heading_fragment()
+        return self._resolve_identity(note_target) if note_target is not None else None
+
+    def _resolve_identity(self, target: RelationTargetReference) -> LinkTargetIdentity | None:
+        """Resolve one parsed target's own spelling against the snapshot indexes."""
         current_index = self.entity_indexes[self.current_project_id]
 
         # Path targets are file identities relative to their source note, never

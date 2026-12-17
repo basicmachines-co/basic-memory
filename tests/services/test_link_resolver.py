@@ -1286,6 +1286,63 @@ async def test_resolve_link_non_uuid_falls_through(link_resolver, test_entities,
 
 
 # ============================================================================
+# Heading fragments in link text (#135)
+# ============================================================================
+
+
+@pytest.mark.asyncio
+async def test_resolve_link_resolves_the_note_a_heading_fragment_names(
+    link_resolver, test_entities, project_prefix
+):
+    """`[[Note#Heading]]` resolves the note; the fragment is authored navigation."""
+    auth_service = test_entities[2]
+    for kwargs in ({"use_search": False}, {"strict": True}, {}):
+        result = await link_resolver.resolve_link("Auth Service#Budget Discussion", **kwargs)
+        assert result is not None, kwargs
+        assert result.id == auth_service.id, kwargs
+        assert result.permalink == f"{project_prefix}/components/auth-service", kwargs
+
+
+@pytest.mark.asyncio
+async def test_resolve_link_keeps_a_note_named_with_a_hash(
+    entity_repository, session_maker, link_resolver
+):
+    """A note genuinely named with a '#' wins: the literal spelling is tried first."""
+    now = datetime.now(timezone.utc)
+    project_id = entity_repository.project_id
+    assert project_id is not None
+    hash_note = EntityModel(
+        title="C# Notes",
+        note_type="note",
+        content_type="text/markdown",
+        file_path="C# Notes.md",
+        permalink="c-notes",
+        created_at=now,
+        updated_at=now,
+        project_id=project_id,
+    )
+    async with db.scoped_session(session_maker) as session:
+        await entity_repository.add(session, hash_note)
+
+    result = await link_resolver.resolve_link("C# Notes")
+
+    assert result is not None and result.id == hash_note.id
+
+
+@pytest.mark.asyncio
+async def test_resolve_link_leaves_a_block_anchor_and_a_plain_link_alone(
+    link_resolver, test_entities
+):
+    """A block anchor is not split, and a target without a fragment is unchanged."""
+    # Without a fragment the whole spelling is one target, so it stays unresolved
+    # rather than becoming the note before the '^'.
+    assert await link_resolver.resolve_link("Auth Service#^budget-total", use_search=False) is None
+
+    plain = await link_resolver.resolve_link("Auth Service")
+    assert plain is not None and plain.id == test_entities[2].id
+
+
+# ============================================================================
 # Fuzzy search best-match selection tests (#640)
 # ============================================================================
 

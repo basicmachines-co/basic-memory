@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.config import BasicMemoryConfig
+from basic_memory.markdown.note_fragments import split_heading_fragment
 from basic_memory.markdown.path_links import is_path_target, resolve_project_path
 from basic_memory.models import Entity, Project
 from basic_memory.repository.entity_repository import EntityRepository
@@ -339,7 +340,55 @@ class LinkResolver:
         logger.trace(f"Resolving link: {link_text} (source: {source_path})")
 
         # Clean link text and extract any alias
-        clean_text, alias = self._normalize_link_text(link_text)
+        clean_text, _ = self._normalize_link_text(link_text)
+        note_text, heading = split_heading_fragment(clean_text)
+        if heading is None:
+            return await self._resolve_link_text(
+                clean_text,
+                use_search=use_search,
+                strict=strict,
+                source_path=source_path,
+                load_relations=load_relations,
+                session=session,
+            )
+
+        # Trigger: the link carries a `#Heading` fragment (#135).
+        # Why: the fragment is authored navigation, not part of the note's identity.
+        #   The literal spelling is tried first so a note genuinely named 'C# Notes'
+        #   wins, and that attempt never searches: a '#Heading' string must not
+        #   fuzzy-match an unrelated note.
+        # Outcome: a literal miss retries the note part, the identity the edge points
+        #   at, with the caller's own search setting.
+        literal = await self._resolve_link_text(
+            clean_text,
+            use_search=False,
+            strict=strict,
+            source_path=source_path,
+            load_relations=load_relations,
+            session=session,
+        )
+        if literal is not None:
+            return literal
+        return await self._resolve_link_text(
+            note_text,
+            use_search=use_search,
+            strict=strict,
+            source_path=source_path,
+            load_relations=load_relations,
+            session=session,
+        )
+
+    async def _resolve_link_text(
+        self,
+        clean_text: str,
+        *,
+        use_search: bool,
+        strict: bool,
+        source_path: Optional[str],
+        load_relations: bool,
+        session: AsyncSession | None,
+    ) -> Optional[Entity]:
+        """Resolve one already-normalized link target (see :meth:`resolve_link`)."""
         if is_path_target(clean_text):
             return await self._resolve_path_target(
                 clean_text, source_path, load_relations=load_relations, session=session
