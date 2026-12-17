@@ -363,6 +363,10 @@ the write would leave behind:
   enforce, so it cannot block writes of its type. If it sets `enforce_on_write: true`, or its
   `enforce_on_write` value is not a boolean, the parse error comes back as a 400 on the next
   write instead, so a typo in an enforcing schema cannot silently switch enforcement off.
+- **A note's own inline `schema:` is advisory** unless it sets `enforce_on_write: true`. When
+  it cannot be parsed it is skipped and the note is still judged by its `type:`'s schema note,
+  so a typo in an inline schema cannot neutralise an enforcing type schema; an inline
+  `enforce_on_write: true` — or a non-boolean value — fails closed as a 400 instead.
 - **Retyping is not a way out.** A write that removes or switches `type:`/`schema:` is
   still judged by the schema that governed the note before, so fix the note in that write
   (or delete it).

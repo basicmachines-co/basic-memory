@@ -415,6 +415,49 @@ async def test_a_schema_note_that_cannot_be_parsed_does_not_block_writes(
     assert rewritten.status_code == 200, rewritten.text
 
 
+# --- An advisory inline schema that cannot be parsed ---
+
+
+@pytest.mark.asyncio
+async def test_an_advisory_inline_schema_that_cannot_be_parsed_does_not_block_the_write(
+    mcp_server: Any,
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    # An inline schema is the note's own rule and stays advisory unless it opts in, so a
+    # typo in its settings must not refuse the write. bm_schema_validate still reports it.
+    written = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content="\n".join(
+            [
+                "---",
+                "type: Pilot",
+                "schema:",
+                "  name: string",
+                "settings:",
+                "  validation: banana",
+                "---",
+                "",
+                "A pilot note.",
+            ]
+        ),
+    )
+    assert written.status_code == 200, written.text
+    assert Path(test_project.path, PILOT_NOTE).exists()
+
+    async with Client(mcp_server) as mcp_client:
+        with pytest.raises(ToolError) as error:
+            await mcp_client.call_tool(
+                "bm_schema_validate",
+                {"identifier": "notes/Pilot One.md", "project": test_project.name},
+            )
+
+    assert "settings.validation" in str(error.value)
+
+
 # --- An enforcing schema that cannot be parsed fails closed ---
 
 

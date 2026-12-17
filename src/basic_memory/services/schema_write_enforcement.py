@@ -227,6 +227,10 @@ def _search_fn(
 
     Mirrors the validation router: only a query that repeats the note's own schema
     reference may also match a schema note by title or permalink.
+
+    Only the oldest match is a candidate, because that is the schema the router would
+    judge with. A later duplicate is not consulted: if it cannot be parsed it must not
+    refuse a write the winning schema accepts.
     """
 
     async def search(query: str) -> list[SchemaCandidate[SchemaSource]]:
@@ -235,11 +239,12 @@ def _search_fn(
             query,
             allow_reference_match=isinstance(schema_ref, str) and query == schema_ref,
         )
-        return [
-            SchemaCandidate(coverage.schema_frontmatters[entity.external_id], entity)
-            for entity in candidates
-            if _defines_a_schema(coverage.schema_frontmatters[entity.external_id])
-        ]
+        if not candidates:
+            return []
+        frontmatter = coverage.schema_frontmatters[candidates[0].external_id]
+        if not _defines_a_schema(frontmatter):
+            return []
+        return [SchemaCandidate(frontmatter, candidates[0])]
 
     return search
 

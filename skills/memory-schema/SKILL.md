@@ -132,6 +132,11 @@ exactly the same writes, and `bm_schema_validate` reports its findings as warnin
 (`Valid: 1 | Warnings: 1`) rather than errors. This example uses `strict` so the report
 below shows the same problem as an error.
 
+**A note's own inline `schema:` is advisory** unless it sets `enforce_on_write: true`. If it
+cannot be parsed it is skipped and the note is still judged by its `type:`'s schema note, so a
+typo in an inline schema cannot switch enforcement off; an inline `enforce_on_write: true` —
+or a non-boolean value — fails closed as a 400 instead.
+
 **Existing notes are not touched.** Tightening a schema leaves notes as they are: they
 still read and search normally. The rule applies to the **next** write:
 

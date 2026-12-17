@@ -493,6 +493,34 @@ class TestSchemaFrontmatterSource:
             await _reject(_frontmatter(), schema_entities=schema_entities)
 
     @pytest.mark.asyncio
+    async def test_a_later_duplicate_schema_is_not_consulted(self):
+        # The router judges with the oldest match, so a newer duplicate that cannot be
+        # parsed must not refuse a write the winning schema accepts.
+        winning = _schema_entity(
+            external_id="schema-1",
+            file_path="schema/Pilot.md",
+            permalink="schema/pilot",
+            schema={"status": "string"},
+            settings={"enforce_on_write": True},
+        )
+        duplicate = _schema_entity(
+            external_id="schema-2",
+            title="Pilot copy",
+            file_path="schema/Pilot copy.md",
+            permalink="schema/pilot-copy",
+            entity_metadata={
+                "type": "schema",
+                "entity": "Pilot",
+                "settings": {"enforce_on_write": True},
+            },
+        )
+
+        await _reject(
+            _frontmatter("status: draft"),
+            schema_entities=[winning, duplicate],
+        )
+
+    @pytest.mark.asyncio
     async def test_schema_note_without_a_schema_dict_and_no_enforcement_is_skipped(self):
         schema_entities = [
             _schema_entity(

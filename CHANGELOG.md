@@ -37,6 +37,10 @@ field to the schema:
   version, file bytes and the project's journal head were unchanged.
 - One edit that added the paragraph **and** `owner: sam` succeeded, so the way out is always
   a single write that leaves the whole note valid.
+- A note's own inline `schema:` is advisory unless it sets `enforce_on_write: true`: if it
+  cannot be parsed it is skipped, and the note is still judged by its `type:`'s schema note,
+  so a typo in an inline schema cannot neutralise an enforcing type schema. An inline
+  `enforce_on_write: true` — or a non-boolean value — fails closed as a 400.
 
 A write that removes or switches `type:`/`schema:` is still judged by the schema that governed
 the note before, so retyping does not bypass enforcement: fix the note in that same write, or
