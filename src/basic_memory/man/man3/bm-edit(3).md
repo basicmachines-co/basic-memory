@@ -46,6 +46,11 @@ After a timeout or conflict, read the note again. Check whether the edit
 already landed before applying it with a fresh checksum. Repeating an append
 or prepend can duplicate text.
 
+When the server sets `require_note_checksum`, an edit without
+`expected_checksum` is refused with `CHECKSUM_REQUIRED` (HTTP 428) and nothing
+changes. Read the note with `include_content=false`, reconcile, then retry with
+its checksum.
+
 ## PARAMETERS
 
 - **identifier** (string, required) — The note or file: a file path ('notes/plan.md'), permalink, memory:// URL, exact title, or external id.

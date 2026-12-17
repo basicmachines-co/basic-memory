@@ -1202,3 +1202,31 @@ def test_openapi_exposes_only_canonical_project_routes(app: FastAPI):
     assert not [path for path in paths if path.startswith("/proxy")]
     # QUERY cannot be described by OpenAPI, so resolve stays out of the schema.
     assert "/v2/projects/resolve" not in paths
+
+
+@pytest.mark.asyncio
+async def test_projects_report_the_checksum_policy(
+    client: AsyncClient, test_project: Project, v2_projects_url, app_config
+):
+    """The project listing and the single-project read both carry the server policy.
+
+    The cross-project mover reads it from the source project before it copies a note,
+    so both builders must fill it.
+    """
+    response = await client.get(f"{v2_projects_url}/")
+    assert response.status_code == 200
+    listed = {p["name"]: p for p in response.json()["projects"]}
+    assert listed[test_project.name]["require_note_checksum"] is False
+
+    response = await client.get(f"{v2_projects_url}/{test_project.external_id}")
+    assert response.status_code == 200
+    assert response.json()["require_note_checksum"] is False
+
+    app_config.require_note_checksum = True
+
+    response = await client.get(f"{v2_projects_url}/")
+    listed = {p["name"]: p for p in response.json()["projects"]}
+    assert listed[test_project.name]["require_note_checksum"] is True
+
+    response = await client.get(f"{v2_projects_url}/{test_project.external_id}")
+    assert response.json()["require_note_checksum"] is True

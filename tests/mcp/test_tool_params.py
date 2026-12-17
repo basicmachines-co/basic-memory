@@ -279,3 +279,18 @@ def test_next_call_repeats_the_arguments_and_advances_the_page():
 
 def test_next_call_on_the_last_page_is_none():
     assert Pagination(page=4, page_size=5, has_more=False).next_call("bm_list", {}) is None
+
+
+def test_refusal_json_payload_for_a_required_checksum():
+    """CHECKSUM_REQUIRED is a refusal code, so it serializes like the others."""
+    error = refusal(
+        "CHECKSUM_REQUIRED",
+        "This server requires expected_checksum for changes to existing notes.",
+        try_instead="bm_read(identifier='plan', include_content=False)",
+        output_format="json",
+    )
+    assert json.loads(str(error)) == {
+        "error": "CHECKSUM_REQUIRED",
+        "message": "This server requires expected_checksum for changes to existing notes.",
+        "try_instead": "bm_read(identifier='plan', include_content=False)",
+    }

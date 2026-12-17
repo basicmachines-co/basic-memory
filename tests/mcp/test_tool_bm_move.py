@@ -412,3 +412,52 @@ def test_workspace_qualified_destination_drops_the_whole_prefix(destination, rel
     )
 
     assert move_module._project_relative_destination(target, destination, "text") == relative
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_an_unpinned_move(client, test_project, app_config):
+    """A move needs the revision the caller read, and the note stays put without it."""
+    created = await _note(test_project.name)
+    app_config.require_note_checksum = True
+
+    with pytest.raises(ToolError) as refused:
+        await bm_move(
+            identifier="notes/plan.md",
+            destination="notes/moved.md",
+            project=test_project.name,
+        )
+    assert "CHECKSUM_REQUIRED" in str(refused.value)
+    assert "Body" in await bm_read("notes/plan.md", project=test_project.name)
+
+    moved = await move_json(
+        identifier="notes/plan.md",
+        destination="notes/moved.md",
+        expected_checksum=created["checksum"],
+        project=test_project.name,
+    )
+    assert moved["action"] == "moved"
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_a_directory_move_and_lists_its_notes(
+    client, test_project, app_config
+):
+    """A directory has no single revision, so the refusal points at its notes."""
+    await bm_write(
+        identifier="drafts/a.md", content="A", output_format="json", project=test_project.name
+    )
+    app_config.require_note_checksum = True
+
+    with pytest.raises(ToolError) as refused:
+        await bm_move(
+            path="drafts",
+            destination="archive/drafts/",
+            project=test_project.name,
+        )
+
+    message = str(refused.value)
+    assert message.startswith("CHECKSUM_REQUIRED")
+    assert "bm_list(path='drafts'" in message
+    assert "bm_read(identifier=" not in message
+    # The directory is intact: nothing moved while the server refused the bulk change.
+    assert "A" in await bm_read("drafts/a.md", project=test_project.name)

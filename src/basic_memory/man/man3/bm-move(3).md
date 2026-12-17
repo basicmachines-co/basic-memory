@@ -38,6 +38,12 @@ folder, and the result names it.
 Pass `expected_checksum` (from bm_read) to move a note only if it is still the
 revision you read.
 
+When the server sets `require_note_checksum`, a note move without
+`expected_checksum` and any directory move are refused with `CHECKSUM_REQUIRED`
+(HTTP 428), and nothing moves. A directory carries no single pin, so move its
+notes one at a time, each with the checksum you read. A cross-project move is
+checked against the source project's policy before the copy is written.
+
 `destination_project` moves into another project; `destination` is then a path
 in that project. The note is written there and then deleted here, so it is a
 new note: it gets a new id, a permalink for its new path, and its own version
