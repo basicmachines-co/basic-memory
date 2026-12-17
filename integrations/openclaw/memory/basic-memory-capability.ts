@@ -30,13 +30,9 @@ export const MEMORY_PROVIDER_ID = "openclaw-basic-memory"
 
 // Agent tools this plugin registers that Active Memory may use for deep
 // recall, and that the pre-compaction flush may use to look before writing.
-export const RECALL_TOOL_NAMES = [
-  "search_notes",
-  "read_note",
-  "build_context",
-] as const
-const FLUSH_PERSISTENCE_TOOL_NAMES = ["write_note", "edit_note"] as const
-const FLUSH_LOOKUP_TOOL_NAMES = ["search_notes", "read_note"] as const
+export const RECALL_TOOL_NAMES = ["bm_search", "bm_read", "bm_context"] as const
+const FLUSH_PERSISTENCE_TOOL_NAMES = ["bm_write", "bm_edit"] as const
+const FLUSH_LOOKUP_TOOL_NAMES = ["bm_search", "bm_read"] as const
 
 const DEFAULT_MAX_RESULTS = 10
 const MAX_EXCERPT_CHARS = 700
@@ -96,7 +92,7 @@ function sliceLines(
  * context.assertCurrent() is also called before and after each BM request so
  * a revoked caller is refused rather than served. Every note in the project
  * is visible to every caller, which matches what the plugin's own
- * search_notes and read_note tools already expose.
+ * bm_search and bm_read tools already expose.
  */
 export function openBasicMemoryReader(
   client: BmClient,
@@ -201,14 +197,14 @@ export function openBasicMemoryReader(
 const FLUSH_PROMPT = [
   "Pre-compaction memory flush.",
   "Save durable facts, decisions and open tasks from this session to Basic Memory.",
-  "Use search_notes or read_note first to find an existing note, then edit_note to update it;",
-  "use write_note only for a new topic.",
+  "Use bm_search or bm_read first to find an existing note, then bm_edit to update it;",
+  "use bm_write only for a new topic.",
   `If nothing is worth saving, reply with ${SILENT_REPLY_TOKEN}.`,
 ].join(" ")
 
 const FLUSH_SYSTEM_PROMPT = [
   "Pre-compaction memory flush turn.",
-  "The session is near auto-compaction; capture durable memories in Basic Memory with write_note or edit_note.",
+  "The session is near auto-compaction; capture durable memories in Basic Memory with bm_write or bm_edit.",
   `You may reply, but usually ${SILENT_REPLY_TOKEN} is correct.`,
 ].join(" ")
 
@@ -231,11 +227,11 @@ const resolveFlushPlan: MemoryProviderFlushPlanResolver = () => ({
  * agent's guidance on the Basic Memory tools.
  */
 function buildPromptSection(params: { availableTools: Set<string> }): string[] {
-  if (!params.availableTools.has("search_notes")) return []
+  if (!params.availableTools.has("bm_search")) return []
   return [
     "## Basic Memory",
     "Long-term memory lives in Basic Memory, a knowledge graph of Markdown notes.",
-    "Before answering questions about prior work, decisions, people or preferences, search it with search_notes and read the best match with read_note.",
+    "Before answering questions about prior work, decisions, people or preferences, search it with bm_search and read the best match with bm_read.",
     "Earlier conversations are saved automatically in daily conversation notes.",
     "memory_search and memory_get cover only the workspace MEMORY.md and memory/ files, not Basic Memory.",
   ]

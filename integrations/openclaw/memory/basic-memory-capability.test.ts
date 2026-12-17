@@ -209,20 +209,20 @@ describe("Basic Memory memory capability", () => {
     const capability = buildBasicMemoryCapability(client as unknown as BmClient)
 
     expect(capability.recallToolNames).toEqual([
-      "search_notes",
-      "read_note",
-      "build_context",
+      "bm_search",
+      "bm_read",
+      "bm_context",
     ])
 
     const plan = capability.providerFlushPlanResolver?.({})
     expect(plan).toMatchObject({
-      persistenceToolNames: ["write_note", "edit_note"],
-      lookupToolNames: ["search_notes", "read_note"],
+      persistenceToolNames: ["bm_write", "bm_edit"],
+      lookupToolNames: ["bm_search", "bm_read"],
     })
     expect(plan && "relativePath" in plan).toBe(false)
 
     expect(
-      capability.promptBuilder?.({ availableTools: new Set(["search_notes"]) }),
+      capability.promptBuilder?.({ availableTools: new Set(["bm_search"]) }),
     ).toContain("## Basic Memory")
     expect(
       capability.promptBuilder?.({

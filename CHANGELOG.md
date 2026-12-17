@@ -292,6 +292,66 @@ await bm_observations(
 )
 ```
 
+### OpenClaw plugin speaks the 1.0 tool names
+
+The OpenClaw plugin (`@basicmemory/openclaw-basic-memory` 2.0.0) registers the
+Basic Memory tool set instead of its own pre-1.0 wrappers. The tool names and
+arguments are now the server's: the plugin generates `tools/contract.generated.ts`
+from a real `bm mcp` `tools/list` (`just fetch-contract`), registers those 15
+tools, and forwards each call unchanged. There are no aliases, so a prompt or
+skill that calls an old name gets "tool not found" rather than a silent
+translation.
+
+| Before | After | Argument change |
+|--------|-------|-----------------|
+| `search_notes` | `bm_search` | `query` is optional; `project_id` → `project` |
+| `read_note` | `bm_read` | `include_frontmatter` now defaults to `true` |
+| `write_note` | `bm_write` | `folder` → `directory`, `project_id` → `project` |
+| `edit_note` | `bm_edit` | `operation` → `command`; adds `expected_checksum`, `replace_subsections`, `set_metadata` |
+| `delete_note` | `bm_delete` | — |
+| `move_note` | `bm_move` | `newFolder` → `destination` |
+| `build_context` | `bm_context` | `url` → `identifier`; adds `since`, `all_time`, `max_related`, `compact` |
+| `list_memory_projects` | `bm_project_list` | — |
+| `schema_validate` | `bm_schema_validate` | `noteType` → `note_type` |
+| `schema_infer` | `bm_schema_infer` | `noteType` → `note_type` |
+| `schema_diff` | `bm_schema_diff` | `noteType` → `note_type` |
+| `recent_activity` | `bm_recent` | — (was only reachable through the skills) |
+| `list_directory` | `bm_list` | `path`, `glob`, `sort`, `page`, `page_size` (`depth` moved to `bm_find`) |
+| — | `bm_find`, `bm_observations` | new |
+
+`list_workspaces` stays as the plugin's one non-`bm_` tool: it lists the
+workspaces represented by `bm_project_list`, since Basic Memory has no
+workspace-listing tool of its own. `bm_project_list` itself takes no workspace
+filter, so the plugin's old client-side one is gone; read `workspace_name` /
+`workspace_slug` off the listing, or call `list_workspaces`. `bm_project_create`,
+`bm_project_delete`, `bm_man`, `bm_graph` and `bm_changes` are not registered.
+
+The bundled skills grow from 13 to 17: `memory-capture`, `memory-continue`,
+`memory-curate` and `memory-quest` now ship with the plugin, because the tools
+they call are registered. `memory-agents` (Cloud-only agent tools) and
+`memory-doctor` (needs a `bm` shell) stay out, and are now dropped when the
+skills are packaged, so the copied skills, the manifest and the slash commands
+all list the same 17.
+
+What an agent sees at call time also changes with the contract:
+
+- `project` is optional on every tool that declares it. The plugin's configured
+  project is the default; the registered schema drops only `project` from the
+  server's `required` list, so the host no longer rejects a call that means to
+  use the configured project.
+- `output_format: "text"` is forwarded as asked, and text results — including
+  the image and document blocks `bm_read` returns — reach the agent instead of
+  failing as a missing structured payload.
+- A refused write keeps its structured details: `note_already_exists` and
+  `note_revision_conflict` with the server's message and current checksum,
+  instead of a generic `bm_write_failed`.
+- A sliced `bm_read` carries its line window and its `start_line=` continuation
+  in the text, and a `lines` search shows the matching lines and each hit's
+  project.
+- A hit from a multi-project `bm_search` names its project and a
+  project-relative path, with the `bm_read` call that continues it, so two
+  projects holding the same note name are both readable.
+
 ### See what each note is about before you read it
 
 A note can carry an author-written `summary` in its frontmatter. `bm_context`

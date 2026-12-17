@@ -1,18 +1,14 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test"
 import { execFile } from "node:child_process"
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises"
+import { existsSync } from "node:fs"
+import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { homedir, tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { promisify } from "node:util"
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry"
 import { BmClient } from "../bm-client.ts"
-import { registerProjectListTool } from "../tools/list-memory-projects.ts"
-import { registerReadTool } from "../tools/read-note.ts"
-import { registerSchemaDiffTool } from "../tools/schema-diff.ts"
-import { registerSchemaInferTool } from "../tools/schema-infer.ts"
-import { registerSchemaValidateTool } from "../tools/schema-validate.ts"
-import { registerWriteTool } from "../tools/write-note.ts"
+import { registerBmTools } from "../tools/register.ts"
 
 const RUN_INTEGRATION = process.env.BM_INTEGRATION === "1"
 const BM_BIN = resolveCommand(process.env.BM_BIN ?? "./scripts/bm-local.sh")
@@ -256,7 +252,7 @@ if (!RUN_INTEGRATION) {
     })
 
     it("round-trips Memory Quest fields through the OpenClaw tools", async () => {
-      const { client, projectName } = getHarness()
+      const { client, projectName, projectPath } = getHarness()
       type ToolResult = {
         content: Array<{ type: "text"; text: string }>
         details: Record<string, any>
@@ -270,9 +266,7 @@ if (!RUN_INTEGRATION) {
           tools.set(tool.name, tool.execute)
         },
       } as unknown as OpenClawPluginApi
-      registerProjectListTool(api, client)
-      registerWriteTool(api, client)
-      registerReadTool(api, client)
+      registerBmTools(api, client)
       const call = (name: string, params: Record<string, unknown>) => {
         const execute = tools.get(name)
         if (!execute) throw new Error(`tool ${name} was not registered`)
@@ -280,7 +274,7 @@ if (!RUN_INTEGRATION) {
       }
 
       // list_memory_projects keeps the routing fields the skill selects on.
-      const listed = await call("list_memory_projects", {})
+      const listed = await call("bm_project_list", {})
       const project = listed.details.projects.find(
         (item: { name: string }) => item.name === projectName,
       )
@@ -292,9 +286,9 @@ if (!RUN_INTEGRATION) {
       const writeArgs = {
         title: "Memory Master",
         content: "Memory Master body.",
-        folder: "memory-quest",
+        directory: "memory-quest",
         note_type: "memory_master",
-        project_id: project.external_id,
+        project: project.external_id,
         metadata: {
           memory_quest_code: "MQ-TEST-0000-0001",
           memory_quest_guidance: "active",
@@ -302,28 +296,26 @@ if (!RUN_INTEGRATION) {
         overwrite: false,
       }
 
-      // Files materialize asynchronously; the accepted note (what read_note
+      // Files materialize asynchronously; the accepted note (what bm_read
       // returns) is the canonical state these assertions check.
       const readBack = () =>
-        call("read_note", {
+        call("bm_read", {
           identifier: "memory-quest/memory-master",
-          project_id: project.external_id,
+          project: project.external_id,
           include_frontmatter: true,
         })
 
-      const created = await call("write_note", writeArgs)
+      const created = await call("bm_write", writeArgs)
       expect(created.details.error).toBeUndefined()
 
-      // overwrite=false refuses a second write instead of replacing the note.
-      const refused = await call("write_note", writeArgs)
-      expect(refused.details.error).toBe("note_already_exists")
-      // Since #1838 the agent sees bm_write's own refusal text, not the
-      // plugin's fallback message.
-      expect(refused.content[0].text).toContain(
-        "A note already exists at 'memory-quest/Memory Master.md'. Nothing was written.",
-      )
+      // overwrite=false with unchanged content is a no-op the server reports,
+      // not an error: bm_write answers `unchanged` and leaves the note alone.
+      const refused = await call("bm_write", writeArgs)
+      expect(refused.details.error).toBeUndefined()
+      expect(refused.details.action).toBe("unchanged")
+      expect(refused.content[0].text).toContain("Note saved: Memory Master")
 
-      // read_note by project_id surfaces the metadata as frontmatter and the
+      // bm_read by project surfaces the metadata as frontmatter and the
       // checksum that guards a replacement.
       const read = await readBack()
       expect(read.details.frontmatter).toMatchObject({
@@ -339,21 +331,42 @@ if (!RUN_INTEGRATION) {
       expect(typeof checksum).toBe("string")
       expect(read.content[0].text).toContain(`Checksum: ${checksum}`)
 
-      // A stale checksum is refused and nothing is replaced.
-      const stale = await call("write_note", {
+      // A stale checksum is refused with the structured conflict, and the
+      // note's bytes are left exactly as they were.
+      const notePath = resolve(projectPath, created.details.file_path as string)
+      await waitForFile(notePath, true)
+      const bytesBefore = await readFile(notePath, "utf-8")
+
+      const stale = await call("bm_write", {
         ...writeArgs,
         content: "Stale replacement.",
         overwrite: true,
         expected_checksum: "0".repeat(64),
       })
+      // The server refuses a stale checksum itself; the plugin forwards that
+      // refusal as the structured conflict the typed writeNote raises.
       expect(stale.details.error).toBe("note_revision_conflict")
-      expect(stale.details.current_checksum).toBeNull()
+      expect(stale.details.current_checksum).toBe(checksum)
+      expect(stale.content[0].text.toLowerCase()).toContain("checksum")
+      await waitForFile(notePath, true)
+      expect(await readFile(notePath, "utf-8")).toBe(bytesBefore)
       expect((await readBack()).content[0].text).toContain(
         "Memory Master body.",
       )
 
+      // A different body with overwrite=false is a real duplicate, not the
+      // unchanged no-op above, and leaves the file alone too.
+      const duplicate = await call("bm_write", {
+        ...writeArgs,
+        content: "A different body.",
+      })
+      expect(duplicate.details.error).toBe("note_already_exists")
+      expect(duplicate.content[0].text).toContain("bm_edit")
+      await waitForFile(notePath, true)
+      expect(await readFile(notePath, "utf-8")).toBe(bytesBefore)
+
       // The checksum that was read guards a successful replacement.
-      const replaced = await call("write_note", {
+      const replaced = await call("bm_write", {
         ...writeArgs,
         content: "Replaced body.",
         metadata: {
@@ -390,9 +403,7 @@ if (!RUN_INTEGRATION) {
           tools.set(tool.name, tool.execute)
         },
       } as unknown as OpenClawPluginApi
-      registerSchemaValidateTool(api, client)
-      registerSchemaInferTool(api, client)
-      registerSchemaDiffTool(api, client)
+      registerBmTools(api, client)
       const text = async (name: string, params: Record<string, unknown>) => {
         const execute = tools.get(name)
         if (!execute) throw new Error(`tool ${name} was not registered`)
@@ -442,20 +453,139 @@ if (!RUN_INTEGRATION) {
         ]),
       )
 
-      const validated = await text("schema_validate", { noteType: "contact" })
+      const validated = await text("bm_schema_validate", {
+        note_type: "contact",
+      })
       expect(validated).toContain("**Type:** contact")
       expect(validated).toMatch(/- \*\*Ada\*\* — valid/)
       // Warn mode: a missing required field is a warning, and the note passes.
       expect(validated).toMatch(/- \*\*Bob\*\* — valid\n {2}- warning: /)
       expect(validated).not.toContain("undefined")
 
-      const inferred = await text("schema_infer", { noteType: "contact" })
+      // bm_schema_infer and bm_schema_diff are reports, not JSON dumps: an
+      // agent has to read the suggested fields and the drift from the text.
+      const inferred = await text("bm_schema_infer", { note_type: "contact" })
       expect(inferred).toContain("**Type:** contact")
+      expect(inferred).toContain("**Notes analyzed:** 2")
+      expect(inferred).toContain("**Suggested required:**")
+      expect(inferred).toContain("name")
+      expect(inferred).not.toContain('"note_type"')
       expect(inferred).not.toContain("undefined")
 
-      const drift = await text("schema_diff", { noteType: "contact" })
+      // Core sends `percentage` as count/total, a 0..1 ratio. Ada carries a
+      // name and Bob does not, so the rendered text must say 50%, not 1%.
+      const rawInfer = await client.schemaInfer("contact")
+      const nameField = rawInfer.field_frequencies.find(
+        (field) => field.name === "name",
+      )
+      expect(nameField?.count).toBe(1)
+      expect(nameField?.total).toBe(2)
+      expect(nameField?.percentage).toBe(0.5)
+      expect(inferred).toContain(", 1/2 (50%)")
+
+      const drift = await text("bm_schema_diff", { note_type: "contact" })
       expect(drift).toContain("**Type:** contact")
-      expect(drift).toContain("- **fax** (")
+      expect(drift).toContain("**Schema found:** yes")
+      expect(drift).toContain("fax")
+      expect(drift).not.toContain('"note_type"')
+      expect(drift).not.toContain("undefined")
+
+      // `fax` is declared and absent from every note, so the server hardcodes
+      // its ratio to 0.0 and the dropped-field row reads 0%.
+      const rawDiff = await client.schemaDiff("contact")
+      const faxField = rawDiff.dropped_fields.find(
+        (field) => field.name === "fax",
+      )
+      expect(faxField?.count).toBe(0)
+      expect(faxField?.percentage).toBe(0)
+      expect(drift).toContain(", 0/2 (0%)")
+    })
+
+    // The unit fixtures hand Core's ratio a value; this checks the ratio the
+    // real server sends at 1.0 and 0.8, in both schema reports.
+    it("renders the real field ratios of both schema reports", async () => {
+      const { client } = getHarness()
+      const tools = new Map<
+        string,
+        (
+          id: string,
+          params: Record<string, unknown>,
+        ) => Promise<{ content: Array<{ text: string }> }>
+      >()
+      const api = {
+        registerTool: (tool: { name: string; execute: any }) => {
+          tools.set(tool.name, tool.execute)
+        },
+      } as unknown as OpenClawPluginApi
+      registerBmTools(api, client)
+      const text = async (name: string, params: Record<string, unknown>) => {
+        const execute = tools.get(name)
+        if (!execute) throw new Error(`tool ${name} was not registered`)
+        return (await execute("integration", params)).content[0].text
+      }
+
+      // A fresh type keeps this off the contact fixtures the test above counts.
+      await client.writeNote(
+        "Perccheck",
+        "# Perccheck",
+        "schema",
+        undefined,
+        false,
+        {
+          noteType: "schema",
+          metadata: {
+            entity: "perccheck",
+            version: 1,
+            schema: { name: "string, full name", fax: "string, legacy" },
+            // Warn mode: the absent `fax` is a warning, so the writes land.
+            settings: { validation: "warn" },
+          },
+        },
+      )
+      for (let index = 1; index <= 5; index += 1) {
+        // Four of five notes carry an owner, and every one carries a name.
+        const owner = index === 5 ? "" : `\n\n- [owner] Owner ${index}`
+        await client.writeNote(
+          `Perccheck ${index}`,
+          `# Perccheck ${index}\n\n- [name] Name ${index}${owner}`,
+          "percchecks",
+          undefined,
+          false,
+          { noteType: "perccheck" },
+        )
+      }
+
+      const rawInfer = await client.schemaInfer("perccheck")
+      const nameField = rawInfer.field_frequencies.find(
+        (field) => field.name === "name",
+      )
+      const ownerField = rawInfer.field_frequencies.find(
+        (field) => field.name === "owner",
+      )
+      expect(nameField?.count).toBe(5)
+      expect(nameField?.total).toBe(5)
+      expect(nameField?.percentage).toBe(1)
+      expect(ownerField?.count).toBe(4)
+      expect(ownerField?.percentage).toBe(0.8)
+
+      const inferred = await text("bm_schema_infer", { note_type: "perccheck" })
+      expect(inferred).toContain(", 5/5 (100%)")
+      expect(inferred).toContain(", 4/5 (80%)")
+      expect(inferred).not.toContain("undefined")
+
+      const rawDiff = await client.schemaDiff("perccheck")
+      const faxField = rawDiff.dropped_fields.find(
+        (field) => field.name === "fax",
+      )
+      const newOwnerField = rawDiff.new_fields.find(
+        (field) => field.name === "owner",
+      )
+      expect(faxField?.percentage).toBe(0)
+      expect(newOwnerField?.percentage).toBe(0.8)
+
+      const drift = await text("bm_schema_diff", { note_type: "perccheck" })
+      expect(drift).toContain(", 0/5 (0%)")
+      expect(drift).toContain(", 4/5 (80%)")
       expect(drift).not.toContain("undefined")
     })
 
@@ -464,6 +594,62 @@ if (!RUN_INTEGRATION) {
       const projects = await client.listProjects()
       expect(projects.some((project) => project.name === projectName)).toBe(
         true,
+      )
+    })
+
+    // The host validates arguments before execute runs, so a required
+    // `project` used to reject every call that meant to use the configured
+    // project. The registered schema makes it optional, and the routing it
+    // enables is only real if a live write lands in the right folder.
+    it("routes a call without project to the configured project", async () => {
+      const { client, projectName, projectPath, workspaceDir, env } =
+        getHarness()
+      const secondName = `${projectName}-second`
+      const secondPath = join(workspaceDir, "memory-second")
+      await mkdir(secondPath, { recursive: true })
+      await execFileAsync(BM_BIN, ["project", "add", secondName, secondPath], {
+        env,
+        timeout: 30_000,
+      })
+
+      const tools = new Map<
+        string,
+        (
+          id: string,
+          params: Record<string, unknown>,
+        ) => Promise<{ content: Array<{ text: string }>; details: any }>
+      >()
+      const api = {
+        registerTool: (tool: { name: string; execute: any }) => {
+          tools.set(tool.name, tool.execute)
+        },
+      } as unknown as OpenClawPluginApi
+      registerBmTools(api, client)
+      const call = async (name: string, params: Record<string, unknown>) => {
+        const execute = tools.get(name)
+        if (!execute) throw new Error(`tool ${name} was not registered`)
+        return execute("integration", params)
+      }
+
+      const routed = await call("bm_write", {
+        title: "Default Routed",
+        content: "Landed in the configured project.",
+        directory: "routing",
+      })
+      expect(routed.details.error).toBeUndefined()
+      await waitForFile(resolve(projectPath, routed.details.file_path), true)
+
+      const explicit = await call("bm_write", {
+        title: "Explicit Routed",
+        content: "Landed in the second project.",
+        directory: "routing",
+        // Named project: the plugin fills nothing in and the server routes it.
+        project: secondName,
+      })
+      expect(explicit.details.error).toBeUndefined()
+      await waitForFile(resolve(secondPath, explicit.details.file_path), true)
+      expect(existsSync(resolve(projectPath, explicit.details.file_path))).toBe(
+        false,
       )
     })
 

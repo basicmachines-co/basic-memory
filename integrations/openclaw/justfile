@@ -4,6 +4,10 @@
 fetch-skills:
     bun scripts/fetch-skills.ts
 
+# Regenerate tools/contract.generated.ts from a real `bm mcp` (needs uv/bm)
+fetch-contract:
+    bun scripts/fetch-contract.ts
+
 # Install dependencies (bun + basic-memory CLI)
 install:
     bun install --frozen-lockfile
