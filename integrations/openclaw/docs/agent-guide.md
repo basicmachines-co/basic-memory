@@ -72,7 +72,7 @@ bm_search(query="API endpoints", project="backend-docs")
 ### `bm_read`
 **Purpose**: Read full content of specific notes
 **When to use**: When search results show relevant notes that need detailed reading, or when you have a specific note identifier
-**Returns**: Note content with metadata, followed by the note's checksum (pass it as `bm_write`'s `expected_checksum` to replace only the revision you read). A sliced read (`section`, `start_line`/`end_line`, `max_tokens`) also says which lines it covers (`Lines 1-40 of 212`) and where to continue (`start_line=41`). An image or document comes back as a line naming its type and file, not as bytes.
+**Returns**: Note content with metadata, followed by the note's checksum (pass it as `bm_write`'s `expected_checksum` to replace only the revision you read). A sliced read (`section`, `start_line`/`end_line`, `max_tokens`) also says which lines it covers (`Lines 1-40 of 212`) and where to continue (`start_line=41`). An image or document comes back as a line naming its type and file, not as bytes. `checklists_only=true` prints the note's checklist items as `- [x]`/`- [ ]` rows under their heading path, with the counts (`N total, M completed`), instead of the body.
 
 **Examples**:
 ```
@@ -317,7 +317,7 @@ bm_recent(since="2d", include_system=true)
 ### `bm_context`
 **Purpose**: Navigate the knowledge graph through semantic connections
 **When to use**: To explore related concepts, find connected information, or build comprehensive understanding
-**Returns**: Target note plus related notes with relationship information
+**Returns**: Target note plus related notes with relationship information. `include_summaries=true` adds each note's authored `summary` to the primary note and to the related notes that carry one.
 
 **Examples**:
 ```

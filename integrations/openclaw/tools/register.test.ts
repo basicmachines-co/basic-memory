@@ -242,6 +242,72 @@ describe("registerBmTools", () => {
     expect(result.content[0].text).toBe("body\n\nChecksum: abc123")
     expect(result.details.checksum).toBe("abc123")
   })
+
+  it("renders a checklist read as items with their counts", async () => {
+    const callBmTool = jest.fn().mockResolvedValue({
+      title: "Release Checklist",
+      file_path: "plans/Release Checklist.md",
+      permalink: "demo/plans/release-checklist",
+      checksum: "aa0a12e4",
+      section: null,
+      total: 3,
+      completed: 1,
+      checklist_items: [
+        {
+          line: 4,
+          depth: 1,
+          checked: false,
+          marker: " ",
+          text: "Write docs",
+          headings: ["Launch"],
+        },
+        {
+          line: 5,
+          depth: 2,
+          checked: true,
+          marker: "x",
+          text: "Publish",
+          headings: ["Launch"],
+        },
+        {
+          line: 9,
+          depth: 1,
+          checked: false,
+          marker: "-",
+          text: "Deferred",
+          headings: [],
+        },
+      ],
+    })
+    const result = (await executeBmTool(
+      fakeClient(callBmTool),
+      specNamed("bm_read"),
+      { identifier: "plans/Release Checklist.md", checklists_only: true },
+    )) as { content: Array<{ type: string; text: string }> }
+
+    expect(callBmTool).toHaveBeenCalledWith("bm_read", {
+      identifier: "plans/Release Checklist.md",
+      checklists_only: true,
+      output_format: "json",
+      project: DEFAULT_PROJECT,
+    })
+    expect(result.content[0].text).toContain("- [x] Publish")
+    expect(result.content[0].text).toContain("Checklists: 3 total, 1 completed")
+  })
+
+  it("forwards include_summaries to bm_context", async () => {
+    const { toolName, args } = await callTool("bm_context", {
+      identifier: "notes/a",
+      include_summaries: true,
+    })
+    expect(toolName).toBe("bm_context")
+    expect(args).toEqual({
+      identifier: "notes/a",
+      include_summaries: true,
+      output_format: "json",
+      project: DEFAULT_PROJECT,
+    })
+  })
 })
 
 describe("tool failures", () => {

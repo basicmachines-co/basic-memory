@@ -257,7 +257,96 @@ function metadataOnlyText(payload: Record<string, unknown>): string {
   return lines.join("\n")
 }
 
+/**
+ * A heading path as one printable line.
+ *
+ * Core joins only the string entries of `headings`; anything else would print as
+ * `[object Object]` and make two different paths look alike.
+ */
+function headingKey(value: unknown): string {
+  if (!Array.isArray(value)) return ""
+  return value
+    .filter((heading): heading is string => typeof heading === "string")
+    .join(" › ")
+}
+
+/**
+ * A `checklists_only` read: the note's checklist rows under their heading path.
+ *
+ * Trigger: `bm_read(checklists_only: true)` answers with `checklist_items`,
+ *   `total` and `completed` and no `content` key at all.
+ * Why: `readText` reads a missing body as a metadata-only read, so without this
+ *   every item, its authored marker and the counts stay invisible to the agent.
+ * Outcome: the items print in authored order with their markers and line
+ *   numbers, and the counts print even for an empty note; a payload this cannot
+ *   read falls back to JSON rather than throwing.
+ */
+function checklistText(payload: Record<string, unknown>): string {
+  const items = recordsOf(payload.checklist_items)
+  if (items === null) return prettyJson(payload)
+
+  const parts: string[] = []
+  const title = asString(payload.title)
+  if (title) parts.push(`## ${title}`)
+
+  const address = [asString(payload.file_path), asString(payload.permalink)]
+    .filter((part): part is string => !!part)
+    .join(" — ")
+  if (address) parts.push(address)
+
+  const section = asString(payload.section)
+  if (section) parts.push(`Section: ${section}`)
+
+  // The checksum identifies the revision just read, so a guarded write can use
+  // it: the model sees only this text.
+  const checksum = asString(payload.checksum)
+  if (checksum) parts.push(`Checksum: ${checksum}`)
+
+  // The server's counts are the answer: with `section=` they count only that
+  // section, so recomputing them from the rows would mask a truncated read.
+  const total = typeof payload.total === "number" ? payload.total : items.length
+  const completed =
+    typeof payload.completed === "number"
+      ? payload.completed
+      : items.filter((item) => item.checked === true).length
+  parts.push(`Checklists: ${total} total, ${completed} completed`)
+
+  if (items.length === 0) {
+    parts.push("(no checklist items)")
+    return parts.join("\n\n")
+  }
+
+  const rows: string[] = []
+  let headingPath = ""
+  for (const item of items) {
+    const text = asString(item.text)
+    const marker = asString(item.marker)
+    if (text === null || marker === null) return prettyJson(payload)
+    const key = headingKey(item.headings)
+    if (key !== headingPath) {
+      headingPath = key
+      if (rows.length > 0) rows.push("")
+      rows.push(`### ${key || "(no heading)"}`)
+    }
+    const depth = typeof item.depth === "number" ? Math.max(1, item.depth) : 1
+    const line = typeof item.line === "number" ? `  (line ${item.line})` : ""
+    // The marker prints as authored: an extended marker such as `-` keeps its
+    // own character rather than being guessed at.
+    rows.push(`${"  ".repeat(depth - 1)}- [${marker}] ${text}${line}`)
+  }
+  parts.push(rows.join("\n"))
+
+  return parts.join("\n\n")
+}
+
 function readText(payload: Record<string, unknown>): string {
+  // Trigger: the read asked for the note's checklists instead of its text.
+  // Why: such a payload carries `checklist_items`, `total` and `completed` and
+  //   no `content` key at all, so the metadata fallback below would print the
+  //   projected fields and drop every item, marker and count.
+  // Outcome: the checklist rows print instead; every other read is unchanged.
+  if (Array.isArray(payload.checklist_items)) return checklistText(payload)
+
   const content = asString(payload.content)
   if (content === null) {
     // A metadata-only read has no body to show; its projected fields are the
@@ -351,15 +440,30 @@ function contextText(payload: Record<string, unknown>): string {
     const primary = result.primary_result
     const title = asString(primary.title) ?? "Untitled"
     const body = asString(primary.content)
+    // The authored frontmatter summary arrives only when the call asked for
+    // `include_summaries`, and only for a note that has one.
+    const summary = asString(primary.summary)
     if (body === null) {
       // A compact request omits note bodies on purpose, so the address is the
       // answer; printing the field anyway writes "undefined" to the agent.
       const where = [asString(primary.file_path), asString(primary.permalink)]
         .filter((part): part is string => !!part)
         .join(" — ")
-      sections.push(where ? `## ${title}\n${where}` : `## ${title}`)
+      const header = [
+        `## ${title}`,
+        where,
+        summary ? `Summary: ${summary}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n")
+      sections.push(header)
     } else {
-      sections.push(`## ${title}\n${body}`)
+      sections.push(
+        [
+          summary ? `## ${title}\nSummary: ${summary}` : `## ${title}`,
+          body,
+        ].join("\n"),
+      )
     }
 
     // The note body already contains its observations as "- [category] text"
@@ -377,15 +481,19 @@ function contextText(payload: Record<string, unknown>): string {
     if (result.related_results?.length > 0) {
       const rels = result.related_results
         .map((r) => {
+          // Same gate as the primary result: core prints a neighbor's summary
+          // only when the call asked for summaries and the note has one.
+          const summary = asString(r.summary)
+          const note = summary ? ` — summary: ${summary}` : ""
           if (r.type === "relation") {
             return r.to_entity
-              ? `- ${r.relation_type} → **${r.to_entity}**`
-              : `- ${r.relation_type} → **${r.to_name ?? "unknown"}** (no note yet)`
+              ? `- ${r.relation_type} → **${r.to_entity}**${note}`
+              : `- ${r.relation_type} → **${r.to_name ?? "unknown"}** (no note yet)${note}`
           }
           const label = r.relation_type
             ? `${r.relation_type} → **${r.title}**`
             : `**${r.title}**`
-          return r.permalink ? `- ${label} (${r.permalink})` : `- ${label}`
+          return `${r.permalink ? `- ${label} (${r.permalink})` : `- ${label}`}${note}`
         })
         .join("\n")
       sections.push(`### Related\n${rels}`)

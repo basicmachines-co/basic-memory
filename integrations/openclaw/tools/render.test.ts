@@ -630,6 +630,72 @@ describe("bm_context", () => {
     expect(text).not.toContain("More results are available")
     expect(text).not.toContain("pass page=")
   })
+
+  it("prints the primary note's authored summary above its body", () => {
+    const text = renderBmToolResult("bm_context", {
+      results: [
+        {
+          primary_result: {
+            title: "a",
+            permalink: "notes/a",
+            file_path: "notes/a.md",
+            content: "body",
+            summary: "Launch moved to Friday",
+          },
+          observations: [],
+          related_results: [],
+        },
+      ],
+    })
+    expect(text).toBe("## a\nSummary: Launch moved to Friday\nbody")
+  })
+
+  it("prints the summary of a compact result too", () => {
+    const text = renderBmToolResult("bm_context", {
+      results: [
+        {
+          primary_result: {
+            title: "a",
+            permalink: "notes/a",
+            file_path: "notes/a.md",
+            summary: "Launch moved to Friday",
+          },
+          observations: [],
+          related_results: [],
+        },
+      ],
+    })
+    expect(text).toContain("## a")
+    expect(text).toContain("notes/a.md")
+    expect(text).toContain("Summary: Launch moved to Friday")
+    expect(text).not.toContain("undefined")
+  })
+
+  it("appends a related note's summary", () => {
+    const text = renderBmToolResult("bm_context", {
+      results: [
+        {
+          primary_result: {
+            title: "a",
+            permalink: "notes/a",
+            file_path: "notes/a.md",
+            content: "body",
+          },
+          observations: [],
+          related_results: [
+            {
+              type: "entity",
+              title: "b",
+              permalink: "notes/b",
+              file_path: "notes/b.md",
+              summary: "Neighbour gist",
+            },
+          ],
+        },
+      ],
+    })
+    expect(text).toContain("— summary: Neighbour gist")
+  })
 })
 
 describe("bm_project_list", () => {
@@ -735,6 +801,92 @@ describe("note tools", () => {
     expect(text).toContain("file_path: notes/a.md")
     expect(text).toContain("checksum: abc")
     expect(text).toContain("updated_at: 2026-01-01T00:00:00Z")
+  })
+
+  it("renders every checklist item, marker and count", () => {
+    const text = renderBmToolResult("bm_read", {
+      title: "Release Checklist",
+      file_path: "plans/Release Checklist.md",
+      permalink: "demo/plans/release-checklist",
+      checksum: "aa0a12e4",
+      section: null,
+      total: 3,
+      completed: 1,
+      checklist_items: [
+        {
+          line: 4,
+          depth: 1,
+          checked: false,
+          marker: " ",
+          text: "Write docs",
+          headings: ["Launch"],
+        },
+        {
+          line: 5,
+          depth: 2,
+          checked: true,
+          marker: "x",
+          text: "Publish",
+          headings: ["Launch"],
+        },
+        {
+          line: 9,
+          depth: 1,
+          checked: false,
+          marker: "-",
+          text: "Deferred",
+          headings: [],
+        },
+      ],
+    })
+    expect(text).toContain("Release Checklist")
+    expect(text).toContain(
+      "plans/Release Checklist.md — demo/plans/release-checklist",
+    )
+    expect(text).toContain("Checklists: 3 total, 1 completed")
+    expect(text).toContain("### Launch\n- [ ] Write docs  (line 4)")
+    expect(text).toContain("  - [x] Publish  (line 5)")
+    expect(text).toContain("### (no heading)\n- [-] Deferred  (line 9)")
+    expect(text).toContain("Checksum: aa0a12e4")
+    // A checklist payload has no body, so the metadata fallback must not run.
+    expect(text).not.toContain("file_path: ")
+    expect(text).not.toContain("undefined")
+  })
+
+  it("still counts an empty checklist", () => {
+    const text = renderBmToolResult("bm_read", {
+      title: "Empty",
+      file_path: "plans/empty.md",
+      checksum: "abc",
+      section: null,
+      total: 0,
+      completed: 0,
+      checklist_items: [],
+    })
+    expect(text).toContain("Checklists: 0 total, 0 completed")
+    expect(text).toContain("(no checklist items)")
+  })
+
+  it("names the section a checklist read was scoped to", () => {
+    const text = renderBmToolResult("bm_read", {
+      title: "Release Checklist",
+      file_path: "plans/Release Checklist.md",
+      checksum: "abc",
+      section: "Launch steps",
+      total: 1,
+      completed: 0,
+      checklist_items: [
+        {
+          line: 4,
+          depth: 1,
+          checked: false,
+          marker: " ",
+          text: "Write docs",
+          headings: ["Launch steps"],
+        },
+      ],
+    })
+    expect(text).toContain("Section: Launch steps")
   })
 
   it("renders both of bm_move's outcomes", () => {

@@ -157,7 +157,9 @@ interface EditNoteOptions {
 
 export interface ContextResult {
   results: Array<{
-    primary_result: NoteResult
+    // `summary` travels only when the call set `include_summaries`, and only
+    // for a note that has one: the server drops the key otherwise.
+    primary_result: NoteResult & { summary?: string | null }
     observations: Array<{
       category: string
       content: string
@@ -172,6 +174,8 @@ export interface ContextResult {
       // to_name then carries the link text.
       to_entity?: string | null
       to_name?: string | null
+      // Same gate as the primary result's summary.
+      summary?: string | null
     }>
   }>
 }
