@@ -529,3 +529,37 @@ class TestSchemaFrontmatterSource:
         ]
 
         await _reject(_frontmatter(), schema_entities=schema_entities)
+
+
+# --- Where the coverage read starts from ---
+
+
+class TestCoverageSource:
+    @pytest.mark.asyncio
+    async def test_a_known_empty_path_list_reads_nothing(self):
+        # The caller scanned the project's note paths and saw no schema note, so the
+        # guard must not spend a query proving it.
+        session = _session([])
+
+        coverage = await load_project_schema_coverage(session, project_id=1, schema_file_paths=())
+
+        assert coverage.schema_entities == ()
+        assert coverage.schema_frontmatters == {}
+        session.execute.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_known_paths_are_read_as_schema_notes(self):
+        session = _session(
+            [_schema_entity()],
+            {"schema-1": "\n".join(["---", "type: schema", "entity: Pilot", "---", ""])},
+        )
+
+        coverage = await load_project_schema_coverage(
+            session,
+            project_id=1,
+            schema_file_paths=("schema/Pilot.md",),
+        )
+
+        assert [entity.external_id for entity in coverage.schema_entities] == ["schema-1"]
+        assert coverage.schema_frontmatters["schema-1"] == {"type": "schema", "entity": "Pilot"}
+        assert session.execute.await_count == 2

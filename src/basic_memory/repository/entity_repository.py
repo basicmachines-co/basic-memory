@@ -27,7 +27,12 @@ from basic_memory.runtime.storage import (
     RUNTIME_MARKDOWN_CONTENT_TYPE,
     runtime_file_path_is_markdown_note,
 )
-from basic_memory.utils import ensure_timezone_aware, file_path_alias, file_path_conflict_keys
+from basic_memory.utils import (
+    directories_from_file_paths,
+    ensure_timezone_aware,
+    file_path_alias,
+    file_path_conflict_keys,
+)
 
 type EntityMetadata = dict[str, Any] | None
 
@@ -810,24 +815,23 @@ class EntityRepository(Repository[Entity]):
         Returns:
             List of unique directory paths (e.g., ["notes", "notes/meetings", "specs"])
         """
-        # Query only file_path column, no entity objects or relationships
-        query = select(Entity.file_path).distinct()
+        note_paths = await self.get_file_paths_with_note_types(session)
+        return directories_from_file_paths(file_path for file_path, _ in note_paths)
+
+    async def get_file_paths_with_note_types(self, session: AsyncSession) -> List[tuple[str, str]]:
+        """List every note's file path with its note type.
+
+        One scan answers both the folder-casing lookup (#1326) and whether the project
+        holds schema notes, so write-time schema enforcement costs no round trip in a
+        project that has none.
+        """
+        # Query only the two columns, no entity objects or relationships
+        query = select(Entity.file_path, Entity.note_type).distinct()
         query = self._add_project_filter(query)
 
         # Execute with use_query_options=False to skip eager loading
         result = await self.execute_query(session, query, use_query_options=False)
-        file_paths = [row for row in result.scalars().all()]
-
-        # Parse file paths to extract unique directories
-        directories = set()
-        for file_path in file_paths:
-            parts = [p for p in file_path.split("/") if p]
-            # Add all parent directories (exclude filename which is the last part)
-            for i in range(len(parts) - 1):
-                dir_path = "/".join(parts[: i + 1])
-                directories.add(dir_path)
-
-        return sorted(directories)
+        return [(file_path, note_type) for file_path, note_type in result]
 
     async def directory_has_entities(self, session: AsyncSession, directory: str) -> bool:
         """Return whether any entity's file lives under ``directory``, at any depth.

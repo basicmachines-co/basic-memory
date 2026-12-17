@@ -85,7 +85,7 @@ from basic_memory.runtime.storage import (
 )
 from basic_memory.schemas.base import Entity as EntitySchema
 from basic_memory.schemas.request import EditEntityRequest
-from basic_memory.utils import resolve_directory_casing
+from basic_memory.utils import directories_from_file_paths, resolve_directory_casing
 
 type AcceptedNoteMutationChange = RuntimeAcceptedNoteChange[RuntimeNoteContentResponsePayload]
 type AcceptedNoteMutationUserProfileId = UUID
@@ -308,6 +308,11 @@ class AcceptedNoteMutationEntityRepository(Protocol):
         self,
         session: AsyncSession,
     ) -> list[str]: ...
+
+    async def get_file_paths_with_note_types(
+        self,
+        session: AsyncSession,
+    ) -> list[tuple[str, str]]: ...
 
     async def find_file_path_conflicts(
         self,
@@ -632,12 +637,44 @@ async def resolve_accepted_note_source_checksum(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ProjectNoteIndex:
+    """One scan of a project's note paths: their folders, and the schema notes among them.
+
+    The folder-casing lookup already reads every note path in a project, so carrying each
+    note's type in the same scan costs nothing and lets the write-time schema guard skip a
+    second scan in a project that holds no schema notes.
+    """
+
+    note_paths: tuple[tuple[str, str], ...]
+
+    @property
+    def directories(self) -> list[str]:
+        return directories_from_file_paths(file_path for file_path, _ in self.note_paths)
+
+    @property
+    def schema_file_paths(self) -> tuple[str, ...]:
+        return tuple(file_path for file_path, note_type in self.note_paths if note_type == "schema")
+
+
+async def load_project_note_index(
+    session: AsyncSession,
+    *,
+    project_id: ProjectId,
+    dependencies: AcceptedNoteMutationDependencies,
+) -> ProjectNoteIndex:
+    """Read a project's note paths once, ahead of any note lock."""
+    entity_repository = dependencies.lookup_repositories.entity_repository(project_id)
+    return ProjectNoteIndex(tuple(await entity_repository.get_file_paths_with_note_types(session)))
+
+
 async def resolve_accepted_note_directory(
     session: AsyncSession,
     *,
     project_id: ProjectId,
     directory: str,
     dependencies: AcceptedNoteMutationDependencies,
+    note_index: ProjectNoteIndex | None = None,
 ) -> str:
     """Resolve a requested note directory against existing folder casing (#1326).
 
@@ -654,6 +691,8 @@ async def resolve_accepted_note_directory(
     """
     if not directory:
         return directory
+    if note_index is not None:
+        return resolve_directory_casing(directory, note_index.directories)
     entity_repository = dependencies.lookup_repositories.entity_repository(project_id)
     existing_directories = await entity_repository.get_distinct_directories(session)
     return resolve_directory_casing(directory, existing_directories)
@@ -665,6 +704,7 @@ async def resolve_accepted_note_schema_directory(
     project_id: ProjectId,
     data: EntitySchema,
     dependencies: AcceptedNoteMutationDependencies,
+    note_index: ProjectNoteIndex | None = None,
 ) -> EntitySchema:
     """Return the write schema with its directory resolved to existing casing.
 
@@ -678,6 +718,7 @@ async def resolve_accepted_note_schema_directory(
         project_id=project_id,
         directory=data.directory,
         dependencies=dependencies,
+        note_index=note_index,
     )
     if resolved_directory == data.directory:
         return data
@@ -894,15 +935,26 @@ async def _run_accepted_note_create(
         dependencies=dependencies,
     )
 
-    # Read the project's schema notes before anything below claims a row: the guard only
-    # judges the prepared bytes, so one read covers the whole create.
-    schema_coverage = await load_project_schema_coverage(session, project_id=project.id)
+    # One scan of the project's note paths serves both the folder casing below and the
+    # schema guard, so a project holding no schema notes pays no extra round trip. It runs
+    # before anything below claims a row, and the guard then judges the prepared bytes.
+    note_index = await load_project_note_index(
+        session,
+        project_id=project.id,
+        dependencies=dependencies,
+    )
+    schema_coverage = await load_project_schema_coverage(
+        session,
+        project_id=project.id,
+        schema_file_paths=note_index.schema_file_paths,
+    )
 
     data = await resolve_accepted_note_schema_directory(
         session,
         project_id=project.id,
         data=request.data,
         dependencies=dependencies,
+        note_index=note_index,
     )
     entity_repository = dependencies.lookup_repositories.entity_repository(project.id)
     conflicting_entity = await entity_repository.get_by_file_path(

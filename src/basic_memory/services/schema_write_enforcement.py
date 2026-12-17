@@ -22,7 +22,7 @@ loads one `ProjectSchemaCoverage` ahead of any note lock, and the guard then jud
 prepared bytes without further database access.
 """
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -65,19 +65,29 @@ async def load_project_schema_coverage(
     session: AsyncSession,
     *,
     project_id: int,
+    schema_file_paths: Sequence[str] | None = None,
 ) -> ProjectSchemaCoverage:
     """Read this project's schema notes and their frontmatter.
 
-    The accepted revision is what a write must satisfy, so it wins over the indexed
-    metadata. A schema note with no accepted row -- one indexed from disk, say -- falls
-    back to its indexed metadata, which stringifies settings values; that is why the
-    parser accepts `'True'` as well as `True`.
+    `schema_file_paths` names the schema notes a caller already saw while scanning the
+    project's note paths, so a project that holds none costs no query at all; without it
+    the guard finds them itself. The accepted revision is what a write must satisfy, so it
+    wins over the indexed metadata. A schema note with no accepted row -- one indexed from
+    disk, say -- falls back to its indexed metadata, which stringifies settings values;
+    that is why the parser accepts `'True'` as well as `True`.
     """
-    result = await session.execute(
-        select(Entity)
-        .where(Entity.project_id == project_id, Entity.note_type == "schema")
-        .order_by(Entity.id)
-    )
+    schema_note = (Entity.project_id == project_id, Entity.note_type == "schema")
+    if schema_file_paths is None:
+        result = await session.execute(select(Entity).where(*schema_note).order_by(Entity.id))
+    elif schema_file_paths:
+        result = await session.execute(
+            select(Entity)
+            .where(*schema_note, Entity.file_path.in_(list(schema_file_paths)))
+            .order_by(Entity.id)
+        )
+    else:
+        return ProjectSchemaCoverage(schema_entities=(), schema_frontmatters={})
+
     schema_entities = tuple(result.scalars().all())
     schema_frontmatters = {
         entity.external_id: dict(entity.entity_metadata or {}) for entity in schema_entities

@@ -301,9 +301,8 @@ STATEMENT_BUDGETS: dict[str, dict[str, int]] = {
     "bm_search/hybrid": {"sqlite": 27, "postgres": 19},
     # measured sqlite 20 / postgres 20
     "bm_context/depth1": {"sqlite": 21, "postgres": 21},
-    # measured sqlite 176 / postgres 152; the write-time schema guard's one
-    # project-scoped read used up sqlite's old slack, postgres still has room
-    "bm_write/create": {"sqlite": 176, "postgres": 155},
+    # measured sqlite 173 / postgres 153
+    "bm_write/create": {"sqlite": 175, "postgres": 155},
     # measured sqlite 273 / postgres 258
     "bm_edit/find_replace": {"sqlite": 275, "postgres": 260},
 }
