@@ -2,13 +2,25 @@
 the tool's parameters."""
 
 import inspect
+import json
+from pathlib import Path
 
 import pytest
-import typer
 
-from basic_memory.cli.commands.tool import call_tool, tool_app
+from basic_memory.cli.commands.tool import tool_app
 from basic_memory.mcp import tools
-from basic_memory.mcp.refusals import refusal
+from tests.cli.test_project_add_indexing import (
+    _bm,
+    _pristine_env,
+)
+
+
+# The CLI indexes with the real embedding model, so one temporary cache keeps the
+# download out of the developer's or runner's real profile.
+@pytest.fixture(scope="module")
+def cli_embedding_cache(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return tmp_path_factory.mktemp("fastembed_cache_checksum")
+
 
 # Parameters every subcommand adds for the shell, not passed to the tool.
 SHELL_ONLY = {"json_output", "local", "cloud"}
@@ -48,25 +60,64 @@ def test_flags_are_the_tool_parameters(name: str) -> None:
     assert cli_parameters == tool_parameters
 
 
-def test_a_required_checksum_refusal_exits_1(capsys: pytest.CaptureFixture[str]) -> None:
-    """A refusal prints its code to stderr and exits 1, so a shell script can branch."""
+@pytest.mark.slow
+def test_bm_tool_edit_refuses_an_unpinned_edit_end_to_end(tmp_path, cli_embedding_cache):
+    """The real CLI against a real strict-mode server: 428, then the pinned success.
 
-    async def refuse(**arguments: object) -> str:
-        raise refusal(
-            "CHECKSUM_REQUIRED",
-            "This server requires expected_checksum for changes to existing notes.",
-            try_instead="bm_read(identifier='notes/plan.md', include_content=false)",
-        )
+    A stub cannot prove this: the 428 has to survive the CLI -> API -> refusal
+    rendering path as CHECKSUM_REQUIRED rather than OUTCOME_UNKNOWN, and the
+    --expected-checksum flag has to reach the tool as the pin that clears it.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _pristine_env(home, cli_embedding_cache)
+    env["BASIC_MEMORY_REQUIRE_NOTE_CHECKSUM"] = "true"
+    notes = tmp_path / "pinned"
+    notes.mkdir()
+    (notes / "plan.md").write_text("# Plan\n\nA note to edit.\n")
 
-    with pytest.raises(typer.Exit) as exited:
-        call_tool(
-            refuse,
-            project="main",
-            output_format="text",
-            local=False,
-            cloud=False,
-            default_to_config_project=False,
-        )
+    add = _bm(["project", "add", "pinned", str(notes)], env)
+    assert add.returncode == 0, add.stderr
 
-    assert exited.value.exit_code == 1
-    assert "CHECKSUM_REQUIRED" in capsys.readouterr().err
+    refused = _bm(
+        [
+            "tool",
+            "edit",
+            "plan.md",
+            "--command",
+            "append",
+            "--content",
+            "Tailfact",
+            "--project",
+            "pinned",
+        ],
+        env,
+    )
+    assert refused.returncode == 1, refused.stdout
+    assert "CHECKSUM_REQUIRED" in refused.stderr
+    assert "bm_read(identifier='plan.md'" in refused.stderr
+    # Nothing landed: the refusal arrives before the note is accepted.
+    read = _bm(["tool", "read", "plan.md", "--project", "pinned", "--json"], env)
+    assert read.returncode == 0, read.stderr
+    assert "Tailfact" not in read.stdout
+
+    checksum = json.loads(read.stdout[read.stdout.index("{") :])["checksum"]
+    edited = _bm(
+        [
+            "tool",
+            "edit",
+            "plan.md",
+            "--command",
+            "append",
+            "--content",
+            "Tailfact",
+            "--project",
+            "pinned",
+            "--expected-checksum",
+            checksum,
+        ],
+        env,
+    )
+    assert edited.returncode == 0, edited.stderr
+    reread = _bm(["tool", "read", "plan.md", "--project", "pinned"], env)
+    assert "Tailfact" in reread.stdout

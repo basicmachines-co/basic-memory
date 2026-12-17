@@ -8,7 +8,7 @@
 makes every change to an existing note carry the revision its caller read. Turn
 it on with `bm config set require_note_checksum true`. Replacing, editing,
 moving or deleting a note without `expected_checksum` is then refused with
-`CHECKSUM_REQUIRED` (HTTP 428) before anything is locked or written, while a
+`CHECKSUM_REQUIRED` (HTTP 428) before anything is written, while a
 stale checksum keeps the existing `REVISION_CONFLICT` (409). Creating a note
 still needs no checksum. Directory moves and deletes are refused in this mode
 because one pin cannot cover many notes, and a cross-project move is checked

@@ -38,9 +38,12 @@ API calls alike, because all three go through one shared mutation path.
 Two refusals mean different things:
 
 - `CHECKSUM_REQUIRED` (HTTP 428): the call carried no checksum, or only
-  whitespace. Nothing was locked, journaled or written. The body is
+  whitespace. Nothing was accepted, journaled or written: the request's
+  transaction, if it opened one, rolls back. The body is
   `{"message": ..., "code": "CHECKSUM_REQUIRED", "action": ...}` and it does not
-  reveal the current checksum.
+  reveal the current checksum. An edit or single-note move is refused before any
+  lock is taken; an update or delete is refused inside the transaction it already
+  opened, so it holds the note lock for a moment before the rollback releases it.
 - `REVISION_CONFLICT` (HTTP 409, `db_checksum` in the body): the call carried a
   checksum, and the note has changed since. The body names the current checksum
   so a client that already holds the note's earlier revision can rebase. This is

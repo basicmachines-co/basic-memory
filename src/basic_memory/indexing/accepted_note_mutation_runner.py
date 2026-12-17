@@ -187,9 +187,11 @@ class NoteChecksumPolicy:
             revision the caller read.
         Why: an unpinned replace, edit, move or delete overwrites whatever the
             note says now; strict mode makes that a deliberate act.
-        Outcome: the CHECKSUM_REQUIRED refusal (HTTP 428), raised before any lock,
-            journal, file or accepted-state work. A pin that is stale still takes
-            the ordinary 409 path.
+        Outcome: the CHECKSUM_REQUIRED refusal (HTTP 428) with nothing accepted,
+            journaled or written. A service-level caller places it before it opens
+            a transaction, so no lock is taken there; the update and delete runner
+            call it inside the transaction they already hold, which rolls back. A
+            pin that is stale still takes the ordinary 409 path.
         """
         if not self.require_checksum:
             return
