@@ -86,42 +86,102 @@ changes and the lines the person added on disk.
 ```bash
 mkdir -p ~/note-recovery
 cp ~/basic-memory/notes/conflict.md ~/note-recovery/conflict.human.md
+# keep the read payload itself: its checksum is the copy's authority
 bm tool read notes/conflict.md --project work --json \
-  | jq -r .content > ~/note-recovery/conflict.accepted.md
+  > ~/note-recovery/conflict.accepted.json
+jq -j .content ~/note-recovery/conflict.accepted.json \
+  > ~/note-recovery/conflict.accepted.md
 # edit ~/note-recovery/conflict.merged.md by hand, keeping both sides
 bm tool write --identifier notes/conflict.md --overwrite \
-  --expected-checksum <checksum from the read> --project work \
-  < ~/note-recovery/conflict.merged.md
+  --expected-checksum "$(jq -r .checksum ~/note-recovery/conflict.accepted.json)" \
+  --project work < ~/note-recovery/conflict.merged.md
 ```
 
-The accepted revision is the precondition: if the note changed since the read the
-write is refused with `REVISION_CONFLICT` and nothing is replaced. Re-read and
-repeat in that case.
+`jq -j` writes the content bytes exactly; `jq -r` appends a newline, so its output
+is not the accepted version. `sha256sum ~/note-recovery/conflict.accepted.md`
+equals `.checksum` from the payload when the copy is intact.
 
-A refused save changes nothing on disk. The guard compares the file with the
-checksum recorded when the conflict was published, and that recorded checksum is
-what lets a later accepted write replace the file it refused to overwrite. One
-case still needs a second attempt: the write's own indexing pass may rewrite the
-note's frontmatter (a hand-edited file with none gets one), so the file's bytes
-change after the conflict recorded them. The command reports the accepted write,
-`bm doctor` reports the same error with a new `found` checksum, and running the
-same command once more with the freshly read checksum converges. Nothing was
-written by the refused attempt.
+The merge you submit is not the file you get back. A write is re-rendered before
+it is accepted: `prepare_update_entity_content` passes the submitted body through
+`schema_to_markdown` (`src/basic_memory/markdown/utils.py:99`, called from
+`src/basic_memory/services/note_preparation.py:457-513`), which writes canonical
+`title`, `type` and `permalink` frontmatter and keeps the existing frontmatter keys
+of the note being replaced. A hand draft with no frontmatter therefore comes back
+with one, and the saved file will not diff clean against your draft. That is
+expected, not a failed recovery: compare the file with what `bm tool read` returns
+afterwards, never with your draft's bytes.
 
-Confirm the outcome with all three:
+A refused save changes nothing on disk. The guard raises before the file write
+(`write_prepared_note_to_content_store`,
+`src/basic_memory/runtime/note_materialization.py:136-146`), and while it holds a
+write back the only file it may replace is the one whose checksum the conflict
+recorded. The accepted revision is the other precondition: `--expected-checksum` is
+compared with the note's accepted `db_checksum`, so a value from before another
+accepted write is `REVISION_CONFLICT` and changes nothing.
+
+## Confirm the result
+
+Read the note again after the write and check the file against *that* read:
 
 ```bash
-diff ~/note-recovery/conflict.merged.md ~/basic-memory/notes/conflict.md
+bm tool read notes/conflict.md --project work --json \
+  > ~/note-recovery/conflict.after.json
+jq -r .checksum ~/note-recovery/conflict.after.json
 sha256sum ~/basic-memory/notes/conflict.md
-bm tool read notes/conflict.md --project work --json | jq -r .checksum
-bm doctor --project work --skip-self-test
 ```
 
-The file must equal the merge, `bm inspect chunks notes/conflict.md --project work`
-must report `freshness: fresh`, the read's checksum must equal `sha256sum` of the
-file, and doctor must pass. Repeating the recovery write with the stale
-`--expected-checksum` is a revision conflict and changes nothing. `bm project
-index` and `bm reindex --search --project work` leave the recovered note alone.
+The file is exactly the newly accepted version when the two are equal: `checksum`
+in the read payload is the accepted note's `db_checksum`
+(`src/basic_memory/mcp/note_reads.py:155`). Then confirm the merge itself by marker,
+from both sources separately, so a lost side shows up:
+
+```bash
+for m in '<accepted-side line>' '<human-edit line>' '<merge line>'; do
+  jq -r .content ~/note-recovery/conflict.after.json | grep -F -- "$m"
+  grep -F -- "$m" ~/basic_memory/notes/conflict.md
+done
+```
+
+Each marker must print from both commands. A marker missing on one side means the
+merge lost that change, not that the save failed.
+
+Finally, `bm inspect chunks notes/conflict.md --project work --json` must report
+`freshness: fresh`, and `bm doctor --project work --skip-self-test` must pass —
+doctor is the authority on whether the held-back write cleared. Repeating the
+recovery write with the stale `--expected-checksum` is a `REVISION_CONFLICT` and
+changes nothing. `bm project index work` and `bm reindex --search --project work`
+leave the recovered note and its file alone.
+
+## If the file changes again
+
+The guard compares the file with the checksum the note's row recorded for it:
+`previous_file_checksum` is `note_content.file_checksum` when the write is claimed
+(`src/basic_memory/indexing/note_materialization_runner.py:290-298`), and accepting a
+write deliberately keeps that column
+(`src/basic_memory/repository/note_content_repository.py:298-320`). So an edit that
+lands after the merge was accepted but before its save is refused with `Refusing to
+overwrite unexpected file at <path>: expected checksum X, found Y`
+(`src/basic_memory/runtime/note_file_guards.py:40-43`). Nothing on disk changes, the
+refusal records the new file checksum, and `bm doctor` reports the same finding with
+the new `found` checksum.
+
+Treat that refusal as new information: bytes you have not read are now on disk, and
+they are what a later save would replace. Do not re-run the refused command on the
+assumption that it converges. Instead:
+
+1. Copy the file again, and diff it against the copy you preserved to see what the
+   second edit added.
+2. Merge that change into the merge draft if it is not already there.
+3. Re-read the note; the read returns the accepted merge and its checksum.
+4. Apply the merge again with that checksum.
+
+An edit that lands *before* the write is accepted is a different refusal. `bm tool
+write` first runs the freshening index pass
+(`LocalCurrentNoteContentFreshener.freshen_note_content`,
+`src/basic_memory/index/local_notes.py:158-183`), so on a synced note the changed
+file becomes the accepted version (the #2130 row below) and the write is refused as
+`REVISION_CONFLICT` naming the file's new checksum. Nothing is replaced there either;
+re-read before writing again, because the accepted version is now the file.
 
 ## Limits
 
@@ -136,6 +196,10 @@ index` and `bm reindex --search --project work` leave the recovered note alone.
 - **Indexing does not repair the state.** An index pass reconciles the file into
   the entity and search rows and leaves the accepted note in place; the next
   accepted write is what clears it.
+- **A merge is re-rendered, not copied.** The recovered file is the accepted
+  rendering of the body you submitted, with canonical frontmatter; check it against
+  the content and checksum of a fresh `bm tool read`, never against your draft's
+  bytes.
 - **Local projects only.** The commands above read and write the note's file in
   the project directory. A cloud-routed project keeps its file in object storage,
   which these local commands do not reach; this procedure was verified for local
@@ -155,20 +219,45 @@ whether recovery is needed at all:
 
 ## Evidence
 
-The behaviour above was reproduced on a disposable local project with real
-acceptance, the real guarded file save and real indexing. A synced note was
-written through `bm tool write`, a second write was accepted, and the file was
-replaced with a hand edit between the write's freshen step and its file save.
-The accepted Markdown stayed in the database (`bm tool read` returned it with its
-own checksum), the hand edit stayed on disk, and doctor reported the error quoted
-above with no `fix:` line. `bm tool read` before and after `bm doctor --json`
-produced identical reports, so reading changes no state. The merge was applied
-with the accepted checksum as `--expected-checksum`; the file then equalled the
-merge, the read's checksum equalled `sha256sum` of the file, and doctor passed.
-Repeating the write with the stale checksum was refused, and `bm project index`
-and `bm reindex --search` left the recovered file unchanged.
+The recovery steps, the checks and the refusals above were exercised on a
+disposable local project (`bm project add work <tmpdir>`) with real acceptance, the
+real guarded file save, real indexing and the real write-preparation path.
 
-`tests/indexing/test_note_materialization_conflict_recovery.py` pins the two facts
-this procedure relies on: an index pass leaves the accepted version and the
-conflict in place, and the next accepted write of the merged note syncs the file
-and clears the finding.
+What `bm` command output shows directly:
+
+- `bm tool read --json` serves the accepted Markdown and its checksum, and
+  `jq -j .content` of that payload hashes to exactly `.checksum`. `jq -r` does not —
+  it appends a newline — which is why the copy step uses `jq -j`.
+- A merge draft with no frontmatter, written back with `bm tool write --overwrite
+  --expected-checksum <accepted checksum>`, is reported as updated and saved as the
+  accepted rendering: `diff` against the draft shows only the added
+  `title`/`type`/`permalink` block, the file's `sha256sum` equals the checksum of the
+  next `bm tool read`, all three markers print from both the read content and the
+  file, and `bm doctor --project work --skip-self-test` passes.
+- A further hand edit on disk, then the same write with the previous checksum, is
+  refused as `REVISION_CONFLICT: 'notes/conflict.md' changed since you read it
+  (current checksum <file sha>)`. The file keeps the edit and doctor still passes.
+
+The held-back state itself is not reachable by editing the file and then running
+`bm tool write`: that command freshens first, so on a synced note the hand edit
+becomes the accepted version and the write is a revision conflict. The state needs
+the edit to land after acceptance and before the guarded save, which the regression
+tests in `tests/indexing/test_note_materialization_conflict_recovery.py` construct
+through the real acceptance, the real guard, the real status publisher and the real
+reconciler:
+
+- `test_external_edit_holds_back_the_accepted_write` and
+  `test_indexing_observes_the_human_file_without_repairing_the_conflict`: the guard
+  refuses, the file keeps the human bytes, indexing defers, and doctor reports the
+  finding with the human checksum.
+- `test_normalized_merge_is_the_accepted_rendering_not_the_hand_draft`: the merge is
+  rendered by `prepare_update_entity_content`, differs from the hand draft, and the
+  saved file, its checksum and the read's checksum all agree — the check this
+  document asks for.
+- `test_merge_written_as_a_new_accepted_version_clears_the_conflict`: the accepted
+  merge write syncs the file and clears the finding, and a later index pass agrees.
+- `test_recovery_save_refused_when_the_file_changes_again_then_a_fresh_read_converges`:
+  a second external edit after acceptance is refused with the file untouched, doctor
+  names the new checksum, and a fresh save of the same accepted merge then converges.
+
+Those tests run on SQLite here; CI runs the Postgres matrix.

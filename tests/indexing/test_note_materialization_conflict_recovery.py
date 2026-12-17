@@ -6,17 +6,21 @@ saved, the materialization guard refuses to overwrite the file and records
 the human edit stays on disk, so the recovery is: keep both, merge them by hand,
 and write the merge back through the supported accepted-write path.
 
-These tests pin the two facts the recovery docs rely on:
+These tests pin the facts the recovery docs rely on:
 
-- an index pass reconciles the file but never repairs the conflict, and
+- an index pass reconciles the file but never repairs the conflict,
 - the next accepted write of the merged note does clear it, after which nothing
-  regresses.
+  regresses,
+- the saved file is the write path's accepted rendering of the merge and not the
+  hand draft's bytes: a draft without canonical frontmatter gains one, and
+- a second external edit between acceptance and the guarded save is refused
+  without touching the file, and converges only after a fresh read.
 """
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -34,7 +38,9 @@ from basic_memory.runtime.note_materialization_planning import (
     RuntimeNoteMaterializationJobRequest,
     RuntimeNoteMaterializationStatus,
 )
+from basic_memory.schemas import Entity as EntitySchema
 from basic_memory.schemas.doctor import DoctorCheck, DoctorFinding, DoctorSeverity
+from basic_memory.services.entity_service import EntityService
 from basic_memory.services.file_service import FileService
 from basic_memory.services.project_doctor import materialization_findings
 
@@ -45,6 +51,7 @@ V1 = "# Note\n\nFirst accepted version.\n"
 V2 = "# Note\n\nSecond accepted version.\n"
 HUMAN_EDIT = "# Note\n\nSecond accepted version.\n\nhuman edit: keep this line\n"
 MERGED = "# Note\n\nSecond accepted version.\n\nhuman edit: keep this line\n\nmerged\n"
+HUMAN_EDIT_AGAIN = HUMAN_EDIT + "\nhuman edit again: second thought\n"
 
 CONFLICT_REASON = "Refusing to overwrite unexpected file at"
 
@@ -133,6 +140,32 @@ async def materialize(
         session_maker=session_maker,
         file_service=file_service,
     )
+
+
+async def accepted_rendering(
+    entity_service: EntityService,
+    entity: Entity,
+    *,
+    draft: str,
+    existing_content: str,
+) -> str:
+    """Render a draft exactly as the write path does before accepting it.
+
+    ``bm_write``/``bm_edit`` go through ``prepare_update_entity_content``, which
+    re-renders the submitted body with canonical frontmatter. The accepted bytes
+    are therefore this rendering, not the draft the person hand-merged.
+    """
+    prepared = await entity_service.prepare_update_entity_content(
+        entity,
+        EntitySchema(
+            title=entity.title,
+            directory=str(PurePosixPath(entity.file_path).parent),
+            note_type=entity.note_type,
+            content=draft,
+        ),
+        existing_content,
+    )
+    return prepared.markdown_content
 
 
 async def load_note_content(
@@ -332,4 +365,124 @@ async def test_merge_written_as_a_new_accepted_version_clears_the_conflict(
     assert (settled.db_version, settled.file_version) == (3, 3)
     assert settled.markdown_content == MERGED
     assert settled.file_write_status == "synced"
+    assert await doctor_materialization_findings(session_maker, test_project) == ()
+
+
+# --- The merge is re-rendered, and a second external edit needs a fresh read ---
+
+
+@pytest.mark.asyncio
+async def test_normalized_merge_is_the_accepted_rendering_not_the_hand_draft(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_project: Project,
+    sample_entity: Entity,
+    file_service: FileService,
+    entity_service: EntityService,
+) -> None:
+    """A frontmatter-less merge draft is saved as the write path's canonical rendering."""
+    await build_conflict(session_maker, test_project, sample_entity, file_service)
+
+    accepted = await accepted_rendering(
+        entity_service, sample_entity, draft=MERGED, existing_content=V2
+    )
+
+    # The write path renders the submitted body with canonical frontmatter, so the
+    # saved file can never be byte-equal to a hand draft that had none.
+    assert accepted != MERGED
+    assert file_utils.has_frontmatter(accepted)
+    frontmatter = file_utils.parse_frontmatter(accepted)
+    assert frontmatter["title"] == sample_entity.title
+    assert frontmatter["type"] == sample_entity.note_type
+    assert frontmatter["permalink"]
+    # Both sides survive the normalization.
+    assert "Second accepted version." in accepted
+    assert "human edit: keep this line" in accepted
+
+    await accept_write(session_maker, test_project, sample_entity, db_version=3, content=accepted)
+    result = await materialize(
+        session_maker,
+        test_project,
+        sample_entity,
+        file_service,
+        db_version=3,
+        accepted_content=accepted,
+    )
+
+    assert result.status is RuntimeNoteMaterializationStatus.written
+    path = note_file(file_service, sample_entity)
+    accepted_checksum = await checksum(accepted)
+    assert path.read_bytes() == accepted.encode("utf-8")
+    assert path.read_bytes() != MERGED.encode("utf-8")
+    assert await file_service.compute_checksum(path) == accepted_checksum
+
+    stored = await load_note_content(session_maker, test_project, sample_entity)
+    assert stored.markdown_content == accepted
+    assert stored.db_checksum == accepted_checksum
+    assert stored.file_checksum == accepted_checksum
+    assert stored.file_write_status == "synced"
+    assert await doctor_materialization_findings(session_maker, test_project) == ()
+
+    again = await reconcile_file(session_maker, test_project, sample_entity, file_service, accepted)
+    assert again.status == "current"
+
+
+@pytest.mark.asyncio
+async def test_recovery_save_refused_when_the_file_changes_again_then_a_fresh_read_converges(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_project: Project,
+    sample_entity: Entity,
+    file_service: FileService,
+) -> None:
+    """A second external edit is refused, recorded, and only a new decision replaces it."""
+    await build_conflict(session_maker, test_project, sample_entity, file_service)
+    await accept_write(session_maker, test_project, sample_entity, db_version=3, content=MERGED)
+
+    # A person edits the file again after the merge was accepted, before the save.
+    path = note_file(file_service, sample_entity)
+    path.write_bytes(HUMAN_EDIT_AGAIN.encode("utf-8"))
+
+    result = await materialize(
+        session_maker,
+        test_project,
+        sample_entity,
+        file_service,
+        db_version=3,
+        accepted_content=MERGED,
+    )
+
+    assert result.status is RuntimeNoteMaterializationStatus.conflict
+    # Nothing was overwritten: the unreviewed edit is still on disk.
+    assert path.read_bytes() == HUMAN_EDIT_AGAIN.encode("utf-8")
+    again_checksum = await checksum(HUMAN_EDIT_AGAIN)
+    assert again_checksum in result.reason
+
+    stored = await load_note_content(session_maker, test_project, sample_entity)
+    assert stored.markdown_content == MERGED
+    assert (stored.db_version, stored.file_version) == (3, 1)
+    assert stored.file_write_status == "external_change_detected"
+    # The refusal records the bytes it found, so doctor names the new edit.
+    assert stored.file_checksum == again_checksum
+    [finding] = await doctor_materialization_findings(session_maker, test_project)
+    [evidence] = finding.evidence
+    assert again_checksum in evidence
+
+    # A fresh decision after re-reading, not a blind retry: the merge is applied
+    # because a person has now seen and accepted the recorded file bytes.
+    settled = await materialize(
+        session_maker,
+        test_project,
+        sample_entity,
+        file_service,
+        db_version=3,
+        accepted_content=MERGED,
+    )
+
+    assert settled.status is RuntimeNoteMaterializationStatus.written
+    assert path.read_bytes() == MERGED.encode("utf-8")
+    merged_checksum = await checksum(MERGED)
+    assert await file_service.compute_checksum(path) == merged_checksum
+    stored = await load_note_content(session_maker, test_project, sample_entity)
+    assert stored.db_checksum == merged_checksum
+    assert stored.file_checksum == merged_checksum
+    assert stored.file_write_status == "synced"
     assert await doctor_materialization_findings(session_maker, test_project) == ()
