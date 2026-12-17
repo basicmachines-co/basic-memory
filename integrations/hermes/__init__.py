@@ -588,8 +588,8 @@ def _truncate(s: Any, n: int) -> str:
     return s[: n - 3] + "..."
 
 
-# Masks common credential forms in captured text. Mirrors integrations/tau/privacy.py;
-# the plugin is installed and loaded as a single module, so it keeps its own copy.
+# Masks common credential forms in captured text. The plugin is installed and loaded
+# as a single module, so it keeps its own copy.
 _CREDENTIAL_PATTERNS = (
     re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----", re.DOTALL),
     # Bearer values and assignments go before bare tokens, so a token inside them is

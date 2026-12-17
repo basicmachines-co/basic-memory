@@ -6,7 +6,6 @@ import os
 import shutil
 import subprocess
 import tempfile
-import tomllib
 from dataclasses import dataclass
 from enum import StrEnum
 from importlib.metadata import distribution
@@ -233,70 +232,6 @@ def _apply_file_plan(plan: list[InstallFile]) -> None:
                 temporary.unlink(missing_ok=True)
 
 
-def plan_tau_install(bundle: Path, home: Path, cwd: Path) -> tuple[list[InstallFile], list[str]]:
-    """Build a read-only plan; existing shared skills win over bundled copies."""
-    extension = home / ".tau/extensions/basic-memory"
-    notices: list[str] = []
-    pairs: list[tuple[Path, Path]] = []
-    for source in sorted((bundle / "extension").rglob("*")):
-        if source.is_file():
-            pairs.append((source, extension / source.relative_to(bundle / "extension")))
-    for source in sorted((bundle / "prompts").glob("*.md")):
-        higher = [
-            home / ".agents/prompts" / source.name,
-            cwd / ".tau/prompts" / source.name,
-            cwd / ".agents/prompts" / source.name,
-        ]
-        if any(path != home / ".tau/prompts" / source.name and path.exists() for path in higher):
-            notices.append(
-                f"Skip prompt {source.stem}: already available in another resource root."
-            )
-            continue
-        pairs.append((source, home / ".tau/prompts" / source.name))
-    for skill in sorted((bundle / "skills").iterdir()):
-        higher = [
-            home / ".agents/skills" / skill.name / "SKILL.md",
-            cwd / ".tau/skills" / skill.name / "SKILL.md",
-            cwd / ".agents/skills" / skill.name / "SKILL.md",
-        ]
-        if any(
-            path != home / ".tau/skills" / skill.name / "SKILL.md" and path.exists()
-            for path in higher
-        ):
-            notices.append(f"Skip skill {skill.name}: already available in another resource root.")
-            continue
-        for source in sorted(skill.rglob("*")):
-            if source.is_file():
-                pairs.append(
-                    (source, home / ".tau/skills" / skill.name / source.relative_to(skill))
-                )
-    plan = _plan_copy(pairs, home)
-    if not (bundle / "extension/pyproject.toml").is_file() or not plan:
-        raise InstallError("Packaged Tau resources are missing; reinstall Basic Memory.")
-    return plan, notices
-
-
-def apply_tau_install(plan: list[InstallFile]) -> None:
-    _apply_file_plan(plan)
-
-
-def other_tau_copies(home: Path, target: Path) -> bool:
-    """Recognize this package's manifest without inspecting unrelated host config."""
-    for manifest in (home / ".tau/extensions").glob("*/pyproject.toml"):
-        if manifest.parent == target:
-            continue
-        try:
-            data = tomllib.loads(manifest.read_text())
-        except tomllib.TOMLDecodeError:
-            raise InstallError(
-                "An extension manifest is malformed; fix it before installing."
-            ) from None
-        project = data.get("project")
-        if isinstance(project, dict) and project.get("name") == "basic-memory-tau":
-            return True
-    return False
-
-
 def plan_pi_install(bundle: Path, target: Path, safety_root: Path) -> list[InstallFile]:
     """Build a read-only copy plan for the self-contained Pi package."""
     pairs: list[tuple[Path, Path]] = []
@@ -315,105 +250,6 @@ def plan_pi_install(bundle: Path, target: Path, safety_root: Path) -> list[Insta
 
 def apply_pi_install(plan: list[InstallFile]) -> None:
     _apply_file_plan(plan)
-
-
-@install_app.command("tau")
-def install_tau(
-    dry_run: bool = typer.Option(
-        False, "--dry-run", help="Preview only; no writes or subprocesses."
-    ),
-    replace: bool = typer.Option(
-        False, "--replace", help="Allow replacement of listed differing files."
-    ),
-    sync: bool = typer.Option(
-        False, "--sync", help="Install the pinned isolated Tau dependencies using uv."
-    ),
-    yes: bool = typer.Option(
-        False, "--yes", "-y", help="Approve the displayed file/dependency plan."
-    ),
-) -> None:
-    """Install the extension, setup/shared skills, and four prompt templates.
-
-    Existing config is never changed. Destination and automatic capture policy
-    are chosen through /skill:basic-memory-setup after launching compatible Tau.
-    """
-    home = Path.home()
-    target = home / ".tau/extensions/basic-memory"
-    uv = shutil.which("uv")
-    typer.echo(
-        "Tau requires Python 3.13+ and the bundled immutable fork pin (stock 0.4.1 is insufficient)."
-    )
-    typer.echo(
-        f"uv: {'available' if uv else 'not found'}; Tau on PATH: {'found' if shutil.which('tau') else 'not found'}"
-    )
-    typer.echo(
-        "Existing config and credentials will not be read or changed. No notes will be written."
-    )
-    typer.echo(
-        "Stop using an explicit source copy (-e) before launching the installed copy; do not load both."
-    )
-    try:
-        if other_tau_copies(home, target):
-            raise InstallError(
-                "Another Basic Memory extension copy exists; choose one install before continuing."
-            )
-        # Wheel data is distribution-owned. Editable installs import Python from
-        # src/ but Hatch still places these resources beside the installed metadata.
-        bundle = _resource_bundle("basic_memory/data/tau")
-        plan, notices = plan_tau_install(bundle, home, Path.cwd())
-        for notice in notices:
-            typer.echo(notice)
-        for item in plan:
-            typer.echo(f"{item.action}: {item.path}")
-        if sync:
-            typer.echo("May download Python 3.13+ and dependencies into an isolated environment.")
-            typer.echo(
-                "Dependency installation: "
-                + shell_command("uv", "sync", "--project", str(target), "--no-dev", "--frozen")
-            )
-        if dry_run:
-            return
-        if any(item.action == "replace" for item in plan) and not replace:
-            raise InstallError(
-                "Differing files preserved. Review them and rerun with --replace to approve replacements."
-            )
-        if sync and uv is None:
-            raise InstallError("uv is required for --sync; install uv explicitly first.")
-        if not yes and not typer.confirm("Apply this installation plan?", default=False):
-            raise typer.Abort()
-        apply_tau_install(plan)
-        if sync:
-            assert uv is not None
-            result = subprocess.run(
-                [uv, "sync", "--project", str(target), "--no-dev", "--frozen"],
-                capture_output=True,
-                check=False,
-            )
-            if result.returncode:
-                raise InstallError(
-                    "Resources installed, but isolated dependency installation failed. Raw output withheld; inspect uv separately."
-                )
-    except (OSError, ValueError) as exc:
-        # Paths/arguments and dependency stderr may contain private values.
-        message = (
-            str(exc)
-            if isinstance(exc, InstallError)
-            else "Cannot read/write installation resources. Check permissions and package contents."
-        )
-        typer.echo(message, err=True)
-        raise typer.Exit(1) from None
-    typer.echo(
-        "Resources installed. Dependency environment: "
-        + ("synced" if sync else "not verified (run with --sync)")
-    )
-    typer.echo("Launch: " + shell_command("uv", "run", "--project", str(target), "tau"))
-    typer.echo(
-        "Then /skill:basic-memory-setup to choose destination/profile/policy, followed by /bm-status."
-    )
-    typer.echo(
-        "Existing config may enable automatic capture. Reload shuts down the old lifecycle and may save using its old settings."
-    )
-    typer.echo("Connection, recall, and continuity are unverified; no Tau session was started.")
 
 
 @install_app.command("pi")
