@@ -5,7 +5,9 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 from pathlib import Path, PurePosixPath
+import re
 
+import frontmatter
 from markdown_it import MarkdownIt
 
 import pytest
@@ -35,6 +37,9 @@ from basic_memory.indexing.wiki_projector import (
     wiki_source_path_problem,
 )
 from basic_memory.markdown.entity_parser import EntityParser
+from basic_memory.markdown.utils import schema_to_markdown
+from basic_memory.schemas.base import Entity as EntitySchema
+from basic_memory.yaml_policy import SimpleYamlHandler
 
 ACCEPTED_AT = datetime(2026, 8, 29, 18, 30, tzinfo=timezone.utc)
 
@@ -764,6 +769,88 @@ def test_projection_is_a_byte_identical_noop_at_the_same_watermark() -> None:
     assert replay.unchanged_paths == tuple(write.path for write in first.writes)
     assert replay.result.unchanged == 4
     assert replay.result.state == WikiProjectionState.current
+
+
+def _saved_as_accepted_note(path: str, content: bytes, *, stamp: tuple[str, str]) -> bytes:
+    """Return a rendered page as an accepted note write stores it.
+
+    Hosted projects save each page through the accepted note write path, which
+    re-serializes the frontmatter: keys are reordered and values re-quoted.
+    `stamp` is the older (generated.at, source_watermark) the page was saved with.
+    """
+    rendered = content.decode("utf-8")
+    metadata, _ = frontmatter.parse(rendered, handler=SimpleYamlHandler())
+    older_at, older_watermark = stamp
+    rendered = re.sub(r'(?m)^  at: ".*"$', f'  at: "{older_at}"', rendered)
+    rendered = re.sub(
+        r'(?m)^  source_watermark: ".*"$', f'  source_watermark: "{older_watermark}"', rendered
+    )
+    page = PurePosixPath(path)
+    schema = EntitySchema(
+        title=str(metadata["title"]),
+        directory="" if page.parent == PurePosixPath(".") else page.parent.as_posix(),
+        note_type=str(metadata["type"]),
+        content=rendered,
+        content_type="text/markdown",
+    )
+    # The write path copies the page's own `type` onto the schema after validation
+    # (`_apply_schema_frontmatter_overrides`), so its casing survives the save.
+    schema.note_type = str(metadata["type"])
+    return schema_to_markdown(schema, permalink=str(metadata["permalink"])).encode("utf-8")
+
+
+def test_projection_is_a_noop_against_pages_saved_as_accepted_notes() -> None:
+    first = plan_wiki_projection(_request(), _snapshot())
+    saved = tuple(
+        _reserved(
+            write.path,
+            _saved_as_accepted_note(write.path, write.content, stamp=("2026-08-28T09:00:00Z", "1")),
+        )
+        for write in first.writes
+    )
+    # The saved bytes really differ from the rendered bytes; otherwise this test
+    # would only repeat the byte-identical replay above.
+    assert all(
+        document.content != write.content
+        for document, write in zip(saved, first.writes, strict=True)
+    )
+
+    replay = plan_wiki_projection(
+        _request(),
+        _snapshot(output_watermark=3, reserved_documents=saved),
+    )
+
+    assert replay.writes == ()
+    assert replay.unchanged_paths == tuple(write.path for write in first.writes)
+    assert replay.result.unchanged == 4
+
+
+def test_a_saved_page_whose_listing_changed_is_rewritten() -> None:
+    first = plan_wiki_projection(_request(), _snapshot())
+    saved = tuple(
+        _reserved(
+            write.path,
+            _saved_as_accepted_note(
+                write.path,
+                write.content.replace(b"[[guides/setup|Setup]]", b"[[guides/setup|Old Setup]]"),
+                stamp=("2026-08-28T09:00:00Z", "1"),
+            ),
+        )
+        for write in first.writes
+    )
+
+    replay = plan_wiki_projection(
+        _request(),
+        _snapshot(output_watermark=3, reserved_documents=saved),
+    )
+
+    rewritten = {write.path for write in replay.writes}
+    assert rewritten
+    assert all(
+        b"[[guides/setup|Old Setup]]"
+        in next(document.content for document in saved if document.path == path)
+        for path in rewritten
+    )
 
 
 def test_full_rebuild_records_unchanged_and_updated_reserved_documents() -> None:
