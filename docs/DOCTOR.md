@@ -26,6 +26,16 @@ run the fixes once the user agrees.
 | `search_index` | Duplicate search rows, rows that match no current note, notes with no search row | `bm reindex --search --full --project NAME` |
 | `materialization` | Accepted note writes that failed, are still in flight or were abandoned mid-save, or were held back because the file changed on disk | `bm reindex --search --project NAME` re-drives failed and abandoned saves |
 
+## Recovery
+
+One finding has no fix command on purpose: `materialization` for a note file that
+changed on disk while a newer write was waiting to be saved. Basic Memory keeps
+the accepted Markdown and the file as they are and overwrites neither, so only a
+person can decide which content to keep. [NOTE-CONFLICT-RECOVERY.md](NOTE-CONFLICT-RECOVERY.md)
+has the procedure: keep both sides, merge them, and write the merge back as a new
+accepted version. `bm reindex --search` re-drives failed and in-flight saves, not
+this state.
+
 ## Severity
 
 Search rows, embeddings and note saves are derived state that catches up in the
