@@ -56,6 +56,53 @@ describe("bm_search", () => {
     })
     expect(text).toContain("notes/a.md — project research")
   })
+
+  it("says the page is empty when more pages follow", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [],
+      current_page: 2,
+      page_size: 1,
+      has_more: true,
+    })
+    expect(text).toContain("No matches on this page (page 2).")
+    expect(text).toContain("pass page=3")
+    expect(text).not.toContain("No matching notes found")
+  })
+
+  it("reports a global miss only when the search is exhausted", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [],
+      current_page: 1,
+      page_size: 10,
+      has_more: false,
+    })
+    expect(text).toContain("No matching notes found in the knowledge graph.")
+    expect(text).not.toContain("on this page")
+  })
+
+  it("carries the server's query hint for an empty query", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [],
+      current_page: 1,
+      page_size: 10,
+      has_more: false,
+      query_hint: "Pass a query to search, or filters to list notes.",
+    })
+    expect(text).toContain("Pass a query to search, or filters to list notes.")
+  })
+
+  it("warns when semantic matches lag the notes", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [],
+      current_page: 1,
+      page_size: 10,
+      has_more: false,
+      semantic_index_current_as_of: "2026-06-10T00:00:00Z",
+    })
+    expect(text).toContain(
+      "Semantic results current as of 2026-06-10T00:00:00Z",
+    )
+  })
 })
 
 describe("bm_list", () => {
@@ -116,6 +163,120 @@ describe("bm_observations", () => {
       truncated: true,
     })
     expect(text).toContain("More observations are available.")
+  })
+
+  it("keeps the authored qualifier apart from the content it qualifies", () => {
+    const text = renderBmToolResult("bm_observations", {
+      observations: [
+        {
+          category: "decision",
+          content: "Launch on Friday",
+          file_path: "notes/a.md",
+          created_at: "2026-06-12T09:30:00Z",
+          inferred: false,
+          entity_external_id: "ent-1",
+          score: 0.9123,
+          temporal: [
+            {
+              kind: "effective",
+              valid_during: { start: "2026-06-10", end: "2026-07-27" },
+              source_text: "@effective[2026-06-10,2026-07-27)",
+            },
+          ],
+        },
+        {
+          category: "decision",
+          content: "Launch on Thursday",
+          file_path: "notes/a.md",
+          temporal: [
+            {
+              kind: "effective",
+              valid_during: { start: "2026-07-27", end: null },
+              source_text: "@effective:2026-07-27",
+            },
+          ],
+        },
+      ],
+      next_cursor: "cursor-42",
+      truncated: true,
+    })
+    // The server strips the qualifier out of `content`, so a past decision and
+    // the one that replaced it are only distinguishable by the qualifier, the
+    // recorded time and the note they belong to.
+    expect(text).toContain(
+      "- [decision] (score 0.9123) @effective[2026-06-10,2026-07-27) Launch on Friday — notes/a.md — recorded 2026-06-12T09:30:00Z — entity_external_id=ent-1",
+    )
+    expect(text).toContain(
+      "- [decision] @effective:2026-07-27 Launch on Thursday — notes/a.md",
+    )
+    expect(text).toContain('pass cursor="cursor-42"')
+  })
+
+  it("marks a recorded time the server inferred", () => {
+    const text = renderBmToolResult("bm_observations", {
+      observations: [
+        {
+          category: "decision",
+          content: "Ship it",
+          created_at: "2026-01-01T00:00:00Z",
+          inferred: true,
+        },
+      ],
+    })
+    expect(text).toContain("recorded 2026-01-01T00:00:00Z (inferred)")
+  })
+
+  it("warns when semantic matches lag the notes", () => {
+    const text = renderBmToolResult("bm_observations", {
+      observations: [{ category: "decision", content: "Ship it" }],
+      semantic_index_current_as_of: "2026-06-10T00:00:00Z",
+    })
+    expect(text).toContain(
+      "Semantic results current as of 2026-06-10T00:00:00Z",
+    )
+  })
+})
+
+describe("bm_context", () => {
+  it("addresses a compact primary result that has no body", () => {
+    const text = renderBmToolResult("bm_context", {
+      results: [
+        {
+          primary_result: {
+            title: "a",
+            permalink: "notes/a",
+            file_path: "notes/a.md",
+          },
+          observations: [{ category: "decision", content: "Ship it" }],
+          related_results: [],
+        },
+      ],
+    })
+    expect(text).toContain("## a")
+    expect(text).toContain("notes/a.md")
+    expect(text).toContain("notes/a")
+    expect(text).not.toContain("undefined")
+    // Without the body there is nothing to de-duplicate against, so every
+    // observation is news and has to be listed.
+    expect(text).toContain("### Observations\n- [decision] Ship it")
+  })
+
+  it("keeps the body when the payload carries one", () => {
+    const text = renderBmToolResult("bm_context", {
+      results: [
+        {
+          primary_result: {
+            title: "a",
+            permalink: "notes/a",
+            file_path: "notes/a.md",
+            content: "body",
+          },
+          observations: [],
+          related_results: [],
+        },
+      ],
+    })
+    expect(text).toBe("## a\nbody")
   })
 })
 

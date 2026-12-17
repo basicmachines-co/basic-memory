@@ -42,6 +42,21 @@ function preview(text: string): string {
     : text
 }
 
+/**
+ * How current semantic matches are, when the server says some notes are still
+ * waiting for embeddings. The field is absent when everything is embedded, so
+ * ordinary output keeps the shape it had.
+ */
+function semanticFreshnessNote(payload: Record<string, unknown>): string {
+  const asOf = asString(payload.semantic_index_current_as_of)
+  if (!asOf) return ""
+  return [
+    `Semantic results current as of ${asOf}.`,
+    "Notes still waiting for embeddings are found by text search but may be",
+    "missing from semantic matches.",
+  ].join(" ")
+}
+
 // --- Search ---
 
 /**
@@ -82,11 +97,29 @@ function searchText(payload: Record<string, unknown>): string {
   const results = recordsOf(payload.results)
   if (results === null) return prettyJson(payload)
 
-  const guidance = asString(payload.guidance)
+  // Two different payloads carry the guidance the agent needs after an empty
+  // page: bm_search calls it `query_hint` on every response, and only the
+  // not-yet-indexed path calls it `guidance`.
+  const guidance = asString(payload.query_hint) ?? asString(payload.guidance)
+  const tail = [
+    nextPageHint(payload, "results").trim(),
+    guidance,
+    semanticFreshnessNote(payload),
+  ].filter((line): line is string => !!line)
+
   if (results.length === 0) {
-    return guidance
-      ? `No matching notes found in the knowledge graph.\n\n${guidance}`
-      : "No matching notes found in the knowledge graph."
+    // Trigger: the page is empty but the server says more pages follow.
+    // Why: an empty deep page is not an empty search; calling it a miss stops
+    //   the agent while matches remain on the next page.
+    // Outcome: the text names the page it is empty on and the call that
+    //   continues, and only an exhausted search reads as a global miss.
+    const page =
+      typeof payload.current_page === "number" ? payload.current_page : 1
+    const miss =
+      payload.has_more === true
+        ? `No matches on this page (page ${page}).`
+        : "No matching notes found in the knowledge graph."
+    return [miss, ...tail].join("\n\n")
   }
 
   const rows = results
@@ -110,8 +143,7 @@ function searchText(payload: Record<string, unknown>): string {
     })
     .join("\n\n")
 
-  const more = nextPageHint(payload, "results")
-  return `Found ${results.length} notes:\n\n${rows}${more}`
+  return [`Found ${results.length} notes:\n\n${rows}`, ...tail].join("\n\n")
 }
 
 // --- Notes ---
@@ -265,14 +297,25 @@ function contextText(payload: Record<string, unknown>): string {
   const sections: string[] = []
   for (const result of context.results) {
     const primary = result.primary_result
-    sections.push(`## ${primary.title}\n${primary.content}`)
+    const title = asString(primary.title) ?? "Untitled"
+    const body = asString(primary.content)
+    if (body === null) {
+      // A compact request omits note bodies on purpose, so the address is the
+      // answer; printing the field anyway writes "undefined" to the agent.
+      const where = [asString(primary.file_path), asString(primary.permalink)]
+        .filter((part): part is string => !!part)
+        .join(" — ")
+      sections.push(where ? `## ${title}\n${where}` : `## ${title}`)
+    } else {
+      sections.push(`## ${title}\n${body}`)
+    }
 
     // The note body already contains its observations as "- [category] text"
     // lines, so listing them again doubled the output. Only observations
     // missing from the shown body (for example when the server truncates a long
     // note) are listed.
     const unseen = (result.observations ?? []).filter(
-      (o) => !primary.content?.includes(`[${o.category}] ${o.content}`),
+      (o) => !(body ?? "").includes(`[${o.category}] ${o.content}`),
     )
     if (unseen.length > 0) {
       const obs = unseen.map((o) => `- [${o.category}] ${o.content}`).join("\n")
@@ -302,6 +345,20 @@ function contextText(payload: Record<string, unknown>): string {
 
 // --- Observations and listings ---
 
+/** The recorded time, and whether the server inferred it from the note's creation. */
+function recordedStamp(observation: Record<string, unknown>): string {
+  const recordedAt = asString(observation.created_at)
+  if (!recordedAt) return ""
+  const inferred = observation.inferred === true ? " (inferred)" : ""
+  return ` — recorded ${recordedAt}${inferred}`
+}
+
+/** The id bm_observations' own description tells the agent to pass to bm_read. */
+function entityStamp(observation: Record<string, unknown>): string {
+  const externalId = asString(observation.entity_external_id)
+  return externalId ? ` — entity_external_id=${externalId}` : ""
+}
+
 function observationsText(payload: Record<string, unknown>): string {
   const observations = recordsOf(payload.observations)
   if (observations === null) return prettyJson(payload)
@@ -315,19 +372,30 @@ function observationsText(payload: Record<string, unknown>): string {
       typeof observation.score === "number"
         ? ` (score ${observation.score.toFixed(4)})`
         : ""
+    // The qualifier the author wrote (`@effective[2026-06-10,2026-07-27)`) lives
+    // only in the temporal assertions: `content` arrives stripped of it, so
+    // without this a past decision and the one that replaced it read alike.
+    const qualifiers =
+      recordsOf(observation.temporal)
+        ?.map((assertion) => asString(assertion.source_text))
+        .filter((text): text is string => !!text) ?? []
+    const qualifier = qualifiers.length > 0 ? `${qualifiers.join(" ")} ` : ""
     const where = filePath ? ` — ${filePath}` : ""
-    return `- [${category}]${score} ${content}${where}`
+    const stamps = `${recordedStamp(observation)}${entityStamp(observation)}`
+    return `- [${category}]${score} ${qualifier}${content}${where}${stamps}`
   })
   const nextCursor = asString(payload.next_cursor)
   const truncated = payload.truncated === true
   // A truncated page carries the cursor that reads on; without it in the text
   // the agent cannot see that there is more.
   const more = nextCursor
-    ? `\n\nMore observations are available: pass cursor="${nextCursor}" to continue.`
+    ? `More observations are available: pass cursor="${nextCursor}" to continue.`
     : truncated
-      ? "\n\nMore observations are available."
+      ? "More observations are available."
       : ""
-  return `${rows.join("\n")}${more}`
+  return [rows.join("\n"), semanticFreshnessNote(payload), more]
+    .filter(Boolean)
+    .join("\n\n")
 }
 
 /** The page window a page-shaped payload reports, when it reports one. */

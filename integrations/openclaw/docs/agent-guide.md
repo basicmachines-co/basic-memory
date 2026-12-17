@@ -283,7 +283,7 @@ bm_find(filters={"due": {"$between": ["2026-01-01", "2026-01-31"]}})
 ### `bm_observations`
 **Purpose**: Search the observation graph itself — the `- [category] fact` lines inside notes
 **When to use**: When the user asks what was decided or learned, or when you need the facts a note recorded rather than the whole note
-**Returns**: Observations with their category, content, source file and score; a truncated page carries the `cursor` that reads on
+**Returns**: Observations with their authored qualifier (`temporal[].source_text`, e.g. `@effective[2026-06-10,2026-07-27)`), stripped content, category, source file, score, recorded time (marked `(inferred)` when the server derived it) and `entity_external_id`; a truncated page carries the `cursor` that reads on
 
 **Examples**:
 ```
