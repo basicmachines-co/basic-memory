@@ -23,6 +23,7 @@ describe("bm_search", () => {
           title: "a",
           file_path: "notes/a.md",
           match_count: 2,
+          next_match_line: 25,
           windows: [
             {
               start_line: 12,
@@ -39,6 +40,7 @@ describe("bm_search", () => {
     expect(text).toContain("2 matching lines")
     expect(text).toContain("lines 12-13:")
     expect(text).toContain("stated in the plan")
+    expect(text).toContain("more matches from line 25")
   })
 
   it("keeps the authored qualifier on an observation hit", () => {

@@ -108,6 +108,9 @@ function linesPreview(row: Record<string, unknown>): string | null {
     matchCount !== null
       ? `   ${matchCount} matching line${matchCount === 1 ? "" : "s"}`
       : "   matching lines"
+  if (typeof row.next_match_line === "number") {
+    blocks.push(`   (more matches from line ${row.next_match_line})`)
+  }
   return [heading, ...blocks].join("\n")
 }
 
