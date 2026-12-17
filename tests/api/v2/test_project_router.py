@@ -979,6 +979,65 @@ async def test_resolve_project_typed_value_is_never_split(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("name", "decoy", "name_path", "decoy_path", "non_matching_value"),
+    [
+        ("sales_2026", "salesX2026", "/tmp/sales-2026", "/tmp/salesx2026", "sales 2026"),
+        (
+            "growth%plan",
+            "growthXplan",
+            "/tmp/growth-plan-project",
+            "/tmp/growthxplan",
+            "growth-plan",
+        ),
+    ],
+    ids=["underscore", "percent"],
+)
+async def test_resolve_project_typed_name_matches_wildcards_literally(
+    client: AsyncClient,
+    project_service,
+    v2_projects_url,
+    name: str,
+    decoy: str,
+    name_path: str,
+    decoy_path: str,
+    non_matching_value: str,
+):
+    """A typed name matches literally: LIKE's `%` and `_` are name characters.
+
+    Two projects sit beside each other whose names differ only where the wildcard
+    would match, so a wildcard-tolerant lookup answers with one or both of them.
+    """
+    await project_service.add_project(name, name_path)
+    await project_service.add_project(decoy, decoy_path)
+
+    exact = await _resolve(client, v2_projects_url, {"kind": "name", "value": name})
+    assert exact.name == name
+    assert exact.resolution_method == "name"
+
+    # Case-insensitivity is preserved on the literal path.
+    upper = await _resolve(client, v2_projects_url, {"kind": "name", "value": name.upper()})
+    assert upper.name == name
+    assert upper.external_id == exact.external_id
+
+    decoy_answer = await _resolve(client, v2_projects_url, {"kind": "name", "value": decoy})
+    assert decoy_answer.name == decoy
+    assert decoy_answer.external_id != exact.external_id
+
+    # The wildcard is not a pattern: it matches neither other name nor itself.
+    miss = await client.request(
+        "QUERY",
+        f"{v2_projects_url}/resolve",
+        json={"kind": "name", "value": non_matching_value},
+    )
+    assert miss.status_code == 404
+
+    # The legacy body keeps its wildcard-tolerant behaviour, on the same project.
+    legacy = await _resolve(client, v2_projects_url, {"identifier": name})
+    assert legacy.external_id == exact.external_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "body",
     [
         {"identifier": "x", "kind": "name", "value": "x"},

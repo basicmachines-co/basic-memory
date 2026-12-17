@@ -170,7 +170,10 @@ async def _resolve_typed_project(
     Trigger: the request says which identifier kind its value carries.
     Why: a typed value is the caller's exact identifier, so trying another kind
       would answer with a different project than the one asked for — a
-      UUID-shaped value stays a value of the kind named.
+      UUID-shaped value stays a value of the kind named. The name kind matches
+      the whole name case-insensitively, with ``%`` and ``_`` read as name
+      characters rather than LIKE wildcards, so a typed value can match at most
+      one project and a typed miss stays a miss.
     Outcome: one repository lookup; a value that does not match that kind is a
       miss, with no fallback, normalisation or ``/`` splitting.
     """
@@ -180,7 +183,7 @@ async def _resolve_typed_project(
         case "permalink":
             return await project_repository.get_by_permalink(session, value)
         case "name":
-            return await project_repository.get_by_name_case_insensitive(session, value)
+            return await project_repository.get_by_name_case_insensitive_literal(session, value)
         case _ as unreachable:  # pragma: no cover - ProjectLookupKind is closed
             assert_never(unreachable)
 

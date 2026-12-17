@@ -84,6 +84,47 @@ async def test_get_by_name(
 
 
 @pytest.mark.asyncio
+async def test_get_by_name_case_insensitive_literal_matches_wildcards_literally(
+    project_repository: ProjectRepository, session_maker
+):
+    """A name with a LIKE wildcard matches only itself, case-insensitively.
+
+    Guards the typed name kind of project resolve: `%` and `_` are name
+    characters there, so a lookup cannot answer with a decoy such as
+    `salesX2026` for the name `sales_2026`. The wildcard-tolerant legacy
+    `get_by_name_case_insensitive` is deliberately left alone.
+    """
+    async with db.scoped_session(session_maker) as session:
+        await project_repository.create(
+            session,
+            {"name": "sales_2026", "path": "/tmp/sales-2026", "is_active": True},
+        )
+        await project_repository.create(
+            session,
+            {"name": "salesX2026", "path": "/tmp/salesx2026", "is_active": True},
+        )
+
+        literal = await project_repository.get_by_name_case_insensitive_literal(
+            session, "sales_2026"
+        )
+        assert literal is not None
+        assert literal.name == "sales_2026"
+
+        # Case-insensitivity is preserved.
+        upper = await project_repository.get_by_name_case_insensitive_literal(session, "SALES_2026")
+        assert upper is not None
+        assert upper.name == "sales_2026"
+
+        decoy = await project_repository.get_by_name_case_insensitive_literal(session, "salesX2026")
+        assert decoy is not None
+        assert decoy.name == "salesX2026"
+
+        # A space is not the `_` wildcard.
+        miss = await project_repository.get_by_name_case_insensitive_literal(session, "sales 2026")
+        assert miss is None
+
+
+@pytest.mark.asyncio
 async def test_get_by_permalink(
     project_repository: ProjectRepository, sample_project: Project, session_maker
 ):
