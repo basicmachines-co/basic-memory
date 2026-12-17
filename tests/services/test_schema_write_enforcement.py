@@ -401,6 +401,57 @@ class TestUnparseableAdvisoryInlineSchema:
             await _reject(markdown)
 
 
+# --- Non-string schema field names ---
+
+BOOLEAN_KEY_SCHEMA = "\n".join(
+    [
+        "---",
+        "type: schema",
+        "entity: Pilot",
+        "schema:",
+        "  on: string",
+        "settings:",
+        "  enforce_on_write: true",
+        "---",
+        "",
+        "# Pilot schema",
+    ]
+)
+
+
+class TestNonStringSchemaFieldNames:
+    """YAML reads an unquoted `on` key as a bool, which field-name parsing refuses."""
+
+    @pytest.mark.asyncio
+    async def test_an_advisory_schema_with_one_does_not_refuse_the_write(self):
+        schema_entities = [_schema_entity(settings={}, schema={"status": "string"})]
+        advisory = BOOLEAN_KEY_SCHEMA.replace("  enforce_on_write: true\n", "")
+
+        await _reject(
+            _frontmatter(), schema_entities=schema_entities, accepted={"schema-1": advisory}
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_enforcing_schema_with_one_fails_closed(self):
+        with pytest.raises(ValueError, match="not a string"):
+            await _reject(
+                _frontmatter(),
+                schema_entities=[_schema_entity()],
+                accepted={"schema-1": BOOLEAN_KEY_SCHEMA},
+            )
+
+    @pytest.mark.asyncio
+    async def test_an_advisory_inline_schema_with_one_does_not_refuse_the_write(self):
+        await _reject(_frontmatter("schema:\n  on: string"))
+
+    @pytest.mark.asyncio
+    async def test_an_enforcing_inline_schema_with_one_fails_closed(self):
+        markdown = _frontmatter("schema:\n  on: string\nsettings:\n  enforce_on_write: true")
+
+        with pytest.raises(ValueError, match="not a string"):
+            await _reject(markdown)
+
+
 # --- Where a schema's frontmatter comes from ---
 
 

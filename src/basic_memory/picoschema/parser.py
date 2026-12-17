@@ -127,6 +127,30 @@ def parse_enforce_on_write(value: object = False) -> bool:
 # --- Field Name Parsing ---
 
 
+def _field_name(key: object) -> str:
+    """A picoschema field name, refusing a YAML key that is not a string.
+
+    Trigger: an unquoted `on`, `off`, `yes`, `no`, `true` or `false` field name, a bare
+    number, or `~`, in a `schema:` or `settings.frontmatter:` block. YAML 1.1 resolves
+    each to a bool, int, float or None, so the dict holds a non-string key.
+
+    Why: field-name parsing is string parsing, and a coerced key used to reach
+    `str.rstrip` as a bool and raise AttributeError, which the write guard does not
+    catch -- one advisory schema note turned every write of its type into a 500.
+
+    Outcome: the parser's ValueError, which the write guard already treats as a
+    malformed advisory schema (skipped) or a fail-closed enforcing one (a 400 that
+    repeats this message). Quoting the key declares it literally.
+    """
+    if isinstance(key, str):
+        return key
+    raise ValueError(
+        f"Schema field name {key!r} is not a string: YAML read the key as "
+        f"{type(key).__name__}. Quote the key to declare it literally, for example "
+        "'on': string."
+    )
+
+
 def _parse_field_key_parts(key: str) -> tuple[str, bool, bool, bool, bool, str | None]:
     """Parse a Picoschema field key into its components.
 
@@ -278,7 +302,10 @@ def parse_picoschema(yaml_dict: dict[str, Any]) -> list[SchemaField]:
     Args:
         yaml_dict: The schema dict from YAML frontmatter. Keys are field
             declarations (e.g., "name", "role?", "tags?(array)"), values are
-            type declarations (e.g., "string", "string, description").
+            type declarations (e.g., "string", "string, description"). Keys
+            must be strings: YAML reads an unquoted `on`, `true`, `2024` or
+            `~` as a bool, int or None, which is a ValueError. Quote the key
+            to declare it literally.
 
     Returns:
         List of SchemaField objects representing the schema.
@@ -286,7 +313,9 @@ def parse_picoschema(yaml_dict: dict[str, Any]) -> list[SchemaField]:
     fields: list[SchemaField] = []
 
     for key, value in yaml_dict.items():
-        name, required, is_array, is_enum, is_object, key_description = _parse_field_key_parts(key)
+        name, required, is_array, is_enum, is_object, key_description = _parse_field_key_parts(
+            _field_name(key)
+        )
 
         # --- Enum fields ---
         # Trigger: value is a list or a string containing bracketed enum values

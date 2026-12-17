@@ -284,8 +284,9 @@ def _defines_a_schema(frontmatter: dict[str, Any]) -> bool:
     """Whether a schema note yields a definition the write path can consult.
 
     Trigger: a schema note whose `schema:` dict or `settings` values are malformed,
-    for example `settings: {validation: off}` (YAML `off` is False) or a missing
-    `schema:` block.
+    for example `settings: {validation: off}` (YAML `off` is False), a missing
+    `schema:` block, or a non-string field name such as `schema: {on: string}` (YAML
+    reads the unquoted key as a bool).
 
     Why: enforcement is opt-in, so a schema that never asked to enforce must not take
     every write of its type down with it. A schema that *did* ask to enforce must fail

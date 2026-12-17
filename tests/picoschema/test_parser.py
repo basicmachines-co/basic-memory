@@ -4,11 +4,13 @@ from datetime import UTC, datetime
 
 import pytest
 
+from basic_memory.file_utils import parse_frontmatter
 from basic_memory.picoschema.parser import (
     SchemaDefinition,
     parse_enforce_on_write,
     parse_picoschema,
     parse_schema_note,
+    _field_name,
     _parse_field_key,
     _parse_field_key_parts,
     _parse_type_and_description,
@@ -603,3 +605,34 @@ class TestParseEnforceOnWrite:
     def test_rejected_value_names_the_setting(self):
         with pytest.raises(ValueError, match="Invalid settings.enforce_on_write value 'maybe'"):
             parse_enforce_on_write("maybe")
+
+
+# --- Non-string field names ---
+
+
+class TestNonStringFieldNames:
+    def test_yaml_reads_an_unquoted_on_key_as_a_boolean(self):
+        assert parse_frontmatter("---\nschema:\n  on: string\n---\n")["schema"] == {True: "string"}
+
+    def test_a_field_name_that_is_not_a_string_raises(self):
+        with pytest.raises(ValueError, match="Schema field name True is not a string"):
+            _field_name(True)
+
+    def test_parse_picoschema_refuses_a_non_string_field_name(self):
+        with pytest.raises(ValueError, match="not a string"):
+            parse_picoschema(parse_frontmatter("---\nschema:\n  on: string\n---\n")["schema"])
+
+    def test_a_nested_object_field_name_is_checked_too(self):
+        schema = parse_frontmatter("---\nschema:\n  meta?(object):\n    on: string\n---\n")[
+            "schema"
+        ]
+        with pytest.raises(ValueError, match="not a string"):
+            parse_picoschema(schema)
+
+    def test_settings_frontmatter_field_names_are_checked_too(self):
+        frontmatter = parse_frontmatter(
+            "---\ntype: schema\nentity: Pilot\nschema:\n  role: string\n"
+            "settings:\n  frontmatter:\n    on: string\n---\n"
+        )
+        with pytest.raises(ValueError, match="not a string"):
+            parse_schema_note(frontmatter)

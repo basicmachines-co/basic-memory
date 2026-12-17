@@ -505,6 +505,115 @@ async def test_an_enforcing_schema_that_cannot_be_parsed_refuses_the_write(
     assert not Path(test_project.path, PILOT_NOTE).exists()
 
 
+# --- A root create skips the note-path scan and stays gated ---
+
+
+@pytest.mark.asyncio
+async def test_a_root_create_is_still_gated_without_the_note_path_scan(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    # Main never scanned note paths for a create at the project root, and the schema guard
+    # must not make it pay that read: the schema-only lookup still gates the write.
+    assert (
+        await write_schema(client, test_project, require_owner=True, enforce_on_write=True)
+    ).status_code == 200
+
+    refused = await write_note(
+        client,
+        test_project,
+        title="Pilot Root",
+        directory="",
+        content=pilot_note_markdown(owner=None),
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert "owner" in refused.json()["detail"]
+    assert not Path(test_project.path, "Pilot Root.md").exists()
+
+    written = await write_note(
+        client,
+        test_project,
+        title="Pilot Root",
+        directory="",
+        content=pilot_note_markdown(),
+    )
+    assert written.status_code == 200, written.text
+    assert Path(test_project.path, "Pilot Root.md").exists()
+
+
+# --- A non-string schema field name is a malformed schema either way ---
+
+
+def boolean_key_schema(*, enforce_on_write: bool) -> str:
+    """A Pilot schema whose field name is an unquoted `on`, which YAML reads as a bool."""
+    lines = ["---", "type: schema", "entity: Pilot", "schema:", "  on: string", "settings:"]
+    if enforce_on_write:
+        lines.append("  enforce_on_write: true")
+    lines.extend(["---", "", "# Pilot schema"])
+    return "\n".join(lines)
+
+
+@pytest.mark.asyncio
+async def test_a_non_string_field_name_is_a_malformed_schema_either_way(
+    mcp_server: Any,
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    written_schema = await write_note(
+        client,
+        test_project,
+        title="Pilot",
+        directory="schema",
+        content=boolean_key_schema(enforce_on_write=False),
+    )
+    assert written_schema.status_code == 200, written_schema.text
+
+    # Advisory: the unparseable schema note is skipped, so the write goes through and
+    # bm_schema_validate still reports why the schema cannot be read.
+    written = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content=pilot_note_markdown(),
+    )
+    assert written.status_code == 200, written.text
+    assert Path(test_project.path, PILOT_NOTE).exists()
+
+    async with Client(mcp_server) as mcp_client:
+        with pytest.raises(ToolError) as error:
+            await mcp_client.call_tool(
+                "bm_schema_validate",
+                {"identifier": "notes/Pilot One.md", "project": test_project.name},
+            )
+
+    assert "is not a string" in str(error.value)
+
+    # The same schema note asking to enforce fails closed, with the actionable advice.
+    enforcing = await write_note(
+        client,
+        test_project,
+        title="Pilot",
+        directory="schema",
+        content=boolean_key_schema(enforce_on_write=True),
+        overwrite=True,
+    )
+    assert enforcing.status_code == 200, enforcing.text
+
+    refused = await write_note(
+        client,
+        test_project,
+        title="Pilot Two",
+        directory="notes",
+        content=pilot_note_markdown(),
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert "is not a string" in refused.json()["detail"]
+    assert not Path(test_project.path, "notes/Pilot Two.md").exists()
+
+
 # --- What the validation report actually says ---
 
 

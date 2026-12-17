@@ -668,6 +668,30 @@ async def load_project_note_index(
     return ProjectNoteIndex(tuple(await entity_repository.get_file_paths_with_note_types(session)))
 
 
+async def load_create_note_index(
+    session: AsyncSession,
+    *,
+    project_id: ProjectId,
+    directory: str,
+    dependencies: AcceptedNoteMutationDependencies,
+) -> ProjectNoteIndex | None:
+    """The note-path index a create's folder-casing lookup needs, or None at the root.
+
+    Trigger: the create names an empty directory, i.e. the project root.
+
+    Why: `resolve_accepted_note_directory` has no folder to re-case there (#1326), so
+    scanning every note path in the project would be a full-project read a create never
+    paid before the schema guard existed.
+
+    Outcome: None, and the caller asks `load_project_schema_coverage` for the schema-only
+    lookup instead; a folder create keeps the single scan that serves both the casing
+    lookup and the schema notes the guard needs.
+    """
+    if not directory:
+        return None
+    return await load_project_note_index(session, project_id=project_id, dependencies=dependencies)
+
+
 async def resolve_accepted_note_directory(
     session: AsyncSession,
     *,
@@ -935,18 +959,23 @@ async def _run_accepted_note_create(
         dependencies=dependencies,
     )
 
-    # One scan of the project's note paths serves both the folder casing below and the
-    # schema guard, so a project holding no schema notes pays no extra round trip. It runs
-    # before anything below claims a row, and the guard then judges the prepared bytes.
-    note_index = await load_project_note_index(
+    # Trigger: the create names a folder, so the folder-casing lookup needs the project's
+    #   note paths; a root create has no casing to resolve.
+    # Why: the note-path scan is a full-project read, and a create only ever paid it for a
+    #   folder. A root create keeps that budget by asking the schema-only lookup instead.
+    # Outcome: a folder create scans once and hands the schema notes it saw to the guard; a
+    #   root create reads only the project's schema notes (and their accepted revisions,
+    #   only when the project holds any).
+    note_index = await load_create_note_index(
         session,
         project_id=project.id,
+        directory=request.data.directory,
         dependencies=dependencies,
     )
     schema_coverage = await load_project_schema_coverage(
         session,
         project_id=project.id,
-        schema_file_paths=note_index.schema_file_paths,
+        schema_file_paths=None if note_index is None else note_index.schema_file_paths,
     )
 
     data = await resolve_accepted_note_schema_directory(
