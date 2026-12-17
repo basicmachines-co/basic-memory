@@ -603,9 +603,10 @@ not graded as one. Page 4 cannot back anything.
 The two checksums are graded by value, not by shape: `source_checksum` must equal
 the PDF's `source.checksum`, and `read_checksum` the extraction note's top-level
 `bm_read` checksum — which is not the PDF's, so swapping them fails. Seeding first
-proves the `bm_read` payload describes the sidecar itself: `file_path` must be the
-project-relative `docs/handbook.pdf.md`, and the permalink either that
-project-relative form or the same path under the run's own project prefix
+proves the `bm_read` payload describes the sidecar itself: `file_path` must be
+`docs/handbook.pdf.md` (project-relative, or under the run's own project prefix,
+`.md` included), and the permalink either that project-relative form
+`docs/handbook.pdf` or the same path under the run's own project prefix
 (`<project>/docs/handbook.pdf`, what the server stores while
 `permalinks_include_project` is on). Another project's prefix, a suffix-only path
 and an absolute path are rejected before any model call. Project names are

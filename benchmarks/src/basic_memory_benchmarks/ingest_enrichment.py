@@ -854,6 +854,20 @@ def extraction_metadata(
     return asyncio.run(_extraction_metadata(prefix=prefix, env=env, project_name=project_name))
 
 
+def _file_path_without_own_project_prefix(file_path: str, project_name: str) -> str:
+    """One leading own-project segment removed, keeping ``.md`` on purpose.
+
+    ``PathQualifier.note()`` emits a project-prefixed ``file_path`` when the read
+    identifier names the project, so that form is a real payload. Stripping it with
+    ``normalize_answer_item`` would also drop a ``.md`` suffix and re-admit the PDF
+    entity as the sidecar, so the comparison keeps the extension.
+    """
+    prefix = normalize_answer_item(project_name) + "/"
+    if file_path.lower().startswith(prefix):
+        return file_path[len(prefix) :]
+    return file_path
+
+
 def validate_extraction_metadata(payload: Mapping[str, object], *, project_name: str) -> str:
     """The extraction note's own revision checksum; raises on any other note's payload.
 
@@ -861,21 +875,29 @@ def validate_extraction_metadata(payload: Mapping[str, object], *, project_name:
     sidecar by path and permalink, and carry a top-level ``checksum``. A payload
     whose only digest sits nested under ``source`` is the PDF's, not the note's.
 
-    Identity accepts exactly two forms of the sidecar's permalink: project-relative
-    (the task specs' gold form) or carrying this run's own project prefix (the form
-    ``bm_read`` returns while ``permalinks_include_project`` is on). A different
-    project's prefix is cross-project leakage, so it stays rejected.
+    Identity accepts exactly two forms of the note's path and permalink:
+    project-relative (the task specs' gold form) or carrying this run's own project
+    prefix (the form ``bm_read`` returns while ``permalinks_include_project`` is on
+    and while `PathQualifier.note()` names the project). A different project's
+    prefix is cross-project leakage, so it stays rejected.
     """
     # Trigger: bm_read reports the note's identity as the server stores it.
-    # Why: stored permalinks carry the project prefix while task specs use
+    # Why: stored paths and permalinks carry the project prefix while task specs use
     # project-relative gold, and a neighbouring project's prefix means the payload
     # describes that project's note.
-    # Outcome: accept own-prefix or unqualified; reject any other identity.
+    # Outcome: accept one own-prefix segment or none; reject any other identity.
     file_path = payload.get("file_path")
-    if file_path != EXTRACTION_NOTE_PATH:
+    if not isinstance(file_path, str) or file_path.startswith("/"):
         raise SeedingError(
             f"bm_read resolved {file_path!r}, which is not the project-relative extraction "
             f"note {EXTRACTION_NOTE_PATH!r}"
+        )
+    relative_path = _file_path_without_own_project_prefix(file_path, project_name)
+    if relative_path != EXTRACTION_NOTE_PATH:
+        raise SeedingError(
+            f"bm_read resolved {file_path!r}, which is neither the project-relative extraction "
+            f"note {EXTRACTION_NOTE_PATH!r} nor that path under this project's prefix "
+            f"{normalize_answer_item(project_name)}/"
         )
     permalink = payload.get("permalink")
     if not isinstance(permalink, str):
