@@ -17,6 +17,10 @@ satisfy the schema that the database already accepted, and the write path has no
 service to prefer a newer on-disk copy. A schema change therefore governs the next
 write after it commits.
 
+A note's `type:` is read the way the indexer reads it, so a note indexed from disk with
+`type: 2024` or a block sequence resolves to the type the index stored, and the schema
+that type names still governs the next write.
+
 Reading the project's schema notes is separate from judging a write: the mutation runner
 loads one `ProjectSchemaCoverage` ahead of any note lock, and the guard then judges the
 prepared bytes without further database access.
@@ -30,6 +34,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from basic_memory.file_utils import ParseError, parse_frontmatter, remove_frontmatter
+from basic_memory.markdown.entity_parser import _coerce_to_string, normalize_frontmatter_value
 from basic_memory.markdown.note_lock import note_is_locked
 from basic_memory.models import Entity, NoteContent
 from basic_memory.picoschema.inference import ObservationData, RelationData
@@ -119,7 +124,9 @@ async def reject_schema_violation(
     `existing_markdown` is the note's last accepted revision, or None for a create.
     The proposal and the existing note are both resolved: a write that removes or
     switches `type:`/`schema:` must still satisfy the schema that governed the note
-    before, so retyping cannot bypass an enforcing schema.
+    before, so retyping cannot bypass an enforcing schema. The existing revision's
+    `type:` is read as the indexer reads it, so a note whose YAML spells it as a number,
+    a bool or a list still resolves to the schema that type names.
     """
     proposed_frontmatter = _frontmatter_of(prepared.markdown_content)
     existing_frontmatter = _frontmatter_of(existing_markdown or "")
@@ -212,9 +219,10 @@ async def _resolved_schemas(
     """
 
     async def resolve(frontmatter: dict[str, Any]) -> ResolvedSchema[SchemaSource] | None:
+        indexed_frontmatter = _with_indexed_note_type(frontmatter)
         return await resolve_schema_with_source(
-            frontmatter,
-            _search_fn(coverage, frontmatter.get("schema")),
+            indexed_frontmatter,
+            _search_fn(coverage, indexed_frontmatter.get("schema")),
             inline_source=None,
         )
 
@@ -322,6 +330,26 @@ def _frontmatter_of(markdown: str) -> dict[str, Any]:
         return parse_frontmatter(markdown)
     except ParseError:
         return {}
+
+
+def _with_indexed_note_type(frontmatter: dict[str, Any]) -> dict[str, Any]:
+    """The revision with `type:` spelled as the indexer spells it (#2390).
+
+    Trigger: a note indexed from disk carries `type: 2024`, `type: true` or a block
+    sequence (`type:` then `- Pilot`), which YAML reads as an int, a bool or a list.
+
+    Why: resolution normalizes a note type with `to_snake_case`, which needs a string,
+    so the raw value raised AttributeError and refused every write to such a note. The
+    indexer stores the coerced text as the note's type, so that text -- not the raw
+    YAML value -- is what names the governing schema.
+
+    Outcome: resolution and the search it performs see the indexed type; a revision
+    that already spells a string, or carries none, is returned untouched.
+    """
+    note_type = frontmatter.get("type")
+    if note_type is None or isinstance(note_type, str):
+        return frontmatter
+    return {**frontmatter, "type": _coerce_to_string(normalize_frontmatter_value(note_type))}
 
 
 def _body_of(markdown: str) -> str | None:

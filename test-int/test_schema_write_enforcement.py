@@ -24,6 +24,7 @@ from basic_memory.index.local_project import (
 from basic_memory.models import Entity, NoteContent, Project
 
 PILOT_NOTE = "notes/Pilot One.md"
+TYPED_PILOT_NOTE = "notes/Typed Pilot.md"
 
 
 # --- Notes under test ---
@@ -124,6 +125,8 @@ async def accepted_state(
     session_maker: async_sessionmaker[AsyncSession],
     project: Project,
     entity_external_id: str,
+    *,
+    file_path: str = PILOT_NOTE,
 ) -> tuple[str | None, int, bytes]:
     """The note's accepted checksum and version, and the bytes on disk."""
     async with db.scoped_session(session_maker) as session:
@@ -137,7 +140,54 @@ async def accepted_state(
                 )
             )
         ).one()
-    return checksum, db_version, Path(project.path, PILOT_NOTE).read_bytes()
+    return checksum, db_version, Path(project.path, file_path).read_bytes()
+
+
+async def patch_note(
+    client: AsyncClient,
+    project: Project,
+    external_id: str,
+    *,
+    operation: str = "set_metadata",
+    content: str = "",
+    metadata: dict[str, Any] | None = None,
+    checksum: str | None = None,
+) -> Response:
+    """Edit one entity, carrying a revision pin only when the test gives one."""
+    return await client.patch(
+        f"/v2/projects/{project.external_id}/knowledge/entities/{external_id}",
+        json={"operation": operation, "content": content, "metadata": metadata},
+        headers={"x-bm-cloud-note-base-checksum": checksum} if checksum is not None else None,
+    )
+
+
+async def index_disk_note(
+    test_project: Project,
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    file_path: str,
+    content: str,
+) -> str:
+    """Write a note the way an import does, index it, and return its external id."""
+    note_file = Path(test_project.path, file_path)
+    note_file.parent.mkdir(parents=True, exist_ok=True)
+    note_file.write_text(content, encoding="utf-8")
+
+    await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+        force_full=True,
+    )
+
+    async with db.scoped_session(session_maker) as session:
+        external_id = await session.scalar(
+            select(Entity.external_id).where(
+                Entity.project_id == test_project.id,
+                Entity.file_path == file_path,
+            )
+        )
+    assert external_id is not None, f"{file_path} was not indexed"
+    return external_id
 
 
 async def journal_head(
@@ -362,6 +412,165 @@ async def test_indexing_from_disk_is_not_gated(
             )
         )
     assert indexed is not None
+
+
+# --- A note whose YAML spells `type:` as something other than text ---
+
+
+def typed_schema_markdown() -> str:
+    """A schema note whose governed type is the text YAML reads as a year."""
+    return "\n".join(
+        [
+            "---",
+            "type: schema",
+            'entity: "2024"',
+            "version: 1",
+            "schema:",
+            "  role: string",
+            "settings:",
+            "  validation: strict",
+            "  frontmatter:",
+            "    owner: string",
+            "  enforce_on_write: true",
+            "---",
+            "",
+            "# Typed pilot schema",
+        ]
+    )
+
+
+async def write_typed_pilot_model(
+    client: AsyncClient, test_project: Project, session_maker: async_sessionmaker[AsyncSession]
+) -> str:
+    """Index an enforcing schema for the type `2024`, then a `type: 2024` note from disk."""
+    written = await write_note(
+        client,
+        test_project,
+        title="Typed Pilot",
+        directory="schema",
+        content=typed_schema_markdown(),
+    )
+    assert written.status_code == 200, written.text
+
+    content = pilot_note_markdown(owner=None).replace("type: Pilot", "type: 2024")
+    return await index_disk_note(
+        test_project, session_maker, file_path=TYPED_PILOT_NOTE, content=content
+    )
+
+
+@pytest.mark.parametrize(
+    "type_lines",
+    ["type: 2024", "type: true", "type:\n  - Pilot"],
+    ids=["int", "bool", "list"],
+)
+@pytest.mark.asyncio
+async def test_repairing_a_note_whose_type_is_not_yaml_text(
+    type_lines: str,
+    client: AsyncClient,
+    test_project: Project,
+    engine_factory: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_maker = engine_factory
+    assert (
+        await write_schema(client, test_project, require_owner=True, enforce_on_write=True)
+    ).status_code == 200
+
+    content = pilot_note_markdown().replace("type: Pilot", type_lines)
+    external_id = await index_disk_note(
+        test_project, session_maker, file_path=TYPED_PILOT_NOTE, content=content
+    )
+
+    # The raw scalar reached the accepted revision, so the guard really reads it.
+    async with db.scoped_session(session_maker) as session:
+        accepted_markdown = await session.scalar(
+            select(NoteContent.markdown_content).where(
+                NoteContent.project_id == test_project.id,
+                NoteContent.external_id == external_id,
+            )
+        )
+    assert accepted_markdown is not None
+    assert type_lines.splitlines()[0] in accepted_markdown
+
+    repaired = await patch_note(client, test_project, external_id, metadata={"type": "Pilot"})
+
+    assert repaired.status_code == 202, repaired.text
+    read = await client.get(
+        f"/v2/projects/{test_project.external_id}/knowledge/entities/{external_id}"
+    )
+    assert read.status_code == 200, read.text
+    # The repair lands as the canonical note type, so the raw scalar is gone.
+    assert "type: pilot" in read.json()["content"]
+
+
+@pytest.mark.asyncio
+async def test_the_indexed_type_still_cannot_bypass_enforcement(
+    client: AsyncClient,
+    test_project: Project,
+    engine_factory: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_maker = engine_factory
+    external_id = await write_typed_pilot_model(client, test_project, session_maker)
+    before = await accepted_state(
+        session_maker, test_project, external_id, file_path=TYPED_PILOT_NOTE
+    )
+    journal_before = await journal_head(session_maker, test_project)
+
+    refused = await patch_note(
+        client, test_project, external_id, operation="append", content="tail"
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert "owner" in refused.json()["detail"]
+    assert (
+        await accepted_state(session_maker, test_project, external_id, file_path=TYPED_PILOT_NOTE)
+        == before
+    )
+    assert await journal_head(session_maker, test_project) == journal_before
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_edit_still_reaches_the_guard(
+    client: AsyncClient,
+    test_project: Project,
+    engine_factory: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+    app_config,
+) -> None:
+    _, session_maker = engine_factory
+    external_id = await write_typed_pilot_model(client, test_project, session_maker)
+    before = await accepted_state(
+        session_maker, test_project, external_id, file_path=TYPED_PILOT_NOTE
+    )
+    checksum = before[0]
+    assert checksum is not None
+    app_config.require_note_checksum = True
+
+    unpinned = await patch_note(
+        client, test_project, external_id, operation="append", content="tail"
+    )
+
+    assert unpinned.status_code == 428, unpinned.text
+    assert unpinned.json()["detail"]["code"] == "CHECKSUM_REQUIRED"
+    assert (
+        await accepted_state(session_maker, test_project, external_id, file_path=TYPED_PILOT_NOTE)
+        == before
+    )
+
+    pinned = await patch_note(
+        client, test_project, external_id, operation="append", content="tail", checksum=checksum
+    )
+
+    assert pinned.status_code == 400, pinned.text
+    assert "owner" in pinned.json()["detail"]
+
+    repaired = await patch_note(
+        client,
+        test_project,
+        external_id,
+        metadata={"type": "Pilot", "owner": "sam"},
+        checksum=checksum,
+    )
+
+    assert repaired.status_code == 202, repaired.text
 
 
 # --- A broken schema note cannot take writes down ---

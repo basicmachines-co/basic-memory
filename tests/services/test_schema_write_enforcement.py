@@ -347,6 +347,41 @@ class TestExistingRevisionStillGoverns:
         assert "status" in str(error.value)
 
 
+# --- A note whose YAML spells `type:` as something other than text ---
+
+
+class TestNonStringNoteType:
+    """A note indexed from disk can carry a type YAML did not spell as text (#2390)."""
+
+    @pytest.mark.parametrize(
+        ("markdown", "indexed_type"),
+        [
+            ("---\ntype: 2024\ntitle: First pilot\n---\n\nA pilot note.\n", "2024"),
+            ("---\ntype: true\ntitle: First pilot\n---\n\nA pilot note.\n", "True"),
+            ("---\ntype:\n  - Pilot\ntitle: First pilot\n---\n\nA pilot note.\n", "Pilot"),
+        ],
+        ids=["int", "bool", "list"],
+    )
+    @pytest.mark.asyncio
+    async def test_the_indexed_type_still_resolves_its_schema(self, markdown, indexed_type):
+        schema_entities = [
+            _schema_entity(
+                covered=indexed_type,
+                settings={"enforce_on_write": True},
+                schema={"status": "string"},
+            )
+        ]
+
+        with pytest.raises(NoteSchemaViolation, match="status"):
+            await _reject(markdown, existing_markdown=markdown, schema_entities=schema_entities)
+
+    @pytest.mark.asyncio
+    async def test_a_project_without_schema_notes_still_accepts_the_edit(self):
+        markdown = "---\ntype: 2024\ntitle: First pilot\n---\n\nA pilot note.\n"
+
+        await _reject(markdown, existing_markdown=markdown)
+
+
 # --- An advisory inline schema that cannot be parsed ---
 
 
