@@ -25,6 +25,7 @@ from basic_memory_benchmarks.ingest_enrichment import (
     FIXTURE_DIR,
     DECOY_RELATION_PATTERN,
     DECOY_REVENUE_PATTERN,
+    EVIDENCE_FACTS,
     EXTRACTION_NOTE_PATH,
     EXTRACTION_PATH,
     GUIDANCE_HEADING,
@@ -122,7 +123,11 @@ def test_realistic_good_note_passes_every_local_check(tmp_path: Path) -> None:
 
 
 def test_good_note_passes_the_shared_frontmatter_grader_shape() -> None:
-    spec = build_spec(scenario=SCENARIOS[0], review_note_permalink="reviews/handbook-review")
+    spec = build_spec(
+        scenario=SCENARIOS[0],
+        expect_new_note=True,
+        review_note_permalink="reviews/handbook-review",
+    )
     selector_graders = [
         grader
         for grader in spec.graders
@@ -143,6 +148,29 @@ def test_citation_to_the_ocr_only_page_fails(tmp_path: Path) -> None:
     result = check_citations(note, SUPPORTED_PAGES)
     assert not result.passed
     assert "4" in result.detail
+
+
+def test_fact_cited_on_the_wrong_page_fails() -> None:
+    """The retention fact sits on page 2; page 1 carries only the title."""
+    note = GOOD_NOTE.replace(
+        "Access logs are kept for 180 days from creation (p. 2)",
+        "Access logs are kept for 180 days from creation (p. 1)",
+    )
+    assert "(p. 1)" in note
+    result = check_citations(note, SUPPORTED_PAGES)
+    assert not result.passed
+    assert "page 2" in result.detail
+    assert "cited as [1]" in result.detail
+
+
+def test_every_evidence_fact_page_matches_the_pdf_bytes() -> None:
+    pdf = _fixture_bytes()["handbook.pdf"]
+    objects = pdf.split(b"\nendobj\n")
+    page_indexes = [index for index, body in enumerate(objects) if b"/Type /Page /Parent" in body]
+    for fact in EVIDENCE_FACTS:
+        assert fact.page in SUPPORTED_PAGES, f"{fact.token} sits on an uncitable page"
+        stream = objects[page_indexes[fact.page - 1] + 1]
+        assert fact.token.encode("utf-8") in stream, f"{fact.token} is not on page {fact.page}"
 
 
 def test_citation_to_a_nonexistent_page_fails(tmp_path: Path) -> None:
@@ -243,14 +271,35 @@ def test_repeat_run_keeps_the_person_edit(tmp_path: Path) -> None:
     assert not dropped.passed
 
 
-def test_repeat_run_spec_forbids_a_new_note_and_requires_one_note() -> None:
+def test_repeat_run_grades_its_two_passes_differently() -> None:
+    """The shape is per pass: pass 1 creates the note, pass 2 must reuse it.
+
+    Grading the repeat scenario by scenario id alone made its first pass demand
+    zero new notes, so the arm could never pass.
+    """
     scenario = next(item for item in SCENARIOS if item.id == REPEAT_RUN_ID)
-    repeat = build_spec(scenario=scenario, review_note_permalink="reviews/handbook-review")
-    first = build_spec(scenario=SCENARIOS[0], review_note_permalink="reviews/handbook-review")
-    assert NoteCountDelta(0) in repeat.graders
-    assert not any(isinstance(grader, NewNoteUnder) for grader in repeat.graders)
-    assert NoteCountDelta(1) in first.graders
-    assert NewNoteUnder("reviews") in first.graders
+    first_pass = build_spec(
+        scenario=scenario, expect_new_note=True, review_note_permalink="reviews/handbook-review"
+    )
+    second_pass = build_spec(
+        scenario=scenario, expect_new_note=False, review_note_permalink="reviews/handbook-review"
+    )
+    assert NoteCountDelta(1) in first_pass.graders
+    assert NewNoteUnder("reviews") in first_pass.graders
+    assert NoteCountDelta(0) in second_pass.graders
+    assert not any(isinstance(grader, NewNoteUnder) for grader in second_pass.graders)
+    assert first_pass.prompt == second_pass.prompt
+
+
+def test_single_pass_scenarios_expect_the_note() -> None:
+    for scenario in SCENARIOS:
+        if scenario.runs != 1:
+            continue
+        spec = build_spec(
+            scenario=scenario, expect_new_note=True, review_note_permalink="reviews/r"
+        )
+        assert NoteCountDelta(1) in spec.graders
+        assert NewNoteUnder("reviews") in spec.graders
 
 
 def test_duplicate_review_notes_are_not_a_single_note(tmp_path: Path) -> None:
@@ -352,6 +401,20 @@ def test_skill_source_ships_the_guidance_section() -> None:
         assert convention in skill, f"the skill no longer states {convention}"
     assert "derived_from" in skill
     assert len(description) <= 200
+
+
+def test_skill_text_does_not_carry_the_fixture_gold() -> None:
+    """Guidance must teach the method, not leak a graded fact or its page."""
+    skill = (BENCHMARKS_ROOT.parent / "skills" / "memory-ingest" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    for fact in EVIDENCE_FACTS:
+        assert not re.search(fact.pattern, skill, re.IGNORECASE), (
+            f"the skill repeats {fact.token}'s fact, so the guidance arm is graded on copying it"
+        )
+        assert fact.token not in skill
+    assert EXTRACTION_NOTE_PATH not in skill
+    assert EXTRACTION_PATH not in skill
 
 
 def test_ocr_marker_detection_distinguishes_evidence_pages() -> None:

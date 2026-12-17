@@ -589,6 +589,11 @@ citations that the extraction's own `<!-- Page N -->` markers prove, a
 `derived_from` relation to the extraction, an untouched sidecar/run note/PDF,
 and an idempotent second pass.
 
+Citations are graded by attribution, not just by existence: each fixture fact is
+mapped to its page (`EVIDENCE_FACTS`), so citing a real fact on the wrong page
+fails even though the page itself exists. Every fact in the fixture sits on a
+page the extraction can back; page 4 cannot back anything.
+
 The comparison has exactly one variable: the skill text. `with-guidance` prepends
 the skill to the task prompt; `without-guidance` sends the same prompt alone;
 `repeat-run` enriches twice and must edit its first note instead of creating a
