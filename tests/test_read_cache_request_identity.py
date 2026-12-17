@@ -8,6 +8,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel
 
 from basic_memory.read_cache.routes import _request_identity
+from basic_memory.schemas.v2 import ProjectResolveRequest
 
 
 class SearchBody(BaseModel):
@@ -62,3 +63,33 @@ async def test_nested_body_model_normalizes_cache_identity() -> None:
     assert first.json() == explicit.json()
     assert first.json() != changed.json()
     assert invalid.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_project_resolve_identity_separates_legacy_from_each_typed_kind() -> None:
+    """One value keyed by form and kind: a typed miss never reads another's entry."""
+    app = FastAPI()
+
+    def resolve_body(body: ProjectResolveRequest) -> ProjectResolveRequest:
+        return body
+
+    @app.api_route("/identity", methods=["QUERY"])
+    async def identity(
+        request: Request, body: Annotated[ProjectResolveRequest, Depends(resolve_body)]
+    ) -> str:
+        return await _request_identity(request, excluded=frozenset())
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        legacy = await client.request("QUERY", "/identity", json={"identifier": "x"})
+        by_name = await client.request("QUERY", "/identity", json={"kind": "name", "value": "x"})
+        by_permalink = await client.request(
+            "QUERY", "/identity", json={"kind": "permalink", "value": "x"}
+        )
+        mixed = await client.request(
+            "QUERY", "/identity", json={"identifier": "x", "kind": "name", "value": "x"}
+        )
+
+    assert legacy.status_code == by_name.status_code == by_permalink.status_code == 200
+    identities = {legacy.json(), by_name.json(), by_permalink.json()}
+    assert len(identities) == 3
+    assert mixed.status_code == 422

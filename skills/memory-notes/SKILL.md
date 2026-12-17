@@ -54,6 +54,7 @@ title: Note Title          # required — becomes the entity name in the knowled
 tags: [tag1, tag2]         # optional — for organization and filtering
 type: note                 # optional — defaults to "note", use custom types with schemas
 permalink: custom-path     # optional — auto-generated from title if omitted
+summary: One-line gist     # optional — author-written; bm_context can return it
 ---
 ```
 
@@ -63,6 +64,54 @@ permalink: custom-path     # optional — auto-generated from title if omitted
 - The `permalink` is auto-generated from the `title` and `directory`. For example, title "API Design Decisions" in directory "specs" produces permalink `specs/api-design-decisions` and memory URL `memory://specs/api-design-decisions`. If no directory is specified, the permalink is just the kebab-cased title. By default a permalink stays the same when the file moves, unless the project enables `update_permalinks_on_move`: that keeps `memory://` URLs and `[[wiki]]` targets resolving. A move does not rewrite ordinary relative Markdown links to the note in other files. You rarely need to set one manually.
 
 > **Note:** `bm_write` accepts an exact file path as `identifier`, or `title` + `directory`. `content` may include YAML frontmatter; alternatively, supply `title`, `tags`, `note_type`, and `metadata` separately and let Basic Memory generate it. For an overwrite, use the `file_path` returned by `bm_read` as `identifier` and pass its `checksum` as `expected_checksum`.
+
+### Summaries
+
+Frontmatter may carry a `summary`: one short factual sentence (roughly 100–200
+characters) about what the note holds. It lets a scan choose notes to read without
+opening their bodies.
+
+- Write one on substantial notes when it helps a reader pick, and don't restate the title.
+- Keep it current only when you are authorized to edit the note:
+  `bm_edit(command="set_metadata", metadata={"summary": "..."})` merges the key and
+  leaves the body and other fields alone. Never overwrite a summary the user wrote
+  without asking.
+- Basic Memory never generates a summary, and never shortens or rewrites one. It reads
+  what the author wrote, so a summary can be stale: `bm_read` the note before quoting it.
+- Skip it on short notes; nothing requires one.
+
+Scan with summaries, then read the note that matters:
+
+```python
+await bm_context(
+    identifier="specs/*",
+    project="demo",
+    compact=True,
+    include_summaries=True,
+    output_format="text",
+)
+```
+
+```text
+# Context: demo/specs*
+
+## Launch plan
+permalink: demo/specs/launch-plan
+path: specs/launch-plan.md
+summary: Launch checklist owner and cutover date.
+
+---
+
+## Handover notes
+permalink: demo/specs/handover
+path: specs/handover.md
+
+---
+*2 primary, 0 related | depth=1 | project: demo*
+```
+
+`Handover notes` has no summary, so it shows no `summary:` line. Read any chosen note
+with `bm_read(identifier="specs/handover.md", project="demo")` before quoting it.
 
 ### Body / Context
 

@@ -8,6 +8,7 @@ observations and relations.
 Flow: Entity loaded with eager observations/relations -> convert to tuples -> core functions.
 """
 
+from dataclasses import dataclass
 from pathlib import Path as FilePath
 
 from fastapi import APIRouter, HTTPException, Path, Query, status
@@ -52,7 +53,7 @@ from basic_memory.picoschema.inference import infer_schema, NoteData, Observatio
 from basic_memory.picoschema.diff import diff_schema
 from basic_memory.services.note_content_reads import NoteContentQueryService
 from basic_memory.utils import generate_permalink
-from basic_memory.file_utils import loads_post
+from basic_memory.file_utils import loads_post, remove_frontmatter
 from basic_memory.yaml_policy import SimpleYamlHandler
 from typing import Any
 
@@ -106,6 +107,20 @@ def _entity_frontmatter(entity: Entity) -> dict[str, Any]:
     return fm
 
 
+@dataclass(frozen=True, slots=True)
+class NoteSnapshot:
+    """What one validated note says, from the revision the report is about.
+
+    `body` is what follows the closing frontmatter fence, with the whitespace it has
+    there -- indentation included, so an indented code block stays code. It is None when
+    the request could not read the note's content, which is the only case a schema's
+    heading requirements go unchecked.
+    """
+
+    frontmatter: dict[str, Any]
+    body: str | None = None
+
+
 async def _schema_frontmatter_from_file(
     file_service: FileServiceV2ExternalDep,
     entity: Entity,
@@ -145,22 +160,24 @@ async def _schema_frontmatter_from_file(
         return _entity_frontmatter(entity)
 
 
-async def _frontmatter_under_validation(
+async def _note_snapshots_under_validation(
     note_content_query_service: NoteContentQueryService,
     file_service: FileServiceV2ExternalDep,
     session: AsyncSession,
     db_project_id: int,
     entities: list[Entity],
-) -> dict[int, dict[str, Any]]:
-    """Frontmatter with the YAML types the author wrote, keyed by entity id.
+) -> dict[int, NoteSnapshot]:
+    """Accepted-revision frontmatter and body, keyed by entity id.
 
     Prefers the accepted note_content revision -- canonical, and possibly ahead of
-    the materialized file -- then the file, then the entity's indexed metadata.
+    the materialized file -- then the file, then the entity's indexed metadata. The
+    body keeps the whitespace it has after the closing fence.
     """
     # Trigger: entity_metadata is the indexed search projection, which stringifies
     #   every value, so `description: 123` and `tags: not-list` both look like text
-    # Why: validation must see the author's YAML types, and the accepted revision is
-    #   the authoritative copy -- the materialized file can still lag behind it
+    # Why: validation must see the author's YAML types and the note's headings, and the
+    #   accepted revision is the authoritative copy -- the materialized file can still
+    #   lag behind it
     # Outcome: one batched accepted-content read per entity list, then one file read
     #   per note that has no accepted row
     accepted = await note_content_query_service.get_accepted_note_content_batch(
@@ -172,27 +189,38 @@ async def _frontmatter_under_validation(
     # batch is keyed by the entity's external id rather than its row id.
     content_by_external_id = {item.external_id: item.content for item in accepted}
 
-    frontmatter_by_entity_id: dict[int, dict[str, Any]] = {}
+    snapshots: dict[int, NoteSnapshot] = {}
     for entity in entities:
         try:
             content = content_by_external_id.get(entity.external_id)
             if content is None:
                 content = await file_service.read_file_content(entity.file_path)
             post = loads_post(content, handler=SimpleYamlHandler())
-            frontmatter_by_entity_id[entity.id] = dict(post.metadata)
+            # Trigger: post.content is frontmatter.parse's body, which ends in
+            #   content.strip(), so the first body line loses its indentation
+            # Why: scan_sections needs that indentation to read an indented code block
+            #   as code; `    # Code` arrives as `# Code` and counts as a heading
+            # Outcome: the body is exactly what follows the closing fence, the same rule
+            #   rewrite_frontmatter_fields and the section indexer use
+            snapshots[entity.id] = NoteSnapshot(
+                frontmatter=dict(post.metadata),
+                body=remove_frontmatter(content, strip=False),
+            )
         except Exception:
             # Trigger: no accepted content row and the file is missing, unreadable,
             #   or has malformed frontmatter
             # Why: the indexed metadata is a stringified fallback, but a report is
             #   still better than failing the whole validation request
-            # Outcome: validates against last-known-good metadata, as before #2202
+            # Outcome: validates against last-known-good metadata, as before #2202. The
+            #   body stays None, so heading checks are skipped rather than guessed at
+            #   content the request could not read
             logger.warning(
                 "Failed to read note frontmatter, falling back to database metadata",
                 file_path=entity.file_path,
             )
-            frontmatter_by_entity_id[entity.id] = _entity_frontmatter(entity)
+            snapshots[entity.id] = NoteSnapshot(frontmatter=_entity_frontmatter(entity))
 
-    return frontmatter_by_entity_id
+    return snapshots
 
 
 # --- Validation ---
@@ -296,15 +324,17 @@ async def validate_schema(
             session, entity_repository, file_service, entity, frontmatter
         )
         if resolved is not None:
-            typed_frontmatter = await _frontmatter_under_validation(
+            snapshots = await _note_snapshots_under_validation(
                 note_content_query_service, file_service, session, db_project_id, [entity]
             )
+            snapshot = snapshots[entity.id]
             result = validate_note(
                 entity.title or entity.permalink or identifier,
                 resolved.definition,
                 _entity_observations(entity),
                 _entity_relations(entity),
-                frontmatter=typed_frontmatter[entity.id],
+                frontmatter=snapshot.frontmatter,
+                body=snapshot.body,
             )
             response = _to_note_validation_response(result)
             results.append(response)
@@ -564,7 +594,7 @@ async def _validate_note_entities(
 
     # One accepted-content batch for the whole list, so all-types validation does
     # not turn into a query per note.
-    typed_frontmatter = await _frontmatter_under_validation(
+    snapshots = await _note_snapshots_under_validation(
         note_content_query_service, file_service, session, db_project_id, entities
     )
 
@@ -578,12 +608,14 @@ async def _validate_note_entities(
             session, entity_repository, file_service, entity, frontmatter
         )
         if resolved is not None:
+            snapshot = snapshots[entity.id]
             result = validate_note(
                 entity.title or entity.permalink or entity.file_path,
                 resolved.definition,
                 _entity_observations(entity),
                 _entity_relations(entity),
-                frontmatter=typed_frontmatter[entity.id],
+                frontmatter=snapshot.frontmatter,
+                body=snapshot.body,
             )
             response = _to_note_validation_response(result)
             results.append(response)
