@@ -53,7 +53,13 @@ or overwrite that would leave a covered note with any finding is refused with a 
 the note keeps its last accepted revision and file bytes. A write that removes or
 switches `type:`/`schema:` is still judged by the schema that governed the note before.
 Fix every item in one write — add the missing frontmatter key or observation in the same
-edit. This tool reports the same problems without blocking anything.
+edit. A schema whose `settings.frontmatter` declares the key needs the key in the note's
+YAML frontmatter; an observation does not satisfy it. This tool reports the same problems
+without blocking anything.
+
+A schema note that cannot be parsed at all (say `settings: {validation: off}`, which YAML
+resolves to `False`, or a missing `schema:` dict) is skipped by write enforcement rather
+than refusing every write of its type; this tool is where that parse error surfaces.
 
 ## PARAMETERS
 
@@ -66,18 +72,25 @@ edit. This tool reports the same problems without blocking anything.
 
 ```
 bm_schema_validate(note_type="plan", project="demo")
-# → # Schema Validation: plan
-#   Notes: 1 | Valid: 1 | Warnings: 1 | Errors: 0
-#   - **launch-plan** — valid
-#     - warning: Missing required field: owner (expected owner: in frontmatter or a [owner] observation)
 
-bm_schema_validate(identifier="notes/pilot-one", project="demo")
-# → # Schema Validation: Pilot
-#   Notes: 1 | Valid: 0 | Warnings: 0 | Errors: 1
-#   - **pilot-one** — 1 error(s)
-#     - error: Missing required frontmatter key: owner
-# (with settings.enforce_on_write: true, the next bm_edit to this note is refused
-#  with INVALID_ARGUMENTS for the same missing key, and nothing is written)
+# Schema Validation: plan
+
+Notes: 1 | Valid: 1 | Warnings: 1 | Errors: 0
+
+- **launch-plan** — valid
+  - warning: Missing required field: owner (expected owner: in frontmatter or a [owner] observation)
+
+bm_schema_validate(identifier="notes/Pilot One.md", project="demo")
+
+# Schema Validation: Pilot
+
+Notes: 1 | Valid: 0 | Warnings: 0 | Errors: 1
+
+- **Pilot One** — INVALID
+  - error: Missing required frontmatter key: owner
+
+With settings.enforce_on_write: true, the next bm_edit to that note is refused with
+INVALID_ARGUMENTS for the same missing key, and nothing is written.
 ```
 
 ## SEE ALSO

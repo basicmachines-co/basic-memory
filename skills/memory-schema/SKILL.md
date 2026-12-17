@@ -131,18 +131,25 @@ enum value — returning `INVALID_ARGUMENTS` with the schema's own messages.
 still read and search normally. The rule applies to the **next** write:
 
 1. The schema is tightened to require `owner`. The existing `Pilot` note keeps its
-   revision and bytes, and `bm_schema_validate` now reports `passed: false`.
+   revision and bytes, and `bm_schema_validate` reports it as INVALID.
 2. An unrelated edit (fixing a typo in a paragraph) is **refused**, because the whole
    note would still lack `owner`.
-3. One edit that fixes the typo **and** adds `owner: sam` (frontmatter, or a
-   `- [owner] sam` observation) succeeds.
+3. One edit that fixes the typo **and** adds `owner: sam` succeeds. `owner` is declared
+   under `settings.frontmatter`, so it must land in the note's YAML frontmatter — with
+   `bm_edit` that is `metadata={"owner": "sam"}`. A `- [owner] sam` observation does not
+   satisfy a `settings.frontmatter` rule.
+
+A real call, and exactly what it prints:
 
 ```text
-bm_schema_validate(identifier="notes/pilot-one", project="demo")
-# → # Schema Validation: Pilot
-#   Notes: 1 | Valid: 0 | Warnings: 0 | Errors: 1
-#   - **pilot-one** — 1 error(s)
-#     - error: Missing required frontmatter key: owner
+bm_schema_validate(identifier="notes/Pilot One.md", project="demo")
+
+# Schema Validation: Pilot
+
+Notes: 1 | Valid: 0 | Warnings: 0 | Errors: 1
+
+- **Pilot One** — INVALID
+  - error: Missing required frontmatter key: owner
 ```
 
 Changing a schema leaves existing notes untouched. You can still read and search them.
@@ -151,11 +158,12 @@ under the current schema, even if you only change an unrelated paragraph. If the
 now requires status, add a valid status in the same edit. A rejected write leaves the
 original note unchanged. Use bm_schema_validate to find notes that need attention.
 
-Enforcement is off unless a schema opts in, and `validation: strict` on its own never
-rejects a write. Only the note-content boundary is gated: files indexed from disk,
-imports and `index-file` are not. A write that removes or switches `type:`/`schema:` is
-still judged by the schema that governed the note before, so the way out of an enforcing
-schema is to fix the note in that same write (or delete it).
+Enforcement is off unless a schema opts in, `validation: strict` on its own never rejects a
+write, and a schema note that cannot be parsed is skipped by enforcement (`bm_schema_validate`
+still reports it), so a broken schema never blocks writes. Only the note-content boundary is
+gated: files indexed from disk, imports and `index-file` are not. A write that removes or
+switches `type:`/`schema:` is still judged by the schema that governed the note before, so the
+way out of an enforcing schema is to fix the note in that same write (or delete it).
 
 ### Complete Example
 

@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from basic_memory.file_utils import ParseError, parse_frontmatter
 from basic_memory.models import Entity, NoteContent
 from basic_memory.picoschema.inference import ObservationData, RelationData
+from basic_memory.picoschema.parser import parse_schema_note
 from basic_memory.picoschema.resolver import (
     ResolvedSchema,
     SchemaCandidate,
@@ -211,9 +212,28 @@ def _search_fn(
         return [
             SchemaCandidate(schema_frontmatters[entity.external_id], entity)
             for entity in candidates
+            if _parses_as_a_schema(schema_frontmatters[entity.external_id])
         ]
 
     return search
+
+
+def _parses_as_a_schema(frontmatter: dict[str, Any]) -> bool:
+    """Whether a schema note's frontmatter yields a definition at all.
+
+    Trigger: a schema note whose `schema:` dict or `settings` values are malformed,
+    for example `settings: {validation: off}` or a missing `schema:` block.
+    Why: enforcement is opt-in, so a broken schema note must not turn every write of
+    its type into a 400 for a note type that never asked to be enforced. Reporting is
+    where that error belongs, and `bm_schema_validate` still raises it.
+    Outcome: the write path treats an unparseable schema note as not covering the
+    type, so resolution falls through to another schema note or to none.
+    """
+    try:
+        parse_schema_note(frontmatter)
+    except ValueError:
+        return False
+    return True
 
 
 def _frontmatter_of(markdown: str) -> dict[str, Any]:

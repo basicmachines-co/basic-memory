@@ -449,12 +449,41 @@ class TestSchemaFrontmatterSource:
             )
 
     @pytest.mark.asyncio
-    async def test_invalid_enforcement_setting_surfaces_the_parser_message(self):
+    async def test_unparseable_enforcement_setting_does_not_refuse_the_write(self):
         session = _session([_schema_entity(settings={"enforce_on_write": "banana"})])
 
-        with pytest.raises(ValueError, match="settings.enforce_on_write"):
-            await GUARD.reject_prepared_write(
-                session,
-                prepared=_prepared(_frontmatter()),
-                existing_markdown=None,
-            )
+        await GUARD.reject_prepared_write(
+            session,
+            prepared=_prepared(_frontmatter()),
+            existing_markdown=None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_unparseable_validation_mode_does_not_refuse_the_write(self):
+        # `settings: {validation: off}` resolves to False in YAML, which the parser
+        # rejects. Enforcement is opt-in, so a schema that cannot be parsed must not
+        # take writes of its type down with it; bm_schema_validate reports it instead.
+        session = _session([_schema_entity(settings={"validation": False})])
+
+        await GUARD.reject_prepared_write(
+            session,
+            prepared=_prepared(_frontmatter()),
+            existing_markdown=None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_schema_note_without_a_schema_dict_does_not_refuse_the_write(self):
+        session = _session(
+            [
+                _schema_entity(
+                    entity_metadata={"type": "schema", "entity": "Pilot"},
+                    settings={"enforce_on_write": True},
+                )
+            ]
+        )
+
+        await GUARD.reject_prepared_write(
+            session,
+            prepared=_prepared(_frontmatter()),
+            existing_markdown=None,
+        )

@@ -355,7 +355,13 @@ the write would leave behind:
 - **Existing notes are untouched.** Tightening a schema leaves notes readable and
   searchable; `bm_schema_validate` reports them instead.
 - **The next write must leave the entire note valid**, even when it only changes an
-  unrelated paragraph. Add the newly required field in that same write.
+  unrelated paragraph. Add the newly required field in that same write. A key declared
+  under `settings.frontmatter` must be in the note's YAML frontmatter; an observation does
+  not satisfy it.
+- **A schema note that cannot be parsed is skipped by enforcement** — say
+  `settings: {validation: off}` (YAML resolves `off` to `False`) or a missing `schema:`
+  dict. `bm_schema_validate` is where that parse error surfaces, so a broken schema never
+  blocks writes of its type.
 - **Retyping is not a way out.** A write that removes or switches `type:`/`schema:` is
   still judged by the schema that governed the note before, so fix the note in that write
   (or delete it).

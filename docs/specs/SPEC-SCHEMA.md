@@ -234,12 +234,20 @@ The shared acceptance boundary (`prepare_accepted_note_create/replace/edit`) the
 create, edit or overwrite whose final prepared Markdown has any finding — a missing required
 field or an invalid enum value — with a 400, before the entity, its revision, the journal or
 the file is touched. Rejection reads `ValidationResult.findings`, never `passed`, so `warn`
-mode still refuses and `strict` alone still accepts.
+mode still refuses and `strict` alone still accepts. A key declared under
+`settings.frontmatter` must be in the note's YAML frontmatter; an observation does not
+satisfy it.
 
 Both the proposed and the existing revision are resolved, so a write that removes or switches
 `type:`/`schema:` is still judged by the schema that governed the note before. Existing notes
 are untouched until their next write. Files indexed from disk, imports, `index-file`, move and
 delete are not gated.
+
+A schema note that cannot be parsed at all — `settings: {validation: off}` (YAML resolves
+`off` to `False`) or a missing `schema:` dict, for example — is skipped by enforcement
+rather than refusing every write of its type. The parse error surfaces in
+`bm_schema_validate`, where a schema owner can fix it, so a broken schema never turns into a
+write-availability outage.
 
 ### Validation Output
 

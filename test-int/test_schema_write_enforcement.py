@@ -343,6 +343,116 @@ async def test_indexing_from_disk_is_not_gated(
     assert indexed is not None
 
 
+# --- A broken schema note cannot take writes down ---
+
+
+@pytest.mark.asyncio
+async def test_a_schema_note_that_cannot_be_parsed_does_not_block_writes(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    # `settings: {validation: off}` resolves YAML `off` to False, which schema parsing
+    # rejects (see test-int/fixtures/schema/schemas/InvalidOffSchema.md). Enforcement is
+    # opt-in, so a schema note that cannot be parsed is skipped rather than turning every
+    # write of its type into a 400; bm_schema_validate still reports the parse error.
+    broken = await write_note(
+        client,
+        test_project,
+        title="Pilot",
+        directory="schema",
+        content="\n".join(
+            [
+                "---",
+                "type: schema",
+                "entity: Pilot",
+                "schema:",
+                "  name: string",
+                "settings:",
+                "  validation: off",
+                "---",
+                "",
+                "# Pilot schema",
+            ]
+        ),
+    )
+    assert broken.status_code == 200, broken.text
+
+    written = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content=pilot_note_markdown(),
+    )
+    assert written.status_code == 200, written.text
+
+    # The same holds for a schema note with no `schema:` dict at all.
+    assert (
+        await write_note(
+            client,
+            test_project,
+            title="Pilot",
+            directory="schema",
+            content="\n".join(
+                ["---", "type: schema", "entity: Pilot", "---", "", "# Pilot schema"]
+            ),
+            overwrite=True,
+        )
+    ).status_code == 200
+
+    rewritten = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content=pilot_note_markdown(),
+        overwrite=True,
+    )
+    assert rewritten.status_code == 200, rewritten.text
+
+
+# --- What the validation report actually says ---
+
+
+@pytest.mark.asyncio
+async def test_bm_schema_validate_reports_the_missing_frontmatter_key(
+    mcp_server: Any,
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    assert (
+        await write_schema(client, test_project, require_owner=True, enforce_on_write=False)
+    ).status_code == 200
+    created = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content=pilot_note_markdown(owner=None),
+    )
+    assert created.status_code == 200, created.text
+
+    async with Client(mcp_server) as mcp_client:
+        result = await mcp_client.call_tool(
+            "bm_schema_validate",
+            {"identifier": "notes/Pilot One.md", "project": test_project.name},
+        )
+
+    text = result.content[0].text  # pyright: ignore[reportAttributeAccessIssue]
+    # This exact block is quoted in skills/memory-schema/SKILL.md and the bm-schema-validate
+    # man page, so a formatter change has to update those docs too.
+    assert text == "\n".join(
+        [
+            "# Schema Validation: Pilot",
+            "",
+            "Notes: 1 | Valid: 0 | Warnings: 0 | Errors: 1",
+            "",
+            "- **Pilot One** — INVALID",
+            "  - error: Missing required frontmatter key: owner",
+        ]
+    )
+
+
 # --- MCP reports the same refusal ---
 
 
