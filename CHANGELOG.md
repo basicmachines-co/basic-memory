@@ -132,6 +132,20 @@ write, index pass or scheduled job rewrites content to satisfy a schema.
 
 Closes #2203.
 
+### Require a checksum on existing notes
+
+`require_note_checksum` (env `BASIC_MEMORY_REQUIRE_NOTE_CHECKSUM`, default off)
+makes every change to an existing note carry the revision its caller read. Turn
+it on with `bm config set require_note_checksum true`. Replacing, editing,
+moving or deleting a note without `expected_checksum` is then refused with
+`CHECKSUM_REQUIRED` (HTTP 428) before anything is written, while a
+stale checksum keeps the existing `REVISION_CONFLICT` (409). Creating a note
+still needs no checksum. Directory moves and deletes are refused in this mode
+because one pin cannot cover many notes, and a cross-project move is checked
+against the source project before the copy is written. See
+[docs/REQUIRE-CHECKSUM.md](docs/REQUIRE-CHECKSUM.md) for the read, reconcile and
+retry workflow and for what the policy does not cover.
+
 ### Ask when you learned something and when it happened
 
 With `bm_observations` (#2355), you can ask about two dates in the same call.
@@ -325,6 +339,15 @@ note's frontmatter where the next scan finds it. Summaries can be stale, so read
 the note before quoting it. Generating them is Cloud's work (#12981); Core only
 reads what an author wrote.
 
+### Breaking change for Tau users
+
+- **The experimental Tau integration is retired** (#1496). `bm install tau`,
+  `integrations/tau`, the pinned `basicmachines-co/tau` fork dependency and the Tau
+  wheel data are gone, with no alias. Existing installs are untouched: nothing under
+  `~/.tau` is read, moved or deleted, and `tau_session_id` keeps read compatibility.
+  Use `bm install pi` or another maintained host package. Shared skills and schemas
+  are unchanged.
+
 ### Features
 
 - **`bm_recent` leaves out the wiki projector's own `index.md` and `log.md` by
@@ -341,6 +364,22 @@ reads what an author wrote.
   mode, reported through the same `warnings`/`errors` that `bm_schema_validate` and
   `bm schema validate` already show. Headings inside fenced code do not count, and
   matching is exact and case-sensitive (#547).
+
+### Breaking change for Pi users
+
+- **Basic Memory for Pi no longer supports `pi-mcp-adapter`.** The extension stopped
+  registering a runtime MCP server and listening for the adapter's registration event,
+  and it now rejects `transport: "mcp"` and `mcpServerName` with migration guidance
+  instead of honoring them, without changing anything on disk or switching your
+  project and credentials. Configs that omit `transport`, or set `transport: "cli"`,
+  keep working and still report `cli` in `/bm-status`. To upgrade, remove the adapter
+  package, add Basic Memory to Pi's native MCP (`pi mcp add basic-memory --local
+  --exposure deferred -- bm mcp`, or the Cloud URL form), and delete `transport` and
+  `mcpServerName` from `.pi/basic-memory.json`. Users who need the adapter can stay on
+  their current release. The lifecycle flows still run `bm` and need it on Pi's PATH
+  (`bm hook --harness pi`, auto recall, auto capture, `/bm-recall`, `/bm-capture`,
+  `bm_recall`, `bm_capture`); note browsing and editing use Pi's native MCP connection
+  (#1488).
 
 ## v1.1.0 (2026-12-06)
 

@@ -26,7 +26,7 @@ from basic_memory.file_utils import (
     remove_frontmatter,
 )
 from basic_memory.markdown.note_lock import LOCKED_NOTE_MESSAGE, note_is_locked
-from basic_memory.mcp.clients import DirectoryClient, KnowledgeClient
+from basic_memory.mcp.clients import DirectoryClient, KnowledgeClient, ProjectClient
 from basic_memory.mcp.note_targets import ProjectTarget, resolve_note
 from basic_memory.mcp.refusals import (
     api_refusal,
@@ -65,6 +65,24 @@ class MovedNote:
 # --- One note ---
 
 
+async def _source_requires_pin(source: ProjectTarget) -> bool:
+    """Whether the source project requires a caller-supplied revision pin."""
+    project = await ProjectClient(source.client).get_project(source.project.external_id)
+    return project.require_note_checksum
+
+
+def _is_pinned(expected_checksum: str | None) -> bool:
+    """Whether the caller supplied a revision pin rather than absent or blank text.
+
+    Trigger: a caller passes whitespace, or nothing.
+    Why: strict mode treats blank as missing every other place it is checked
+        (`NoteChecksumPolicy.require_caller_checksum` strips), and the stale path
+        would otherwise answer with the source's current checksum.
+    Outcome: the cross-project guard refuses with the same 428 a plain move gets.
+    """
+    return expected_checksum is not None and bool(expected_checksum.strip())
+
+
 async def move_note_across(
     source: ProjectTarget,
     target: ProjectTarget,
@@ -74,6 +92,25 @@ async def move_note_across(
     output_format: OutputFormat,
 ) -> str | dict[str, Any]:
     """Move one note into the target project; refuse with both projects unchanged."""
+    # Trigger: the source requires a revision pin and the caller sent none, or only
+    #   whitespace.
+    # Why: the mover reads the source revision itself to guard its delete, so an
+    #   accepted internally read checksum would let a blind caller move a note it
+    #   never read. Blank is the same refusal as absent, as it is inside one
+    #   project: neither names a revision, and the stale path would answer a
+    #   caller that never read the note with the source's current checksum.
+    # Outcome: refused with both projects unchanged, as an unpinned move within one.
+    if not _is_pinned(expected_checksum) and await _source_requires_pin(source):
+        raise refusal(
+            "CHECKSUM_REQUIRED",
+            f"Project '{source.project.name}' requires expected_checksum for changes "
+            f"to existing notes. {UNCHANGED}",
+            try_instead=(
+                f"bm_read(identifier={identifier!r}, project={source.project_ref!r}, "
+                "include_content=false), then bm_move with that checksum"
+            ),
+            output_format=output_format,
+        )
     note = await resolve_note(
         source,
         identifier,
@@ -327,6 +364,25 @@ async def move_directory_across(
     if destination.endswith("/"):
         destination = f"{destination}{PurePosixPath(directory).name}"
     destination = destination.strip("/")
+
+    # Trigger: the source project requires a revision pin, and a directory move
+    #   carries no per-note pin.
+    # Why: each file would move on an internally read revision, and a refusal
+    #   halfway through would leave the directory partly moved.
+    # Outcome: refused before any note is copied, so the whole directory stays.
+    if await _source_requires_pin(source):
+        raise refusal(
+            "CHECKSUM_REQUIRED",
+            f"Project '{source.project.name}' requires expected_checksum for changes "
+            f"to existing notes, and a directory move cannot carry one per note. "
+            f"{UNCHANGED}",
+            try_instead=(
+                f"bm_list(path={source.paths.path(directory)!r}, "
+                f"project={source.project_ref!r}) to see the notes, then move each one "
+                "with the checksum you read"
+            ),
+            output_format=output_format,
+        )
 
     files = await _files_under(source, directory)
     if not files:

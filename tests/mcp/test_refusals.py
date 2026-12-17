@@ -7,7 +7,7 @@ import httpx
 import pytest
 from fastmcp.exceptions import ToolError
 
-from basic_memory.mcp.refusals import api_refusal, refusal
+from basic_memory.mcp.refusals import api_refusal, note_change_failure, refusal
 
 
 def _client_error(status_code: int, *, json: Any = None, text: str | None = None) -> ToolError:
@@ -32,7 +32,13 @@ def test_refusal_text_and_json_forms():
 
 @pytest.mark.parametrize(
     ("status_code", "code"),
-    [(400, "INVALID_ARGUMENTS"), (404, "NOT_FOUND"), (415, "UNSUPPORTED"), (423, "LOCKED")],
+    [
+        (400, "INVALID_ARGUMENTS"),
+        (404, "NOT_FOUND"),
+        (415, "UNSUPPORTED"),
+        (423, "LOCKED"),
+        (428, "CHECKSUM_REQUIRED"),
+    ],
 )
 def test_api_refusal_maps_status_codes(status_code, code):
     refused = api_refusal(_client_error(status_code, json={"detail": "said no"}))
@@ -77,3 +83,49 @@ def test_a_plain_409_is_not_a_revision_conflict():
     assert refused is not None
     assert (refused.message, refused.revision_conflict) == ("ambiguous identifier", False)
     assert refused.current_checksum is None
+
+
+# --- CHECKSUM_REQUIRED ---
+
+
+def test_note_change_failure_asks_for_a_read_then_a_pinned_retry():
+    """A 428 names the read that produces the checksum; the tool never reads it itself."""
+    error = _client_error(
+        428, json={"detail": {"message": "pin please", "code": "CHECKSUM_REQUIRED"}}
+    )
+
+    failure = note_change_failure(
+        error,
+        action="edit",
+        address="notes/plan.md",
+        unchanged="Nothing was written.",
+        output_format="text",
+        project="research",
+    )
+
+    assert str(failure) == (
+        "CHECKSUM_REQUIRED: pin please. Nothing was written.\n"
+        "Try instead: bm_read(identifier='notes/plan.md', project='research', "
+        "include_content=false), reconcile, then retry with "
+        "expected_checksum=<that checksum>"
+    )
+
+
+def test_note_change_failure_for_a_directory_lists_the_notes_instead():
+    """A directory cannot be read as one note, so the retry starts from a listing."""
+    error = _client_error(428, json={"detail": {"code": "CHECKSUM_REQUIRED"}})
+
+    failure = note_change_failure(
+        error,
+        action="move",
+        address="notes/",
+        unchanged="Nothing was moved.",
+        output_format="text",
+        subject="directory",
+    )
+
+    assert str(failure) == (
+        "CHECKSUM_REQUIRED: request failed. Nothing was moved.\n"
+        "Try instead: bm_list(path='notes/') to see the notes, then change each one "
+        "with expected_checksum=<the checksum you read>"
+    )

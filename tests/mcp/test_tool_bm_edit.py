@@ -635,3 +635,30 @@ async def test_appended_observations_and_relations_are_indexed(
     assert entity is not None
     assert {o.category for o in entity.observations} == {"design", "implementation"}
     assert {r.relation_type for r in entity.outgoing_relations} == {"implements", "relates_to"}
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_an_unpinned_edit(client, test_project, app_config):
+    """A server that requires pins refuses the edit and says how to read one."""
+    checksum = await _seed(test_project.name)
+    app_config.require_note_checksum = True
+
+    with pytest.raises(ToolError) as refused:
+        await bm_edit(
+            identifier="notes/plan.md",
+            command="append",
+            content="tail",
+            project=test_project.name,
+        )
+    assert "CHECKSUM_REQUIRED" in str(refused.value)
+    assert "bm_read(identifier='notes/plan.md'" in str(refused.value)
+    assert "tail" not in await body(test_project.name)
+
+    result = await edit_json(
+        identifier="notes/plan.md",
+        command="append",
+        content="tail",
+        expected_checksum=checksum,
+        project=test_project.name,
+    )
+    assert result["action"] == "edited"

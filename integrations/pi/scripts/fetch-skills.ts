@@ -18,9 +18,11 @@ const INCLUDED_SKILLS = ["memory-notes", "memory-capture", "memory-continue", "m
 const REFERENCE_PREAMBLE = `> Pi package reference only.
 > These canonical Basic Memory instructions may mention direct MCP tools such as
 > \`bm_read\`, \`bm_write\`, \`bm_search\`, or \`bm_context\`.
-> In Pi CLI mode, use the active \`basic-memory-pi\` skill with \`bm_recall\` and
-> \`bm_capture\` instead. In Pi MCP mode, only use direct Basic Memory tool names
-> if the MCP adapter exposes them in the current runtime.
+> In Pi, those names come from Pi's native MCP connection, added with
+> \`pi mcp add ...\` and used through \`/mcp\`; use them when that connection
+> exposes them.
+> The package's own \`bm_recall\` and \`bm_capture\` tools and its lifecycle hooks
+> always run the \`bm\` CLI; the active \`basic-memory-pi\` skill covers that surface.
 
 `;
 
