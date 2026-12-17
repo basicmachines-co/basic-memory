@@ -59,6 +59,20 @@ inspection. Nothing here asserts log telemetry, which the guard's unit tests
 own, and nothing here asserts entity or search rows after a stale observation:
 a scan snapshot is authoritative for those writes by design, so they follow the
 delivered snapshot rather than the accepted row.
+
+Running these tests:
+
+    just fast-test test-int/test_external_restore_vs_stale_read.py
+    BASIC_MEMORY_TEST_POSTGRES=1 just fast-test test-int/test_external_restore_vs_stale_read.py
+    just fast-test tests/indexing/test_note_content_promotion_guard.py
+    BASIC_MEMORY_TEST_POSTGRES=1 just fast-test tests/indexing/test_note_content_promotion_guard.py
+
+``just fast-test`` is the local pytest loop: ``BASIC_MEMORY_ENV=test``, the
+repository's import mode, and no coverage. The backend follows
+``BASIC_MEMORY_TEST_POSTGRES``; the Postgres runs start their own testcontainers
+server unless ``BASIC_MEMORY_TEST_POSTGRES_URL`` names one, so Docker must be
+running. Seven cases live in this module and fifteen in the guard, and both
+files pass on both backends.
 """
 
 from __future__ import annotations
