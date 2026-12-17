@@ -563,6 +563,73 @@ describe("bm_context", () => {
     })
     expect(text).toBe("## a\nbody")
   })
+
+  it("names the next page of a paged context", () => {
+    const text = renderBmToolResult("bm_context", {
+      results: [
+        {
+          primary_result: {
+            title: "a",
+            permalink: "notes/a",
+            file_path: "notes/a.md",
+            content: "body",
+          },
+          observations: [],
+          related_results: [],
+        },
+      ],
+      page: 2,
+      page_size: 10,
+      has_more: true,
+    })
+    expect(text).toContain("More results are available: pass page=3")
+    expect(text).not.toContain("undefined")
+  })
+
+  it("names the next page for a compact page too", () => {
+    const text = renderBmToolResult("bm_context", {
+      results: [
+        {
+          primary_result: {
+            title: "a",
+            permalink: "notes/a",
+            file_path: "notes/a.md",
+          },
+          observations: [{ category: "decision", content: "Ship it" }],
+          related_results: [],
+        },
+      ],
+      page: 2,
+      page_size: 10,
+      has_more: true,
+    })
+    expect(text).toContain("More results are available: pass page=3")
+    expect(text).toContain("## a")
+    expect(text).toContain("notes/a.md")
+    expect(text).toContain("### Observations\n- [decision] Ship it")
+  })
+
+  it("leaves the last page without a hint", () => {
+    const text = renderBmToolResult("bm_context", {
+      results: [
+        {
+          primary_result: {
+            title: "a",
+            permalink: "notes/a",
+            file_path: "notes/a.md",
+            content: "body",
+          },
+          observations: [],
+          related_results: [],
+        },
+      ],
+      page: 3,
+      page_size: 10,
+      has_more: false,
+    })
+    expect(text).not.toContain("More results are available")
+    expect(text).not.toContain("pass page=")
+  })
 })
 
 describe("bm_project_list", () => {

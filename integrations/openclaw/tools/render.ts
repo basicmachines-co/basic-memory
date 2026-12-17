@@ -392,7 +392,12 @@ function contextText(payload: Record<string, unknown>): string {
     }
   }
 
-  return sections.join("\n\n")
+  // Trigger: the server says more context pages follow this one.
+  // Why: a page is bounded by page_size, so without the hint page 1 (or 2) of 3
+  //   reads as the whole graph and the agent stops before the rest.
+  // Outcome: the text names the call that continues, exactly as bm_search and
+  //   the listing tools do; an exhausted page is unchanged.
+  return sections.join("\n\n") + nextPageHint(payload, "results")
 }
 
 // --- Observations and listings ---
