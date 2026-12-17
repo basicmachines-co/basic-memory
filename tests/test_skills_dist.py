@@ -275,10 +275,9 @@ def test_user_facing_lists_reject_internal_skills(tmp_path: Path) -> None:
         validate_skills.validate_skill_lists(root)
 
 
-def test_memory_quest_may_be_absent_from_openclaw_lists_only(tmp_path: Path) -> None:
-    # PR #1677 adds memory-quest to the skills README and CLAUDE.md only; OpenClaw
-    # waits for a wrapper fix.
-    root = _list_repo(tmp_path, ["memory-a", "memory-quest"])
+def test_memory_doctor_may_be_absent_from_openclaw_lists_only(tmp_path: Path) -> None:
+    # Doctor is a CLI command; OpenClaw agents have no `bm` shell to run it.
+    root = _list_repo(tmp_path, ["memory-a", "memory-doctor"])
     openclaw = root / "integrations/openclaw"
     (openclaw / "README.md").write_text("- **memory-a** — x\n", encoding="utf-8", newline="\n")
     (openclaw / "openclaw.plugin.json").write_text(

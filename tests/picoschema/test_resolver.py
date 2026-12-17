@@ -78,6 +78,29 @@ class TestInlineSchema:
         assert result.validation_mode == "strict"
 
     @pytest.mark.asyncio
+    async def test_inline_schema_defaults_enforce_on_write_off(self, mock_search_fn):
+        frontmatter = {
+            "type": "Test",
+            "schema": {"name": "string"},
+        }
+        result = await resolve_schema(frontmatter, mock_search_fn)
+        assert result is not None
+        assert result.enforce_on_write is False
+
+    @pytest.mark.asyncio
+    async def test_inline_schema_respects_enforce_on_write(self, mock_search_fn):
+        frontmatter = {
+            "type": "Test",
+            "schema": {"name": "string"},
+            "settings": {"validation": "warn", "enforce_on_write": True},
+        }
+        result = await resolve_schema(frontmatter, mock_search_fn)
+        assert result is not None
+        # Enforcement is independent of severity: a warn-mode schema still refuses.
+        assert result.validation_mode == "warn"
+        assert result.enforce_on_write is True
+
+    @pytest.mark.asyncio
     async def test_inline_schema_rejects_unknown_validation_mode(self, mock_search_fn):
         frontmatter = {
             "type": "Test",

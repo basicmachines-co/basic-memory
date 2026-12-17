@@ -17,18 +17,8 @@ import { initLogger, log } from "./logger.ts"
 import { buildBasicMemoryCapability } from "./memory/basic-memory-capability.ts"
 import { CONVERSATION_SCHEMA_CONTENT } from "./schema/conversation-schema.ts"
 import { TASK_SCHEMA_CONTENT } from "./schema/task-schema.ts"
-import { registerContextTool } from "./tools/build-context.ts"
-import { registerDeleteTool } from "./tools/delete-note.ts"
-import { registerEditTool } from "./tools/edit-note.ts"
-import { registerProjectListTool } from "./tools/list-memory-projects.ts"
-import { registerWorkspaceListTool } from "./tools/list-workspaces.ts"
-import { registerMoveTool } from "./tools/move-note.ts"
-import { registerReadTool } from "./tools/read-note.ts"
-import { registerSchemaDiffTool } from "./tools/schema-diff.ts"
-import { registerSchemaInferTool } from "./tools/schema-infer.ts"
-import { registerSchemaValidateTool } from "./tools/schema-validate.ts"
-import { registerSearchTool } from "./tools/search-notes.ts"
-import { registerWriteTool } from "./tools/write-note.ts"
+import { registerBmTools } from "./tools/register.ts"
+import { registerWorkspaceListTool } from "./tools/workspaces.ts"
 
 const execFileAsync = promisify(execFile)
 
@@ -107,18 +97,11 @@ export default definePluginEntry({
     const client = new BmClient(cfg.bmPath, cfg.project)
 
     // --- BM Tools (always registered) ---
-    registerSearchTool(api, client)
-    registerProjectListTool(api, client)
+    // One contract, one registration loop: every tool the plugin exposes comes
+    // from the committed `tools/contract.generated.ts`.
+    registerBmTools(api, client)
+    // Plugin-only: Core has no workspace listing, the rows come from bm_project_list.
     registerWorkspaceListTool(api, client)
-    registerReadTool(api, client)
-    registerWriteTool(api, client)
-    registerEditTool(api, client)
-    registerContextTool(api, client)
-    registerDeleteTool(api, client)
-    registerMoveTool(api, client)
-    registerSchemaValidateTool(api, client)
-    registerSchemaInferTool(api, client)
-    registerSchemaDiffTool(api, client)
 
     // --- Memory capability ---
     // OpenClaw 2026.10 owns the memory_search and memory_get tool names

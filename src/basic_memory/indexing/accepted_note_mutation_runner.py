@@ -39,13 +39,18 @@ from basic_memory.markdown.note_lock import (
     AgentWriter,
     NoteLockAuthority,
     PersonInWebApp,
-    is_unlock_only,
     note_is_locked,
+    verified_human_unlock_only,
 )
 from basic_memory.repository import NoteContentVersionConflict
 from basic_memory.repository.accepted_note_search_row import AcceptedNoteSearchRow
 from basic_memory.repository.note_file_vacate_repository import NoteFileVacateRepository
 from basic_memory.services.exceptions import EntityAlreadyExistsError
+from basic_memory.services.schema_write_enforcement import (
+    NoteSchemaViolation,
+    ProjectSchemaCoverage,
+    load_project_schema_coverage,
+)
 from basic_memory.services.note_authorship import (
     NoteAuthor,
     NoteAuthorship,
@@ -80,7 +85,7 @@ from basic_memory.runtime.storage import (
 )
 from basic_memory.schemas.base import Entity as EntitySchema
 from basic_memory.schemas.request import EditEntityRequest
-from basic_memory.utils import resolve_directory_casing
+from basic_memory.utils import directories_from_file_paths, resolve_directory_casing
 
 type AcceptedNoteMutationChange = RuntimeAcceptedNoteChange[RuntimeNoteContentResponsePayload]
 type AcceptedNoteMutationUserProfileId = UUID
@@ -376,6 +381,11 @@ class AcceptedNoteMutationEntityRepository(Protocol):
         self,
         session: AsyncSession,
     ) -> list[str]: ...
+
+    async def get_file_paths_with_note_types(
+        self,
+        session: AsyncSession,
+    ) -> list[tuple[str, str]]: ...
 
     async def find_file_path_conflicts(
         self,
@@ -706,12 +716,68 @@ async def resolve_accepted_note_source_checksum(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class ProjectNoteIndex:
+    """One scan of a project's note paths: their folders, and the schema notes among them.
+
+    The folder-casing lookup already reads every note path in a project, so carrying each
+    note's type in the same scan costs nothing and lets the write-time schema guard skip a
+    second scan in a project that holds no schema notes.
+    """
+
+    note_paths: tuple[tuple[str, str], ...]
+
+    @property
+    def directories(self) -> list[str]:
+        return directories_from_file_paths(file_path for file_path, _ in self.note_paths)
+
+    @property
+    def schema_file_paths(self) -> tuple[str, ...]:
+        return tuple(file_path for file_path, note_type in self.note_paths if note_type == "schema")
+
+
+async def load_project_note_index(
+    session: AsyncSession,
+    *,
+    project_id: ProjectId,
+    dependencies: AcceptedNoteMutationDependencies,
+) -> ProjectNoteIndex:
+    """Read a project's note paths once, ahead of any note lock."""
+    entity_repository = dependencies.lookup_repositories.entity_repository(project_id)
+    return ProjectNoteIndex(tuple(await entity_repository.get_file_paths_with_note_types(session)))
+
+
+async def load_create_note_index(
+    session: AsyncSession,
+    *,
+    project_id: ProjectId,
+    directory: str,
+    dependencies: AcceptedNoteMutationDependencies,
+) -> ProjectNoteIndex | None:
+    """The note-path index a create's folder-casing lookup needs, or None at the root.
+
+    Trigger: the create names an empty directory, i.e. the project root.
+
+    Why: `resolve_accepted_note_directory` has no folder to re-case there (#1326), so
+    scanning every note path in the project would be a full-project read a create never
+    paid before the schema guard existed.
+
+    Outcome: None, and the caller asks `load_project_schema_coverage` for the schema-only
+    lookup instead; a folder create keeps the single scan that serves both the casing
+    lookup and the schema notes the guard needs.
+    """
+    if not directory:
+        return None
+    return await load_project_note_index(session, project_id=project_id, dependencies=dependencies)
+
+
 async def resolve_accepted_note_directory(
     session: AsyncSession,
     *,
     project_id: ProjectId,
     directory: str,
     dependencies: AcceptedNoteMutationDependencies,
+    note_index: ProjectNoteIndex | None = None,
 ) -> str:
     """Resolve a requested note directory against existing folder casing (#1326).
 
@@ -728,6 +794,8 @@ async def resolve_accepted_note_directory(
     """
     if not directory:
         return directory
+    if note_index is not None:
+        return resolve_directory_casing(directory, note_index.directories)
     entity_repository = dependencies.lookup_repositories.entity_repository(project_id)
     existing_directories = await entity_repository.get_distinct_directories(session)
     return resolve_directory_casing(directory, existing_directories)
@@ -739,6 +807,7 @@ async def resolve_accepted_note_schema_directory(
     project_id: ProjectId,
     data: EntitySchema,
     dependencies: AcceptedNoteMutationDependencies,
+    note_index: ProjectNoteIndex | None = None,
 ) -> EntitySchema:
     """Return the write schema with its directory resolved to existing casing.
 
@@ -752,6 +821,7 @@ async def resolve_accepted_note_schema_directory(
         project_id=project_id,
         directory=data.directory,
         dependencies=dependencies,
+        note_index=note_index,
     )
     if resolved_directory == data.directory:
         return data
@@ -977,11 +1047,31 @@ async def _run_accepted_note_create(
         dependencies=dependencies,
     )
 
+    # Trigger: the create names a folder, so the folder-casing lookup needs the project's
+    #   note paths; a root create has no casing to resolve.
+    # Why: the note-path scan is a full-project read, and a create only ever paid it for a
+    #   folder. A root create keeps that budget by asking the schema-only lookup instead.
+    # Outcome: a folder create scans once and hands the schema notes it saw to the guard; a
+    #   root create reads only the project's schema notes (and their accepted revisions,
+    #   only when the project holds any).
+    note_index = await load_create_note_index(
+        session,
+        project_id=project.id,
+        directory=request.data.directory,
+        dependencies=dependencies,
+    )
+    schema_coverage = await load_project_schema_coverage(
+        session,
+        project_id=project.id,
+        schema_file_paths=None if note_index is None else note_index.schema_file_paths,
+    )
+
     data = await resolve_accepted_note_schema_directory(
         session,
         project_id=project.id,
         data=request.data,
         dependencies=dependencies,
+        note_index=note_index,
     )
     entity_repository = dependencies.lookup_repositories.entity_repository(project.id)
     conflicting_entity = await entity_repository.get_by_file_path(
@@ -1001,6 +1091,7 @@ async def _run_accepted_note_create(
         check_storage_exists=dependencies.verify_storage_absent_on_create,
         session=session,
         authorship=NoteAuthorship.for_write(request.actor.author, current_markdown=None),
+        schema_coverage=schema_coverage,
     )
     await reject_unwritable_accepted_note_target(
         preparer, data.file_path, dependencies=dependencies
@@ -1075,6 +1166,9 @@ async def _run_accepted_note_update(
         project_external_id=request.project_external_id,
         dependencies=dependencies,
     )
+    # Read the project's schema notes before the note lock below; the guard then judges
+    # the prepared bytes without touching the database again.
+    schema_coverage = await load_project_schema_coverage(session, project_id=project.id)
     entity_repository = dependencies.lookup_repositories.entity_repository(project.id)
     entity = await entity_repository.get_by_external_id(
         session,
@@ -1193,6 +1287,7 @@ async def _run_accepted_note_update(
             check_storage_exists=dependencies.verify_storage_absent_on_create,
             session=session,
             authorship=NoteAuthorship.for_write(request.actor.author, current_markdown=None),
+            schema_coverage=schema_coverage,
         )
         entity = await create_accepted_pending_entity(
             session,
@@ -1278,17 +1373,19 @@ async def _run_accepted_note_update(
                 user_profile_value=user_profile_value,
                 authorship=authorship,
                 replace_frontmatter=request.replace_frontmatter,
+                schema_coverage=schema_coverage,
+                lock_authority=request.actor.lock_authority,
             )
-        except (ParseError, ValueError) as error:
+        except (ParseError, ValueError, NoteSchemaViolation) as error:
             reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.bad_request, str(error))
         # Agents were already refused above; only a person's write reaches here locked.
-        if isinstance(request.actor.lock_authority, PersonInWebApp):
-            reject_locked_note_unless_unlock_only(
-                current_note_content,
-                proposed_markdown=prepared_write.prepared.markdown_content,
-                entity_permalink=entity.permalink,
-                stamped_updated_by=authorship.updated_by if authorship is not None else None,
-            )
+        reject_locked_note_unless_unlock_only(
+            current_note_content,
+            lock_authority=request.actor.lock_authority,
+            proposed_markdown=prepared_write.prepared.markdown_content,
+            entity_permalink=entity.permalink,
+            stamped_updated_by=authorship.updated_by if authorship is not None else None,
+        )
 
     # Both branches above prepared the accepted bytes; probe the resolved path
     # here so a create-as-PUT and a replace/rename are both covered, and before
@@ -1380,9 +1477,17 @@ async def _run_accepted_note_edit(
     user_profile_value = (
         str(request.actor.user_profile_id) if request.actor.user_profile_id is not None else None
     )
-    project, entity, current_note_content = await load_existing_markdown_note_content(
+    project = await load_accepted_note_mutation_project(
         session,
         project_external_id=request.project_external_id,
+        dependencies=dependencies,
+    )
+    # Read the project's schema notes before the note lock below; the guard then judges
+    # the prepared bytes without touching the database again.
+    schema_coverage = await load_project_schema_coverage(session, project_id=project.id)
+    entity, current_note_content = await load_locked_markdown_note_content(
+        session,
+        project=project,
         entity_external_id=request.entity_external_id,
         dependencies=dependencies,
     )
@@ -1420,8 +1525,9 @@ async def _run_accepted_note_edit(
                 request.actor.author,
                 current_markdown=str(current_note_content.markdown_content),
             ),
+            schema_coverage=schema_coverage,
         )
-    except (ParseError, ValueError) as error:
+    except (ParseError, ValueError, NoteSchemaViolation) as error:
         reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.bad_request, str(error))
 
     prepared = prepared_write.prepared
@@ -1664,6 +1770,27 @@ async def load_existing_markdown_note_content(
         project_external_id=project_external_id,
         dependencies=dependencies,
     )
+    entity, note_content = await load_locked_markdown_note_content(
+        session,
+        project=project,
+        entity_external_id=entity_external_id,
+        dependencies=dependencies,
+    )
+    return project, entity, note_content
+
+
+async def load_locked_markdown_note_content(
+    session: AsyncSession,
+    *,
+    project: Project,
+    entity_external_id: NoteExternalId,
+    dependencies: AcceptedNoteMutationDependencies,
+) -> tuple[Entity, NoteContent]:
+    """Load an existing markdown note and claim the note lock on its content.
+
+    Split from the project lookup so a caller that reads project-scoped state first
+    -- the project's schema notes, say -- can do so ahead of the note lock.
+    """
     entity_repository = dependencies.lookup_repositories.entity_repository(project.id)
     entity = await entity_repository.get_by_external_id(
         session,
@@ -1688,7 +1815,7 @@ async def load_existing_markdown_note_content(
         dependencies=dependencies,
         missing_kind=AcceptedNoteMutationRejectKind.conflict,
     )
-    return project, entity, note_content
+    return entity, note_content
 
 
 async def load_required_accepted_note_content(
@@ -1830,6 +1957,7 @@ async def prepare_create_or_reject(
     check_storage_exists: bool,
     session: AsyncSession,
     authorship: NoteAuthorship | None,
+    schema_coverage: ProjectSchemaCoverage,
 ) -> AcceptedPreparedNoteWrite:
     """Prepare a new accepted note or raise a typed mutation rejection."""
     try:
@@ -1857,12 +1985,13 @@ async def prepare_create_or_reject(
             skip_conflict_check=True,
             session=session,
             authorship=authorship,
+            schema_coverage=schema_coverage,
         )
     except EntityAlreadyExistsError as error:
         # PUT-as-create over an unindexed on-disk file (local source-of-truth
         # runtimes). Reject rather than committing divergent DB state.
         reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.conflict, str(error))
-    except (ParseError, ValueError) as error:
+    except (ParseError, ValueError, NoteSchemaViolation) as error:
         reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.bad_request, str(error))
 
 
@@ -1908,19 +2037,26 @@ def reject_accepted_note_file_path_conflict(
 def reject_locked_note_unless_unlock_only(
     note_content: NoteContent,
     *,
+    lock_authority: NoteLockAuthority,
     proposed_markdown: str,
     entity_permalink: str | None,
     stamped_updated_by: str | None,
 ) -> None:
     """Let a locked note's replacement through only when it does nothing but unlock."""
     locked_markdown = str(note_content.markdown_content)
-    if note_is_locked(locked_markdown) and not is_unlock_only(
+    if not note_is_locked(locked_markdown):
+        return
+    # The schema guard skips exactly this write, so both decisions read one predicate
+    # rather than two copies of the same conjunction that could drift apart.
+    if verified_human_unlock_only(
+        lock_authority=lock_authority,
         locked_markdown=locked_markdown,
         proposed_markdown=proposed_markdown,
         entity_permalink=entity_permalink,
         stamped_updated_by=stamped_updated_by,
     ):
-        reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.locked, LOCKED_NOTE_MESSAGE)
+        return
+    reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.locked, LOCKED_NOTE_MESSAGE)
 
 
 def reject_locked_note(note_content: NoteContent) -> None:

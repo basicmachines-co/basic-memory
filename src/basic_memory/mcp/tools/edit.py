@@ -49,6 +49,11 @@ SECTION_COMMANDS: frozenset[EditCommand] = frozenset(
         "read; a server with require_note_checksum refuses an edit without one "
         "(CHECKSUM_REQUIRED). After a timeout or conflict, read again and check whether the edit landed. "
         "Never blindly retry an append or prepend with a fresh checksum. A missing note is an error; create notes with bm_write. "
+        "A schema with settings.enforce_on_write: true refuses an edit that would leave "
+        "the whole note invalid (INVALID_ARGUMENTS), and then nothing is written. That "
+        "includes a missing required heading (settings.sections). A locked note must be "
+        "unlocked by a person in the Basic Memory web app first, in a save that changes "
+        "nothing else; the repair cannot ride along with the unlock. "
         "`output_format='json'` returns command, action, title, permalink, file_path and "
         "checksum (plus requested_file_path when the note landed in another spelling)."
     ),

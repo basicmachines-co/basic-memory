@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, jest } from "bun:test"
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry"
 import type { BmClient } from "../bm-client.ts"
-import { registerWorkspaceListTool } from "./list-workspaces.ts"
+import { registerWorkspaceListTool } from "./workspaces.ts"
 
 describe("workspace list tool", () => {
   let mockApi: OpenClawPluginApi

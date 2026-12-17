@@ -77,6 +77,16 @@ class ValidationResult:
     warnings: list[str] = dataclass_field(default_factory=list)
     errors: list[str] = dataclass_field(default_factory=list)
 
+    @property
+    def findings(self) -> list[str]:
+        """Every problem this validation found, whatever its severity.
+
+        Severity (settings.validation) decides which list a finding lands in; write
+        enforcement decides whether any finding refuses a write. Callers that gate a
+        write read this, never `passed`, so a warning in `warn` mode still refuses.
+        """
+        return [*self.errors, *self.warnings]
+
 
 # --- Validation Logic ---
 

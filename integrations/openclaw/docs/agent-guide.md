@@ -8,17 +8,17 @@ This plugin provides sophisticated knowledge management through Basic Memory's k
 
 ## Cross-Project Operations
 
-All content tools (`search_notes`, `read_note`, `write_note`, `edit_note`, `delete_note`, `move_note`, `build_context`, `schema_validate`, `schema_infer`, `schema_diff`) accept an optional `project` parameter to operate on a different project than the default. Use this when the user needs to work across multiple knowledge bases.
+All content tools (`bm_search`, `bm_read`, `bm_write`, `bm_edit`, `bm_delete`, `bm_move`, `bm_list`, `bm_observations`, `bm_recent`, `bm_find`, `bm_context`, `bm_schema_validate`, `bm_schema_infer`, `bm_schema_diff`) accept an optional `project` parameter to operate on a different project than the configured default. The configured project is what a call without `project` uses; the plugin fills it in. Use this when the user needs to work across multiple knowledge bases.
 
 ```
 # Search in a different project
-search_notes(query="meeting notes", project="team-wiki")
+bm_search(query="meeting notes", project="team-wiki")
 
 # Read a note from another project
-read_note(identifier="decisions/auth-strategy", project="backend")
+bm_read(identifier="decisions/auth-strategy", project="backend")
 
 # Write to a shared project
-write_note(title="Shared Insight", content="...", folder="insights", project="shared")
+bm_write(title="Shared Insight", content="...", directory="insights", project="shared")
 ```
 
 ## Available Tools
@@ -33,21 +33,23 @@ write_note(title="Shared Insight", content="...", folder="insights", project="sh
 list_workspaces()
 ```
 
-### `list_memory_projects`
-**Purpose**: List all Basic Memory projects, optionally filtered by workspace
-**When to use**: When the user wants to see available projects, discover projects in a specific workspace, or before cross-project operations
-**Returns**: Project names, `external_id`, `source` (`local`, `cloud`, or `local+cloud`), paths, default status, workspace metadata, and qualified names. Pass a project's `external_id` as `project_id` on `read_note` or `write_note` to route to that exact project.
+### `bm_project_list`
+**Purpose**: List every accessible Basic Memory project
+**When to use**: When the user wants to see available projects, or before cross-project operations
+**Returns**: Project names, `external_id`, `source` (`local`, `cloud`, or `local+cloud`), paths, default status, workspace metadata, and qualified names. Pass a project's `external_id` as `project` on `bm_read` or `bm_write` to route to that exact project.
 
 **Examples**:
 ```
 # List all projects
-list_memory_projects()
+bm_project_list()
 
-# List projects in a specific workspace
-list_memory_projects(workspace="my-organization")
+# Which workspaces do these projects belong to?
+list_workspaces()
+# -> then filter the projects yourself by their workspace_name/workspace_slug,
+#    or read a project directly with its external_id as `project`
 ```
 
-### `search_notes`
+### `bm_search`
 **Purpose**: Search the knowledge graph for relevant notes, concepts, and connections
 **When to use**: When the user asks about topics, seeks information, or you need context for a discussion
 **Returns**: Ranked results with titles, content previews, and relevance scores
@@ -55,45 +57,45 @@ list_memory_projects(workspace="my-organization")
 **Examples**:
 ```
 # User asks "What did we decide about the API design?"
-search_notes(query="API design decisions", limit=5)
+bm_search(query="API design decisions", page_size=5)
 
 # Looking for context on a project
-search_notes(query="authentication implementation", limit=3)
+bm_search(query="authentication implementation", page_size=3)
 
 # Exploring a broad topic
-search_notes(query="meeting notes client feedback", limit=10)
+bm_search(query="meeting notes client feedback", page_size=10)
 
 # Search in a different project
-search_notes(query="API endpoints", project="backend-docs")
+bm_search(query="API endpoints", project="backend-docs")
 ```
 
-### `read_note`
+### `bm_read`
 **Purpose**: Read full content of specific notes
 **When to use**: When search results show relevant notes that need detailed reading, or when you have a specific note identifier
-**Returns**: Complete note content with metadata, followed by the note's checksum (pass it as `write_note`'s `expected_checksum` to replace only the revision you read)
+**Returns**: Note content with metadata, followed by the note's checksum (pass it as `bm_write`'s `expected_checksum` to replace only the revision you read). A sliced read (`section`, `start_line`/`end_line`, `max_tokens`) also says which lines it covers (`Lines 1-40 of 212`) and where to continue (`start_line=41`). An image or document comes back as a line naming its type and file, not as bytes. `checklists_only=true` prints the note's checklist items as `- [x]`/`- [ ]` rows under their heading path, with the counts (`N total, M completed`), instead of the body.
 
 **Examples**:
 ```
 # Read a note found in search results
-read_note(identifier="projects/api-redesign")
+bm_read(identifier="projects/api-redesign")
 
 # Navigate to a memory URL
-read_note(identifier="memory://agents/decisions/auth-strategy")
+bm_read(identifier="memory://agents/decisions/auth-strategy")
 
 # Read by exact title
-read_note(identifier="Weekly Review 2024-02-01")
+bm_read(identifier="Weekly Review 2024-02-01")
 
 # Read raw markdown including YAML frontmatter
-read_note(identifier="projects/api-redesign", include_frontmatter=true)
+bm_read(identifier="projects/api-redesign", include_frontmatter=true)
 
 # Read from another project
-read_note(identifier="decisions/auth-strategy", project="backend")
+bm_read(identifier="decisions/auth-strategy", project="backend")
 
 # Read from an exact project by its external_id
-read_note(identifier="decisions/auth-strategy", project_id="<external_id from list_memory_projects>")
+bm_read(identifier="decisions/auth-strategy", project="<external_id from bm_project_list>")
 ```
 
-### `write_note`
+### `bm_write`
 **Purpose**: Create new notes in the knowledge graph
 **When to use**: When users share important information, make decisions, or want to save insights for later
 **Best practices**: Use clear titles, organize in appropriate folders, structure the Markdown body with headings, and pass frontmatter through the dedicated parameters instead of embedding YAML in `content`
@@ -103,14 +105,14 @@ read_note(identifier="decisions/auth-strategy", project_id="<external_id from li
 - `note_type`: The note type stored as `type`; defaults to `note`
 - `metadata`: Additional frontmatter fields, including nested objects
 
-**Replacing a note**: `overwrite=true` replaces an existing note. Add `expected_checksum` (the checksum `read_note` reports) to replace it only while it is still that revision; a newer revision is reported as a conflict and left untouched.
+**Replacing a note**: `overwrite=true` replaces an existing note. Add `expected_checksum` (the checksum `bm_read` reports) to replace it only while it is still that revision; a newer revision is reported as a conflict and left untouched.
 
 **Examples**:
 ```
 # Save a decision or insight
-write_note(
+bm_write(
   title="API Authentication Decision",
-  folder="decisions",
+  directory="decisions",
   content="""
 # API Authentication Decision
 
@@ -133,9 +135,9 @@ We chose JWT tokens with refresh token rotation.
 )
 
 # Document a meeting
-write_note(
+bm_write(
   title="Client Meeting - February 8, 2024",
-  folder="meetings",
+  directory="meetings",
   tags=["client", "planning"],
   note_type="Meeting",
   metadata={
@@ -163,7 +165,7 @@ write_note(
 )
 ```
 
-### `edit_note`
+### `bm_edit`
 **Purpose**: Modify existing notes incrementally
 **When to use**: To add updates, fix information, or organize existing content
 **Operations**: append, prepend, find_replace, replace_section, insert_after_section, insert_before_section
@@ -173,9 +175,9 @@ write_note(
 **Examples**:
 ```
 # Add an update to an existing note
-edit_note(
+bm_edit(
   identifier="projects/api-redesign",
-  operation="append",
+  command="append",
   content="""
 
 ## Update - February 8, 2024
@@ -185,17 +187,17 @@ Next: Deploy to staging environment.
 )
 
 # Add an observation to the Observations section
-edit_note(
+bm_edit(
   identifier="projects/api-redesign",
-  operation="insert_after_section",
+  command="insert_after_section",
   section="Observations",
   content="- [decision] Ship token refresh behind a feature flag"
 )
 
 # Update a specific section
-edit_note(
+bm_edit(
   identifier="weekly-review",
-  operation="replace_section",
+  command="replace_section",
   section="## This Week",
   metadata={"status": "review", "progress": {"completed": 4, "total": 6}},
   content="""## This Week
@@ -207,16 +209,16 @@ edit_note(
 )
 
 # Fix a specific detail
-edit_note(
+bm_edit(
   identifier="team-contacts",
-  operation="find_replace",
+  command="find_replace",
   find_text="sarah@oldcompany.com",
   content="sarah@newcompany.com",
   expected_replacements=1
 )
 ```
 
-### `delete_note`
+### `bm_delete`
 **Purpose**: Remove notes from the knowledge graph
 **When to use**: When content is outdated, duplicated, or no longer needed
 **Returns**: Confirmation of deletion
@@ -224,13 +226,13 @@ edit_note(
 **Examples**:
 ```
 # Remove an old draft
-delete_note(identifier="notes/old-draft")
+bm_delete(identifier="notes/old-draft")
 
 # Clean up test notes
-delete_note(identifier="tests/test-1.0")
+bm_delete(identifier="tests/test-1.0")
 ```
 
-### `move_note`
+### `bm_move`
 **Purpose**: Move notes between folders for organization
 **When to use**: When reorganizing knowledge, archiving old content, or correcting folder placement
 **Returns**: Updated note with new location
@@ -238,63 +240,131 @@ delete_note(identifier="tests/test-1.0")
 **Examples**:
 ```
 # Archive a completed project
-move_note(identifier="projects/api-redesign", newFolder="archive/projects")
+bm_move(identifier="projects/api-redesign", destination="archive/projects")
 
 # Reorganize into a better folder
-move_note(identifier="notes/meeting-notes", newFolder="meetings")
+bm_move(identifier="notes/meeting-notes", destination="meetings")
 ```
 
-### `build_context`
+### `bm_list`
+**Purpose**: List one folder of a project — the browsing counterpart to `bm_search`
+**When to use**: When the user asks what is in a folder, when you need the file names a skill should update, or before organizing notes
+**Returns**: The folder's entries with their type and path, plus the page window, so a bounded page says it is one
+
+**Examples**:
+```
+# What is at the root of the project?
+bm_list(path="/")
+
+# The notes under tasks/, 20 at a time
+bm_list(path="tasks", page_size=20)
+
+# Only the markdown under meetings/
+bm_list(path="meetings", glob="*.md", sort="title_asc")
+```
+
+### `bm_find`
+**Purpose**: Find notes by file name or by frontmatter fields
+**When to use**: When you know a name fragment, or need notes by a metadata value (`status`, `priority`, `due`) rather than by text
+**Returns**: Matching notes with the requested fields
+
+**Examples**:
+```
+# Every note whose file name mentions a weekly review
+bm_find(name="*weekly-review*")
+
+# Tasks still marked active, returning just the fields you need
+bm_find(filters={"type": "Task", "status": "active"}, fields=["title", "status"])
+
+# Notes due this month
+bm_find(filters={"due": {"$between": ["2026-01-01", "2026-01-31"]}})
+```
+
+### `bm_observations`
+**Purpose**: Search the observation graph itself — the `- [category] fact` lines inside notes
+**When to use**: When the user asks what was decided or learned, or when you need the facts a note recorded rather than the whole note
+**Returns**: Observations with their authored qualifier (`temporal[].source_text`, e.g. `@effective[2026-06-10,2026-07-27)`), stripped content, category, source file, score, recorded time (marked `(inferred)` when the server derived it) and `entity_external_id`; a truncated page carries the `cursor` that reads on
+
+**Examples**:
+```
+# Every recorded decision mentioning the launch
+bm_observations(query="launch", categories=["decision"])
+
+# The facts one note holds
+bm_observations(identifier="projects/api-redesign")
+
+# The next page, using the cursor the previous result gave you
+bm_observations(query="launch", cursor="eyJvZmZzZXQiOjUwfQ")
+```
+
+### `bm_recent`
+**Purpose**: See what changed lately — notes, observations and relations
+**When to use**: When resuming work, or when the user asks what moved since a given time
+**Returns**: Changed rows with their title, path and timestamp, newest first
+
+**Examples**:
+```
+# Everything that changed in the last day
+bm_recent(since="1d")
+
+# Only observations and relations from the last week
+bm_recent(since="7d", items=["observation", "relation"])
+
+# Include generated system notes
+bm_recent(since="2d", include_system=true)
+```
+
+### `bm_context`
 **Purpose**: Navigate the knowledge graph through semantic connections
 **When to use**: To explore related concepts, find connected information, or build comprehensive understanding
-**Returns**: Target note plus related notes with relationship information
+**Returns**: Target note plus related notes with relationship information. `include_summaries=true` adds each note's authored `summary` to the primary note and to the related notes that carry one.
 
 **Examples**:
 ```
 # Explore connections around a project
-build_context(url="memory://projects/api-redesign", depth=1)
+bm_context(identifier="memory://projects/api-redesign", depth=1)
 
 # Deep dive into related concepts
-build_context(url="memory://concepts/authentication", depth=2)
+bm_context(identifier="memory://concepts/authentication", depth=2)
 
 # Discover decision context
-build_context(url="memory://decisions/database-choice", depth=1)
+bm_context(identifier="memory://decisions/database-choice", depth=1)
 ```
 
-### `schema_validate`
+### `bm_schema_validate`
 **Purpose**: Validate notes against their Picoschema definitions
 **When to use**: When checking note consistency, after schema changes, or when the user wants to audit note quality
 
 **Examples**:
 ```
 # Validate all notes of a type
-schema_validate(noteType="person")
+bm_schema_validate(note_type="person")
 
 # Validate a single note
-schema_validate(identifier="notes/john-doe")
+bm_schema_validate(identifier="notes/john-doe")
 
 # Validate in another project
-schema_validate(noteType="meeting", project="team")
+bm_schema_validate(note_type="meeting", project="team")
 ```
 
-### `schema_infer`
+### `bm_schema_infer`
 **Purpose**: Analyze existing notes and suggest a Picoschema definition
 **When to use**: When creating a new schema from existing notes, or exploring what structure notes of a type share
 
 **Examples**:
 ```
-schema_infer(noteType="meeting")
-schema_infer(noteType="person", threshold=0.5)
+bm_schema_infer(note_type="meeting")
+bm_schema_infer(note_type="person", threshold=0.5)
 ```
 
-### `schema_diff`
+### `bm_schema_diff`
 **Purpose**: Detect drift between a schema definition and actual note usage
 **When to use**: When checking if a schema is still accurate, or after adding new fields to notes
 
 **Examples**:
 ```
-schema_diff(noteType="person")
-schema_diff(noteType="Task", project="work")
+bm_schema_diff(note_type="person")
+bm_schema_diff(note_type="Task", project="work")
 ```
 
 ## Knowledge Graph Structure
@@ -364,43 +434,43 @@ Create connections between notes:
 ## When to Use Each Tool
 
 ### Discover Workspaces and Projects
-Use `list_workspaces` and `list_memory_projects` when:
+Use `list_workspaces` and `bm_project_list` when:
 - User asks what workspaces or projects are available
 - Before cross-project operations, to confirm project names
 - When switching between personal and organization contexts
 
 ### Start with Search
-**Always begin with `search_notes`** when:
+**Always begin with `bm_search`** when:
 - User asks about any topic
 - You need context for a discussion
 - Looking for relevant previous decisions
 - Exploring what information already exists
 
 ### Read for Details
-Use `read_note` when:
+Use `bm_read` when:
 - Search results show relevant notes that need full content
 - Following up on specific references
 - User asks for complete information on a known topic
 - Exploring context relationships found in search
 
 ### Write for Capture
-Use `write_note` when:
+Use `bm_write` when:
 - User shares important information to remember
 - Decisions are made that should be documented
 - Meeting notes or insights need to be preserved
 - Creating structured documentation
 
-Any "remember/record/save/note this" request maps to a `write_note` (or `edit_note`) call in that same turn — an acknowledgement without the call saves nothing.
+Any "remember/record/save/note this" request maps to a `bm_write` (or `bm_edit`) call in that same turn — an acknowledgement without the call saves nothing.
 
 ### Edit for Updates
-Use `edit_note` when:
+Use `bm_edit` when:
 - Adding updates to existing notes
 - Fixing or updating specific information
 - Organizing existing content better
 - Appending new insights to previous notes
 
 ### Context for Exploration
-Use `build_context` when:
+Use `bm_context` when:
 - Exploring relationships between concepts
 - Building comprehensive understanding
 - Finding related information user might not know exists
@@ -412,21 +482,21 @@ Use `build_context` when:
 - **Search first**: Before answering questions, search the knowledge graph
 - **Suggest connections**: Point out related notes and concepts
 - **Offer to save**: When users share important info, offer to document it
-- **Never claim an unwritten save**: Only say something was saved or recorded after a `write_note`/`edit_note` call returned a result, and cite the `permalink` or `file_path` from that result — never a filename recalled from memory. If you decline to write, say plainly that nothing new was saved
+- **Never claim an unwritten save**: Only say something was saved or recorded after a `bm_write`/`bm_edit` call returned a result, and cite the `permalink` or `file_path` from that result — never a filename recalled from memory. If you decline to write, say plainly that nothing new was saved
 - **Recommend organization**: Help users structure their knowledge well
 
 ### Helpful Patterns
 ```
 User: "What did we decide about the database?"
-1. Search: search_notes(query="database decision", limit=5)
-2. Read relevant: read_note(identifier="decisions/database-choice")
+1. Search: bm_search(query="database decision", page_size=5)
+2. Read relevant: bm_read(identifier="decisions/database-choice")
 3. Provide answer with context
 4. Ask: "Should I add any updates to this decision note?"
 
 User: "I just had a great meeting with the client"
 1. Ask for details
 2. Offer: "Would you like me to create a meeting note to capture this?"
-3. Write: write_note(title="Client Meeting - [date]", ...)
+3. Write: bm_write(title="Client Meeting - [date]", ...)
 4. Suggest: "I'll also add this to your weekly review notes"
 ```
 
@@ -435,10 +505,10 @@ Help users discover their knowledge:
 ```
 # After finding a note about "API design"
 "I found your API design notes. Let me explore related concepts..."
-build_context(url="memory://projects/api-design", depth=2)
+bm_context(identifier="memory://projects/api-design", depth=2)
 
 # Show user what's connected to their decisions
-build_context(url="memory://decisions", depth=1)
+bm_context(identifier="memory://decisions", depth=1)
 ```
 
 ## Working with User Memory Patterns
@@ -447,9 +517,9 @@ build_context(url="memory://decisions", depth=1)
 If users maintain review notes, help them:
 ```
 # Update weekly review
-edit_note(
+bm_edit(
   identifier="weekly-review",
-  operation="replace_section",
+  command="replace_section",
   section="## This Week",
   content="Updated accomplishments and next steps"
 )
@@ -459,9 +529,9 @@ edit_note(
 Keep project notes current:
 ```
 # Add project updates
-edit_note(
+bm_edit(
   identifier="projects/current-sprint",
-  operation="append",
+  command="append",
   content="""
 ## Sprint Review
 - Completed authentication
@@ -473,9 +543,9 @@ edit_note(
 ### Decision Tracking
 Document important decisions:
 ```
-write_note(
+bm_write(
   title="Technical Decision: Database Migration Approach",
-  folder="decisions",
+  directory="decisions",
   content="""
 # Database Migration Decision
 

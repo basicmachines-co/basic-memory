@@ -1,6 +1,16 @@
 import { describe, expect, it, jest } from "bun:test"
+import { existsSync, readFileSync } from "node:fs"
+import { dirname, resolve } from "node:path"
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/plugin-entry"
 import { registerSkillCommands } from "./skills.ts"
+
+const MANIFEST_FILE = resolve(
+  dirname(import.meta.path),
+  "..",
+  "skills",
+  "manifest.json",
+)
+const SKILLS_PRESENT = existsSync(MANIFEST_FILE)
 
 describe("skill slash commands", () => {
   it("should register all skill commands", () => {
@@ -31,6 +41,36 @@ describe("skill slash commands", () => {
       ]),
     )
   })
+
+  it.skipIf(!SKILLS_PRESENT)(
+    "registers exactly the skills the packaged manifest lists",
+    () => {
+      const mockApi = {
+        registerCommand: jest.fn(),
+      } as unknown as OpenClawPluginApi
+
+      registerSkillCommands(mockApi)
+
+      const manifest = JSON.parse(
+        readFileSync(MANIFEST_FILE, "utf-8"),
+      ) as Array<{
+        dir: string
+      }>
+      const expected = manifest
+        .map((entry) => entry.dir.replace(/^memory-/, ""))
+        .sort()
+      const registered = (
+        mockApi.registerCommand as jest.MockedFunction<any>
+      ).mock.calls
+        .map((call: any[]) => call[0].name)
+        .sort()
+
+      expect(registered).toEqual(expected)
+      expect(registered).toHaveLength(17)
+      expect(registered).not.toContain("agents")
+      expect(registered).not.toContain("doctor")
+    },
+  )
 
   it("should set correct metadata on each command", () => {
     const mockApi = {

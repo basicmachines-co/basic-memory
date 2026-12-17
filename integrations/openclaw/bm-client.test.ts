@@ -2,10 +2,12 @@ import { beforeEach, describe, expect, it, jest } from "bun:test"
 import {
   BmClient,
   BmToolError,
+  checksumFromMessage,
   describeNoteError,
   describeToolError,
   NoteAlreadyExistsError,
   NoteRevisionConflictError,
+  writeRefusal,
 } from "./bm-client.ts"
 
 const DEFAULT_PROJECT = "test-project"
@@ -552,6 +554,7 @@ describe("BmClient MCP behavior", () => {
         depth: 2,
         output_format: "json",
         project: DEFAULT_PROJECT,
+        all_time: true,
       },
     })
     expect(ctx.results).toHaveLength(1)
@@ -1464,5 +1467,158 @@ describe("BmClient MCP behavior", () => {
 
     expect((client as any).ensureConnected).toHaveBeenCalledTimes(1)
     expect((client as any).disconnectCurrent).toHaveBeenCalledTimes(0)
+  })
+})
+
+describe("content-only MCP results", () => {
+  function clientServing(result: unknown): BmClient {
+    const client = new BmClient("bm", DEFAULT_PROJECT)
+    ;(client as any).waitForStartup = jest.fn().mockResolvedValue(undefined)
+    ;(client as any).callToolRaw = jest.fn().mockResolvedValue(result)
+    return client
+  }
+
+  it("returns the text a text-format result carries", async () => {
+    const client = clientServing({
+      content: [{ type: "text", text: "# Note\n\nbody" }],
+    })
+
+    await expect(
+      client.callBmTool("bm_read", { output_format: "text" }),
+    ).resolves.toBe("# Note\n\nbody")
+  })
+
+  it("names an image block and the file the server attached", async () => {
+    const client = clientServing({
+      content: [
+        {
+          type: "image",
+          mimeType: "image/png",
+          data: "iVBORw0KGgo=",
+          _meta: {
+            file_path: "attachments/pixel.png",
+            checksum: "abc123",
+          },
+        },
+      ],
+    })
+
+    const text = await client.callBmTool("bm_read", {
+      identifier: "attachments/pixel.png",
+    })
+    expect(text).toContain("[image image/png, 12 base64 chars]")
+    expect(text).toContain("file_path: attachments/pixel.png")
+    expect(text).toContain("checksum: abc123")
+  })
+
+  it("names a resource block and keeps its text", async () => {
+    const client = clientServing({
+      content: [
+        {
+          type: "resource",
+          resource: {
+            uri: "memory://notes/a.md",
+            mimeType: "text/markdown",
+            text: "a document",
+          },
+        },
+      ],
+    })
+
+    await expect(
+      client.callBmTool("bm_read", { identifier: "notes/a.md" }),
+    ).resolves.toBe("[resource text/markdown memory://notes/a.md] a document")
+  })
+
+  it("still throws when the result carries nothing", async () => {
+    const client = clientServing({ content: [] })
+
+    await expect(
+      client.callBmTool("bm_read", { identifier: "x" }),
+    ).rejects.toThrow("returned no payload")
+  })
+
+  it("keeps a server error an error", async () => {
+    const client = new BmClient("bm", DEFAULT_PROJECT)
+    const callTool = jest
+      .fn()
+      .mockResolvedValue(
+        mcpToolError(
+          JSON.stringify({ error: "NOT_FOUND", message: "Missing note" }),
+        ),
+      )
+    setConnected(client, callTool)
+    ;(client as any).waitForStartup = jest.fn().mockResolvedValue(undefined)
+
+    const err = await client
+      .callBmTool("bm_read", { identifier: "missing" })
+      .catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(BmToolError)
+  })
+})
+
+describe("writeRefusal", () => {
+  function refusal(payload: Record<string, unknown>): BmToolError {
+    return new BmToolError("bm_write", JSON.stringify(payload))
+  }
+
+  it("maps ALREADY_EXISTS from the payload", () => {
+    const mapped = writeRefusal(
+      refusal({
+        error: "ALREADY_EXISTS",
+        message: "A note already exists at 'd/X.md'. Nothing was written.",
+        title: "X",
+        permalink: "d/x",
+      }),
+      "fallback",
+    )
+    expect(mapped).toBeInstanceOf(NoteAlreadyExistsError)
+    expect((mapped as NoteAlreadyExistsError).permalink).toBe("d/x")
+    expect(mapped?.message).toContain("Nothing was written")
+  })
+
+  it("falls back to the caller's title and an empty permalink", () => {
+    const mapped = writeRefusal(
+      refusal({ error: "ALREADY_EXISTS", message: "exists" }),
+      "X",
+    )
+    expect(mapped).toBeInstanceOf(NoteAlreadyExistsError)
+    expect((mapped as NoteAlreadyExistsError).permalink).toBe("")
+  })
+
+  it("maps REVISION_CONFLICT and reads the checksum from the message", () => {
+    const mapped = writeRefusal(
+      refusal({
+        error: "REVISION_CONFLICT",
+        message:
+          "'d/X' changed since you read it (current checksum 9f8e7d6c5b4a). Nothing was written.",
+      }),
+      "X",
+    )
+    expect(mapped).toBeInstanceOf(NoteRevisionConflictError)
+    expect((mapped as NoteRevisionConflictError).currentChecksum).toBe(
+      "9f8e7d6c5b4a",
+    )
+  })
+
+  it("prefers a checksum field the server sends", () => {
+    const mapped = writeRefusal(
+      refusal({
+        error: "REVISION_CONFLICT",
+        message: "changed",
+        currentChecksum: "field",
+      }),
+      "X",
+    )
+    expect((mapped as NoteRevisionConflictError).currentChecksum).toBe("field")
+  })
+
+  it("leaves any other failure alone", () => {
+    expect(
+      writeRefusal(refusal({ error: "NOT_FOUND", message: "gone" }), "X"),
+    ).toBeNull()
+    expect(writeRefusal(new Error("disk full"), "X")).toBeNull()
+    expect(checksumFromMessage("no checksum here")).toBeNull()
+    expect(checksumFromMessage(null)).toBeNull()
   })
 })

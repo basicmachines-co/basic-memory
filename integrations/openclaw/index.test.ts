@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, jest } from "bun:test"
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { BmClient } from "./bm-client.ts"
@@ -71,7 +71,7 @@ describe("plugin service lifecycle", () => {
     expect(api.registerMemoryCapability).toHaveBeenCalledWith(
       expect.objectContaining({
         providerRuntime: expect.any(Object),
-        recallToolNames: ["search_notes", "read_note", "build_context"],
+        recallToolNames: ["bm_search", "bm_read", "bm_context"],
       }),
     )
     const toolNames = api.registerTool.mock.calls.map(
@@ -79,6 +79,12 @@ describe("plugin service lifecycle", () => {
     )
     expect(toolNames).not.toContain("memory_search")
     expect(toolNames).not.toContain("memory_get")
+
+    // What the plugin registers is what its manifest advertises: the 15
+    // contract tools plus the plugin-only workspace listing.
+    const manifest = JSON.parse(readFileSync("openclaw.plugin.json", "utf-8"))
+    expect([...toolNames].sort()).toEqual([...manifest.contracts.tools].sort())
+    expect(toolNames).toHaveLength(16)
 
     // A fresh OpenClaw install has no workspace directory yet.
     const root = mkdtempSync(join(tmpdir(), "openclaw-bm-"))

@@ -75,6 +75,63 @@ await bm_read(
     "text": "announce later", "headings": ["Steps"]}]}
 ```
 
+### Opt-in schema enforcement on writes
+
+A schema could always report on notes. Now it can refuse a write that would break it, by
+opting in on the schema note:
+
+```yaml
+settings:
+  validation: warn
+  enforce_on_write: true
+  frontmatter:
+    description: string
+    status(enum): [stable, draft]
+```
+
+`settings.validation` stays a report setting: `warn` and `strict` only decide whether a
+finding is a warning or an error, and neither refuses a write. `enforce_on_write` is off by
+default; when it is on, a create, edit or overwrite that would leave a covered note with any
+finding — a missing required field, an invalid enum value or a missing required heading
+(`settings.sections`) — is refused with a 400 before anything is stored. Nothing changes: the
+note keeps its last accepted revision and its file bytes.
+
+Tightening a schema never touches existing notes. In `demo` we wrote `schema/Pilot.md` with
+`validation: strict` and a `Pilot` note that satisfied it, then added a required `owner`
+field to the schema:
+
+- The `Pilot` note kept its revision, checksum and file bytes, and still read and searched
+  normally. `bm_schema_validate(identifier="notes/pilot-one", project="demo")` reported
+  `passed: false` with `Missing required frontmatter key: owner`.
+- `strict` alone still accepted an unrelated append to that note — severity is a report
+  setting, not a gate.
+- Adding `enforce_on_write: true` to the schema, the same unrelated append was refused with
+  `INVALID_ARGUMENTS`, naming `owner` and saying nothing was written. The note's checksum,
+  version, file bytes and the project's journal head were unchanged.
+- One edit that added the paragraph **and** `owner: sam` succeeded, so the way out is always
+  a single write that leaves the whole note valid.
+- A note's own inline `schema:` is advisory unless it sets `enforce_on_write: true`: if it
+  cannot be parsed it is skipped, and the note is still judged by its `type:`'s schema note,
+  so a typo in an inline schema cannot neutralise an enforcing type schema. An inline
+  `enforce_on_write: true` — or a non-boolean value — fails closed as a 400.
+
+A write that removes or switches `type:`/`schema:` is still judged by the schema that governed
+the note before, so retyping does not bypass enforcement: fix the note in that same write, or
+delete it. Files indexed from disk, imports and `index-file` are not gated; only note-content
+writes through the API, CLI and MCP tools are. `bm_schema_validate` reports the same problems
+without blocking anything.
+
+A locked note is solved by hand, never by the system. If a tightened schema refuses a note you
+have locked, the schema would refuse the unlock too, and the repair cannot ride along with it.
+So exactly one write is exempt: a verified person's unlock from the Basic Memory web app that
+changes nothing else. It is not judged by the schema, and it repairs nothing — the note is
+exactly as invalid as before and `bm_schema_validate` still reports it. The repair lands in
+the next content edit. Agents cannot unlock, an ordinary edit of a locked note is still
+refused, and an unlock that also edits is refused. Nothing repairs a note automatically: no
+write, index pass or scheduled job rewrites content to satisfy a schema.
+
+Closes #2203.
+
 ### Require a checksum on existing notes
 
 `require_note_checksum` (env `BASIC_MEMORY_REQUIRE_NOTE_CHECKSUM`, default off)
@@ -234,6 +291,66 @@ await bm_observations(
     since="30d",
 )
 ```
+
+### OpenClaw plugin speaks the 1.0 tool names
+
+The OpenClaw plugin (`@basicmemory/openclaw-basic-memory` 2.0.0) registers the
+Basic Memory tool set instead of its own pre-1.0 wrappers. The tool names and
+arguments are now the server's: the plugin generates `tools/contract.generated.ts`
+from a real `bm mcp` `tools/list` (`just fetch-contract`), registers those 15
+tools, and forwards each call unchanged. There are no aliases, so a prompt or
+skill that calls an old name gets "tool not found" rather than a silent
+translation.
+
+| Before | After | Argument change |
+|--------|-------|-----------------|
+| `search_notes` | `bm_search` | `query` is optional; `project_id` → `project` |
+| `read_note` | `bm_read` | `include_frontmatter` now defaults to `true` |
+| `write_note` | `bm_write` | `folder` → `directory`, `project_id` → `project` |
+| `edit_note` | `bm_edit` | `operation` → `command`; adds `expected_checksum`, `replace_subsections`, `set_metadata` |
+| `delete_note` | `bm_delete` | — |
+| `move_note` | `bm_move` | `newFolder` → `destination` |
+| `build_context` | `bm_context` | `url` → `identifier`; adds `since`, `all_time`, `max_related`, `compact` |
+| `list_memory_projects` | `bm_project_list` | — |
+| `schema_validate` | `bm_schema_validate` | `noteType` → `note_type` |
+| `schema_infer` | `bm_schema_infer` | `noteType` → `note_type` |
+| `schema_diff` | `bm_schema_diff` | `noteType` → `note_type` |
+| `recent_activity` | `bm_recent` | — (was only reachable through the skills) |
+| `list_directory` | `bm_list` | `path`, `glob`, `sort`, `page`, `page_size` (`depth` moved to `bm_find`) |
+| — | `bm_find`, `bm_observations` | new |
+
+`list_workspaces` stays as the plugin's one non-`bm_` tool: it lists the
+workspaces represented by `bm_project_list`, since Basic Memory has no
+workspace-listing tool of its own. `bm_project_list` itself takes no workspace
+filter, so the plugin's old client-side one is gone; read `workspace_name` /
+`workspace_slug` off the listing, or call `list_workspaces`. `bm_project_create`,
+`bm_project_delete`, `bm_man`, `bm_graph` and `bm_changes` are not registered.
+
+The bundled skills grow from 13 to 17: `memory-capture`, `memory-continue`,
+`memory-curate` and `memory-quest` now ship with the plugin, because the tools
+they call are registered. `memory-agents` (Cloud-only agent tools) and
+`memory-doctor` (needs a `bm` shell) stay out, and are now dropped when the
+skills are packaged, so the copied skills, the manifest and the slash commands
+all list the same 17.
+
+What an agent sees at call time also changes with the contract:
+
+- `project` is optional on every tool that declares it. The plugin's configured
+  project is the default; the registered schema drops only `project` from the
+  server's `required` list, so the host no longer rejects a call that means to
+  use the configured project.
+- `output_format: "text"` is forwarded as asked, and text results — including
+  the image and document blocks `bm_read` returns — reach the agent instead of
+  failing as a missing structured payload.
+- A refused write keeps its structured details: `note_already_exists` and
+  `note_revision_conflict` with the server's message and current checksum,
+  instead of a generic `bm_write_failed`.
+- A sliced `bm_read` carries its line window and its `start_line=` continuation
+  in the text, and a `lines` search shows the matching lines and each hit's
+  project.
+- A hit from a multi-project `bm_search` names its project and a
+  project-relative path, with the `bm_read` call that continues it, so two
+  projects holding the same note name are both readable.
 
 ### See what each note is about before you read it
 

@@ -23,6 +23,18 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const SKILLS_DIR = resolve(__dirname, "..", "skills")
 const SOURCE_SKILLS_DIR = resolve(__dirname, "..", "..", "..", "skills")
 
+/**
+ * Skills that are packaged for every host but that OpenClaw does not ship:
+ * memory-agents needs the Cloud agent tools, and memory-doctor needs a `bm`
+ * shell. They are dropped here, where the package is built, so the copied
+ * skills, the manifest and the slash commands stay one inventory; the shared
+ * ../../../skills source every other host reads is left untouched.
+ */
+export const OPENCLAW_OMITTED_SKILLS = new Set([
+  "memory-agents",
+  "memory-doctor",
+])
+
 interface SkillManifestEntry {
   dir: string
   name: string
@@ -63,12 +75,14 @@ function discoverSkillDirs(sourceDir: string): string[] {
     throw new Error(`No memory-* directories found in ${sourceDir}`)
   }
 
-  return skillDirs.filter((dir) => {
-    const skillPath = resolve(sourceDir, dir, "SKILL.md")
-    return !(
-      existsSync(skillPath) && isInternal(readFileSync(skillPath, "utf8"))
-    )
-  })
+  return skillDirs
+    .filter((dir) => !OPENCLAW_OMITTED_SKILLS.has(dir))
+    .filter((dir) => {
+      const skillPath = resolve(sourceDir, dir, "SKILL.md")
+      return !(
+        existsSync(skillPath) && isInternal(readFileSync(skillPath, "utf8"))
+      )
+    })
 }
 
 /**
