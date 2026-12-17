@@ -99,3 +99,30 @@ def is_unlock_only(
     return expected_metadata == proposed_without_lock and remove_frontmatter(
         locked_markdown, strip=False
     ) == remove_frontmatter(proposed_markdown, strip=False)
+
+
+def verified_human_unlock_only(
+    *,
+    lock_authority: NoteLockAuthority,
+    locked_markdown: str,
+    proposed_markdown: str,
+    entity_permalink: str | None,
+    stamped_updated_by: str | None,
+) -> bool:
+    """Whether this write is a verified person's unlock of a locked note and nothing more.
+
+    An unlock-only write changes no frontmatter apart from `locked` and no body byte, so
+    it cannot make a schema finding better or worse. Refusing it can only deadlock a note
+    that a tightened schema made unrepairable, which is why the write-time schema guard
+    steps aside for exactly this write -- and for nothing else.
+    """
+    return (
+        isinstance(lock_authority, PersonInWebApp)
+        and note_is_locked(locked_markdown)
+        and is_unlock_only(
+            locked_markdown=locked_markdown,
+            proposed_markdown=proposed_markdown,
+            entity_permalink=entity_permalink,
+            stamped_updated_by=stamped_updated_by,
+        )
+    )

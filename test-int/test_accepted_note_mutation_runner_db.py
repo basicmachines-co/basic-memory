@@ -482,6 +482,36 @@ async def test_create_persists_the_accepted_note_and_its_project_change(
         assert recorded is not None and recorded.db_checksum == note_content.db_checksum
 
 
+async def test_a_root_create_does_not_scan_the_projects_note_paths(
+    session_maker: SessionMaker,
+    dependencies: AcceptedNoteMutationDependencies,
+    test_project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Main skipped the casing lookup at the root; the schema guard must not add it back."""
+    await add_entity(session_maker, test_project, file_path="notes/Accepted.md", title="Accepted")
+    scans = record_note_path_scans(monkeypatch)
+
+    result = await create(session_maker, dependencies, test_project, title="Root", directory="")
+
+    assert result.change.status_code == 201
+    assert scans == []
+
+
+async def test_a_folder_create_still_scans_note_paths_once(
+    session_maker: SessionMaker,
+    dependencies: AcceptedNoteMutationDependencies,
+    test_project: Project,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scans = record_note_path_scans(monkeypatch)
+
+    result = await create(session_maker, dependencies, test_project, directory="notes")
+
+    assert result.change.status_code == 201
+    assert scans == [test_project.id]
+
+
 async def test_create_records_its_generation_as_pending_publication(
     session_maker: SessionMaker,
     dependencies: AcceptedNoteMutationDependencies,
@@ -867,6 +897,19 @@ def record_entity_file_path_lookups(monkeypatch: pytest.MonkeyPatch) -> list[str
 
     monkeypatch.setattr(EntityRepository, "get_by_file_path", record_lookup)
     return lookups
+
+
+def record_note_path_scans(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Record the note-path scans (folder casing) an accepted write performs."""
+    scans: list[object] = []
+    real_scan = EntityRepository.get_file_paths_with_note_types
+
+    async def record_scan(self: EntityRepository, session: AsyncSession) -> list[tuple[str, str]]:
+        scans.append(self.project_id)
+        return await real_scan(self, session)
+
+    monkeypatch.setattr(EntityRepository, "get_file_paths_with_note_types", record_scan)
+    return scans
 
 
 async def test_update_reuses_the_locked_row_instead_of_reloading_it(

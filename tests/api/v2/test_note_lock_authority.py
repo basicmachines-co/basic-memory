@@ -62,9 +62,26 @@ def lock_resolver(app: FastAPI) -> LockAuthorityResolver:
 async def _create_locked(
     client: AsyncClient, v2_project_url: str, *, content: str = LOCKED_CONTENT
 ) -> str:
+    return await _create_note(
+        client,
+        v2_project_url,
+        title="Runbook",
+        directory="protected",
+        content=content,
+    )
+
+
+async def _create_note(
+    client: AsyncClient,
+    v2_project_url: str,
+    *,
+    title: str,
+    directory: str,
+    content: str,
+) -> str:
     response = await client.post(
         f"{v2_project_url}/knowledge/entities",
-        json={"title": "Runbook", "directory": "protected", "content": content},
+        json={"title": title, "directory": directory, "content": content},
         params={"fast": False},
     )
     assert response.status_code == 202, response.text
@@ -79,10 +96,17 @@ async def _stored(client: AsyncClient, note_url: str) -> str:
     return content
 
 
-async def _put(client: AsyncClient, note_url: str, content: str):
+async def _put(
+    client: AsyncClient,
+    note_url: str,
+    content: str,
+    *,
+    title: str = "Runbook",
+    directory: str = "protected",
+):
     return await client.put(
         note_url,
-        json={"title": "Runbook", "directory": "protected", "content": content},
+        json={"title": title, "directory": directory, "content": content},
         params={"fast": False},
     )
 
@@ -246,4 +270,165 @@ async def test_person_cannot_unlock_through_edit_or_delete(
 
     assert edit.status_code == 423, edit.text
     assert delete.status_code == 423, delete.text
+    assert await _stored(client, note_url) == locked
+
+
+# --- A tightened enforcing schema must not deadlock a locked note ---
+#
+# The schema guard runs while the replacement is prepared, before the lock check. Without
+# an exemption for a person's unlock, a note that a tightened schema made invalid could
+# never be repaired: the schema would refuse the unlock, and the repair cannot ride along
+# with it because an unlock must change nothing else.
+
+PILOT_SCHEMA = "\n".join(
+    [
+        "---",
+        "type: schema",
+        "entity: Pilot",
+        "version: 1",
+        "schema:",
+        "  role: string",
+        "settings:",
+        "  validation: strict",
+        "  enforce_on_write: true",
+        "  frontmatter:",
+        "    owner: string",
+        "---",
+        "",
+        "# Pilot schema",
+    ]
+)
+
+
+def _locked_pilot(*, owner: str | None = None) -> str:
+    lines = ["---", "type: Pilot", "locked: true"]
+    if owner is not None:
+        lines.append(f"owner: {owner}")
+    lines.extend(["---", "", "- [role] lead", "", "A pilot note."])
+    return "\n".join(lines)
+
+
+def _with_owner(content: str) -> str:
+    """The same note with `owner` added to its frontmatter, and nothing else changed."""
+    head, body = content.split("\n---\n", 1)
+    return f"{head}\nowner: sam\n---\n{body}"
+
+
+async def _pilot_validation(client: AsyncClient, v2_project_url: str) -> dict[str, Any]:
+    response = await client.post(f"{v2_project_url}/schema/validate", params={"note_type": "Pilot"})
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert report["total_notes"] == 1, report
+    return report["results"][0]
+
+
+async def _write_pilot_schema(client: AsyncClient, v2_project_url: str) -> None:
+    await _create_note(
+        client, v2_project_url, title="Pilot", directory="schema", content=PILOT_SCHEMA
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_persons_unlock_is_the_only_way_out_of_a_deadlocked_locked_note(
+    client: AsyncClient, v2_project_url: str, lock_resolver: LockAuthorityResolver
+) -> None:
+    lock_resolver.lock_authority = PersonInWebApp()
+    lock_resolver.author = "Alice"
+    note_url = await _create_note(
+        client, v2_project_url, title="Pilot One", directory="notes", content=_locked_pilot()
+    )
+    locked = await _stored(client, note_url)
+    assert note_is_locked(locked)
+    await _write_pilot_schema(client, v2_project_url)
+
+    # 1) An ordinary edit is refused by the schema now, and changes nothing.
+    unrelated = await _put(
+        client,
+        note_url,
+        locked.replace("A pilot note.", "Edited."),
+        title="Pilot One",
+        directory="notes",
+    )
+    assert unrelated.status_code == 400, unrelated.text
+    assert "owner" in unrelated.json()["detail"]
+    assert await _stored(client, note_url) == locked
+
+    # 2) An agent writing the exact unlock bytes is still refused by the lock, before the
+    #    schema guard is reached.
+    lock_resolver.lock_authority = AGENT_WRITER
+    agent_unlock = await _put(
+        client, note_url, _without_lock(locked), title="Pilot One", directory="notes"
+    )
+    assert agent_unlock.status_code == 423, agent_unlock.text
+    assert await _stored(client, note_url) == locked
+
+    # 3) A person cannot unlock and edit in one write. While the note still fails the
+    #    schema, the schema guard refuses first.
+    lock_resolver.lock_authority = PersonInWebApp()
+    mixed_invalid = await _put(
+        client,
+        note_url,
+        _without_lock(locked).replace("A pilot note.", "Edited."),
+        title="Pilot One",
+        directory="notes",
+    )
+    assert mixed_invalid.status_code == 400, mixed_invalid.text
+    assert "locked" in mixed_invalid.json()["detail"]
+    assert await _stored(client, note_url) == locked
+
+    # 4) A person cannot unlock and repair in one write either: the repair would satisfy
+    #    the schema, so the lock itself refuses it.
+    mixed_repair = await _put(
+        client,
+        note_url,
+        _with_owner(_without_lock(locked)),
+        title="Pilot One",
+        directory="notes",
+    )
+    assert mixed_repair.status_code == 423, mixed_repair.text
+    assert await _stored(client, note_url) == locked
+
+    # 5) The unlock-only write is the exempt one: it lands, and nothing repairs the note.
+    unlocked_response = await _put(
+        client, note_url, _without_lock(locked), title="Pilot One", directory="notes"
+    )
+    assert unlocked_response.status_code == 202, unlocked_response.text
+    unlocked = await _stored(client, note_url)
+    assert not note_is_locked(unlocked)
+    assert (await _pilot_validation(client, v2_project_url))["passed"] is False
+
+    # 6) The repair lands in the next content write.
+    repaired = await _put(
+        client, note_url, _with_owner(unlocked), title="Pilot One", directory="notes"
+    )
+    assert repaired.status_code == 202, repaired.text
+    assert (await _pilot_validation(client, v2_project_url))["passed"] is True
+
+
+@pytest.mark.asyncio
+async def test_enforcement_leaves_the_lock_one_way_for_an_ordinary_edit(
+    client: AsyncClient, v2_project_url: str, lock_resolver: LockAuthorityResolver
+) -> None:
+    # The locked note already satisfies the enforcing schema, so the guard has nothing to
+    # refuse and the lock alone decides: an ordinary edit is still 423.
+    lock_resolver.lock_authority = PersonInWebApp()
+    note_url = await _create_note(
+        client,
+        v2_project_url,
+        title="Pilot One",
+        directory="notes",
+        content=_locked_pilot(owner="sam"),
+    )
+    locked = await _stored(client, note_url)
+    await _write_pilot_schema(client, v2_project_url)
+
+    response = await _put(
+        client,
+        note_url,
+        locked.replace("A pilot note.", "Edited."),
+        title="Pilot One",
+        directory="notes",
+    )
+
+    assert response.status_code == 423, response.text
     assert await _stored(client, note_url) == locked

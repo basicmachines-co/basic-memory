@@ -11,7 +11,7 @@ from basic_memory.picoschema.parser import (
     ValidationMode,
     parse_schema_note,
 )
-from basic_memory.picoschema.validator import validate_note
+from basic_memory.picoschema.validator import ValidationResult, validate_note
 
 # Short aliases for test readability
 Obs = ObservationData
@@ -443,3 +443,45 @@ class TestValidateResultMetadata:
         schema = _make_schema([], entity="Project")
         result = validate_note("test", schema, [], [])
         assert result.schema_entity == "Project"
+
+
+# --- Findings, the write-enforcement view of a result ---
+
+
+class TestValidationFindings:
+    def test_findings_lists_warnings_in_warn_mode(self):
+        schema = _make_schema([_scalar_field("name")], validation_mode="warn")
+        result = validate_note("test", schema, [], [])
+
+        assert result.passed is True
+        assert result.errors == []
+        assert result.findings == result.warnings
+        assert len(result.findings) == 1
+
+    def test_findings_lists_errors_in_strict_mode(self):
+        schema = _make_schema([_scalar_field("name")], validation_mode="strict")
+        result = validate_note("test", schema, [], [])
+
+        assert result.passed is False
+        assert result.warnings == []
+        assert result.findings == result.errors
+        assert len(result.findings) == 1
+
+    def test_findings_lists_both_lists_together(self):
+        result = ValidationResult(
+            note_identifier="test",
+            schema_entity="Test",
+            passed=False,
+            warnings=["a warning"],
+            errors=["an error"],
+            unmatched_observations={},
+            unmatched_relations=[],
+        )
+
+        assert result.findings == ["an error", "a warning"]
+
+    def test_findings_empty_for_a_valid_note(self):
+        schema = _make_schema([_scalar_field("name")])
+        result = validate_note("test", schema, [Obs("name", "Alice")], [])
+
+        assert result.findings == []

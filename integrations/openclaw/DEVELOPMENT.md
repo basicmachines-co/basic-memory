@@ -107,18 +107,10 @@ openclaw-basic-memory/
 ├── config.ts             # Configuration parsing
 ├── bm-client.ts          # Persistent Basic Memory MCP stdio client
 ├── tools/                       # Agent tools
-│   ├── search-notes.ts          # search_notes
-│   ├── read-note.ts             # read_note
-│   ├── write-note.ts            # write_note
-│   ├── edit-note.ts             # edit_note
-│   ├── delete-note.ts           # delete_note
-│   ├── move-note.ts             # move_note
-│   ├── build-context.ts         # build_context
-│   ├── list-memory-projects.ts  # list_memory_projects
-│   ├── list-workspaces.ts       # list_workspaces
-│   ├── schema-validate.ts       # schema_validate
-│   ├── schema-infer.ts          # schema_infer
-│   └── schema-diff.ts           # schema_diff
+│   ├── contract.generated.ts    # the 15 bm_* tools, from a real `bm mcp`
+│   ├── register.ts              # registers the contract; forwards each call
+│   ├── render.ts                # the text the plugin curates per tool
+│   └── workspaces.ts            # list_workspaces (plugin-only)
 ├── memory/
 │   └── basic-memory-capability.ts  # OpenClaw memory capability (host search, recall tools, flush)
 ├── context-engine/

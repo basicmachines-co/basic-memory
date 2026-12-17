@@ -14,6 +14,13 @@ function formatWorkspace(ws: WorkspaceResult, idx: number): string {
   )
 }
 
+/**
+ * List the workspaces the plugin's accessible projects belong to.
+ *
+ * Core exposes no workspace listing, so these rows are derived from
+ * bm_project_list. This is the one tool the plugin registers that is not in the
+ * BM tool contract; its name stays outside the `bm_` namespace for that reason.
+ */
 export function registerWorkspaceListTool(
   api: OpenClawPluginApi,
   client: BmClient,
@@ -24,8 +31,10 @@ export function registerWorkspaceListTool(
       label: "List Workspaces",
       description:
         "List workspaces represented by accessible Basic Memory projects. " +
-        "Use it to find the workspace to pass to list_memory_projects when the same " +
-        "project name may exist in more than one workspace.",
+        "Use it to find the workspace whose project a `project` argument should name " +
+        "when the same project name may exist in more than one workspace: " +
+        "bm_project_list returns every project with its workspace, and this " +
+        "collapses that listing to the workspaces themselves.",
       parameters: Type.Object({}),
       async execute(_toolCallId: string, _params: Record<string, never>) {
         log.debug("list_workspaces")

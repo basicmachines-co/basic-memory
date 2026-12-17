@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from basic_memory.picoschema.parser import (
     SchemaDefinition,
+    parse_enforce_on_write,
     parse_picoschema,
     parse_schema_note,
     parse_sections,
@@ -143,6 +144,9 @@ def _schema_from_inline(
     settings = frontmatter.get("settings", {})
     validation_value = settings.get("validation", "warn") if isinstance(settings, dict) else "warn"
     validation_mode = parse_validation_mode(validation_value)
+    enforce_on_write = parse_enforce_on_write(
+        settings.get("enforce_on_write", False) if isinstance(settings, dict) else False
+    )
     # An inline schema's headings come from the note's own settings, like its mode.
     sections = parse_sections(settings.get("sections") if isinstance(settings, dict) else None)
 
@@ -152,4 +156,5 @@ def _schema_from_inline(
         fields=fields,
         validation_mode=validation_mode,
         sections=sections,
+        enforce_on_write=enforce_on_write,
     )

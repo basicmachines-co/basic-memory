@@ -9,7 +9,6 @@ Flow: Entity loaded with eager observations/relations -> convert to tuples -> co
 """
 
 from dataclasses import dataclass
-from pathlib import Path as FilePath
 
 from fastapi import APIRouter, HTTPException, Path, Query, status
 from loguru import logger
@@ -52,7 +51,7 @@ from basic_memory.services.schema_validation_hooks import (
 from basic_memory.picoschema.inference import infer_schema, NoteData, ObservationData, RelationData
 from basic_memory.picoschema.diff import diff_schema
 from basic_memory.services.note_content_reads import NoteContentQueryService
-from basic_memory.utils import generate_permalink
+from basic_memory.services.schema_notes import find_schema_entities
 from basic_memory.file_utils import loads_post, remove_frontmatter
 from basic_memory.yaml_policy import SimpleYamlHandler
 from typing import Any
@@ -256,7 +255,7 @@ async def _resolve_note_schema(
     schema_ref = frontmatter.get("schema")
 
     async def search_fn(query: str) -> list[SchemaCandidate[Entity]]:
-        entities = await _find_schema_entities(
+        entities = await find_schema_entities(
             session,
             entity_repository,
             query,
@@ -528,7 +527,7 @@ async def diff_schema_endpoint(
     """
 
     async def search_fn(query: str) -> list[dict[str, Any]]:
-        entities = await _find_schema_entities(session, entity_repository, query)
+        entities = await find_schema_entities(session, entity_repository, query)
         return [await _schema_frontmatter_from_file(file_service, e) for e in entities]
 
     # Resolve schema by note type
@@ -718,59 +717,6 @@ async def _find_by_note_type(
     query = entity_repository.select().where(Entity.note_type.in_(stored_types))
     result = await entity_repository.execute_query(session, query)
     return list(result.scalars().all())
-
-
-async def _find_schema_entities(
-    session: AsyncSession,
-    entity_repository: EntityRepositoryV2ExternalDep,
-    target_note_type: str,
-    *,
-    allow_reference_match: bool = False,
-) -> list[Entity]:
-    """Find schema entities for resolver lookups.
-
-    Resolution strategy:
-    1) Always try exact entity_metadata['entity'] match (for implicit type lookup
-       and explicit references that use entity names)
-    2) Only when allow_reference_match=True and no entity match was found, try
-       exact reference matching by title/permalink (explicit schema references)
-    """
-    # The resolver takes the first candidate, so the oldest schema for a type wins.
-    # Without an ORDER BY the winner would follow physical row order, which changes
-    # when a row is updated (Postgres) or the planner picks a different index.
-    query = entity_repository.select().where(Entity.note_type == "schema").order_by(Entity.id)
-    result = await entity_repository.execute_query(session, query)
-    entities = list(result.scalars().all())
-
-    normalized_target_type = normalize_note_type(target_note_type)
-
-    entity_matches = [
-        e
-        for e in entities
-        if e.entity_metadata
-        and isinstance(e.entity_metadata.get("entity"), str)
-        and normalize_note_type(e.entity_metadata["entity"]) == normalized_target_type
-    ]
-    if entity_matches:
-        return entity_matches
-
-    if not allow_reference_match:
-        return []
-
-    normalized_target_reference = generate_permalink(target_note_type)
-    reference_matches: list[Entity] = []
-    for entity in entities:
-        candidate_refs: list[str] = []
-        if entity.title:
-            candidate_refs.append(entity.title)
-        if entity.permalink:
-            candidate_refs.append(entity.permalink)
-            candidate_refs.append(FilePath(entity.permalink).name)
-
-        if any(generate_permalink(ref) == normalized_target_reference for ref in candidate_refs):
-            reference_matches.append(entity)
-
-    return reference_matches
 
 
 def _to_note_validation_response(result) -> NoteValidationResponse:

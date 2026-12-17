@@ -2,7 +2,14 @@
 
 import pytest
 
-from basic_memory.markdown.note_lock import is_unlock_only, note_is_locked
+from basic_memory.markdown.note_lock import (
+    AGENT_WRITER,
+    NoteLockAuthority,
+    PersonInWebApp,
+    is_unlock_only,
+    note_is_locked,
+    verified_human_unlock_only,
+)
 
 # The locked note's own permalink, which every update writes into the frontmatter.
 PERMALINK = "runbook"
@@ -94,3 +101,56 @@ def test_the_permalink_the_server_adds_to_a_note_without_one_is_not_the_callers_
 
     assert _unlock_only(with_server_permalink, locked=locked_without_permalink)
     assert not _unlock_only(with_other_permalink, locked=locked_without_permalink)
+
+
+# --- Who gets the exemption ---
+
+
+def _verified(
+    proposed: str,
+    *,
+    lock_authority: NoteLockAuthority = PersonInWebApp(),
+    locked: str = LOCKED_WITH_PERMALINK,
+) -> bool:
+    return verified_human_unlock_only(
+        lock_authority=lock_authority,
+        locked_markdown=locked,
+        proposed_markdown=proposed,
+        entity_permalink=PERMALINK,
+        stamped_updated_by=None,
+    )
+
+
+UNLOCK_ONLY = (
+    "---\ntitle: Runbook\ntype: note\npermalink: runbook\n---\n\nKeep this exact content.\n"
+)
+
+
+def test_a_verified_persons_unlock_is_the_exempt_write() -> None:
+    assert _verified(UNLOCK_ONLY)
+
+
+def test_an_agent_writing_the_same_bytes_is_not_exempt() -> None:
+    # The lock is one-way for an agent: the bytes are identical, the caller is not a person.
+    assert not _verified(UNLOCK_ONLY, lock_authority=AGENT_WRITER)
+
+
+@pytest.mark.parametrize(
+    "proposed",
+    [
+        # Still locked, so not an unlock at all.
+        LOCKED_WITH_PERMALINK,
+        # Unlock and repair in one write.
+        "---\ntitle: Runbook\ntype: note\npermalink: runbook\nstatus: draft\n---\n\n"
+        "Keep this exact content.\n",
+        # Unlock and edit the body in one write.
+        "---\ntitle: Runbook\ntype: note\npermalink: runbook\n---\n\nEdited.\n",
+    ],
+)
+def test_a_verified_persons_any_other_write_is_not_exempt(proposed: str) -> None:
+    assert not _verified(proposed)
+
+
+def test_an_unlocked_notes_write_is_never_an_unlock() -> None:
+    unlocked = "---\ntitle: Runbook\ntype: note\npermalink: runbook\n---\n\nContent.\n"
+    assert not _verified(unlocked, locked=unlocked)
