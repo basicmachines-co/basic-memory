@@ -380,11 +380,15 @@ The body is a 2-4 line summary, then observations and relations:
 - [policy] Production credentials are rotated every quarter (p. 6)
 
 ## Relations
-- derived_from [[report.pdf]]
+- derived_from [[docs/report.pdf.md]]
 ```
 
-Only write `derived_from [[<the extraction note>]]` plus relations to notes that
-already exist — `bm_search` first, since a link to a missing note is noise.
+Link the extraction with its project-relative path *and* file extension:
+`derived_from [[docs/report.pdf.md]]`. The bare basename (`[[report.pdf]]`) does
+not resolve, because the source document and its sidecar share a title, and a
+path without the extension (`[[docs/report.pdf]]`) points at the source document
+instead of the extraction. Add only relations to notes that already exist —
+`bm_search` first, since a link to a missing note is noise.
 
 ### Cite only what the extraction proves
 
