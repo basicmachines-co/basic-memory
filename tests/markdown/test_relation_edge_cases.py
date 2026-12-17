@@ -10,6 +10,7 @@ from basic_memory.markdown.plugins import (
 )
 from basic_memory.markdown.entity_parser import parse
 from basic_memory.markdown.schemas import Relation
+from basic_memory.markdown.sections import scan_sections
 
 
 def test_empty_targets():
@@ -398,6 +399,40 @@ def test_same_note_fragment_links_are_not_relations():
     parsed = parse(source)
     assert parsed.content == source
     assert [relation.target for relation in parsed.relations] == ["Other Note#Section"]
+
+
+def test_cross_note_heading_fragment_keeps_its_authored_target():
+    """A `[[Note#Heading]]` link points at the note and keeps the fragment (#135).
+
+    The graph stores the target as the author wrote it; dropping the fragment is
+    the resolver's job, so the note keeps its relations and backlinks.
+    """
+    source = "See [[Meeting Notes#Budget Discussion]] and [[Meeting Notes#Decisions|the list]].\n"
+    parsed = parse(source)
+
+    assert parsed.content == source
+    assert [relation.target for relation in parsed.relations] == [
+        "Meeting Notes#Budget Discussion",
+        "Meeting Notes#Decisions|the list",
+    ]
+
+
+def test_heading_fragment_links_in_code_create_no_relation():
+    """A fragment link quoted as code is prose, like any other wikilink (#1332)."""
+    inline = parse("The template is `[[Meeting Notes#Budget Discussion]]`; prose [[Real Target]].")
+    assert [relation.target for relation in inline.relations] == ["Real Target"]
+
+    fenced = parse(
+        "```markdown\n[[Meeting Notes#Budget Discussion]]\n```\n\nSee [[Real Target]].\n"
+    )
+    assert [relation.target for relation in fenced.relations] == ["Real Target"]
+
+
+def test_fenced_hash_line_is_not_a_heading():
+    """A '#' line inside a fence is code, not a section to read (#135)."""
+    sections = scan_sections("# Plan\n\n```sh\n# Heading in a fence\n```\n\n## Real\n")
+
+    assert [section.heading_path for section in sections] == ["Plan", "Plan/Real"]
 
 
 def test_links_to_directive_is_not_an_observation_tag():

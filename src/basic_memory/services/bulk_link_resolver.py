@@ -1,7 +1,7 @@
 """Bulk exact link resolution for project relation repair."""
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 import uuid as uuid_mod
@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from basic_memory.config import BasicMemoryConfig
 from basic_memory.indexing.models import RelationTargetRequest
+from basic_memory.markdown.note_fragments import split_heading_fragment
 from basic_memory.markdown.path_links import is_path_target, resolve_project_path
 from basic_memory.models import Project
 from basic_memory.repository.entity_repository import EntityRepository
@@ -50,10 +51,20 @@ class RelationTargetReference:
                 explicitly_qualified=False,
                 source_path=source_path,
             )
+        # Trigger: the target may carry a `#Heading` fragment (#135) whose text has `::`.
+        # Why: `::` is the cross-project marker, and `[[Plan#std::vector]]` carries one
+        #   only inside its heading. Reading the marker from the whole spelling marks the
+        #   target qualified with a project named 'Plan#std', so the relation is dropped.
+        # Outcome: only the note part may qualify a lookup; an unqualified note part keeps
+        #   the spelling intact for the literal lookup the snapshot tries first.
+        note_text, heading = split_heading_fragment(clean_text)
+        explicitly_qualified = "::" in (note_text if heading is not None else clean_text)
         return cls(
             original=link_text,
-            identifier=normalize_project_reference(clean_text),
-            explicitly_qualified="::" in clean_text,
+            identifier=normalize_project_reference(clean_text)
+            if explicitly_qualified
+            else clean_text,
+            explicitly_qualified=explicitly_qualified,
         )
 
     @classmethod
@@ -73,6 +84,18 @@ class RelationTargetReference:
         if not project_prefix or not remainder:
             return None, self.identifier
         return project_prefix, remainder
+
+    def without_heading_fragment(self) -> "RelationTargetReference | None":
+        """The same target with its ``#Heading`` fragment dropped, or None when it has none.
+
+        The fragment is authored navigation; the note part is the identity an edge
+        points at (#135). Everything routing reads -- the original spelling, the
+        explicitness mark, the source path -- stays as the author's.
+        """
+        note, heading = split_heading_fragment(self.identifier)
+        if heading is None:
+            return None
+        return replace(self, identifier=note)
 
 
 # --- Snapshot indexes ---
@@ -203,11 +226,20 @@ class ProjectEntityIdentityIndex:
         title_matches = self.by_title.get(identifier, ())
         ambiguous_title = len(title_matches) > 1
         exact_identifier = normalize_project_reference(identifier).strip("/")
+        # Trigger: the target carries an authored `#Heading` fragment (#135).
+        # Why: `generate_permalink('Plan#Budget')` is `plan-budget`, the permalink of an
+        #   unrelated `Plan Budget`, so any derived candidate would let the fragment
+        #   steal that note.
+        # Outcome: only the caller's verbatim spelling may match in the permalink step;
+        #   the title and file-path steps below still compare the spelling exactly.
+        heading_fragment = split_heading_fragment(identifier)[1] is not None
 
         for candidate_permalink in permalink_candidates:
             entity = self.by_permalink.get(candidate_permalink)
             if entity is None:
                 continue
+            if heading_fragment and candidate_permalink != exact_identifier:
+                break
             if ambiguous_title and candidate_permalink != exact_identifier:
                 break
             # Same rule as LinkResolver: a `.md` file path whose slug is another note's
@@ -287,14 +319,34 @@ class BulkLinkResolutionSnapshot:
     workspace_permalink: str | None
 
     def resolve(self, target: RelationTargetReference) -> LinkTargetIdentity | None:
-        """Resolve one parsed target without additional I/O."""
+        """Resolve one parsed target without additional I/O.
+
+        The literal spelling goes first, so a note genuinely named ``C# Notes``
+        wins; only a true miss falls back to the note part of a ``#Heading``
+        fragment (#135), which is the identity the edge points at.
+        """
+        literal = self._resolve_identity(target)
+        # Trigger: the literal spelling matches more than one note (two `C# Notes`).
+        # Why: ambiguity is not a miss. Retrying the note part would bind the relation
+        #   to `C`, while bm_read re-raises AMBIGUOUS for the same spelling, so relation
+        #   repair would silently disagree with the read surface.
+        # Outcome: only a true miss falls back; an ambiguous literal stays unresolved.
+        if literal.entity is not None or literal.ambiguous:
+            return literal.entity
+        note_target = target.without_heading_fragment()
+        return self._resolve_identity(note_target).entity if note_target is not None else None
+
+    def _resolve_identity(self, target: RelationTargetReference) -> StrictProjectLinkMatch:
+        """Resolve one parsed target's own spelling against the snapshot indexes."""
         current_index = self.entity_indexes[self.current_project_id]
 
         # Path targets are file identities relative to their source note, never
         # title, permalink or cross-project guesses, including while absent.
         if target.is_path:
             project_path = resolve_project_path(target.identifier, target.source_path)
-            return current_index.by_file_path.get(project_path[1:]) if project_path else None
+            return StrictProjectLinkMatch(
+                current_index.by_file_path.get(project_path[1:]) if project_path else None
+            )
 
         try:
             external_id = str(uuid_mod.UUID(target.identifier))
@@ -303,7 +355,7 @@ class BulkLinkResolutionSnapshot:
         if external_id is not None:
             external_id_match = current_index.by_external_id.get(external_id)
             if external_id_match is not None:
-                return external_id_match
+                return StrictProjectLinkMatch(external_id_match)
 
         project_prefix, remainder = target.project_path()
         referenced_project = (
@@ -312,15 +364,11 @@ class BulkLinkResolutionSnapshot:
 
         if target.explicitly_qualified:
             if referenced_project is None:
-                return None
-            return (
-                self.entity_indexes[referenced_project.id]
-                .resolve_strict(
-                    remainder,
-                    include_project_permalinks=self.include_project_permalinks,
-                    workspace_permalink=self.workspace_permalink,
-                )
-                .entity
+                return StrictProjectLinkMatch(None)
+            return self.entity_indexes[referenced_project.id].resolve_strict(
+                remainder,
+                include_project_permalinks=self.include_project_permalinks,
+                workspace_permalink=self.workspace_permalink,
             )
 
         current_match = current_index.resolve_strict(
@@ -328,10 +376,8 @@ class BulkLinkResolutionSnapshot:
             include_project_permalinks=self.include_project_permalinks,
             workspace_permalink=self.workspace_permalink,
         )
-        if current_match.entity is not None:
-            return current_match.entity
-        if current_match.ambiguous:
-            return None
+        if current_match.entity is not None or current_match.ambiguous:
+            return current_match
 
         # Trigger: the target is qualified with this project's own routing prefix
         #   (`[[main/assets/a.txt]]`, `[[team-paul/main/Some Title]]`).
@@ -352,18 +398,14 @@ class BulkLinkResolutionSnapshot:
                 workspace_permalink=self.workspace_permalink,
             )
             if own_match.entity is not None or own_match.ambiguous:
-                return own_match.entity
+                return own_match
 
         if referenced_project is None or referenced_project.id == self.current_project_id:
-            return None
-        return (
-            self.entity_indexes[referenced_project.id]
-            .resolve_strict(
-                remainder,
-                include_project_permalinks=self.include_project_permalinks,
-                workspace_permalink=self.workspace_permalink,
-            )
-            .entity
+            return StrictProjectLinkMatch(None)
+        return self.entity_indexes[referenced_project.id].resolve_strict(
+            remainder,
+            include_project_permalinks=self.include_project_permalinks,
+            workspace_permalink=self.workspace_permalink,
         )
 
 

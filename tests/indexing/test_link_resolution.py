@@ -128,6 +128,77 @@ def test_resolve_link_texts_ignores_targets_without_ids() -> None:
     assert resolved == {"No Id": None}
 
 
+def test_resolve_link_texts_resolves_the_note_a_heading_fragment_names() -> None:
+    """A forward reference spelled `[[Note#Heading]]` resolves to the note (#135).
+
+    The fragment is authored navigation, so this pass -- the one that repairs links
+    authored before their target existed -- must agree with the bulk and single
+    resolvers, or a link resolves on reindex but never on repair.
+    """
+    resolved = resolve_link_texts(
+        [
+            "Meeting Notes#Budget Discussion",
+            "meeting-notes#Budget Discussion",
+            "Notes/Meeting Notes.md#Decisions",
+            "Meeting Notes#^block-id",
+            "Missing Note#Heading",
+        ],
+        [
+            LinkResolutionTarget(
+                entity_id=7,
+                permalink="meeting-notes",
+                title="Meeting Notes",
+                file_path="Notes/Meeting Notes.md",
+            )
+        ],
+    )
+
+    assert resolved == {
+        "Meeting Notes#Budget Discussion": 7,
+        "meeting-notes#Budget Discussion": 7,
+        "Notes/Meeting Notes.md#Decisions": 7,
+        # A block anchor is not split, so it names no note.
+        "Meeting Notes#^block-id": None,
+        "Missing Note#Heading": None,
+    }
+
+
+def test_resolve_link_texts_does_not_lend_the_fragment_to_a_slug_neighbour() -> None:
+    """`Plan#Budget` is `Plan`: its slug is unrelated `Plan Budget`'s permalink (#135)."""
+    resolved = resolve_link_texts(
+        ["Plan#Budget", "Plan Budget"],
+        [
+            LinkResolutionTarget(entity_id=7, permalink="plan", title="Plan", file_path="Plan.md"),
+            LinkResolutionTarget(
+                entity_id=8,
+                permalink="plan-budget",
+                title="Plan Budget",
+                file_path="Plan Budget.md",
+            ),
+        ],
+    )
+
+    assert resolved == {"Plan#Budget": 7, "Plan Budget": 8}
+
+
+def test_resolve_link_texts_prefers_a_note_named_with_a_hash() -> None:
+    """The literal spelling is looked up before any heading split (#135)."""
+    resolved = resolve_link_texts(
+        ["C# Notes"],
+        [
+            LinkResolutionTarget(entity_id=7, permalink="c", title="C", file_path="C.md"),
+            LinkResolutionTarget(
+                entity_id=8,
+                permalink="c-notes",
+                title="C# Notes",
+                file_path="C# Notes.md",
+            ),
+        ],
+    )
+
+    assert resolved == {"C# Notes": 8}
+
+
 @pytest.mark.asyncio
 async def test_resolve_project_link_texts_loads_project_targets(
     monkeypatch: pytest.MonkeyPatch,
@@ -153,7 +224,12 @@ async def test_resolve_project_link_texts_loads_project_targets(
     )
 
     resolved = await resolve_project_link_texts(
-        ["Lookup Target", "folder/lookup-target", "Missing Target"],
+        [
+            "Lookup Target",
+            "folder/lookup-target",
+            "Lookup Target#Budget Discussion",
+            "Missing Target",
+        ],
         session_maker=session_maker,
         project_id=7,
     )
@@ -161,6 +237,8 @@ async def test_resolve_project_link_texts_loads_project_targets(
     assert resolved == {
         "Lookup Target": 42,
         "folder/lookup-target": 42,
+        # The repair pass splits a heading fragment too (#135).
+        "Lookup Target#Budget Discussion": 42,
         "Missing Target": None,
     }
     fake_execute.assert_awaited_once()

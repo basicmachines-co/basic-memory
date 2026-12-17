@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.config import BasicMemoryConfig
+from basic_memory.markdown.note_fragments import split_heading_fragment
 from basic_memory.markdown.path_links import is_path_target, resolve_project_path
 from basic_memory.models import Entity, Project
 from basic_memory.repository.entity_repository import EntityRepository
@@ -339,13 +340,71 @@ class LinkResolver:
         logger.trace(f"Resolving link: {link_text} (source: {source_path})")
 
         # Clean link text and extract any alias
-        clean_text, alias = self._normalize_link_text(link_text)
+        clean_text, _ = self._normalize_link_text(link_text)
+        note_text, heading = split_heading_fragment(clean_text)
+        if heading is None:
+            return await self._resolve_link_text(
+                clean_text,
+                use_search=use_search,
+                strict=strict,
+                source_path=source_path,
+                load_relations=load_relations,
+                session=session,
+            )
+
+        # Trigger: the link carries a `#Heading` fragment (#135).
+        # Why: the fragment is authored navigation, not part of the note's identity.
+        #   The literal spelling is tried first so a note genuinely named 'C# Notes'
+        #   wins, and that attempt never searches: a '#Heading' string must not
+        #   fuzzy-match an unrelated note.
+        # Outcome: a literal miss retries the note part, the identity the edge points
+        #   at, with the caller's own search setting.
+        literal = await self._resolve_link_text(
+            clean_text,
+            use_search=False,
+            strict=strict,
+            source_path=source_path,
+            load_relations=load_relations,
+            session=session,
+        )
+        if literal is not None:
+            return literal
+        return await self._resolve_link_text(
+            note_text,
+            use_search=use_search,
+            strict=strict,
+            source_path=source_path,
+            load_relations=load_relations,
+            session=session,
+        )
+
+    async def _resolve_link_text(
+        self,
+        clean_text: str,
+        *,
+        use_search: bool,
+        strict: bool,
+        source_path: Optional[str],
+        load_relations: bool,
+        session: AsyncSession | None,
+    ) -> Optional[Entity]:
+        """Resolve one already-normalized link target (see :meth:`resolve_link`)."""
         if is_path_target(clean_text):
             return await self._resolve_path_target(
                 clean_text, source_path, load_relations=load_relations, session=session
             )
-        explicit_project_reference = "::" in clean_text
-        clean_text = normalize_project_reference(clean_text)
+        # Trigger: the target carries a `#Heading` fragment (#135) and `::` appears in it.
+        # Why: `::` is the cross-project marker, and `[[Plan#std::vector]]` carries one
+        #   only inside its heading. Reading the marker from the whole spelling routes
+        #   the lookup through a project named 'Plan#std' and drops the link.
+        # Outcome: only the note part may qualify a lookup, so an unqualified note part
+        #   leaves the spelling intact for the literal permalink and path lookups that
+        #   run first; the note-part retry resolves the link itself.
+        note_text, heading = split_heading_fragment(clean_text)
+        qualified_spelling = note_text if heading is not None else clean_text
+        explicit_project_reference = "::" in qualified_spelling
+        if explicit_project_reference:
+            clean_text = normalize_project_reference(clean_text)
 
         async with db.scoped_session(self.session_maker, session) as active_session:
             # --- External ID Resolution ---
@@ -566,6 +625,21 @@ class LinkResolver:
             workspace_permalink=workspace_permalink,
         )
 
+        # Trigger: the target carries an authored `#Heading` fragment (#135).
+        # Why: `generate_permalink('Plan#Budget')` is `plan-budget`, the permalink of an
+        #   unrelated `Plan Budget`, so any candidate the builder derives from the
+        #   spelling would let the fragment steal that note.
+        # Outcome: only the caller's verbatim spelling (their exact permalink claim) may
+        #   match in the permalink steps below; every other spelling is left to the exact
+        #   title and file-path steps, and to the note-part retry callers already do.
+        heading_fragment = split_heading_fragment(clean_text)[1] is not None
+        # The caller supplied an exact permalink when their verbatim (project-normalized) identifier
+        # matches a stored permalink. That is the first, un-slugified candidate the builder emits,
+        # so it also accepts explicit custom permalinks (e.g. "API_V2") that are not slug-shaped —
+        # inferring exactness from slug shape would wrongly reject them. Only this bypasses the
+        # duplicate-title guard and the fragment guard below (#1148, #135).
+        exact_identifier = normalize_project_reference(clean_text).strip("/")
+
         # --- Path Resolution ---
         # Note: All paths in Basic Memory are stored as POSIX strings (forward slashes)
         # for cross-platform compatibility. See entity_repository.py which normalizes
@@ -627,6 +701,8 @@ class LinkResolver:
 
             # Check permalink match
             for candidate_permalink in permalink_candidates:
+                if heading_fragment and candidate_permalink != exact_identifier:
+                    continue
                 permalink_entity = await entity_repository.get_by_permalink(
                     session,
                     candidate_permalink,
@@ -669,12 +745,6 @@ class LinkResolver:
             else None
         )
         strict_ambiguous_title = strict_title_matches is not None and len(strict_title_matches) > 1
-        # The caller supplied an exact permalink when their verbatim (project-normalized) identifier
-        # matches a stored permalink. That is the first, un-slugified candidate the builder emits,
-        # so it also accepts explicit custom permalinks (e.g. "API_V2") that are not slug-shaped —
-        # inferring exactness from slug shape would wrongly reject them. Only this bypasses the
-        # duplicate-title guard below (#1148).
-        exact_identifier = normalize_project_reference(clean_text).strip("/")
 
         # 1. Try exact permalink match first (most efficient)
         for candidate_permalink in permalink_candidates:
@@ -684,6 +754,10 @@ class LinkResolver:
                 load_relations=load_relations,
             )
             if entity:
+                # `Plan#Budget`'s slug is `Plan Budget`'s permalink, so only the caller's
+                # verbatim spelling may claim a permalink for a fragment-bearing target.
+                if heading_fragment and candidate_permalink != exact_identifier:
+                    break
                 # The slugified form of a shared title must not silently win for a destructive op;
                 # only the caller's exact (verbatim) permalink candidate may bypass the guard.
                 if strict_ambiguous_title and candidate_permalink != exact_identifier:

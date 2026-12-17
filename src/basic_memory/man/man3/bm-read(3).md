@@ -47,6 +47,14 @@ or `max_tokens`. Line numbers count the whole file, frontmatter included, so
 they match `cat -n`. A partial read says which lines it returned and where to
 continue.
 
+A heading can also ride in the identifier: `plans/launch-plan.md#Decisions` reads
+that section, as does `memory://main/plans/launch-plan.md#Budget%20Discussion`
+with its percent-encoded fragment. The heading rules are `section`'s: child
+subsections come along, and `Decisions[1]` picks the second one. A note genuinely
+named with a `#` (`C# Notes`) is read whole instead, whichever spelling you use —
+its title, its path `notes/C# Notes.md` or its `memory://notes/C# Notes.md` URL —
+so name the section with `section` when that is what you meant.
+
 `include_content=false` returns only the title, paths, checksum and
 `updated_at`. The checksum is the `expected_checksum` that bm_write, bm_edit,
 bm_move and bm_delete take to guard a change.
@@ -122,6 +130,17 @@ bm_read(identifier="plans/launch-plan.md", section="Decisions", project="demo")
 #   17: - [decision] one PR per tool group
 #   18:
 
+bm_read(identifier="plans/launch-plan.md#Decisions", project="demo")
+# → Lines 15-18 of 21 (document, including frontmatter); next: start_line=19, end_line=21
+#   15: ## Decisions
+#   16:
+#   17: - [decision] one PR per tool group
+#   18:
+
+bm_read(identifier="Project Plan#Architecture", project="work")
+# → what identifier="Project Plan", section="Architecture" returns: the heading's
+#   own content, its child subsections, and the next peer heading excluded
+
 bm_read(identifier="plans/launch-plan.md", include_content=False,
         output_format="json", project="demo")
 # → {"title": "launch-plan", "permalink": "demo/plans/launch-plan",
@@ -172,6 +191,9 @@ bm_read(identifier="plans/missing.md", project="demo")
   a partial count as a whole one. Scope a checklist read with `section`: the
   counts then cover that section only, and each item's `headings` name the
   headings inside it.
+- A `#` in a note's own name wins over `Note#Heading` in every spelling, so a
+  note named `C# Notes` cannot be reached with a heading after it: read it whole,
+  then read the section from it with `section`.
 - A checklist marker is never guessed at: only `x`/`X` count as completed, and
   `[-]`, `[/]`, `[>]`, `[?]` and the rest are preserved as authored. Fenced and
   indented code, frontmatter and prose yield no items, and `- [decision] …` is

@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
+from basic_memory.markdown.note_fragments import split_heading_fragment
 from basic_memory.models import Entity
 from basic_memory.runtime.storage import RUNTIME_MARKDOWN_FILE_SUFFIXES
 
@@ -62,15 +63,29 @@ def resolve_link_texts(
                     break
 
     resolved: dict[LinkText, int | None] = {}
+
+    def exact_entity_id(lower_text: str) -> int | None:
+        if lower_text in by_permalink:
+            return by_permalink[lower_text]
+        if lower_text in by_title:
+            return by_title[lower_text]
+        if lower_text in by_file_path:
+            return by_file_path[lower_text]
+        return None
+
     for original_link_text in link_texts:
         clean_lower = normalize_link_text(original_link_text)
-        entity_id: int | None = None
-        if clean_lower in by_permalink:
-            entity_id = by_permalink[clean_lower]
-        elif clean_lower in by_title:
-            entity_id = by_title[clean_lower]
-        elif clean_lower in by_file_path:
-            entity_id = by_file_path[clean_lower]
+        entity_id = exact_entity_id(clean_lower)
+        if entity_id is None:
+            # Trigger: the link text carries a `#Heading` fragment (#135).
+            # Why: the fragment is authored navigation, not part of the note's
+            #   identity, so no map holds the full spelling. The literal spelling
+            #   goes first so a note genuinely named with a `#` still wins.
+            # Outcome: the note part resolves the forward reference; a block anchor
+            #   or same-note head was never split, so it stays unresolved.
+            note_part, heading = split_heading_fragment(clean_lower)
+            if heading is not None:
+                entity_id = exact_entity_id(note_part)
 
         resolved[original_link_text] = entity_id
 

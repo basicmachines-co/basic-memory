@@ -171,6 +171,270 @@ async def test_first_lines_via_end_line(client, test_project):
     assert text.startswith("Lines 1-2 of ")
 
 
+# --- A heading in the identifier (#135) ---
+
+NESTED_NOTE = (
+    "# Project Plan\n\n"
+    "## Architecture\n\n"
+    "### Storage\n\n"
+    "SQLite is the default backend.\n\n"
+    "### Search\n\n"
+    "Full text before embeddings.\n\n"
+    "## Budget\n\n"
+    "Two engineers.\n"
+)
+
+
+@pytest.mark.asyncio
+async def test_a_bare_identifier_reads_the_heading_it_names(client, test_project):
+    """`identifier='Project Plan#Architecture'` reads what `section=` reads (#135).
+
+    The heading rules are `section=`'s: child subsections come along, and the next
+    peer heading ends the slice.
+    """
+    await _write(test_project.name, "Project Plan", NESTED_NOTE)
+
+    by_heading = await read_text("Project Plan#Architecture", project=test_project.name)
+    by_section = await read_text("Project Plan", project=test_project.name, section="Architecture")
+
+    assert by_heading == by_section
+    assert by_heading.startswith("Lines ")
+    assert "SQLite is the default backend." in by_heading
+    assert "Full text before embeddings." in by_heading
+    assert "Two engineers." not in by_heading
+
+
+@pytest.mark.asyncio
+async def test_a_heading_in_the_identifier_reports_the_section_label(client, test_project):
+    await _write(test_project.name, "Project Plan", NESTED_NOTE)
+
+    payload = await read_json("Project Plan#Architecture", project=test_project.name)
+
+    assert payload["section"] == "Project Plan/Architecture"
+    assert "### Storage" in payload["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_repeated_heading_reads_the_first_and_names_it(client, test_project):
+    await _write(
+        test_project.name,
+        "Plan",
+        "# Plan\n\n## Risks\n\nfirst risk\n\n## Risks\n\nsecond risk\n",
+    )
+
+    payload = await read_json("Plan#Risks", project=test_project.name)
+
+    assert payload["section"] == "Plan/Risks[0]"
+    assert "first risk" in payload["content"]
+    assert "second risk" not in payload["content"]
+
+
+@pytest.mark.asyncio
+async def test_an_ambiguous_heading_refuses_naming_the_qualified_paths(client, test_project):
+    await _write(
+        test_project.name,
+        "Plan",
+        "# Plan\n\n## Auth\n\n### Decisions\n\nauth decision\n\n"
+        "## Storage\n\n### Decisions\n\nstorage decision\n",
+    )
+
+    with pytest.raises(ToolError, match="Plan/Auth/Decisions, Plan/Storage/Decisions"):
+        await bm_read("Plan#Decisions", project=test_project.name)
+
+
+@pytest.mark.asyncio
+async def test_a_heading_the_note_does_not_have_lists_the_available_ones(client, test_project):
+    """A missing heading is the API's 404, guidance and all."""
+    await _write(test_project.name, "Plan", "# Plan\n\n## Goals\n\nship it\n")
+
+    with pytest.raises(ToolError, match="Available sections: Plan, Plan/Goals"):
+        await bm_read("Plan#Nope", project=test_project.name)
+
+
+@pytest.mark.asyncio
+async def test_a_memory_url_fragment_reads_the_heading(client, test_project):
+    """The URL reads the heading when no note carries that literal path spelling."""
+    await _write(test_project.name, "Weekly", NESTED_NOTE)
+
+    by_url = await read_text("memory://notes/Weekly#Architecture", project=test_project.name)
+
+    assert "SQLite is the default backend." in by_url
+    assert "Two engineers." not in by_url
+
+
+@pytest.mark.asyncio
+async def test_a_qualified_memory_url_reads_the_heading(client, test_project):
+    """Removing the fragment re-routes the note part, project prefix and all."""
+    await _write(test_project.name, "Project Plan", NESTED_NOTE)
+
+    by_url = await read_text(
+        f"memory://{test_project.name}/notes/Project Plan.md#Architecture",
+        project=test_project.name,
+    )
+
+    assert "SQLite is the default backend." in by_url
+    assert "Full text before embeddings." in by_url
+    assert "Two engineers." not in by_url
+
+
+@pytest.mark.asyncio
+async def test_a_percent_encoded_heading_reads_the_spelled_one(client, test_project):
+    await _write(
+        test_project.name,
+        "Weekly",
+        "# Weekly\n\n## Budget Discussion\n\nnumbers\n\n## Other\n\nprose\n",
+    )
+
+    by_url = await read_text("memory://notes/Weekly#Budget%20Discussion", project=test_project.name)
+    by_section = await read_text(
+        "notes/Weekly.md", project=test_project.name, section="Budget Discussion"
+    )
+
+    assert by_url == by_section
+    assert "numbers" in by_url
+
+
+@pytest.mark.asyncio
+async def test_a_path_identifier_reads_the_heading_it_names(client, test_project):
+    await _write(test_project.name, "Project Plan", NESTED_NOTE)
+
+    by_path = await read_text("notes/Project Plan.md#Budget", project=test_project.name)
+
+    assert "Two engineers." in by_path
+    assert "SQLite is the default backend." not in by_path
+
+
+@pytest.mark.asyncio
+async def test_a_heading_and_section_must_name_the_same_thing(client, test_project):
+    await _write(test_project.name, "Project Plan", NESTED_NOTE)
+
+    with pytest.raises(ToolError, match="^INVALID_ARGUMENTS: .*Architecture.*Budget"):
+        await bm_read("Project Plan#Architecture", project=test_project.name, section="Budget")
+
+    # Naming the same heading twice is not a conflict.
+    agreed = await read_text(
+        "Project Plan#Architecture", project=test_project.name, section="Architecture"
+    )
+    assert "SQLite is the default backend." in agreed
+
+
+@pytest.mark.asyncio
+async def test_a_heading_still_runs_the_argument_combinations(client, test_project):
+    await _write(test_project.name, "Project Plan", NESTED_NOTE)
+
+    with pytest.raises(ToolError, match="^INVALID_ARGUMENTS: .*section cannot be combined"):
+        await bm_read("Project Plan#Budget", project=test_project.name, start_line=1)
+
+
+@pytest.mark.asyncio
+async def test_a_note_named_with_a_hash_reads_whole(client, test_project):
+    """A real `#` in a note's name wins over reading it as note plus heading (#135)."""
+    await _write(
+        test_project.name,
+        "C# Notes",
+        "# C# Notes\n\n## Patterns\n\nrecords and unions\n\n## Budget\n\ntwo engineers\n",
+    )
+
+    payload = await read_json("C# Notes", project=test_project.name)
+
+    assert payload["title"] == "C# Notes"
+    assert "section" not in payload
+    assert "records and unions" in payload["content"]
+    assert "two engineers" in payload["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_memory_url_path_reads_a_hash_named_note_whole(client, test_project):
+    """A `memory://` URL is a path spelling, so a `#` note name wins there too (#135).
+
+    The two spellings of one note must agree: `notes/C# Notes.md` reads the note whole,
+    so `memory://notes/C# Notes.md` does too, not note `C` plus heading `Notes.md`.
+    """
+    await _write(test_project.name, "C# Notes", "# C# Notes\n\nrecords and unions\n")
+    whole = await read_json("C# Notes", project=test_project.name)
+
+    by_url = await read_json(f"memory://{whole['file_path']}", project=test_project.name)
+
+    assert by_url["file_path"] == whole["file_path"]
+    assert by_url["content"] == whole["content"]
+    assert "records and unions" in by_url["content"]
+    assert "section" not in by_url
+
+
+@pytest.mark.asyncio
+async def test_a_line_range_on_a_hash_note_is_not_a_section_conflict(client, test_project):
+    """The argument checks see the resolved section, so this stays a line read (#135)."""
+    await _write(test_project.name, "C# Notes", "# C# Notes\n\nfirst\n\n## second\n")
+
+    text = await read_text("C# Notes", project=test_project.name, start_line=1, end_line=1)
+
+    assert text.startswith("Lines 1-1 of ")
+
+
+@pytest.mark.asyncio
+async def test_a_slug_neighbour_does_not_steal_the_heading(client, test_project):
+    """`Plan#Budget` reads note `Plan`: `Plan Budget`'s permalink is its slug (#135)."""
+    await _write(test_project.name, "Plan", "# Plan\n\n## Budget\n\ntwo engineers\n", directory="")
+    await _write(
+        test_project.name, "Plan Budget", "# Plan Budget\n\nwhole note prose\n", directory=""
+    )
+
+    payload = await read_json("Plan#Budget", project=test_project.name)
+
+    assert payload["section"] == "Plan/Budget"
+    assert "two engineers" in payload["content"]
+    assert "whole note prose" not in payload["content"]
+    by_heading = await read_text("Plan#Budget", project=test_project.name)
+    by_section = await read_text("Plan", project=test_project.name, section="Budget")
+    assert by_heading == by_section
+
+
+@pytest.mark.asyncio
+async def test_a_heading_with_a_project_separator_reads_that_heading(client, test_project):
+    """`::` inside a heading is heading text, not project routing (#135)."""
+    await _write(
+        test_project.name,
+        "C++ Plan",
+        "# C++ Plan\n\n## std::vector\n\ncontiguous storage\n",
+    )
+
+    payload = await read_json("C++ Plan#std::vector", project=test_project.name)
+
+    assert payload["section"] == "C++ Plan/std::vector"
+    assert "contiguous storage" in payload["content"]
+
+
+@pytest.mark.asyncio
+async def test_a_missing_note_part_is_not_the_slug_neighbour(client, test_project):
+    """Only `Absent Budget` exists, so `Absent#Budget` names a missing note (#135)."""
+    await _write(test_project.name, "Absent Budget", "# Absent Budget\n\nprose\n", directory="")
+
+    with pytest.raises(ToolError, match="^NOT_FOUND: .*Absent#Budget"):
+        await bm_read("Absent#Budget", project=test_project.name)
+
+
+@pytest.mark.asyncio
+async def test_an_ambiguous_hash_identifier_rereaises_instead_of_retrying(
+    client, test_project, test_files, project_repository, session_maker
+):
+    """Only NOT_FOUND falls back to `Note#Heading`: a real refusal is the answer (#135).
+
+    Two notes titled `Twin#Goals` make the literal spelling ambiguous. If the probe
+    swallowed that, `bm_read("Twin#Goals")` would retry as note `Twin` and quietly read
+    a section the caller never proved.
+    """
+    project_dir = test_files["image"].parent
+    (project_dir / "Twin.md").write_text("# Twin\n\n## Goals\n\nprose nobody linked\n")
+    (project_dir / "first.md").write_text("---\ntitle: Twin#Goals\n---\n\nfirst copy\n")
+    (project_dir / "second.md").write_text("---\ntitle: Twin#Goals\n---\n\nsecond copy\n")
+    await LocalProjectIndexRunner(
+        project_repository=project_repository, session_maker=session_maker
+    ).index_project(test_project.id, force_full=True)
+
+    with pytest.raises(ToolError, match="^AMBIGUOUS:"):
+        await bm_read("Twin#Goals", project=test_project.name)
+
+
 # --- Metadata only ---
 
 
@@ -1003,6 +1267,20 @@ async def test_checklists_only_scopes_to_the_named_section(client, test_project)
     # A section slice carries only the section's own heading tree, so the parent
     # heading outside the slice is not part of the path; `section` names it instead.
     assert [item["headings"] for item in payload["checklist_items"]] == [["Goals"]] * 4
+
+
+@pytest.mark.asyncio
+async def test_a_heading_in_the_identifier_scopes_a_checklist_read(client, test_project):
+    """`checklists_only` counts the section the identifier names, not the whole note."""
+    await _write(test_project.name, "Launch", CHECKLIST_NOTE)
+
+    payload = await read_json("Launch#Goals", project=test_project.name, checklists_only=True)
+
+    assert set(payload) == CHECKLIST_KEYS
+    assert payload["section"] == "Launch/Goals"
+    assert (payload["total"], payload["completed"]) == (4, 1)
+    assert "first notes" not in [item["text"] for item in payload["checklist_items"]]
+    assert "second notes" not in [item["text"] for item in payload["checklist_items"]]
 
 
 @pytest.mark.asyncio

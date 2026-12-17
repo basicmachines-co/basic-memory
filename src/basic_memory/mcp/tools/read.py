@@ -7,6 +7,7 @@ text, images as image content, other binaries as an embedded document.
 
 from pathlib import PurePosixPath
 from typing import Annotated, Any
+from urllib.parse import unquote
 
 from fastmcp import Context
 from fastmcp.utilities.types import File, Image
@@ -15,6 +16,7 @@ from pydantic import Field
 
 from basic_memory.markdown.checklists import extract_checklists
 from basic_memory.markdown.line_scanning import format_line_read
+from basic_memory.markdown.note_fragments import split_heading_fragment
 from basic_memory.markdown.sections import LineRange, NoteSliceError, slice_note_content
 from basic_memory.mcp.clients import KnowledgeClient, ResourceClient
 from basic_memory.mcp.file_content import (
@@ -34,7 +36,7 @@ from basic_memory.mcp.note_reads import (
     read_note_json_by_external_id,
 )
 from basic_memory.mcp.note_targets import PathQualifier, open_project_target, resolve_note
-from basic_memory.mcp.refusals import api_refusals, refusal
+from basic_memory.mcp.refusals import Refusal, api_refusals, refusal
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.tool_params import NoteIdentifier, OutputFormat, ProjectParam
 from basic_memory.runtime.storage import runtime_file_path_is_markdown_note
@@ -87,7 +89,10 @@ EndLine = Annotated[
         "file_path and checksum in the content block's _meta. checklists_only=true returns "
         "title, permalink, file_path, checksum, section, total, completed and "
         "checklist_items, and no note body; each item has line, depth, checked, marker, "
-        "text and headings (a whole-note read, or the section given)."
+        "text and headings (a whole-note read, or the section given). An identifier may "
+        "carry a heading instead of `section`: `identifier='meetings/Weekly#Budget Discussion'`, "
+        "or `memory://main/meetings/Weekly#Budget%20Discussion`, reads that section by the "
+        "same rules, nested subsections included."
     ),
     tags={"notes"},
     annotations={
@@ -155,10 +160,36 @@ async def bm_read(
     # named in the description instead.
 ) -> str | dict[str, Any] | ImageContent | EmbeddedResource:
     """Read one note or file."""
+    note_target, heading = split_heading_fragment(identifier)
+    is_memory_url = identifier.strip().startswith("memory://")
+    if heading is not None and is_memory_url:
+        # A URL fragment is a URL component, so its spelling is percent-encoded.
+        heading = unquote(heading)
+
+    # Trigger: the identifier carries a `#Heading` fragment (#135).
+    # Why: `identifier` names the section the way `section` does, but a note may
+    #      genuinely be named with a `#` ('C# Notes'). A `memory://` URL is also an
+    #      accepted path spelling ('memory://notes/C# Notes.md'), and a file path can
+    #      contain `#`, so the literal spelling is asked first and wins for every
+    #      spelling: the two spellings of one note must agree.
+    # Outcome: `applies` decides whether the fragment is the section to read.
+    applies = heading is not None and not await _names_a_note_literally(
+        identifier, project, context, source_path, output_format
+    )
+    if applies and section is not None and section.strip() != heading:
+        raise refusal(
+            "INVALID_ARGUMENTS",
+            f"'{identifier}' carries the heading '{heading}' and section names "
+            f"'{section}'. Name the section once.",
+            try_instead=f"bm_read(identifier={note_target!r}, section={heading!r})",
+            output_format=output_format,
+        )
+    effective_section = section if section is not None else (heading if applies else None)
+
     # --- Argument combinations ---
     line_range = start_line is not None or end_line is not None
-    sliced = section is not None or line_range or max_tokens is not None
-    if section is not None and line_range:
+    sliced = effective_section is not None or line_range or max_tokens is not None
+    if effective_section is not None and line_range:
         raise refusal(
             "INVALID_ARGUMENTS",
             "section cannot be combined with start_line/end_line.",
@@ -207,8 +238,13 @@ async def bm_read(
         )
 
     async with open_project_target(
-        identifier, project, context, kind="identifier", output_format=output_format
+        note_target if applies else identifier,
+        project,
+        context,
+        kind="identifier",
+        output_format=output_format,
     ) as target:
+        # The refusal names what the caller asked for, fragment and all.
         note = await resolve_note(
             target, identifier, source_path=source_path, output_format=output_format
         )
@@ -252,7 +288,7 @@ async def bm_read(
                     try_instead=f"bm_read(identifier={identifier!r}, project={project!r})",
                     output_format=output_format,
                 )
-            if section is not None or max_tokens is not None:
+            if effective_section is not None or max_tokens is not None:
                 raise refusal(
                     "UNSUPPORTED",
                     f"'{note.file_path}' is not a Markdown note; section and max_tokens "
@@ -310,7 +346,7 @@ async def bm_read(
                 resource_client=resource_client,
                 entity_external_id=note.external_id,
                 include_frontmatter=True,
-                section=section,
+                section=effective_section,
             )
             items = extract_checklists(
                 checklist_payload["content"], first_line=checklist_payload.get("start_line", 1)
@@ -347,7 +383,7 @@ async def bm_read(
                 resource_client=resource_client,
                 entity_external_id=note.external_id,
                 include_frontmatter=include_frontmatter,
-                section=section,
+                section=effective_section,
                 lines=lines,
                 max_tokens=max_tokens,
             )
@@ -376,6 +412,35 @@ async def bm_read(
         total_lines=total,
         includes_frontmatter=True,
     )
+
+
+async def _names_a_note_literally(
+    identifier: str,
+    project: str | None,
+    context: Context | None,
+    source_path: str | None,
+    output_format: OutputFormat,
+) -> bool:
+    """Whether the whole identifier spells a note's own name, not `Note#Heading`.
+
+    A note may genuinely be named with a `#` (`C# Notes`), and every accepted spelling
+    of it -- title, path, and a `memory://` URL, which is a path spelling too -- can
+    carry one, so the literal spelling is asked first for all of them. Any other answer
+    than NOT_FOUND is the caller's real one -- an ambiguous title, a project that does
+    not exist -- and re-raises rather than turning into a retry as the note part.
+    """
+    try:
+        async with open_project_target(
+            identifier, project, context, kind="identifier", output_format=output_format
+        ) as target:
+            await resolve_note(
+                target, identifier, source_path=source_path, output_format=output_format
+            )
+    except Refusal as refused:
+        if refused.code == "NOT_FOUND":
+            return False
+        raise
+    return True
 
 
 def _continuation(first: int, last: int, total: int) -> dict[str, Any]:

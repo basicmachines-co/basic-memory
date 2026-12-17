@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Read a note at a heading
+
+`bm_read` takes a heading in the identifier (#135):
+`identifier="plans/launch-plan.md#Decisions"` reads what `section="Decisions"` reads,
+nested subsections and all. A `memory://` target works the same way, with the
+fragment percent-encoded: `memory://main/plans/launch-plan.md#Budget%20Discussion`.
+
+Wikilinks follow: `[[Weekly Meeting#Budget Discussion]]` links the note
+`Weekly Meeting`, so relations and backlinks stay on that note while the fragment
+stays as written in your Markdown and in the target the graph stores. A note
+genuinely named with a `#` still wins, and `[[#Heading]]` same-note links are
+unchanged. It wins for its path and `memory://` spellings too, so
+`memory://notes/C# Notes.md` reads `C# Notes` whole rather than note `C` at
+heading `Notes.md`. A heading in the identifier scopes a `checklists_only` read
+the same way `section` does.
+
+Not covered: block anchors (`Note#^block-id`) name no note, and the write tools
+(`bm_write`, `bm_edit`, `bm_move`, `bm_delete`) do not take a heading.
+
 ### Read a note's checklists when you ask for them
 
 `bm_read` (#1242) can now list a note's Markdown checklists — also known as task

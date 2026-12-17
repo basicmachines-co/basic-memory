@@ -343,6 +343,7 @@ async def test_bulk_resolution_routes_cross_project_targets(
                         RelationTargetRequest(link_text)
                         for link_text in (
                             "other project::Cross Project Note",
+                            "other project::Cross Project Note#Decisions",
                             "Other Project/docs/cross-project-note",
                             "missing::Cross Project Note",
                         )
@@ -358,6 +359,8 @@ async def test_bulk_resolution_routes_cross_project_targets(
     assert path_result is not None
     assert explicit_result.id == target.id
     assert path_result.id == target.id
+    # A heading after the qualified note part still routes to that project.
+    assert results["other project::Cross Project Note#Decisions"] == explicit_result
     assert results["missing::Cross Project Note"] is None
 
 
@@ -572,3 +575,230 @@ async def test_bulk_resolution_matches_regular_for_markdown_paths_that_slug_alik
             bulk_result = bulk_results[RelationTargetRequest(link_text)]
             assert regular_result is not None and regular_result.id == entity.id, link_text
             assert bulk_result is not None and bulk_result.id == entity.id, link_text
+
+
+@pytest.mark.asyncio
+async def test_heading_fragment_resolves_to_its_note(
+    entity_repository: EntityRepository,
+    search_service,
+    session_maker,
+    app_config: BasicMemoryConfig,
+    bulk_entities: list[Entity],
+) -> None:
+    """`[[Note#Heading]]` points at the note; the fragment is authored navigation (#135).
+
+    Both resolvers agree on the spelling. A path target keeps carrying its fragment
+    and still resolves the file it names, and a block anchor names nothing.
+    """
+    auth_service = bulk_entities[0]
+    fragments = {
+        "components/Auth Service.md#Budget Discussion": auth_service.id,
+        "Auth Service#Budget Discussion": auth_service.id,
+        "./components/Auth Service.md#Budget": auth_service.id,
+        "Auth Service#^block-id": None,
+        "Missing Note#Heading": None,
+    }
+    requests = [
+        RelationTargetRequest(
+            link_text, source_path="Source.md" if link_text.startswith("./") else None
+        )
+        for link_text in fragments
+    ]
+
+    bulk_resolver = BulkLinkResolver(entity_repository, app_config)
+    regular_resolver = LinkResolver(entity_repository, search_service, session_maker, app_config)
+
+    async with db.scoped_session(session_maker) as session:
+        bulk_results = await bulk_resolver.resolve_relation_targets(requests, session=session)
+        for request in requests:
+            expected_id = fragments[request.link_text]
+            bulk_result = bulk_results[request]
+            assert (bulk_result.id if bulk_result else None) == expected_id, request.link_text
+            regular_result = await regular_resolver.resolve_link(
+                request.link_text,
+                strict=True,
+                source_path=request.source_path,
+                load_relations=False,
+                session=session,
+            )
+            assert (regular_result.id if regular_result else None) == expected_id, request.link_text
+
+
+@pytest.mark.asyncio
+async def test_heading_split_prefers_a_note_named_with_a_hash(
+    entity_repository: EntityRepository,
+    session_maker,
+    app_config: BasicMemoryConfig,
+    test_project: Project,
+) -> None:
+    """A note genuinely named with a '#' wins over reading it as note plus heading (#135).
+
+    The literal spelling is looked up first, so `C# Notes` is that note even though
+    its first '#' could have been read as the start of a heading.
+    """
+    now = datetime.now(timezone.utc)
+    hash_note = Entity(
+        title="C# Notes",
+        note_type="note",
+        content_type="text/markdown",
+        file_path="C# Notes.md",
+        permalink=note_permalink(test_project, "c-notes", app_config),
+        created_at=now,
+        updated_at=now,
+        project_id=test_project.id,
+    )
+    single_letter_note = Entity(
+        title="C",
+        note_type="note",
+        content_type="text/markdown",
+        file_path="C.md",
+        permalink=note_permalink(test_project, "c", app_config),
+        created_at=now,
+        updated_at=now,
+        project_id=test_project.id,
+    )
+    async with db.scoped_session(session_maker) as session:
+        await entity_repository.add(session, hash_note)
+        await entity_repository.add(session, single_letter_note)
+
+    resolver = BulkLinkResolver(entity_repository, app_config)
+
+    async with db.scoped_session(session_maker) as session:
+        results = await resolver.resolve_relation_targets(
+            [RelationTargetRequest("C# Notes")], session=session
+        )
+
+    resolved = results[RelationTargetRequest("C# Notes")]
+    assert resolved is not None and resolved.id == hash_note.id
+
+
+@pytest.mark.asyncio
+async def test_an_ambiguous_hash_name_does_not_fall_back_to_its_note_part(
+    entity_repository: EntityRepository,
+    session_maker,
+    app_config: BasicMemoryConfig,
+    test_project: Project,
+) -> None:
+    """Two `C# Notes` are ambiguous, so the note part `C` must not win (#135).
+
+    `bm_read` re-raises AMBIGUOUS for the same spelling, so relation repair must
+    leave the target unresolved instead of binding it to `C`.
+    """
+    now = datetime.now(timezone.utc)
+    for file_path, permalink in (
+        ("one/C# Notes.md", "one/c-notes"),
+        ("two/C# Notes.md", "two/c-notes"),
+    ):
+        async with db.scoped_session(session_maker) as session:
+            await entity_repository.add(
+                session,
+                Entity(
+                    title="C# Notes",
+                    note_type="note",
+                    content_type="text/markdown",
+                    file_path=file_path,
+                    permalink=note_permalink(test_project, permalink, app_config),
+                    created_at=now,
+                    updated_at=now,
+                    project_id=test_project.id,
+                ),
+            )
+    async with db.scoped_session(session_maker) as session:
+        await entity_repository.add(
+            session,
+            Entity(
+                title="C",
+                note_type="note",
+                content_type="text/markdown",
+                file_path="C.md",
+                permalink=note_permalink(test_project, "c", app_config),
+                created_at=now,
+                updated_at=now,
+                project_id=test_project.id,
+            ),
+        )
+
+    resolver = BulkLinkResolver(entity_repository, app_config)
+
+    async with db.scoped_session(session_maker) as session:
+        results = await resolver.resolve_relation_targets(
+            [RelationTargetRequest("C# Notes")], session=session
+        )
+
+    assert results[RelationTargetRequest("C# Notes")] is None
+
+
+@pytest.mark.asyncio
+async def test_a_slug_of_the_fragment_does_not_steal_another_note(
+    entity_repository: EntityRepository,
+    search_service,
+    session_maker,
+    app_config: BasicMemoryConfig,
+    test_project: Project,
+) -> None:
+    """`Plan#Budget` resolves to `Plan`, not to its slug neighbour `Plan Budget` (#135).
+
+    `generate_permalink('Plan#Budget')` is `plan-budget`, the permalink of the
+    unrelated `Plan Budget`, so the derived permalink candidate must not match.
+    """
+    now = datetime.now(timezone.utc)
+    plan = Entity(
+        title="Plan",
+        note_type="note",
+        content_type="text/markdown",
+        file_path="Plan.md",
+        permalink=note_permalink(test_project, "plan", app_config),
+        created_at=now,
+        updated_at=now,
+        project_id=test_project.id,
+    )
+    plan_budget = Entity(
+        title="Plan Budget",
+        note_type="note",
+        content_type="text/markdown",
+        file_path="Plan Budget.md",
+        permalink=note_permalink(test_project, "plan-budget", app_config),
+        created_at=now,
+        updated_at=now,
+        project_id=test_project.id,
+    )
+    async with db.scoped_session(session_maker) as session:
+        await entity_repository.add(session, plan)
+        await entity_repository.add(session, plan_budget)
+
+    request = RelationTargetRequest("Plan#Budget")
+    async with db.scoped_session(session_maker) as session:
+        results = await BulkLinkResolver(entity_repository, app_config).resolve_relation_targets(
+            [request], session=session
+        )
+        bulk_result = results[request]
+        assert bulk_result is not None and bulk_result.id == plan.id
+
+        regular = await LinkResolver(
+            entity_repository, search_service, session_maker, app_config
+        ).resolve_link("Plan#Budget", strict=True, load_relations=False, session=session)
+        assert regular is not None and regular.id == plan.id
+
+
+@pytest.mark.asyncio
+async def test_a_project_separator_in_the_heading_does_not_qualify_the_link(
+    entity_repository: EntityRepository,
+    app_config: BasicMemoryConfig,
+    session_maker,
+    bulk_entities: list[Entity],
+) -> None:
+    """`[[Auth Service#std::vector]]` is a heading, not a project reference (#135).
+
+    Marking the target qualified routed it through a project named 'Auth Service#std',
+    which does not exist, so the relation was dropped until a reindex repaired it.
+    """
+    request = RelationTargetRequest("Auth Service#std::vector")
+
+    async with db.scoped_session(session_maker) as session:
+        results = await BulkLinkResolver(entity_repository, app_config).resolve_relation_targets(
+            [request], session=session
+        )
+
+    bulk_result = results[request]
+    assert bulk_result is not None
+    assert bulk_result.id == bulk_entities[0].id
