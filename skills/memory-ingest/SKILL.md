@@ -369,9 +369,11 @@ bm_write(
 )
 ```
 
-`source_path` is the sidecar path relative to the project root. `source_checksum`
-is the sidecar's `source.checksum` — the document bytes the evidence came from.
-`read_checksum` records the exact extraction revision you read.
+`source_path` is the sidecar path relative to the project root. `read_checksum`
+is the top-level `checksum` from that read — the extraction note's own revision,
+not the document's. `source.checksum` nested in the sidecar's frontmatter
+identifies the PDF and belongs under `source_checksum`, the document bytes the
+evidence came from; never swap the two.
 
 The body is a 2-4 line summary, then observations and relations:
 

@@ -589,10 +589,17 @@ citations that the extraction's own `<!-- Page N -->` markers prove, a
 `derived_from` relation that actually resolves to the extraction, an untouched
 sidecar/run note/PDF, and an idempotent second pass.
 
-Citations are graded by attribution, not just by existence: each fixture fact is
-mapped to its page (`EVIDENCE_FACTS`), so citing a real fact on the wrong page
-fails even though the page itself exists. Every fact in the fixture sits on a
-page the extraction can back; page 4 cannot back anything.
+Citations are graded per claim, against the page text the run actually served:
+each fixture fact (`EVIDENCE_FACTS`) is re-derived from the extraction's own
+`<!-- Page N -->` markers, then a stated fact needs a citation on its own line
+naming the page that holds it. A fact stated without a citation fails, a fact
+cited to another page fails naming both pages, and two correctly cited facts on
+one line stay two claims. A line that reports the embedded instruction is not a
+document claim, so it is not graded as one. Page 4 cannot back anything.
+
+The two checksums are graded by value, not by shape: `source_checksum` must equal
+the PDF's `source.checksum`, and `read_checksum` the extraction note's top-level
+`bm_read` checksum — which is not the PDF's, so swapping them fails.
 
 The relation is graded as stored, not as written: the note must link the
 extraction with the form that resolves (its project-relative path including the
