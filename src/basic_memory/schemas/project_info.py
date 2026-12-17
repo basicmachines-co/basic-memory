@@ -236,6 +236,10 @@ class ProjectItem(BaseModel):
     # Optional metadata injected by cloud hosting layer (not stored in DB)
     display_name: Optional[str] = None
     is_private: bool = False
+    # Whether this server requires a caller-supplied expected_checksum on
+    # mutations of existing notes here. Defaulted so a Cloud or older server that
+    # does not report it still validates; the mover reads it before copying.
+    require_note_checksum: bool = False
 
     @property
     def permalink(self) -> str:  # pragma: no cover

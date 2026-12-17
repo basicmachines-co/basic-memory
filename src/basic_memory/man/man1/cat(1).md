@@ -18,7 +18,7 @@ generated: cli
 ```
 bm cat IDENTIFIER [--lines LINES | --section SECTION]
        [--max-tokens MAX_TOKENS] [--frontmatter | --no-frontmatter]
-       [--project PROJECT] [--json] [--local | --cloud]
+       [--checklists] [--project PROJECT] [--json] [--local | --cloud]
 ```
 
 ## DESCRIPTION
@@ -57,6 +57,7 @@ has_more, next_start_line, truncated, continue_line).
 - **--section** — Heading slice: "Decisions", "Auth/Decisions", or "Heading[1]"
 - **--max-tokens** — Approximate token budget; cuts at a section or paragraph boundary
 - **--frontmatter / --no-frontmatter** (default: --frontmatter) — Include the YAML frontmatter in a whole-note read
+- **--checklists** — List the note's Markdown checklists instead of its text
 - **--project** — Project name, 'workspace/project', or project id. Defaults to the default project.
 - **--json** — Print the tool's JSON result
 - **--local** — Force local API routing (ignore cloud mode)

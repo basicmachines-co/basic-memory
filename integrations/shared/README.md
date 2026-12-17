@@ -6,9 +6,9 @@ repository or another host package. Existing user schemas are never overwritten
 by package generation; setup offers missing schemas with approval.
 
 Run `uv run python scripts/sync_memory_schemas.py` after editing these sources.
-Use `--check` for a read-only drift check. The Tau package test suite checks every
-copy, so `just package-check` enforces consistency across the three hosts.
+Use `--check` for a read-only drift check. It checks every copy, so
+`uv run python scripts/sync_memory_schemas.py --check` enforces consistency across hosts.
 
-Claude Code and Tau bundle all four schemas. Codex bundles Coding Session, Task,
+Claude Code bundles all four schemas. Codex bundles Coding Session, Task,
 and Decision and retains its host-specific general `codex-session.md` schema.
 Lifecycle envelopes and optional transcripts are not knowledge schemas.

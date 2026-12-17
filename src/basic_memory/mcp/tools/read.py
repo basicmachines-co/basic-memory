@@ -14,6 +14,7 @@ from fastmcp.utilities.types import File, Image
 from mcp.types import EmbeddedResource, ImageContent
 from pydantic import Field
 
+from basic_memory.markdown.checklists import extract_checklists
 from basic_memory.markdown.line_scanning import format_line_read
 from basic_memory.markdown.note_fragments import split_heading_fragment
 from basic_memory.markdown.sections import LineRange, NoteSliceError, slice_note_content
@@ -27,7 +28,13 @@ from basic_memory.mcp.file_content import (
     UnsupportedImage,
     classify_file_response,
 )
-from basic_memory.mcp.note_reads import format_note_metadata, read_note_json_by_external_id
+from basic_memory.mcp.note_reads import (
+    ChecklistItemPayload,
+    ChecklistReadPayload,
+    format_checklist_read,
+    format_note_metadata,
+    read_note_json_by_external_id,
+)
 from basic_memory.mcp.note_targets import PathQualifier, open_project_target, resolve_note
 from basic_memory.mcp.refusals import Refusal, api_refusals, refusal
 from basic_memory.mcp.server import mcp
@@ -66,8 +73,10 @@ EndLine = Annotated[
         "`max_tokens`; line numbers count the whole file, frontmatter included. A text "
         "file such as .txt takes start_line/end_line too. "
         "`include_content=false` returns only the metadata and the checksum that "
-        "bm_write and bm_edit take as expected_checksum. Images come back as images and "
-        "other binary files as documents. A missing note is an error: find notes with "
+        "bm_write and bm_edit take as expected_checksum. `checklists_only=true` reads the "
+        "note's Markdown checklists (task lists) instead of its text. Images come back as "
+        "images and other binary files as documents. A missing note is an error: find "
+        "notes with "
         "bm_search. `output_format='json'` returns title, permalink, file_path, content, "
         "frontmatter and checksum for a note; a slice adds section, start_line, end_line, "
         "total_lines, has_more, next_start_line and next_end_line (a token-budget cut "
@@ -77,10 +86,13 @@ EndLine = Annotated[
         "returns title, file_path, content_type, content, start_line, end_line, "
         "total_lines, has_more, next_start_line and next_end_line, with no checksum. An "
         "image or document ignores output_format: it comes back as the file itself, with "
-        "file_path and checksum in the content block's _meta. An identifier may carry a "
-        "heading instead of `section`: `identifier='meetings/Weekly#Budget Discussion'`, or "
-        "`memory://main/meetings/Weekly#Budget%20Discussion`, reads that section by the same "
-        "rules, nested subsections included."
+        "file_path and checksum in the content block's _meta. checklists_only=true returns "
+        "title, permalink, file_path, checksum, section, total, completed and "
+        "checklist_items, and no note body; each item has line, depth, checked, marker, "
+        "text and headings (a whole-note read, or the section given). An identifier may "
+        "carry a heading instead of `section`: `identifier='meetings/Weekly#Budget Discussion'`, "
+        "or `memory://main/meetings/Weekly#Budget%20Discussion`, reads that section by the "
+        "same rules, nested subsections included."
     ),
     tags={"notes"},
     annotations={
@@ -121,6 +133,16 @@ async def bm_read(
         bool,
         Field(description="False returns only title, paths, checksum and updated_at."),
     ] = True,
+    checklists_only: Annotated[
+        bool,
+        Field(
+            description=(
+                "Read the note's Markdown checklists (task lists) on demand: every "
+                "checklist item with its heading path, nesting depth and 1-based line "
+                "number. Default False, so a normal read is unchanged."
+            )
+        ),
+    ] = False,
     output_format: OutputFormat = "text",
     *,
     project: ProjectParam,
@@ -189,6 +211,34 @@ async def bm_read(
             output_format=output_format,
         )
 
+    # Trigger: checklists_only asked together with an option that narrows the body a
+    #   read returns.
+    # Why: a line range or a token cut would report only the checklist items inside
+    #   the window, so total/completed would be a partial count that reads as a whole
+    #   one; include_content=false ships no body at all.
+    # Outcome: refused, so the counts are always the whole note or one whole section.
+    if checklists_only and not include_content:
+        raise refusal(
+            "INVALID_ARGUMENTS",
+            "checklists_only cannot be combined with include_content=false.",
+            try_instead="read the checklists, or read the metadata only",
+            output_format=output_format,
+        )
+    if checklists_only and line_range:
+        raise refusal(
+            "INVALID_ARGUMENTS",
+            "checklists_only cannot be combined with start_line/end_line.",
+            try_instead="drop the line range, or scope the read with section",
+            output_format=output_format,
+        )
+    if checklists_only and max_tokens is not None:
+        raise refusal(
+            "INVALID_ARGUMENTS",
+            "checklists_only cannot be combined with max_tokens.",
+            try_instead="drop max_tokens, or scope the read with section",
+            output_format=output_format,
+        )
+
     async with open_project_target(
         note_target if applies else identifier,
         project,
@@ -233,6 +283,13 @@ async def bm_read(
         #   a line range on a binary file, is refused; otherwise the file comes
         #   back whole, in the form the client can display.
         if not runtime_file_path_is_markdown_note(note.file_path):
+            if checklists_only:
+                raise refusal(
+                    "UNSUPPORTED",
+                    f"'{note.file_path}' is not a Markdown note; checklists apply to notes only.",
+                    try_instead=f"bm_read(identifier={identifier!r}, project={project!r})",
+                    output_format=output_format,
+                )
             if effective_section is not None or max_tokens is not None:
                 raise refusal(
                     "UNSUPPORTED",
@@ -279,6 +336,48 @@ async def bm_read(
             return presented.model_copy(update={"meta": meta})
 
         # --- Markdown notes ---
+        # Trigger: the caller asked for the note's checklists rather than its text.
+        # Why: a checklist read needs the body once, scoped by the same server-side
+        #   section selector every other read uses, so there is no second anchor
+        #   parser and no stored state to keep in sync.
+        # Outcome: totals and items come back and the note body never does; every
+        #   other read path below stays byte-identical and parses no Markdown.
+        if checklists_only:
+            checklist_payload = await read_note_json_by_external_id(
+                knowledge_client=knowledge_client,
+                resource_client=resource_client,
+                entity_external_id=note.external_id,
+                include_frontmatter=True,
+                section=section,
+            )
+            items = extract_checklists(
+                checklist_payload["content"], first_line=checklist_payload.get("start_line", 1)
+            )
+            checklist_items: list[ChecklistItemPayload] = [
+                {
+                    "line": item.line,
+                    "depth": item.depth,
+                    "checked": item.checked,
+                    "marker": item.marker,
+                    "text": item.text,
+                    "headings": list(item.headings),
+                }
+                for item in items
+            ]
+            checklists: ChecklistReadPayload = {
+                "title": checklist_payload["title"],
+                "permalink": checklist_payload["permalink"],
+                "file_path": checklist_payload["file_path"],
+                "checksum": checklist_payload["checksum"],
+                "section": checklist_payload.get("section"),
+                "total": len(items),
+                "completed": sum(1 for item in items if item.checked),
+                "checklist_items": checklist_items,
+            }
+            if output_format == "json":
+                return target.paths.note(dict(checklists))
+            return format_checklist_read(checklists)
+
         lines = f"{start_line or 1}-{'' if end_line is None else end_line}" if line_range else None
         payload: dict[str, Any] = dict(
             await read_note_json_by_external_id(

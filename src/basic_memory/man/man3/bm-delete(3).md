@@ -32,6 +32,13 @@ Pass `expected_checksum` (from bm_read) to delete a note only if it is still
 the revision you read. A note that does not exist is an error. A delete cannot
 be undone.
 
+When the server sets `require_note_checksum`, deleting an existing note without
+`expected_checksum`, and any directory delete, is refused with
+`CHECKSUM_REQUIRED` (HTTP 428) and nothing is removed. Read the note with
+`include_content=false`, reconcile, then retry with its checksum; delete a
+directory's notes one at a time. A non-markdown file entity has no note
+revision, so it deletes without a checksum.
+
 ## PARAMETERS
 
 - **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule. A server started with --project and --strict-project refuses a value that is not provably that project: pass the pinned name or external id. To use another project, start the server pinned to it (`bm mcp --project <that project>`) or without `--project`.

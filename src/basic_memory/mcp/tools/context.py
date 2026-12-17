@@ -70,6 +70,21 @@ def _compact_context_labels(graph: GraphContext) -> GraphContext:
     )
 
 
+def _omit_missing_summaries(payload: dict[str, Any]) -> dict[str, Any]:
+    """Drop an empty `summary` so a note without one keeps today's JSON shape.
+
+    The server sends `summary: null` for notes that have none, because a response
+    model has no per-field exclude. JSON callers here see the key only when the note
+    carries a usable summary, so an unchanged default call stays byte-identical.
+    """
+    for result in payload.get("results", []):
+        entries = [result.get("primary_result"), *result.get("related_results", [])]
+        for entry in entries:
+            if isinstance(entry, dict) and entry.get("summary") is None:
+                entry.pop("summary", None)
+    return payload
+
+
 def _format_entity_block(result: ContextResult, *, compact: bool = False) -> str:
     """Format a single context result as a markdown block.
 
@@ -84,6 +99,8 @@ def _format_entity_block(result: ContextResult, *, compact: bool = False) -> str
     if primary.permalink:
         lines.append(f"permalink: {primary.permalink}")
     lines.append(f"path: {primary.file_path}")
+    if isinstance(primary, EntitySummary) and primary.summary:
+        lines.append(f"summary: {primary.summary}")
     # RelationSummary has no content field; Entity/Observation do
     if not compact and not isinstance(primary, RelationSummary) and primary.content:
         lines.append("")
@@ -129,7 +146,10 @@ def _format_entity_block(result: ContextResult, *, compact: bool = False) -> str
         lines.append("")
         lines.append("### Related")
         for item in related_entities:
-            lines.append(f"- [[{item.title}]] ({item.file_path})")
+            line = f"- [[{item.title}]] ({item.file_path})"
+            if isinstance(item, EntitySummary) and item.summary:
+                line += f" — summary: {item.summary}"
+            lines.append(line)
 
     return "\n".join(lines)
 
@@ -198,7 +218,9 @@ def _format_context_markdown(graph: GraphContext, project: str, *, compact: bool
         "path, permalink, memory:// URL, or a pattern such as 'specs/*'. `since` limits "
         "related results to recent changes; all_time removes the time filter. "
         "`compact` returns the graph without note "
-        "bodies; read chosen notes with bm_read. When `relations_pending` is true, a "
+        "bodies; read chosen notes with bm_read. `include_summaries=True` adds each note's "
+        "author-written `summary` from its frontmatter, which may be stale: read the note "
+        "before relying on it. When `relations_pending` is true, a "
         "link that names a returned note has been written but not resolved yet: a "
         "missing backlink is not proof the note has none. Retry shortly instead of "
         "concluding or sleeping. `output_format='json'`, the default, returns results (each "
@@ -244,6 +266,16 @@ async def bm_context(
     ] = 10,
     compact: Annotated[
         bool, Field(description="Omit note bodies and observations; keep the graph shape.")
+    ] = False,
+    include_summaries: Annotated[
+        bool,
+        Field(
+            description=(
+                "Add each note's author-written frontmatter `summary` when it is a "
+                "nonblank string. A summary may be stale; read the note before relying "
+                "on it."
+            )
+        ),
     ] = False,
     page: Page = 1,
     # The context API pages at most 50 primary results, below the shared limit of 100.
@@ -297,6 +329,7 @@ async def bm_context(
             # Compact discovery never shows observations, so the server skips loading
             # them, which is the costly part of shaping the graph (#1571).
             include_observations=not compact,
+            include_summaries=include_summaries,
         )
 
     # Paths come back in the spelling the caller used to reach the project, so any
@@ -315,6 +348,7 @@ async def bm_context(
                 "all_time": all_time or None,
                 "max_related": max_related,
                 "compact": compact or None,
+                "include_summaries": include_summaries or None,
                 "output_format": output_format,
                 "project": project,
             },
@@ -325,15 +359,17 @@ async def bm_context(
     if compact:
         # The server returned no observations, so the list is dropped rather than
         # shown empty; bodies are left for an explicit bm_read.
-        return graph.model_dump(
-            exclude={
-                "results": {
-                    "__all__": {
-                        "primary_result": {"content"},
-                        "observations": True,
-                        "related_results": {"__all__": {"content"}},
+        return _omit_missing_summaries(
+            graph.model_dump(
+                exclude={
+                    "results": {
+                        "__all__": {
+                            "primary_result": {"content"},
+                            "observations": True,
+                            "related_results": {"__all__": {"content"}},
+                        }
                     }
                 }
-            }
+            )
         )
-    return graph.model_dump()
+    return _omit_missing_summaries(graph.model_dump())

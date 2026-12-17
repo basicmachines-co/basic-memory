@@ -19,7 +19,6 @@ test("parseConfig applies safe defaults", () => {
     autoRecall: true,
     autoCapture: true,
     captureMinChars: 80,
-    mcpServerName: "basic-memory",
     useHookFlow: true,
     debug: false,
   });
@@ -27,7 +26,7 @@ test("parseConfig applies safe defaults", () => {
 
 test("parseConfig accepts snake_case aliases and strict unknown keys", () => {
   const cfg = parseConfig({
-    transport: "mcp",
+    transport: "cli",
     bm_path: "/tmp/bm",
     bm_command: ["uv", "run", "basic-memory"],
     project_id: "123",
@@ -36,11 +35,10 @@ test("parseConfig accepts snake_case aliases and strict unknown keys", () => {
     auto_recall: true,
     auto_capture: true,
     capture_min_chars: 12,
-    mcp_server_name: "memory",
     use_hook_flow: false,
   });
 
-  assert.equal(cfg.transport, "mcp");
+  assert.equal(cfg.transport, "cli");
   assert.equal(cfg.bmPath, "/tmp/bm");
   assert.deepEqual(cfg.bmCommand, ["uv", "run", "basic-memory"]);
   assert.equal(cfg.projectId, "123");
@@ -49,7 +47,6 @@ test("parseConfig accepts snake_case aliases and strict unknown keys", () => {
   assert.equal(cfg.autoRecall, true);
   assert.equal(cfg.autoCapture, true);
   assert.equal(cfg.captureMinChars, 12);
-  assert.equal(cfg.mcpServerName, "memory");
   assert.equal(cfg.useHookFlow, false);
   assert.throws(() => parseConfig({ nope: true }), /unknown keys: nope/);
 });
@@ -80,7 +77,7 @@ test("bmCommand overrides bmPath when invoking the CLI", () => {
 test("parseConfig rejects invalid known values", () => {
   assert.throws(
     () => parseConfig({ transport: "mpc" }),
-    /transport must be "cli" or "mcp"/,
+    /transport must be "cli"/,
   );
   assert.throws(() => parseConfig({ project: 123 }), /project must be a non-empty string/);
   assert.throws(() => parseConfig({ bmCommand: [] }), /bmCommand must be a non-empty string array/);
@@ -91,4 +88,32 @@ test("parseConfig rejects invalid known values", () => {
     /captureMinChars must be a non-negative number/,
   );
   assert.throws(() => parseConfig([]), /must be a JSON object/);
+});
+
+test("parseConfig rejects the retired MCP transport with migration guidance", () => {
+  assert.throws(
+    () => parseConfig({ transport: "mcp" }),
+    (error: Error) => /pi-mcp-adapter/.test(error.message)
+      && /pi mcp add/.test(error.message)
+      && /remove/.test(error.message),
+  );
+});
+
+test("a legacy adapter config reports the migration path, not an unknown key", () => {
+  for (const key of ["mcpServerName", "mcp_server_name"]) {
+    assert.throws(
+      () => parseConfig({ transport: "mcp", [key]: "basic-memory", project: "research" }),
+      (error: Error) => {
+        assert.doesNotMatch(error.message, /unknown keys/);
+        return /pi-mcp-adapter/.test(error.message);
+      },
+    );
+  }
+});
+
+test("an omitted transport parses exactly like transport cli", () => {
+  assert.deepEqual(
+    parseConfig({ project: "research" }),
+    parseConfig({ transport: "cli", project: "research" }),
+  );
 });

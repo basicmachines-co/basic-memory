@@ -12,13 +12,15 @@ Key improvements:
 
 from contextlib import AbstractAsyncContextManager, nullcontext
 import os
-from typing import Literal, Optional
+from typing import Literal, Optional, assert_never
 
 from fastapi import APIRouter, HTTPException, Body, Query, Path
+import logfire
 from loguru import logger
 
 from basic_memory import db
 from basic_memory.deps import (
+    AppConfigDep,
     ProjectServiceDep,
     ProjectRepositoryDep,
     ProjectConfigV2ExternalDep,
@@ -59,11 +61,14 @@ from basic_memory.schemas.project_info import (
 )
 from basic_memory.schemas.v2 import (
     CursorAheadOfHeadResponse,
+    LegacyProjectLookup,
     ProjectChange,
     ProjectChangesResponse,
     ProjectIndexResponse,
+    ProjectLookupKind,
     ProjectResolveRequest,
     ProjectResolveResponse,
+    TypedProjectLookup,
 )
 from basic_memory.utils import normalize_project_path, generate_permalink
 
@@ -154,6 +159,36 @@ async def _resolve_project_identifier(
     return None, resolution_method
 
 
+async def _resolve_typed_project(
+    session: SessionDep,
+    project_repository: ProjectRepository,
+    *,
+    kind: ProjectLookupKind,
+    value: str,
+) -> Project | None:
+    """Look a project up by exactly the kind the caller named.
+
+    Trigger: the request says which identifier kind its value carries.
+    Why: a typed value is the caller's exact identifier, so trying another kind
+      would answer with a different project than the one asked for — a
+      UUID-shaped value stays a value of the kind named. The name kind matches
+      the whole name case-insensitively, with ``%`` and ``_`` read as name
+      characters rather than LIKE wildcards, so a typed value can match at most
+      one project and a typed miss stays a miss.
+    Outcome: one repository lookup; a value that does not match that kind is a
+      miss, with no fallback, normalisation or ``/`` splitting.
+    """
+    match kind:
+        case "external_id":
+            return await project_repository.get_by_external_id(session, value)
+        case "permalink":
+            return await project_repository.get_by_permalink(session, value)
+        case "name":
+            return await project_repository.get_by_name_case_insensitive_literal(session, value)
+        case _ as unreachable:  # pragma: no cover - ProjectLookupKind is closed
+            assert_never(unreachable)
+
+
 def _is_configured_default(project: Project | ProjectItem, default_project: str | None) -> bool:
     """Whether this project is the locally configured default.
 
@@ -170,6 +205,7 @@ def _is_configured_default(project: Project | ProjectItem, default_project: str 
 @router.get("/", response_model=ProjectList)
 async def list_projects(
     project_service: ProjectServiceDep,
+    app_config: AppConfigDep,
 ) -> ProjectList:
     """List all configured projects.
 
@@ -188,6 +224,7 @@ async def list_projects(
             name=project.name,
             path=normalize_project_path(project.path),
             is_default=_is_configured_default(project, default_project),
+            require_note_checksum=app_config.require_note_checksum,
         )
         for project in projects
     ]
@@ -527,6 +564,21 @@ async def list_project_changes(
     )
 
 
+# Trigger: #1266 needs evidence of who still sends the legacy body before it can
+# be retired.
+# Why: the labels are the two fixed request forms plus the three fixed lookup
+#   kinds, never the value or identifier (user-chosen names and paths); and an
+#   answer replayed by ReadCacheRoute is served before this route runs, so this
+#   counter sees only resolves that reach it — read_cache.lookups still sees the
+#   total traffic.
+# Outcome: a small fixed-label count of legacy versus typed resolves.
+_project_resolve_requests = logfire.metric_counter(
+    "project_resolve.requests",
+    unit="1",
+    description="Project resolve requests by request form and lookup kind",
+)
+
+
 # QUERY only: resolution is a safe, cacheable read with a body (RFC 9110 draft), so
 # it is cached like note resolve. Every cloud-mode tool call starts here. Hosts that
 # still receive released clients' POST rewrite it to QUERY. OpenAPI cannot describe
@@ -551,26 +603,31 @@ async def resolve_project_identifier(
     project_repository: ProjectRepositoryDep,
     project_service: ProjectServiceDep,
 ) -> ProjectResolveResponse:
-    """Resolve a project identifier (name, permalink, or external_id) to project info.
+    """Resolve a project to its project info, by inferred or explicit kind.
 
-    This endpoint provides efficient lookup of projects by various identifiers
-    without needing to fetch the entire project list. Supports:
-    - External ID (UUID string) - preferred stable identifier
-    - Permalink
-    - Case-insensitive name matching
+    Two request bodies, never mixed:
+
+    - Legacy ``{"identifier": "..."}``: the server tries external id, then
+      permalink, then case-insensitive name, then the project segment of a
+      ``workspace/project`` form.
+    - Typed ``{"kind": "external_id"|"permalink"|"name", "value": "..."}``: only
+      the named kind is looked up, and ``resolution_method`` reports it.
 
     Args:
-        data: Request containing the identifier to resolve
+        data: Request naming the identifier to resolve
 
     Returns:
         Project information including the external_id (UUID)
 
     Raises:
-        HTTPException: 404 if project not found
+        HTTPException: 404 if project not found, 422 for a mixed or partial body
 
     Example:
         QUERY /v2/projects/resolve
         {"identifier": "my-project"}
+
+        QUERY /v2/projects/resolve
+        {"kind": "name", "value": "my-project"}
 
         Returns:
         {
@@ -584,16 +641,33 @@ async def resolve_project_identifier(
             "resolution_method": "name"
         }
     """
-    logger.debug("API v2 request: resolve_project_identifier for {!r}", data.identifier)
+    lookup = data.lookup()
+    logger.debug("API v2 request: resolve_project_identifier for {!r}", lookup.value)
 
-    project, resolution_method = await _resolve_project_identifier(
-        session,
-        project_repository,
-        data.identifier,
-    )
+    resolution_method: ProjectLookupKind
+    match lookup:
+        # Counted before the lookup so a miss is counted too.
+        case LegacyProjectLookup(value=identifier):
+            _project_resolve_requests.add(1, {"form": "legacy", "kind": "none"})
+            project, resolution_method = await _resolve_project_identifier(
+                session,
+                project_repository,
+                identifier,
+            )
+        case TypedProjectLookup(kind=kind, value=value):
+            _project_resolve_requests.add(1, {"form": "typed", "kind": kind})
+            resolution_method = kind
+            project = await _resolve_typed_project(
+                session,
+                project_repository,
+                kind=kind,
+                value=value,
+            )
+        case _ as unreachable:  # pragma: no cover - ProjectLookup is closed
+            assert_never(unreachable)
 
     if not project:
-        detail = f"Project not found: '{data.identifier}'"
+        detail = f"Project not found: '{lookup.value}'"
         # Trigger: resolution missed and the projects table is empty.
         # Why: a fresh install bootstraps config.json's default project before any
         #      reconciliation has created database rows (the one-shot CLI never runs
@@ -632,6 +706,7 @@ async def get_project_by_id(
     session: SessionDep,
     project_repository: ProjectRepositoryDep,
     project_service: ProjectServiceDep,
+    app_config: AppConfigDep,
     project_id: str = Path(..., description="Project external ID (UUID)"),
 ) -> ProjectItem:
     """Get project by its external ID (UUID).
@@ -668,6 +743,7 @@ async def get_project_by_id(
         name=project.name,
         path=normalize_project_path(project.path),
         is_default=_is_configured_default(project, default_project),
+        require_note_checksum=app_config.require_note_checksum,
     )
 
 

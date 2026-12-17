@@ -1,9 +1,11 @@
 > Pi package reference only.
 > These canonical Basic Memory instructions may mention direct MCP tools such as
 > `bm_read`, `bm_write`, `bm_search`, or `bm_context`.
-> In Pi CLI mode, use the active `basic-memory-pi` skill with `bm_recall` and
-> `bm_capture` instead. In Pi MCP mode, only use direct Basic Memory tool names
-> if the MCP adapter exposes them in the current runtime.
+> In Pi, those names come from Pi's native MCP connection, added with
+> `pi mcp add ...` and used through `/mcp`; use them when that connection
+> exposes them.
+> The package's own `bm_recall` and `bm_capture` tools and its lifecycle hooks
+> always run the `bm` CLI; the active `basic-memory-pi` skill covers that surface.
 
 ---
 name: memory-capture
@@ -99,6 +101,7 @@ If the user explicitly asks for a separate note (e.g., "capture this as a new no
 title: <descriptive title for the thread>
 type: note
 thread_id: <thread-id, if your agent exposes one>
+summary: <one factual sentence about where the thread landed>
 tags:
 - relevant
 - tags
@@ -293,3 +296,7 @@ Notice that:
 4. **Always run the same-thread lookup** before deciding to create or update.
 5. **Use observations for the structured layer.** Decisions, insights, tradeoffs go in `## Observations` so they're searchable.
 6. **Link relations liberally.** Notes the user might want to reach from this one.
+7. **Write a `summary` when the captured note is substantial.** One factual sentence in the
+   frontmatter lets a later `bm_context(compact=True, include_summaries=True)` scan pick the
+   checkpoint without reading it. On re-capture keep it current, and preserve any summary the
+   user wrote rather than replacing it with your own phrasing.

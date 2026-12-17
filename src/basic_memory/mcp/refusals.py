@@ -24,6 +24,8 @@ type RefusalCode = Literal[
     "AMBIGUOUS",
     "ALREADY_EXISTS",
     "REVISION_CONFLICT",
+    # The server requires a caller-supplied expected_checksum for this change.
+    "CHECKSUM_REQUIRED",
     "INVALID_ARGUMENTS",
     "OUTSIDE_PROJECT",
     "LOCKED",
@@ -101,6 +103,7 @@ _STATUS_REFUSALS: dict[int, RefusalCode] = {
     415: "UNSUPPORTED",
     422: "INVALID_ARGUMENTS",
     423: "LOCKED",
+    428: "CHECKSUM_REQUIRED",
 }
 
 
@@ -255,6 +258,31 @@ def note_change_failure(
             unchanged=unchanged,
             output_format=output_format,
             project=project,
+        )
+    # Trigger: the server requires a caller-supplied revision pin and this call
+    #   carried none, so nothing was written.
+    # Why: the way forward is to read the revision and reconcile before retrying.
+    #   The tool must not read that checksum itself and hand it on, which would
+    #   turn the policy into a no-op.
+    # Outcome: a refusal naming the read that produces the pin to retry with.
+    if refused.code == "CHECKSUM_REQUIRED":
+        scope = f", project={project!r}" if project is not None else ""
+        match subject:
+            case "note":
+                try_instead = (
+                    f"bm_read(identifier={address!r}{scope}, include_content=false), "
+                    "reconcile, then retry with expected_checksum=<that checksum>"
+                )
+            case "directory":
+                try_instead = (
+                    f"bm_list(path={address!r}{scope}) to see the notes, then change "
+                    "each one with expected_checksum=<the checksum you read>"
+                )
+        return refusal(
+            "CHECKSUM_REQUIRED",
+            refused.with_outcome(unchanged),
+            try_instead=try_instead,
+            output_format=output_format,
         )
     if occupied is not None and refused.code == "REVISION_CONFLICT":
         return refusal(
