@@ -8,9 +8,13 @@ them (issue #1242). A *task note* — a note of a structured type carrying
 `status` and `steps` — is a different thing entirely.
 
 The scan reuses the plain markdown-it token stream `sections.py` already uses,
-so fenced and indented code blocks never yield items, and the marker rule is the
-one `plugins.is_task_marker` applies to observations: no line is ever both an
-observation and a checklist item.
+so fenced and indented code blocks never yield items. It shares the marker rule
+`plugins.is_task_marker` applies to observations, so a bracket marker never
+mints an observation category: `- [decision] x` stays an observation while
+`- [X] ship it` reads as a checklist item instead of a junk category. That is
+the whole of the agreement — a checklist line that also carries a hashtag
+(`- [X] ship it #release`) still reaches the observation rule's tag path, and
+changing that is an observation-parser change, out of scope here.
 """
 
 from __future__ import annotations

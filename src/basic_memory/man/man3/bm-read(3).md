@@ -134,16 +134,18 @@ bm_read(identifier="plans/launch-plan.md", start_line=1, end_line=4, project="de
 #   2: title: launch-plan
 #   ...
 
-bm_read(identifier="plans/launch-plan.md", checklists_only=True,
+bm_read(identifier="plans/release-checklist.md", checklists_only=True,
         output_format="json", project="demo")
-# → {"title": "launch-plan", "permalink": "demo/plans/launch-plan",
-#    "file_path": "plans/launch-plan.md", "checksum": "13e0d14c…",
-#    "section": null, "total": 2, "completed": 1,
+# → {"title": "Release Checklist", "permalink": "demo/plans/release-checklist",
+#    "file_path": "plans/Release Checklist.md", "checksum": "aa0a12e4…",
+#    "section": null, "total": 3, "completed": 1,
 #    "checklist_items": [
-#      {"line": 17, "depth": 1, "checked": false, "marker": " ",
-#       "text": "write the migration", "headings": ["Launch Plan", "Steps"]},
-#      {"line": 18, "depth": 2, "checked": true, "marker": "x",
-#       "text": "run it on staging", "headings": ["Launch Plan", "Steps"]}]}
+#      {"line": 11, "depth": 1, "checked": false, "marker": " ",
+#       "text": "write the migration", "headings": ["Release Checklist", "Steps"]},
+#      {"line": 12, "depth": 2, "checked": true, "marker": "x",
+#       "text": "run it on staging", "headings": ["Release Checklist", "Steps"]},
+#      {"line": 13, "depth": 1, "checked": false, "marker": "-",
+#       "text": "announce later", "headings": ["Release Checklist", "Steps"]}]}
 
 bm_read(identifier="plans/missing.md", project="demo")
 # → error: NOT_FOUND: No note matches 'plans/missing.md' in project 'demo'.

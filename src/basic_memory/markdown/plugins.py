@@ -36,8 +36,9 @@ def is_task_marker(category: str) -> bool:
     bracket shape and would otherwise mint junk one-character categories (#1241).
     Single-character alphanumeric categories other than x/X keep parsing as today.
 
-    `markdown/checklists.py` reads the same rule, so a task-marker line is never
-    both a checklist item and an observation.
+    `markdown/checklists.py` reads the same rule, so a bracket marker never mints
+    an observation category. It does not stop a checklist line that also carries a
+    hashtag (`- [X] ship it #release`) from reaching this rule's tag path.
     """
     if len(category) != 1:
         return False
