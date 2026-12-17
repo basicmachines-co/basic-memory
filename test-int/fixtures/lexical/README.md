@@ -57,3 +57,24 @@ The last six locales already returned pricing hits. At 80% Thai and Burmese join
 them. At 80% and 70% the Japanese chat query ranks the search lesson first. The 85% row
 is a regression reference selected on this fixture. Validate on held-out queries,
 longer notes, near misses and larger indexes before considering a production threshold.
+
+## Ordered phrase retry for #2395
+
+The table above preserves the original experiment. The executable baseline now
+includes the API retry. On SQLite and PostgreSQL it ranks 30/36 topic prompts first
+(MRR@5 .833), leaves six empty and adds no wrong first answers or pricing hits.
+All 36 exact titles remain first. Japanese and Simplified Chinese reach 1/3 each,
+Traditional Chinese 2/3, Thai and Khmer 3/3 each. The other locales are unchanged.
+The overlap columns printed by pytest experiment on whatever misses remain.
+
+After a plain text miss, both API routes can try an unspaced phrase of 8–32 units.
+A small list of common “how to” forms can be stripped at the edges. A candidate
+must contain the rest in order in the title or the first 4,000 characters of the
+indexed snippet. One insertion of up to 16 characters is allowed inside the phrase.
+This is lexical matching. An insertion may change meaning, including negation.
+The top 20 candidates are a recall limit, especially for common terms. Strict hits
+anywhere in the index keep their normal ranking and bypass the retry.
+
+The separate examples exercise the three Japanese queries on synthetic notes,
+five additional queries with five negative controls, scoped paging and a long
+note competing with 24 short distractors. None uses private customer content.
