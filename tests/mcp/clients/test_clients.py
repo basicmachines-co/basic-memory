@@ -497,6 +497,20 @@ class TestResourceClient:
         assert result.text == "# Note content"
 
 
+def _project_resolve_body(resolution_method: str = "name") -> dict[str, object]:
+    """A ProjectResolveResponse body as the API sends it."""
+    return {
+        "external_id": "project-uuid-123",
+        "project_id": 1,
+        "name": "test-project",
+        "permalink": "test-project",
+        "path": "/path/to/project",
+        "is_active": True,
+        "is_default": False,
+        "resolution_method": resolution_method,
+    }
+
+
 class TestProjectClient:
     """Tests for ProjectClient."""
 
@@ -530,6 +544,48 @@ class TestProjectClient:
         assert len(result.projects) == 1
         assert result.projects[0].name == "test-project"
         assert result.default_project == "test-project"
+
+    @pytest.mark.asyncio
+    async def test_resolve_project_sends_only_the_legacy_body(self, monkeypatch):
+        """Released servers know only {"identifier": ...}, so it stays the default."""
+
+        mock_response = MagicMock()
+        mock_response.json.return_value = _project_resolve_body()
+        seen: list[dict[str, object]] = []
+
+        async def mock_call_query(client, url, **kwargs):
+            assert url == "/v2/projects/resolve"
+            seen.append(kwargs["json"])
+            return mock_response
+
+        monkeypatch.setattr("basic_memory.mcp.api_calls.call_query", mock_call_query)
+
+        result = await ProjectClient(MagicMock()).resolve_project("x")
+
+        assert seen == [{"identifier": "x"}]
+        assert result.external_id == "project-uuid-123"
+        assert result.resolution_method == "name"
+
+    @pytest.mark.asyncio
+    async def test_resolve_project_by_kind_sends_the_typed_body(self, monkeypatch):
+        """A caller that knows the kind sends only that kind and value."""
+
+        mock_response = MagicMock()
+        mock_response.json.return_value = _project_resolve_body(resolution_method="permalink")
+        seen: list[dict[str, object]] = []
+
+        async def mock_call_query(client, url, **kwargs):
+            assert url == "/v2/projects/resolve"
+            seen.append(kwargs["json"])
+            return mock_response
+
+        monkeypatch.setattr("basic_memory.mcp.api_calls.call_query", mock_call_query)
+
+        result = await ProjectClient(MagicMock()).resolve_project_by_kind("permalink", "x")
+
+        assert seen == [{"kind": "permalink", "value": "x"}]
+        assert result.external_id == "project-uuid-123"
+        assert result.resolution_method == "permalink"
 
 
 @pytest.mark.asyncio

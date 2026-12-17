@@ -1,5 +1,6 @@
 """V2 entity and project schemas with ID-first design."""
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Annotated, Dict, List, Literal, Optional
 
@@ -364,20 +365,87 @@ class EntityResponseV2(BaseModel):
         return self
 
 
-class ProjectResolveRequest(BaseModel):
-    """Request to resolve a project identifier to a project ID.
+type ProjectLookupKind = Literal["external_id", "permalink", "name"]
 
-    Supports resolution of:
-    - Project names (e.g., "my-project")
-    - Permalinks (e.g., "my-project")
+
+@dataclass(frozen=True, slots=True)
+class LegacyProjectLookup:
+    """A bare identifier whose kind the server infers, in its documented order."""
+
+    value: str
+
+
+@dataclass(frozen=True, slots=True)
+class TypedProjectLookup:
+    """An identifier whose kind the caller states, so exactly one lookup runs."""
+
+    kind: ProjectLookupKind
+    value: str
+
+
+type ProjectLookup = LegacyProjectLookup | TypedProjectLookup
+
+
+class ProjectResolveRequest(BaseModel):
+    """The one project lookup a resolve request asks for.
+
+    Two forms, never mixed:
+
+    - Legacy ``{"identifier": "..."}``: the server tries external id, then
+      permalink, then case-insensitive name, then a ``workspace/project`` project
+      segment.
+    - Typed ``{"kind": "external_id"|"permalink"|"name", "value": "..."}``: one
+      lookup of the named kind and nothing else.
+
+    ``extra="forbid"`` rejects typed keys smuggled into a legacy body, and the
+    validator rejects a legacy key beside a typed one. The three fields stay
+    separate: the read cache keys an entry by the validated body, so collapsing
+    them into one string would let a legacy or differently-kinded lookup read the
+    same entry.
     """
 
-    identifier: str = Field(
-        ...,
-        description="Project identifier to resolve (name or permalink)",
+    model_config = ConfigDict(extra="forbid")
+
+    identifier: str | None = Field(
+        None,
+        description="Legacy project identifier to resolve (external id, permalink, or name)",
         min_length=1,
         max_length=255,
     )
+    kind: ProjectLookupKind | None = Field(
+        None,
+        description="Kind of identifier carried in `value`",
+    )
+    value: str | None = Field(
+        None,
+        description="Identifier to look up as `kind`",
+        min_length=1,
+        max_length=255,
+    )
+
+    @model_validator(mode="after")
+    def _one_lookup_form(self) -> "ProjectResolveRequest":
+        typed_present = self.kind is not None or self.value is not None
+        if self.identifier is not None and typed_present:
+            raise ValueError(
+                "Send either {'identifier': ...} or {'kind': ..., 'value': ...}, not both"
+            )
+        if self.identifier is not None:
+            return self
+        if self.kind is not None and self.value is not None:
+            return self
+        raise ValueError(
+            "A project resolve request needs {'identifier': ...} or "
+            "{'kind': 'external_id'|'permalink'|'name', 'value': ...}"
+        )
+
+    def lookup(self) -> ProjectLookup:
+        """Parse the validated boundary shape into the one lookup it asks for."""
+        if self.identifier is not None:
+            return LegacyProjectLookup(self.identifier)
+        # The validator above already rejected a partial typed body.
+        assert self.kind is not None and self.value is not None
+        return TypedProjectLookup(self.kind, self.value)
 
 
 class ProjectResolveResponse(BaseModel):
@@ -393,6 +461,4 @@ class ProjectResolveResponse(BaseModel):
     path: str = Field(..., description="Project file path")
     is_active: bool = Field(..., description="Whether the project is active")
     is_default: bool = Field(..., description="Whether the project is the default")
-    resolution_method: Literal["external_id", "name", "permalink"] = Field(
-        ..., description="How the identifier was resolved"
-    )
+    resolution_method: ProjectLookupKind = Field(..., description="How the identifier was resolved")
