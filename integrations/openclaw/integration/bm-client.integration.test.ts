@@ -472,11 +472,120 @@ if (!RUN_INTEGRATION) {
       expect(inferred).not.toContain('"note_type"')
       expect(inferred).not.toContain("undefined")
 
+      // Core sends `percentage` as count/total, a 0..1 ratio. Ada carries a
+      // name and Bob does not, so the rendered text must say 50%, not 1%.
+      const rawInfer = await client.schemaInfer("contact")
+      const nameField = rawInfer.field_frequencies.find(
+        (field) => field.name === "name",
+      )
+      expect(nameField?.count).toBe(1)
+      expect(nameField?.total).toBe(2)
+      expect(nameField?.percentage).toBe(0.5)
+      expect(inferred).toContain(", 1/2 (50%)")
+
       const drift = await text("bm_schema_diff", { note_type: "contact" })
       expect(drift).toContain("**Type:** contact")
       expect(drift).toContain("**Schema found:** yes")
       expect(drift).toContain("fax")
       expect(drift).not.toContain('"note_type"')
+      expect(drift).not.toContain("undefined")
+
+      // `fax` is declared and absent from every note, so the server hardcodes
+      // its ratio to 0.0 and the dropped-field row reads 0%.
+      const rawDiff = await client.schemaDiff("contact")
+      const faxField = rawDiff.dropped_fields.find(
+        (field) => field.name === "fax",
+      )
+      expect(faxField?.count).toBe(0)
+      expect(faxField?.percentage).toBe(0)
+      expect(drift).toContain(", 0/2 (0%)")
+    })
+
+    // The unit fixtures hand Core's ratio a value; this checks the ratio the
+    // real server sends at 1.0 and 0.8, in both schema reports.
+    it("renders the real field ratios of both schema reports", async () => {
+      const { client } = getHarness()
+      const tools = new Map<
+        string,
+        (
+          id: string,
+          params: Record<string, unknown>,
+        ) => Promise<{ content: Array<{ text: string }> }>
+      >()
+      const api = {
+        registerTool: (tool: { name: string; execute: any }) => {
+          tools.set(tool.name, tool.execute)
+        },
+      } as unknown as OpenClawPluginApi
+      registerBmTools(api, client)
+      const text = async (name: string, params: Record<string, unknown>) => {
+        const execute = tools.get(name)
+        if (!execute) throw new Error(`tool ${name} was not registered`)
+        return (await execute("integration", params)).content[0].text
+      }
+
+      // A fresh type keeps this off the contact fixtures the test above counts.
+      await client.writeNote(
+        "Perccheck",
+        "# Perccheck",
+        "schema",
+        undefined,
+        false,
+        {
+          noteType: "schema",
+          metadata: {
+            entity: "perccheck",
+            version: 1,
+            schema: { name: "string, full name", fax: "string, legacy" },
+            // Warn mode: the absent `fax` is a warning, so the writes land.
+            settings: { validation: "warn" },
+          },
+        },
+      )
+      for (let index = 1; index <= 5; index += 1) {
+        // Four of five notes carry an owner, and every one carries a name.
+        const owner = index === 5 ? "" : `\n\n- [owner] Owner ${index}`
+        await client.writeNote(
+          `Perccheck ${index}`,
+          `# Perccheck ${index}\n\n- [name] Name ${index}${owner}`,
+          "percchecks",
+          undefined,
+          false,
+          { noteType: "perccheck" },
+        )
+      }
+
+      const rawInfer = await client.schemaInfer("perccheck")
+      const nameField = rawInfer.field_frequencies.find(
+        (field) => field.name === "name",
+      )
+      const ownerField = rawInfer.field_frequencies.find(
+        (field) => field.name === "owner",
+      )
+      expect(nameField?.count).toBe(5)
+      expect(nameField?.total).toBe(5)
+      expect(nameField?.percentage).toBe(1)
+      expect(ownerField?.count).toBe(4)
+      expect(ownerField?.percentage).toBe(0.8)
+
+      const inferred = await text("bm_schema_infer", { note_type: "perccheck" })
+      expect(inferred).toContain(", 5/5 (100%)")
+      expect(inferred).toContain(", 4/5 (80%)")
+      expect(inferred).not.toContain("undefined")
+
+      const rawDiff = await client.schemaDiff("perccheck")
+      const faxField = rawDiff.dropped_fields.find(
+        (field) => field.name === "fax",
+      )
+      const newOwnerField = rawDiff.new_fields.find(
+        (field) => field.name === "owner",
+      )
+      expect(faxField?.percentage).toBe(0)
+      expect(newOwnerField?.percentage).toBe(0.8)
+
+      const drift = await text("bm_schema_diff", { note_type: "perccheck" })
+      expect(drift).toContain(", 0/5 (0%)")
+      expect(drift).toContain(", 4/5 (80%)")
       expect(drift).not.toContain("undefined")
     })
 

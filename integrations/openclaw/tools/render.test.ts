@@ -431,7 +431,7 @@ describe("note tools", () => {
           source: "observation",
           count: 2,
           total: 2,
-          percentage: 100,
+          percentage: 1,
         },
       ],
       excluded: ["fax"],
@@ -454,7 +454,7 @@ describe("note tools", () => {
           source: "observation",
           count: 2,
           total: 2,
-          percentage: 100,
+          percentage: 1,
         },
       ],
       dropped_fields: [],
@@ -472,6 +472,83 @@ describe("note tools", () => {
         error: "no schema for that type",
       }),
     ).toBe("no schema for that type")
+  })
+
+  it("scales the server's 0..1 field ratio to a percentage", () => {
+    // Core sends count / total as a 0..1 ratio (picoschema/inference.py), so a
+    // half-present field used to render as "1%" and a universal one as "1%".
+    const inferred = renderBmToolResult("bm_schema_infer", {
+      note_type: "contact",
+      notes_analyzed: 5,
+      field_frequencies: [
+        {
+          name: "name",
+          source: "observation",
+          count: 5,
+          total: 5,
+          percentage: 1,
+        },
+        {
+          name: "owner",
+          source: "observation",
+          count: 4,
+          total: 5,
+          percentage: 0.8,
+        },
+        {
+          name: "fax",
+          source: "observation",
+          count: 0,
+          total: 5,
+          percentage: 0,
+        },
+      ],
+    })
+    expect(inferred).toContain("  - name [observation], 5/5 (100%)")
+    expect(inferred).toContain("  - owner [observation], 4/5 (80%)")
+    expect(inferred).toContain("  - fax [observation], 0/5 (0%)")
+
+    const drift = renderBmToolResult("bm_schema_diff", {
+      note_type: "contact",
+      schema_found: true,
+      notes_compared: 5,
+      new_fields: [
+        {
+          name: "owner",
+          source: "observation",
+          count: 4,
+          total: 5,
+          percentage: 0.8,
+        },
+      ],
+      dropped_fields: [
+        {
+          name: "fax",
+          source: "observation",
+          count: 0,
+          total: 5,
+          percentage: 0,
+        },
+      ],
+      cardinality_changes: [],
+    })
+    expect(drift).toContain("  - owner [observation], 4/5 (80%)")
+    expect(drift).toContain("  - fax [observation], 0/5 (0%)")
+
+    const half = renderBmToolResult("bm_schema_infer", {
+      note_type: "contact",
+      field_frequencies: [
+        {
+          name: "name",
+          source: "observation",
+          count: 1,
+          total: 2,
+          percentage: 0.5,
+        },
+      ],
+    })
+    expect(half).toContain("  - name [observation], 1/2 (50%)")
+    expect(half).not.toContain("(1%)")
   })
 
   it("falls back to json for tools without curated text", () => {

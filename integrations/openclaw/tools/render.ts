@@ -593,9 +593,10 @@ function driftFields(rows: Record<string, unknown>[] | null): string {
       const source = asString(row.source)
       const count = typeof row.count === "number" ? row.count : null
       const total = typeof row.total === "number" ? row.total : null
+      // Core sends a 0..1 ratio (picoschema inference), so scale before rounding.
       const percentage =
         typeof row.percentage === "number"
-          ? ` (${row.percentage.toFixed(0)}%)`
+          ? ` (${(row.percentage * 100).toFixed(0)}%)`
           : ""
       const seen = count !== null && total !== null ? `, ${count}/${total}` : ""
       return `  - ${name}${source ? ` [${source}]` : ""}${seen}${percentage}`

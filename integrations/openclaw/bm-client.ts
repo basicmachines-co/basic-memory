@@ -243,7 +243,7 @@ export interface SchemaInferResult {
   notes_analyzed: number
   field_frequencies: Array<{
     name: string
-    percentage: number
+    percentage: number // 0..1 ratio, not a 0..100 percentage
     count: number
     total: number
     source: string
@@ -262,7 +262,7 @@ export interface SchemaDriftField {
   source: string
   count: number
   total: number
-  percentage: number
+  percentage: number // 0..1 ratio, not a 0..100 percentage
 }
 
 export interface SchemaDiffResult {
