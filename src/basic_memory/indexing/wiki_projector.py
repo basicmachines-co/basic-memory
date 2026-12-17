@@ -661,9 +661,13 @@ def _plan_wiki_projection(
         # write is then saved, indexed and embedded like a user note (#2193), so a
         # page is rewritten only when its content changes. Its stamp then records the
         # run that last changed it; the run ledger owns the project's watermark.
-        if existing is not None and _without_projection_metadata(
-            existing.content
-        ) == _without_projection_metadata(content):
+        # An unreadable saved page has no meaning to compare, so it is rewritten.
+        existing_meaning = (
+            _without_projection_metadata(existing.content) if existing is not None else None
+        )
+        if existing_meaning is not None and existing_meaning == _without_projection_metadata(
+            content
+        ):
             unchanged_paths.append(path)
             continue
         writes.append(
@@ -810,17 +814,29 @@ def _scope_collisions(scopes: Iterable[str]) -> tuple[WikiScopeCollision, ...]:
     )
 
 
-def _without_projection_metadata(content: bytes) -> bytes:
-    frontmatter, separator, body = content.partition(b"\n---\n")
-    normalized_frontmatter = b"\n".join(
-        b"  at:"
-        if line.startswith(b"  at: ")
-        else b"  source_watermark:"
-        if line.startswith(b"  source_watermark: ")
-        else line
-        for line in frontmatter.split(b"\n")
-    )
-    return normalized_frontmatter + separator + body
+type ProjectionPageMeaning = tuple[dict[str, object], str]
+
+
+def _without_projection_metadata(content: bytes) -> ProjectionPageMeaning | None:
+    """Return a page's frontmatter and body without the run stamp, or None if unreadable.
+
+    Compares meaning, not bytes. A hosted project saves each page as an accepted note,
+    and that write re-serializes the frontmatter (key order, quoting). A byte compare
+    then never matched, so every run rewrote every page it rendered (cloud #3640).
+    """
+    try:
+        metadata, body = frontmatter.parse(content.decode("utf-8"), handler=SimpleYamlHandler())
+    except (UnicodeDecodeError, yaml.YAMLError):
+        return None
+    generated = metadata.get("generated")
+    if isinstance(generated, Mapping):
+        metadata["generated"] = {key: value for key, value in generated.items() if key != "at"}
+    basic_memory = metadata.get("bm")
+    if isinstance(basic_memory, Mapping):
+        metadata["bm"] = {
+            key: value for key, value in basic_memory.items() if key != "source_watermark"
+        }
+    return metadata, body
 
 
 def _render_index(
