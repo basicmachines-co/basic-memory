@@ -21,6 +21,7 @@ from basic_memory.indexing.accepted_note_mutation_runner import (
     AcceptedNoteMutationRejection,
     AcceptedNoteMutationResult,
     AcceptedNoteUpdateMutation,
+    NoteChecksumPolicy,
 )
 from basic_memory.indexing.relation_persistence import RelationGenerationPublication
 from basic_memory.indexing.directory_delete_runner import (
@@ -202,6 +203,24 @@ def _note_content(**overrides: object) -> SimpleNamespace:
 
 def _session_maker() -> async_sessionmaker[AsyncSession]:
     return cast(async_sessionmaker[AsyncSession], object())
+
+
+def _mutation_dependencies() -> AcceptedNoteMutationDependencies:
+    """Real dependencies for a service whose core runners are faked.
+
+    Every runner is replaced in these tests, so the repositories, preparer and
+    move policy are never reached. The checksum policy is real and off, as on a
+    server that never opted into require_note_checksum.
+    """
+    unused = cast(Any, object())
+    return AcceptedNoteMutationDependencies(
+        project_repository=unused,
+        lookup_repositories=unused,
+        preparer_factory=unused,
+        write_repositories=unused,
+        move_policy=unused,
+        checksum_policy=NoteChecksumPolicy(),
+    )
 
 
 @pytest.mark.asyncio
@@ -456,7 +475,7 @@ async def test_note_content_read_repair_rereads_with_fresh_session(monkeypatch) 
 @pytest.mark.asyncio
 async def test_note_content_mutation_service_delegates_create_to_core_runner(monkeypatch) -> None:
     tenant_session_maker = cast(async_sessionmaker[AsyncSession], FakeSessionMaker())
-    dependencies = cast(AcceptedNoteMutationDependencies, object())
+    dependencies = _mutation_dependencies()
     user_profile_id = uuid4()
     data = EntitySchema(title="Created", directory="notes", content="# Created")
     returned = SimpleNamespace(project_change=None, status_code=201, payload={"ok": True})
@@ -732,7 +751,7 @@ async def test_note_content_mutation_service_uses_injected_actor_resolver(monkey
     """A runtime adapter can replace route-passed actor values with its own
     request-derived identity without subclassing the service."""
     tenant_session_maker = cast(async_sessionmaker[AsyncSession], FakeSessionMaker())
-    dependencies = cast(AcceptedNoteMutationDependencies, object())
+    dependencies = _mutation_dependencies()
     resolved_profile_id = uuid4()
     data = EntitySchema(title="Created", directory="notes", content="# Created")
     calls: list[AcceptedNoteCreateMutation] = []
@@ -804,7 +823,7 @@ async def test_note_content_mutation_service_resolves_delete_actor(monkeypatch) 
     """Deletes consult the actor resolver like every other mutation, so a runtime
     adapter can attribute who removed a note."""
     tenant_session_maker = cast(async_sessionmaker[AsyncSession], FakeSessionMaker())
-    dependencies = cast(AcceptedNoteMutationDependencies, object())
+    dependencies = _mutation_dependencies()
     requested_profile_id = uuid4()
     resolved_profile_id = uuid4()
     calls: list[AcceptedNoteDeleteMutation] = []
@@ -879,7 +898,7 @@ async def test_note_content_mutation_service_delegates_remaining_methods_to_core
     monkeypatch,
 ) -> None:
     tenant_session_maker = cast(async_sessionmaker[AsyncSession], FakeSessionMaker())
-    dependencies = cast(AcceptedNoteMutationDependencies, object())
+    dependencies = _mutation_dependencies()
     user_profile_id = uuid4()
     update_data = EntitySchema(title="Updated", directory="notes", content="# Updated")
     edit_data = EditEntityRequest(
@@ -1006,7 +1025,7 @@ async def test_note_content_mutation_service_maps_core_rejections(monkeypatch) -
 
     service = NoteContentMutationService(
         session_maker=tenant_session_maker,
-        mutation_dependencies=cast(AcceptedNoteMutationDependencies, object()),
+        mutation_dependencies=_mutation_dependencies(),
     )
 
     with pytest.raises(NoteContentMutationServiceError) as exc_info:
@@ -1046,7 +1065,7 @@ async def test_note_content_mutation_service_serializes_structured_rejection_det
 
     service = NoteContentMutationService(
         session_maker=tenant_session_maker,
-        mutation_dependencies=cast(AcceptedNoteMutationDependencies, object()),
+        mutation_dependencies=_mutation_dependencies(),
     )
 
     with pytest.raises(NoteContentMutationServiceError) as exc_info:
@@ -1225,7 +1244,7 @@ async def test_on_accepted_mutation_runs_inside_the_accept_transaction(monkeypat
 
     service = HookedService(
         session_maker=tenant_session_maker,
-        mutation_dependencies=cast(AcceptedNoteMutationDependencies, object()),
+        mutation_dependencies=_mutation_dependencies(),
     )
 
     await service.create_note(
@@ -1254,7 +1273,7 @@ async def test_the_default_on_accepted_mutation_changes_nothing(monkeypatch) -> 
 
     service = NoteContentMutationService(
         session_maker=cast(async_sessionmaker[AsyncSession], FakeSessionMaker()),
-        mutation_dependencies=cast(AcceptedNoteMutationDependencies, object()),
+        mutation_dependencies=_mutation_dependencies(),
     )
 
     accepted = await service.create_note(
@@ -1290,7 +1309,7 @@ async def test_edit_note_forwards_the_base_checksum_to_the_runner(
 
     service = NoteContentMutationService(
         session_maker=cast(async_sessionmaker[AsyncSession], FakeSessionMaker()),
-        mutation_dependencies=cast(AcceptedNoteMutationDependencies, object()),
+        mutation_dependencies=_mutation_dependencies(),
     )
 
     await service.edit_note(
