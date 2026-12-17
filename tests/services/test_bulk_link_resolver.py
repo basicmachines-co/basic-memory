@@ -673,6 +673,62 @@ async def test_heading_split_prefers_a_note_named_with_a_hash(
 
 
 @pytest.mark.asyncio
+async def test_an_ambiguous_hash_name_does_not_fall_back_to_its_note_part(
+    entity_repository: EntityRepository,
+    session_maker,
+    app_config: BasicMemoryConfig,
+    test_project: Project,
+) -> None:
+    """Two `C# Notes` are ambiguous, so the note part `C` must not win (#135).
+
+    `bm_read` re-raises AMBIGUOUS for the same spelling, so relation repair must
+    leave the target unresolved instead of binding it to `C`.
+    """
+    now = datetime.now(timezone.utc)
+    for file_path, permalink in (
+        ("one/C# Notes.md", "one/c-notes"),
+        ("two/C# Notes.md", "two/c-notes"),
+    ):
+        async with db.scoped_session(session_maker) as session:
+            await entity_repository.add(
+                session,
+                Entity(
+                    title="C# Notes",
+                    note_type="note",
+                    content_type="text/markdown",
+                    file_path=file_path,
+                    permalink=note_permalink(test_project, permalink, app_config),
+                    created_at=now,
+                    updated_at=now,
+                    project_id=test_project.id,
+                ),
+            )
+    async with db.scoped_session(session_maker) as session:
+        await entity_repository.add(
+            session,
+            Entity(
+                title="C",
+                note_type="note",
+                content_type="text/markdown",
+                file_path="C.md",
+                permalink=note_permalink(test_project, "c", app_config),
+                created_at=now,
+                updated_at=now,
+                project_id=test_project.id,
+            ),
+        )
+
+    resolver = BulkLinkResolver(entity_repository, app_config)
+
+    async with db.scoped_session(session_maker) as session:
+        results = await resolver.resolve_relation_targets(
+            [RelationTargetRequest("C# Notes")], session=session
+        )
+
+    assert results[RelationTargetRequest("C# Notes")] is None
+
+
+@pytest.mark.asyncio
 async def test_a_slug_of_the_fragment_does_not_steal_another_note(
     entity_repository: EntityRepository,
     search_service,
