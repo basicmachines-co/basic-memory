@@ -143,6 +143,10 @@ class EntitySummary(BaseModel):
     permalink: Optional[str]
     title: str
     content: Optional[str] = None
+    # The note's author-written frontmatter `summary`, filled only when the caller
+    # asks for it: older servers never send it, and a note without a usable one
+    # leaves it None.
+    summary: Optional[str] = None
     file_path: str
     created_at: Annotated[
         datetime, Field(json_schema_extra={"type": "string", "format": "date-time"})

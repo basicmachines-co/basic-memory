@@ -38,8 +38,15 @@ Measured 2026-12-14, three runs per backend, each run measuring the case twice
 | bm_search/text        | 12/6, 12/6        | 13/6, 13/6        |
 | bm_search/hybrid      | 26/11, 24/11      | 18/8, 18/8        |
 | bm_context/depth1     | 20/9, 20/9        | 20/9, 20/9        |
+| bm_context/summaries  | 17/7, 17/7        | 17/7, 17/7        |
 | bm_write/create       | 173/60, 173/60    | 153/54, 153/54    |
 | bm_edit/find_replace  | 273/86, 269/85    | 258/83, 254/82    |
+
+The `bm_context/summaries` row was measured on 2026-12-17 with two runs per backend.
+It asks for author-written frontmatter summaries (`compact=True,
+include_summaries=True`) and asserts, inside the same test, that the same call
+without the flag made the same number of round trips: the summary rides the entity
+hydration batch the server already runs, so it adds no statement and no transaction.
 
 The second hybrid run measured two statements fewer than the first on SQLite, so
 the table records both; the assertion takes the larger run rather than requiring the
@@ -51,6 +58,7 @@ the measurement.
 """
 
 import asyncio
+import json
 import re
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
@@ -78,6 +86,7 @@ from basic_memory.runtime.api_container import resolve_container
 ALPHA = """---
 title: Alpha
 type: note
+summary: Alpha is the note a context scan can summarize.
 ---
 
 # Alpha
@@ -124,6 +133,8 @@ type: note
 
 ALPHA_BODY = "Alpha is the note a read returns."
 ALPHA_OBSERVATION = "The round-trip guard reads this line back."
+# Alpha's author-written frontmatter summary: returned only when a caller asks for it.
+ALPHA_SUMMARY = "Alpha is the note a context scan can summarize."
 
 # A one-shot find_replace must not be replayed against the same text: the second run
 # would find zero occurrences and raise, turning a repeat into a false regression.
@@ -301,6 +312,8 @@ STATEMENT_BUDGETS: dict[str, dict[str, int]] = {
     "bm_search/hybrid": {"sqlite": 27, "postgres": 19},
     # measured sqlite 20 / postgres 20
     "bm_context/depth1": {"sqlite": 21, "postgres": 21},
+    # measured sqlite 17 / postgres 17 (compact + summaries, 2026-12-17)
+    "bm_context/summaries": {"sqlite": 18, "postgres": 18},
     # measured sqlite 173 / postgres 153
     "bm_write/create": {"sqlite": 175, "postgres": 155},
     # measured sqlite 273 / postgres 258
@@ -324,6 +337,8 @@ TRANSACTION_BUDGETS: dict[str, dict[str, int]] = {
     "bm_search/hybrid": {"sqlite": 12, "postgres": 9},
     # measured sqlite 9 / postgres 9
     "bm_context/depth1": {"sqlite": 10, "postgres": 10},
+    # measured sqlite 7 / postgres 7 (compact + summaries, 2026-12-17)
+    "bm_context/summaries": {"sqlite": 8, "postgres": 8},
     # measured sqlite 60 / postgres 54
     "bm_write/create": {"sqlite": 61, "postgres": 55},
     # measured sqlite 86 / postgres 83
@@ -490,6 +505,48 @@ async def test_bm_context_depth_one(client, engine_factory, seeded_project: Proj
         runs.append(run)
     report(runs)
     check_budget("bm_context/depth1", runs)
+
+
+@pytest.mark.asyncio
+async def test_bm_context_with_summaries(
+    client, engine_factory, seeded_project: Project, app_config
+):
+    """Summaries ride the hydration batch: the flag costs no extra round trip."""
+    engine, _ = engine_factory
+    runs: list[Measured] = []
+    for _ in range(2):
+        summarized, asked = await measure(
+            engine,
+            app_config,
+            "bm_context/summaries",
+            lambda: bm_context(
+                "alpha.md",
+                depth=1,
+                compact=True,
+                include_summaries=True,
+                project=seeded_project.name,
+            ),
+        )
+        assert isinstance(summarized, dict), summarized
+        primary = summarized["results"][0]["primary_result"]
+        assert primary["summary"] == ALPHA_SUMMARY, primary
+        payload = json.dumps(summarized)
+        # Compact still means no body and no observation text, summaries or not.
+        assert ALPHA_BODY not in payload, payload
+        assert ALPHA_OBSERVATION not in payload, payload
+
+        _, plain = await measure(
+            engine,
+            app_config,
+            "bm_context/summaries",
+            lambda: bm_context("alpha.md", depth=1, compact=True, project=seeded_project.name),
+        )
+        # The direct proof that asking for a summary adds no work: same round trips.
+        assert asked.statements == plain.statements, (asked.label(), plain.label())
+        assert asked.transactions == plain.transactions, (asked.label(), plain.label())
+        runs.append(asked)
+    report(runs)
+    check_budget("bm_context/summaries", runs)
 
 
 @pytest.mark.asyncio

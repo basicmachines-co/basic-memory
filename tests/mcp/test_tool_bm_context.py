@@ -770,3 +770,163 @@ async def test_dangling_links_and_notes_without_relations_never_report_pending(
     assert broken["relations_pending"] is False
     lonely = await context_json(identifier="notes/Lonely.md", project=project)
     assert lonely["relations_pending"] is False
+
+
+# --- Author-written summaries (#663) ---
+
+PLANNED_SUMMARY = "Launch checklist owner and cutover date."
+CHILD_SUMMARY = "Child note summary, one line."
+
+
+async def _seed_summaries(project: str) -> None:
+    """Planned and Child carry a summary; Bare and Blank have none worth showing."""
+    await bm_write(
+        identifier="summaries/planned.md",
+        title="Planned",
+        content="# Planned\n\nWhat we intend to build.\n\n- relates_to [[Child]]\n",
+        metadata={"summary": PLANNED_SUMMARY},
+        project=project,
+    )
+    await bm_write(
+        identifier="summaries/child.md",
+        title="Child",
+        content="# Child\n\nA related note with its own summary.\n\n- relates_to [[Planned]]\n",
+        metadata={"summary": CHILD_SUMMARY},
+        project=project,
+    )
+    await bm_write(
+        identifier="summaries/bare.md",
+        title="Bare",
+        content="# Bare\n\nNo summary anywhere.\n",
+        project=project,
+    )
+    await bm_write(
+        identifier="summaries/blank.md",
+        title="Blank",
+        content="---\nsummary: '   '\n---\n\n# Blank\n\nA blank summary says nothing.\n",
+        project=project,
+    )
+
+
+def _summary_keys(payload: dict[str, Any]) -> list[str | None]:
+    return [
+        item.get("summary")
+        for result in payload["results"]
+        for item in (result["primary_result"], *result["related_results"])
+    ]
+
+
+@pytest.mark.asyncio
+async def test_default_context_never_carries_a_summary_key(client, test_project):
+    """Without the flag the JSON keeps today's keys, even for notes that have one."""
+    await _seed_summaries(test_project.name)
+
+    graph = await context_json(identifier="summaries/*", project=test_project.name)
+
+    assert all(value is None for value in _summary_keys(graph))
+    assert graph["results"], "the seed notes must be found"
+
+
+@pytest.mark.asyncio
+async def test_include_summaries_adds_it_on_primary_and_related_notes(client, test_project):
+    """The author's text appears on the note it belongs to, primary or related."""
+    await _seed_summaries(test_project.name)
+
+    graph = await context_json(
+        identifier="summaries/planned.md",
+        include_summaries=True,
+        project=test_project.name,
+    )
+
+    (result,) = graph["results"]
+    assert result["primary_result"]["title"] == "Planned"
+    assert result["primary_result"]["summary"] == PLANNED_SUMMARY
+
+    related_notes = {
+        row["title"]: row.get("summary")
+        for row in result["related_results"]
+        if row["type"] == "entity"
+    }
+    assert related_notes == {"Child": CHILD_SUMMARY}
+    # The RelationSummary in the same list carries no summary of its own.
+    assert all(
+        "summary" not in row for row in result["related_results"] if row["type"] == "relation"
+    )
+
+
+@pytest.mark.asyncio
+async def test_summaries_fall_back_for_blank_and_non_string_values(client, test_project):
+    """A blank or non-string summary leaves the note as it reads today."""
+    await _seed_summaries(test_project.name)
+    await bm_write(
+        identifier="summaries/listing.md",
+        title="Listing",
+        content="---\nsummary:\n  - not\n  - a\n  - summary\n---\n\n# Listing\n\nA list is not a summary.\n",
+        project=test_project.name,
+    )
+
+    graph = await context_json(
+        identifier="summaries/*", include_summaries=True, project=test_project.name
+    )
+
+    by_title = {
+        result["primary_result"]["title"]: result["primary_result"] for result in graph["results"]
+    }
+    assert by_title["Planned"]["summary"] == PLANNED_SUMMARY
+    for title in ("Bare", "Blank", "Listing"):
+        assert "summary" not in by_title[title], title
+
+
+@pytest.mark.asyncio
+async def test_compact_with_summaries_still_omits_bodies_and_observations(client, test_project):
+    """Compact discovery stays shape-only: summaries in, prose out."""
+    await _seed_summaries(test_project.name)
+
+    graph = await context_json(
+        identifier="summaries/planned.md",
+        compact=True,
+        include_summaries=True,
+        project=test_project.name,
+    )
+
+    result = graph["results"][0]
+    assert result["primary_result"]["summary"] == PLANNED_SUMMARY
+    assert "content" not in result["primary_result"]
+    assert "observations" not in result
+    # No note body or observation text rides along, in any spelling.
+    payload = json.dumps(graph)
+    for prose in (
+        "What we intend to build.",
+        "A related note with its own summary.",
+        "No summary anywhere.",
+    ):
+        assert prose not in payload
+
+
+@pytest.mark.asyncio
+async def test_text_output_labels_the_summary_and_the_next_page_keeps_it(client, test_project):
+    """Text names the summary under the note, and a continuation call keeps the flag."""
+    await _seed_summaries(test_project.name)
+
+    text = await bm_context(
+        identifier="summaries/planned.md",
+        output_format="text",
+        include_summaries=True,
+        project=test_project.name,
+    )
+
+    assert isinstance(text, str)
+    assert f"summary: {PLANNED_SUMMARY}" in text
+    assert f"[[Child]] (summaries/child.md) — summary: {CHILD_SUMMARY}" in text
+
+    paged = await bm_context(
+        identifier="summaries/*",
+        page_size=1,
+        output_format="text",
+        include_summaries=True,
+        project=test_project.name,
+    )
+
+    assert isinstance(paged, str)
+    assert "More results available. Call bm_context(" in paged
+    assert "include_summaries=True" in paged

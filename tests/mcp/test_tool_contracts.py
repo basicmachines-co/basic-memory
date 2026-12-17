@@ -23,6 +23,7 @@ EXPECTED_TOOL_SIGNATURES: dict[str, list[str]] = {
         "all_time",
         "max_related",
         "compact",
+        "include_summaries",
         "page",
         "page_size",
         "output_format",
