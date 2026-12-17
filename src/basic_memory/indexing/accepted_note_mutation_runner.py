@@ -46,6 +46,10 @@ from basic_memory.repository import NoteContentVersionConflict
 from basic_memory.repository.accepted_note_search_row import AcceptedNoteSearchRow
 from basic_memory.repository.note_file_vacate_repository import NoteFileVacateRepository
 from basic_memory.services.exceptions import EntityAlreadyExistsError
+from basic_memory.services.schema_write_enforcement import (
+    AcceptedNoteSchemaGuard,
+    NoteSchemaViolation,
+)
 from basic_memory.services.note_authorship import (
     NoteAuthor,
     NoteAuthorship,
@@ -913,6 +917,7 @@ async def _run_accepted_note_create(
         check_storage_exists=dependencies.verify_storage_absent_on_create,
         session=session,
         authorship=NoteAuthorship.for_write(request.actor.author, current_markdown=None),
+        schema_guard=AcceptedNoteSchemaGuard(project_id=project.id),
     )
     await reject_unwritable_accepted_note_target(
         preparer, data.file_path, dependencies=dependencies
@@ -1098,6 +1103,7 @@ async def _run_accepted_note_update(
             check_storage_exists=dependencies.verify_storage_absent_on_create,
             session=session,
             authorship=NoteAuthorship.for_write(request.actor.author, current_markdown=None),
+            schema_guard=AcceptedNoteSchemaGuard(project_id=project.id),
         )
         entity = await create_accepted_pending_entity(
             session,
@@ -1183,8 +1189,9 @@ async def _run_accepted_note_update(
                 user_profile_value=user_profile_value,
                 authorship=authorship,
                 replace_frontmatter=request.replace_frontmatter,
+                schema_guard=AcceptedNoteSchemaGuard(project_id=project.id),
             )
-        except (ParseError, ValueError) as error:
+        except (ParseError, ValueError, NoteSchemaViolation) as error:
             reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.bad_request, str(error))
         # Agents were already refused above; only a person's write reaches here locked.
         if isinstance(request.actor.lock_authority, PersonInWebApp):
@@ -1325,8 +1332,9 @@ async def _run_accepted_note_edit(
                 request.actor.author,
                 current_markdown=str(current_note_content.markdown_content),
             ),
+            schema_guard=AcceptedNoteSchemaGuard(project_id=project.id),
         )
-    except (ParseError, ValueError) as error:
+    except (ParseError, ValueError, NoteSchemaViolation) as error:
         reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.bad_request, str(error))
 
     prepared = prepared_write.prepared
@@ -1735,6 +1743,7 @@ async def prepare_create_or_reject(
     check_storage_exists: bool,
     session: AsyncSession,
     authorship: NoteAuthorship | None,
+    schema_guard: AcceptedNoteSchemaGuard,
 ) -> AcceptedPreparedNoteWrite:
     """Prepare a new accepted note or raise a typed mutation rejection."""
     try:
@@ -1762,12 +1771,13 @@ async def prepare_create_or_reject(
             skip_conflict_check=True,
             session=session,
             authorship=authorship,
+            schema_guard=schema_guard,
         )
     except EntityAlreadyExistsError as error:
         # PUT-as-create over an unindexed on-disk file (local source-of-truth
         # runtimes). Reject rather than committing divergent DB state.
         reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.conflict, str(error))
-    except (ParseError, ValueError) as error:
+    except (ParseError, ValueError, NoteSchemaViolation) as error:
         reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.bad_request, str(error))
 
 

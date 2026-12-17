@@ -15,7 +15,8 @@ structure — no new data model, no migration, just a declarative lens over what
 1. **Schemas are just notes** — A schema is a note with `type: schema`, lives anywhere
 2. **Use prior art** — Picoschema syntax in YAML frontmatter, no custom notation
 3. **Validation maps to existing format** — Observations and relations, not a parallel data model
-4. **Validation is soft** — Warnings by default, not blocking errors
+4. **Validation is soft by default** — Warnings by default; a schema may opt in to enforcing
+   writes with `settings.enforce_on_write`
 5. **Inference over prescription** — Schemas describe reality, emerge from usage
 6. **No built-in agent** — Programmatic core; the LLM already in the session provides intelligence
 
@@ -211,11 +212,34 @@ Configured in the schema's `settings.validation`:
 
 | Mode | Behavior |
 |------|----------|
-| `warn` | Warnings in output, doesn't block (default) |
-| `strict` | Errors that block sync, for CI/CD enforcement |
+| `warn` | Findings are reported as warnings (default) |
+| `strict` | Findings are reported as errors |
 
-`strict` is the canonical enforcing mode. `error` remains accepted as a compatibility alias and
-is normalized to `strict`. Schema parsing rejects every other value instead of failing open.
+Severity only changes the report: neither mode refuses a write. `error` remains accepted as a
+compatibility alias and is normalized to `strict`. Schema parsing rejects every other value
+instead of failing open.
+
+### Enforcing on Write
+
+A schema that should refuse writes opts in with `settings.enforce_on_write: true` (off by
+default):
+
+```yaml
+settings:
+  validation: warn
+  enforce_on_write: true
+```
+
+The shared acceptance boundary (`prepare_accepted_note_create/replace/edit`) then refuses a
+create, edit or overwrite whose final prepared Markdown has any finding — a missing required
+field or an invalid enum value — with a 400, before the entity, its revision, the journal or
+the file is touched. Rejection reads `ValidationResult.findings`, never `passed`, so `warn`
+mode still refuses and `strict` alone still accepts.
+
+Both the proposed and the existing revision are resolved, so a write that removes or switches
+`type:`/`schema:` is still judged by the schema that governed the note before. Existing notes
+are untouched until their next write. Files indexed from disk, imports, `index-file`, move and
+delete are not gated.
 
 ### Validation Output
 

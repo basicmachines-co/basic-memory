@@ -94,10 +94,68 @@ Relations create edges in the knowledge graph, linking notes together.
 
 ```yaml
 settings:
-  validation: warn    # warn (log issues) or strict (errors)
+  validation: warn    # warn (report as warnings) or strict (report as errors)
 ```
 
-Use `strict` as the canonical enforcing mode. `error` is accepted only as a compatibility alias.
+`validation` sets the **report** severity only: `warn` files findings as warnings,
+`strict` files the same findings as errors. Neither refuses a write. `error` is accepted
+as a compatibility alias of `strict`.
+
+### Enforcing on write
+
+Add `settings.enforce_on_write: true` when the schema should refuse writes, not just
+report on them:
+
+```yaml
+---
+title: Pilot
+type: schema
+entity: Pilot
+version: 1
+schema:
+  role: string
+settings:
+  validation: warn
+  enforce_on_write: true
+  frontmatter:
+    description: string
+    status(enum): [stable, draft]
+---
+```
+
+With that in place, `bm_write` and `bm_edit` refuse a create, edit or overwrite that
+would leave a `Pilot` note with any finding — a missing required field or an invalid
+enum value — returning `INVALID_ARGUMENTS` with the schema's own messages.
+
+**Existing notes are not touched.** Tightening a schema leaves notes as they are: they
+still read and search normally. The rule applies to the **next** write:
+
+1. The schema is tightened to require `owner`. The existing `Pilot` note keeps its
+   revision and bytes, and `bm_schema_validate` now reports `passed: false`.
+2. An unrelated edit (fixing a typo in a paragraph) is **refused**, because the whole
+   note would still lack `owner`.
+3. One edit that fixes the typo **and** adds `owner: sam` (frontmatter, or a
+   `- [owner] sam` observation) succeeds.
+
+```text
+bm_schema_validate(identifier="notes/pilot-one", project="demo")
+# → # Schema Validation: Pilot
+#   Notes: 1 | Valid: 0 | Warnings: 0 | Errors: 1
+#   - **pilot-one** — 1 error(s)
+#     - error: Missing required frontmatter key: owner
+```
+
+Changing a schema leaves existing notes untouched. You can still read and search them.
+When enforcement is enabled, the next edit or overwrite must leave the entire note valid
+under the current schema, even if you only change an unrelated paragraph. If the schema
+now requires status, add a valid status in the same edit. A rejected write leaves the
+original note unchanged. Use bm_schema_validate to find notes that need attention.
+
+Enforcement is off unless a schema opts in, and `validation: strict` on its own never
+rejects a write. Only the note-content boundary is gated: files indexed from disk,
+imports and `index-file` are not. A write that removes or switches `type:`/`schema:` is
+still judged by the schema that governed the note before, so the way out of an enforcing
+schema is to fix the note in that same write (or delete it).
 
 ### Complete Example
 
@@ -172,7 +230,8 @@ Schema for meeting notes.
 - **`note_type="schema"`** marks it as a schema definition
 - **`entity: Meeting`** in metadata names the type it applies to
 - **`version: 1`** in metadata — increment when making breaking changes
-- **`settings.validation: warn`** is recommended to start — it logs issues without blocking writes
+- **`settings.validation: warn`** is recommended to start — it reports issues without blocking writes
+- **`settings.enforce_on_write: true`** only when the schema must refuse a write — it gates the next create, edit or overwrite, not existing notes
 
 ## Validating Notes
 
@@ -190,8 +249,10 @@ bm_schema_validate(identifier="meetings/2026-02-10-standup", project="<project>"
 
 Validation reports **missing required fields** (as observation categories, or relations
 for entity-reference fields) and **invalid enum values**. Undeclared observation categories
-and relations are listed as informational "unmatched" items. Scalar values are not
-type-checked.
+and relations are listed as informational "unmatched" items. Frontmatter values are also
+scalar- and array-type-checked against `settings.frontmatter`, so `description: 123` does
+not satisfy `description: string`; empty values and cardinality are not checked, except
+that a `tags` value naming no tags counts as a missing key.
 
 ### Handling Validation Results
 

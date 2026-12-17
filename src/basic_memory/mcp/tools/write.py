@@ -80,6 +80,8 @@ class NotePlacement:
         "expected_checksum=checksum, project='main'). Content may "
         "hold frontmatter, observations "
         "('- [category] fact #tag') and relations ('- relation_type [[Other Note]]'). "
+        "A schema with settings.enforce_on_write: true refuses a write that would leave "
+        "the note invalid (INVALID_ARGUMENTS), and then nothing is written. "
         "`output_format='json'` returns action, title, permalink, file_path and checksum, "
         "and for a new note the similar_notes it found."
     ),

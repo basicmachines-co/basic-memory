@@ -6,6 +6,7 @@ import pytest
 
 from basic_memory.picoschema.parser import (
     SchemaDefinition,
+    parse_enforce_on_write,
     parse_picoschema,
     parse_schema_note,
     _parse_field_key,
@@ -532,3 +533,73 @@ class TestParseSchemaNote:
         }
         result = parse_schema_note(frontmatter)
         assert result.frontmatter_fields == []
+
+    def test_enforce_on_write_defaults_to_false(self):
+        result = parse_schema_note({"entity": "Person", "schema": {"name": "string"}})
+        assert result.enforce_on_write is False
+
+    def test_enforce_on_write_reads_settings(self):
+        frontmatter = {
+            "entity": "Person",
+            "schema": {"name": "string"},
+            "settings": {"validation": "strict", "enforce_on_write": True},
+        }
+        result = parse_schema_note(frontmatter)
+        assert result.enforce_on_write is True
+        assert result.validation_mode == "strict"
+
+    def test_enforce_on_write_reads_indexed_string_metadata(self):
+        # Indexed entity_metadata stringifies every value, so a schema note whose only
+        # copy is metadata spells its setting as the text 'True' (#2203).
+        frontmatter = {
+            "entity": "Person",
+            "schema": {"name": "string"},
+            "settings": {"enforce_on_write": "True"},
+        }
+        result = parse_schema_note(frontmatter)
+        assert result.enforce_on_write is True
+
+    @pytest.mark.parametrize("value", ["banana", 42, [], {}])
+    def test_invalid_enforce_on_write_raises(self, value: object):
+        frontmatter = {
+            "entity": "Person",
+            "schema": {"name": "string"},
+            "settings": {"enforce_on_write": value},
+        }
+
+        with pytest.raises(ValueError, match="settings.enforce_on_write"):
+            parse_schema_note(frontmatter)
+
+
+# --- parse_enforce_on_write ---
+
+
+class TestParseEnforceOnWrite:
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (True, True),
+            (False, False),
+            (None, False),
+            ("true", True),
+            ("True", True),
+            ("YES", True),
+            ("on", True),
+            (" 1 ", True),
+            ("false", False),
+            ("False", False),
+            ("no", False),
+            ("off", False),
+            ("0", False),
+            ("", False),
+        ],
+    )
+    def test_accepted_spellings(self, value: object, expected: bool):
+        assert parse_enforce_on_write(value) is expected
+
+    def test_default_is_false(self):
+        assert parse_enforce_on_write() is False
+
+    def test_rejected_value_names_the_setting(self):
+        with pytest.raises(ValueError, match="Invalid settings.enforce_on_write value 'maybe'"):
+            parse_enforce_on_write("maybe")

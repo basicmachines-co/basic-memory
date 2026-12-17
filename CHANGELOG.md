@@ -2,6 +2,50 @@
 
 ## Unreleased
 
+### Opt-in schema enforcement on writes
+
+A schema could always report on notes. Now it can refuse a write that would break it, by
+opting in on the schema note:
+
+```yaml
+settings:
+  validation: warn
+  enforce_on_write: true
+  frontmatter:
+    description: string
+    status(enum): [stable, draft]
+```
+
+`settings.validation` stays a report setting: `warn` and `strict` only decide whether a
+finding is a warning or an error, and neither refuses a write. `enforce_on_write` is off by
+default; when it is on, a create, edit or overwrite that would leave a covered note with any
+finding — a missing required field or an invalid enum value — is refused with a 400 before
+anything is stored. Nothing changes: the note keeps its last accepted revision and its file
+bytes.
+
+Tightening a schema never touches existing notes. In `demo` we wrote `schema/Pilot.md` with
+`validation: strict` and a `Pilot` note that satisfied it, then added a required `owner`
+field to the schema:
+
+- The `Pilot` note kept its revision, checksum and file bytes, and still read and searched
+  normally. `bm_schema_validate(identifier="notes/pilot-one", project="demo")` reported
+  `passed: false` with `Missing required frontmatter key: owner`.
+- `strict` alone still accepted an unrelated append to that note — severity is a report
+  setting, not a gate.
+- Adding `enforce_on_write: true` to the schema, the same unrelated append was refused with
+  `INVALID_ARGUMENTS`, naming `owner` and saying nothing was written. The note's checksum,
+  version, file bytes and the project's journal head were unchanged.
+- One edit that added the paragraph **and** `owner: sam` succeeded, so the way out is always
+  a single write that leaves the whole note valid.
+
+A write that removes or switches `type:`/`schema:` is still judged by the schema that governed
+the note before, so retyping does not bypass enforcement: fix the note in that same write, or
+delete it. Files indexed from disk, imports and `index-file` are not gated; only note-content
+writes through the API, CLI and MCP tools are. `bm_schema_validate` reports the same problems
+without blocking anything.
+
+Closes #2203.
+
 ### Ask when you learned something and when it happened
 
 With `bm_observations` (#2355), you can ask about two dates in the same call.

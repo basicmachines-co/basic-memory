@@ -46,6 +46,15 @@ counts as a missing key.
 A type with no schema, or no notes, is a `NOT_FOUND` error that says how to
 create one.
 
+`settings.validation` decides only how a finding is **reported**: a warning in `warn`
+mode, an error in `strict` mode. A schema that should refuse writes sets
+`settings.enforce_on_write: true` instead, which is off by default: the next create, edit
+or overwrite that would leave a covered note with any finding is refused with a 400, and
+the note keeps its last accepted revision and file bytes. A write that removes or
+switches `type:`/`schema:` is still judged by the schema that governed the note before.
+Fix every item in one write — add the missing frontmatter key or observation in the same
+edit. This tool reports the same problems without blocking anything.
+
 ## PARAMETERS
 
 - **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule. A server started with --project and --strict-project refuses a value that is not provably that project: pass the pinned name or external id. To use another project, start the server pinned to it (`bm mcp --project <that project>`) or without `--project`.
@@ -61,6 +70,14 @@ bm_schema_validate(note_type="plan", project="demo")
 #   Notes: 1 | Valid: 1 | Warnings: 1 | Errors: 0
 #   - **launch-plan** — valid
 #     - warning: Missing required field: owner (expected owner: in frontmatter or a [owner] observation)
+
+bm_schema_validate(identifier="notes/pilot-one", project="demo")
+# → # Schema Validation: Pilot
+#   Notes: 1 | Valid: 0 | Warnings: 0 | Errors: 1
+#   - **pilot-one** — 1 error(s)
+#     - error: Missing required frontmatter key: owner
+# (with settings.enforce_on_write: true, the next bm_edit to this note is refused
+#  with INVALID_ARGUMENTS for the same missing key, and nothing is written)
 ```
 
 ## SEE ALSO

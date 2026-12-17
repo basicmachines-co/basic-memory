@@ -48,6 +48,8 @@ SECTION_COMMANDS: frozenset[EditCommand] = frozenset(
         "command. Pass `expected_checksum` (from bm_read) to edit only the revision you "
         "read. After a timeout or conflict, read again and check whether the edit landed. "
         "Never blindly retry an append or prepend with a fresh checksum. A missing note is an error; create notes with bm_write. "
+        "A schema with settings.enforce_on_write: true refuses an edit that would leave "
+        "the whole note invalid (INVALID_ARGUMENTS), and then nothing is written. "
         "`output_format='json'` returns command, action, title, permalink, file_path and "
         "checksum (plus requested_file_path when the note landed in another spelling)."
     ),

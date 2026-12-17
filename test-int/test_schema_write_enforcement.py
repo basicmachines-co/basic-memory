@@ -1,0 +1,374 @@
+"""End-to-end proof of opt-in schema enforcement at the write boundary (#2203).
+
+The guard's branches live in tests/services/test_schema_write_enforcement.py. This file
+proves the promise a schema note makes to a user: turning enforcement on leaves existing
+notes alone until the next write, a refused write changes nothing at all, and files
+indexed from disk are never gated.
+"""
+
+from pathlib import Path
+from typing import Any
+
+from fastmcp import Client
+from fastmcp.exceptions import ToolError
+from httpx import AsyncClient, Response
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from basic_memory import db
+from basic_memory.index.local_project import (
+    LocalProjectIndexRuntimeFactory,
+    run_local_project_index_for_project,
+)
+from basic_memory.models import Entity, NoteContent, Project
+
+PILOT_NOTE = "notes/Pilot One.md"
+
+
+# --- Notes under test ---
+
+
+def schema_markdown(*, require_owner: bool, enforce_on_write: bool) -> str:
+    """A Pilot schema note; `require_owner` tightens it, `enforce_on_write` arms it."""
+    lines = [
+        "---",
+        "type: schema",
+        "entity: Pilot",
+        "version: 1",
+        "schema:",
+        "  role: string",
+        "settings:",
+        "  validation: strict",
+        "  frontmatter:",
+        "    description: string",
+        "    status(enum): [stable, draft]",
+    ]
+    if require_owner:
+        lines.append("    owner: string")
+    if enforce_on_write:
+        lines.append("  enforce_on_write: true")
+    lines.extend(["---", "", "# Pilot schema"])
+    return "\n".join(lines)
+
+
+def pilot_note_markdown(*, owner: str | None = "sam", note_type: str | None = "Pilot") -> str:
+    lines = ["---"]
+    if note_type is not None:
+        lines.append(f"type: {note_type}")
+    lines.extend(["description: First pilot", "status: draft"])
+    if owner is not None:
+        lines.append(f"owner: {owner}")
+    lines.extend(["---", "", "- [role] lead", "", "A pilot note."])
+    return "\n".join(lines)
+
+
+# --- API helpers ---
+
+
+async def write_note(
+    client: AsyncClient,
+    project: Project,
+    *,
+    title: str,
+    directory: str,
+    content: str,
+    overwrite: bool = False,
+    replace_frontmatter: bool = False,
+) -> Response:
+    return await client.post(
+        f"/v2/projects/{project.external_id}/knowledge/write",
+        json={
+            "note": {"title": title, "directory": directory, "content": content},
+            "overwrite": overwrite,
+            "replace_frontmatter": replace_frontmatter,
+        },
+    )
+
+
+async def write_schema(
+    client: AsyncClient,
+    project: Project,
+    *,
+    require_owner: bool,
+    enforce_on_write: bool,
+) -> Response:
+    return await write_note(
+        client,
+        project,
+        title="Pilot",
+        directory="schema",
+        content=schema_markdown(require_owner=require_owner, enforce_on_write=enforce_on_write),
+        overwrite=True,
+    )
+
+
+async def accepted_state(
+    session_maker: async_sessionmaker[AsyncSession],
+    project: Project,
+    entity_external_id: str,
+) -> tuple[str | None, int, bytes]:
+    """The note's accepted checksum and version, and the bytes on disk."""
+    async with db.scoped_session(session_maker) as session:
+        checksum, db_version = (
+            await session.execute(
+                select(NoteContent.db_checksum, NoteContent.db_version)
+                .join(Entity, Entity.id == NoteContent.entity_id)
+                .where(
+                    Entity.project_id == project.id,
+                    Entity.external_id == entity_external_id,
+                )
+            )
+        ).one()
+    return checksum, db_version, Path(project.path, PILOT_NOTE).read_bytes()
+
+
+async def journal_head(
+    session_maker: async_sessionmaker[AsyncSession], project: Project
+) -> int | None:
+    """The project's journal head, which every accepted write advances."""
+    async with db.scoped_session(session_maker) as session:
+        return await session.scalar(
+            select(Project.partition_position).where(Project.id == project.id)
+        )
+
+
+# --- A schema change leaves existing notes alone ---
+
+
+@pytest.mark.asyncio
+async def test_tightening_a_schema_leaves_notes_untouched_until_the_next_write(
+    client: AsyncClient,
+    test_project: Project,
+    engine_factory: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_maker = engine_factory
+
+    # 1) A schema that reports strictly but does not enforce, and a note that satisfies it.
+    created_schema = await write_schema(
+        client, test_project, require_owner=False, enforce_on_write=False
+    )
+    assert created_schema.status_code == 200, created_schema.text
+
+    created_note = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content=pilot_note_markdown(owner=None),
+    )
+    assert created_note.status_code == 200, created_note.text
+    assert created_note.json()["kind"] == "created"
+    note = created_note.json()["entity"]
+    url = f"/v2/projects/{test_project.external_id}/knowledge/entities/{note['external_id']}"
+    before = await accepted_state(session_maker, test_project, note["external_id"])
+    original_read = await client.get(url)
+    assert original_read.status_code == 200
+    original_text = original_read.json()["content"]
+    search_before = await client.request(
+        "QUERY",
+        f"/v2/projects/{test_project.external_id}/search/",
+        json={"query": "First pilot"},
+    )
+    assert search_before.status_code == 200, search_before.text
+
+    # 2) Tighten the schema: the note keeps its revision, bytes and search hit.
+    tightened = await write_schema(client, test_project, require_owner=True, enforce_on_write=False)
+    assert tightened.status_code == 200, tightened.text
+
+    after_tightening = await accepted_state(session_maker, test_project, note["external_id"])
+    assert after_tightening == before
+    assert (await client.get(url)).json()["content"] == original_text
+    search_after = await client.request(
+        "QUERY",
+        f"/v2/projects/{test_project.external_id}/search/",
+        json={"query": "First pilot"},
+    )
+    assert search_after.json()["results"] == search_before.json()["results"]
+
+    report = await client.post(
+        f"/v2/projects/{test_project.external_id}/schema/validate",
+        params={"identifier": note["permalink"]},
+    )
+    assert report.status_code == 200, report.text
+    assert report.json()["results"][0]["passed"] is False
+    assert any("owner" in error for error in report.json()["results"][0]["errors"])
+
+    # 3) `strict` alone never rejects: an unrelated edit still succeeds.
+    unrelated = await client.patch(url, json={"operation": "append", "content": "More prose."})
+    assert unrelated.status_code == 202, unrelated.text
+    before_enforcement = await accepted_state(session_maker, test_project, note["external_id"])
+    assert before_enforcement[:2] != before[:2]
+
+    # 4) Enforcement on: the same unrelated edit is refused and changes nothing.
+    armed = await write_schema(client, test_project, require_owner=True, enforce_on_write=True)
+    assert armed.status_code == 200, armed.text
+    before_refusal = await accepted_state(session_maker, test_project, note["external_id"])
+    journal_before_refusal = await journal_head(session_maker, test_project)
+
+    refused = await client.patch(url, json={"operation": "append", "content": "Later prose."})
+    assert refused.status_code == 400, refused.text
+    detail = refused.json()["detail"]
+    assert "owner" in detail
+    assert "Nothing was written" in detail
+    assert await accepted_state(session_maker, test_project, note["external_id"]) == before_refusal
+    assert await journal_head(session_maker, test_project) == journal_before_refusal
+
+    # 5) One edit that repairs the note is accepted, so enforcement has a way out.
+    repaired = await client.patch(
+        url,
+        json={"operation": "append", "content": "Even later prose.", "metadata": {"owner": "sam"}},
+    )
+    assert repaired.status_code == 202, repaired.text
+    assert "owner: sam" in (await client.get(url)).json()["content"]
+
+
+# --- Creates and overwrites ---
+
+
+@pytest.mark.asyncio
+async def test_an_enforcing_schema_refuses_an_invalid_create(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    assert (
+        await write_schema(client, test_project, require_owner=True, enforce_on_write=True)
+    ).status_code == 200
+
+    refused = await write_note(
+        client,
+        test_project,
+        title="Pilot Two",
+        directory="notes",
+        content=pilot_note_markdown(owner=None),
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert "owner" in refused.json()["detail"]
+    assert not Path(test_project.path, "notes/Pilot Two.md").exists()
+
+
+@pytest.mark.asyncio
+async def test_an_enforcing_schema_refuses_an_overwrite_that_drops_the_field(
+    client: AsyncClient,
+    test_project: Project,
+    engine_factory: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_maker = engine_factory
+    assert (
+        await write_schema(client, test_project, require_owner=True, enforce_on_write=True)
+    ).status_code == 200
+    created = await write_note(
+        client, test_project, title="Pilot One", directory="notes", content=pilot_note_markdown()
+    )
+    assert created.status_code == 200, created.text
+    note = created.json()["entity"]
+    before = await accepted_state(session_maker, test_project, note["external_id"])
+
+    refused = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content=pilot_note_markdown(owner=None),
+        overwrite=True,
+        replace_frontmatter=True,
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert "owner" in refused.json()["detail"]
+    assert await accepted_state(session_maker, test_project, note["external_id"]) == before
+
+
+@pytest.mark.asyncio
+async def test_removing_the_type_cannot_bypass_enforcement(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    assert (
+        await write_schema(client, test_project, require_owner=True, enforce_on_write=True)
+    ).status_code == 200
+    created = await write_note(
+        client, test_project, title="Pilot One", directory="notes", content=pilot_note_markdown()
+    )
+    assert created.status_code == 200, created.text
+
+    refused = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content="# A note with no frontmatter at all\n",
+        overwrite=True,
+        replace_frontmatter=True,
+    )
+
+    assert refused.status_code == 400, refused.text
+    # The schema that governed the previous revision still names the note type.
+    assert "Pilot" in refused.json()["detail"]
+
+
+# --- Ingestion stays ungated ---
+
+
+@pytest.mark.asyncio
+async def test_indexing_from_disk_is_not_gated(
+    client: AsyncClient,
+    test_project: Project,
+    engine_factory: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    _, session_maker = engine_factory
+    assert (
+        await write_schema(client, test_project, require_owner=True, enforce_on_write=True)
+    ).status_code == 200
+
+    # A file that the schema would reject arrives the way imports and edits on disk do.
+    imported = Path(test_project.path, "notes/Imported Pilot.md")
+    imported.parent.mkdir(parents=True, exist_ok=True)
+    imported.write_text(pilot_note_markdown(owner=None), encoding="utf-8")
+
+    await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+        force_full=True,
+    )
+
+    async with db.scoped_session(session_maker) as session:
+        indexed = await session.scalar(
+            select(Entity).where(
+                Entity.project_id == test_project.id,
+                Entity.file_path == "notes/Imported Pilot.md",
+            )
+        )
+    assert indexed is not None
+
+
+# --- MCP reports the same refusal ---
+
+
+@pytest.mark.asyncio
+async def test_mcp_write_reports_the_refusal(
+    mcp_server: Any,
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    assert (
+        await write_schema(client, test_project, require_owner=True, enforce_on_write=True)
+    ).status_code == 200
+
+    async with Client(mcp_server) as mcp_client:
+        with pytest.raises(ToolError) as error:
+            await mcp_client.call_tool(
+                "bm_write",
+                {
+                    "project": test_project.name,
+                    "title": "Pilot Two",
+                    "directory": "notes",
+                    "content": pilot_note_markdown(owner=None),
+                },
+            )
+
+    message = str(error.value)
+    assert "INVALID_ARGUMENTS" in message
+    assert "Nothing was written" in message
+    assert not Path(test_project.path, "notes/Pilot Two.md").exists()

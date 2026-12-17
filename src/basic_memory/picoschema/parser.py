@@ -58,6 +58,12 @@ class SchemaDefinition:
     fields: list[SchemaField]  # Parsed fields
     validation_mode: ValidationMode
     frontmatter_fields: list[SchemaField] = field(default_factory=list)  # From settings.frontmatter
+    # Trigger: a schema note opts in with settings.enforce_on_write: true.
+    # Why: severity (settings.validation) only decides whether a finding is a warning
+    #   or an error; enforcement decides whether any finding refuses a write.
+    # Outcome: the acceptance boundary refuses a write that would leave a covered note
+    #   with findings. Off by default, so existing schemas stay advisory.
+    enforce_on_write: bool = False
 
 
 # --- Built-in scalar types ---
@@ -86,6 +92,36 @@ def parse_validation_mode(value: object = "warn") -> ValidationMode:
                 f"Invalid settings.validation value {value!r}; expected one of: "
                 "'warn', 'strict', or 'error' (alias for 'strict')"
             )
+
+
+# --- Field Name Parsing ---
+
+
+# --- Write Enforcement Parsing ---
+
+# Indexed entity_metadata stringifies frontmatter values, so a schema note whose
+# only copy is metadata spells True as 'True'. Accept the spellings YAML and the
+# indexer produce alike, and reject anything else rather than silently not
+# enforcing on a schema that asked to.
+_ENFORCE_ON_WRITE_TRUE = frozenset({"true", "yes", "on", "1"})
+_ENFORCE_ON_WRITE_FALSE = frozenset({"false", "no", "off", "0", ""})
+
+
+def parse_enforce_on_write(value: object = False) -> bool:
+    """Parse a schema write-enforcement setting into a bool, failing closed."""
+    match value:
+        case bool():
+            return value
+        case None:
+            return False
+        case str():
+            spelling = value.strip().lower()
+            if spelling in _ENFORCE_ON_WRITE_TRUE:
+                return True
+            if spelling in _ENFORCE_ON_WRITE_FALSE:
+                return False
+
+    raise ValueError(f"Invalid settings.enforce_on_write value {value!r}; expected true or false")
 
 
 # --- Field Name Parsing ---
@@ -344,6 +380,9 @@ def parse_schema_note(frontmatter: dict[str, Any]) -> SchemaDefinition:
     settings = frontmatter.get("settings", {})
     validation_value = settings.get("validation", "warn") if isinstance(settings, dict) else "warn"
     validation_mode = parse_validation_mode(validation_value)
+    enforce_on_write = parse_enforce_on_write(
+        settings.get("enforce_on_write", False) if isinstance(settings, dict) else False
+    )
 
     fields = parse_picoschema(schema_dict)
 
@@ -362,4 +401,5 @@ def parse_schema_note(frontmatter: dict[str, Any]) -> SchemaDefinition:
         fields=fields,
         validation_mode=validation_mode,
         frontmatter_fields=frontmatter_fields,
+        enforce_on_write=enforce_on_write,
     )
