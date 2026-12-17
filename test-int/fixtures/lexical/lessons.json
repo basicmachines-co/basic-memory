@@ -1,0 +1,254 @@
+[
+  {
+    "locale": "ja",
+    "lessons": [
+      {
+        "title": "ジェネレーティブAI搭載チャットアプリケーションの構築",
+        "body": "テキスト生成アプリの構築方法を見てきたので、次はチャットアプリケーションについて見ていきましょう。",
+        "query": "チャットアプリケーションを構築する方法"
+      },
+      {
+        "title": "検索アプリケーションの構築",
+        "body": "LLMの用途はチャットボットやテキスト生成だけではありません。埋め込みを使用して検索アプリケーションを構築することもできます。埋め込みは、ベクトルとも呼ばれるデータの数値表現であり、データのセマンティック検索に使用できます。",
+        "query": "埋め込みで検索アプリケーションを構築"
+      },
+      {
+        "title": "画像生成アプリケーションの構築",
+        "body": "LLMはテキスト生成だけではありません。テキストの説明から画像を生成することもできます。画像というモダリティはMedTech、建築、観光、ゲーム開発、マーケティングなど幅広い分野で役立ちます。このレッスンでは最新のGPT Imageモデルを見て、画像生成アプリを作成します。",
+        "query": "テキストの説明から画像を生成する方法"
+      }
+    ],
+    "negative": "検索アプリケーションの課金設定"
+  },
+  {
+    "locale": "zh-CN",
+    "lessons": [
+      {
+        "title": "构建生成式 AI 驱动的聊天应用",
+        "body": "聊天应用已经融入我们的日常生活，提供的不仅仅是休闲对话的手段。它们是客户服务、技术支持甚至复杂咨询系统的核心部分。你很可能不久前刚通过聊天应用获得过帮助。随着我们将生成式 AI 等更先进技术整合进这些平台，复杂度和挑战也随之增加。",
+        "query": "聊天应用的技术支持"
+      },
+      {
+        "title": "构建搜索应用程序",
+        "body": "LLM 不仅仅用于聊天机器人和文本生成。还可以使用嵌入构建搜索应用程序。嵌入是数据的数值表示形式，也称为向量，可用于对数据进行语义搜索。",
+        "query": "如何使用嵌入构建搜索应用程序"
+      },
+      {
+        "title": "构建图像生成应用",
+        "body": "大型语言模型不仅仅用于文本生成。你还可以根据文本描述生成图像。图像作为一种模态，在医疗技术、建筑、旅游、游戏开发、营销等领域非常有用。本课我们将了解当今的GPT图像模型，并构建一个图像生成应用。",
+        "query": "根据文本描述来生成图像"
+      }
+    ],
+    "negative": "搜索应用程序的收费标准"
+  },
+  {
+    "locale": "zh-TW",
+    "lessons": [
+      {
+        "title": "建立生成式 AI 驅動的聊天應用程式",
+        "body": "聊天應用程式已經融入我們的日常生活，不僅是閒聊的工具，它們也是客戶服務、技術支持，甚至複雜諮詢系統的重要組成部分。很可能你不久前就曾從聊天應用程式獲得幫助。隨著我們將生成式 AI 這類更先進的技術融入這些平台，系統的複雜度和挑戰也隨之增加。",
+        "query": "聊天應用程式的客戶服務"
+      },
+      {
+        "title": "建立搜尋應用程式",
+        "body": "大型語言模型不僅是聊天機器人和文字生成，還可以利用嵌入（Embeddings）來建立搜尋應用程式。嵌入是資料的數值表示，也稱為向量，可用於語意搜尋資料。",
+        "query": "如何利用嵌入建立搜尋應用程式"
+      },
+      {
+        "title": "建立影像生成應用程式",
+        "body": "LLM 不僅限於文字生成。你也可以從文字描述生成影像。影像作為一種模式，在醫療技術、建築、旅遊、遊戲開發、行銷等方面非常有用。在本課程中，我們將探討今日的 GPT 影像 模型並建立一個影像生成應用程式。",
+        "query": "如何從文字描述生成影像"
+      }
+    ],
+    "negative": "搜尋應用程式的收費標準"
+  },
+  {
+    "locale": "th",
+    "lessons": [
+      {
+        "title": "การสร้างแอปแชทที่ขับเคลื่อนด้วยปัญญาประดิษฐ์สร้างสรรค์",
+        "body": "ตอนนี้ที่เราได้เห็นวิธีการสร้างแอปการสร้างข้อความแล้ว เรามาดูแอปแชทกันดีกว่า",
+        "query": "วิธีการสร้างแอปแชท"
+      },
+      {
+        "title": "การสร้างแอปพลิเคชันค้นหา",
+        "body": "LLMs มีมากกว่าแชทบอทและการสร้างข้อความเท่านั้น ยังสามารถสร้างแอปพลิเคชันค้นหาโดยใช้ Embeddings ได้ Embeddings คือการแทนค่าข้อมูลในรูปแบบตัวเลขหรือเวกเตอร์ และสามารถใช้สำหรับการค้นหาเชิงความหมายสำหรับข้อมูล",
+        "query": "วิธีสร้างแอปพลิเคชันค้นหา"
+      },
+      {
+        "title": "การสร้างแอปพลิเคชันสร้างภาพ",
+        "body": "LLMs มีความสามารถมากกว่าการสร้างข้อความ คุณยังสามารถสร้างภาพจากคำอธิบายข้อความได้ ภาพในรูปแบบนี้มีประโยชน์ในหลากหลายสาขา เช่น MedTech สถาปัตยกรรม การท่องเที่ยว การพัฒนาเกม การตลาด และอื่น ๆ ในบทเรียนนี้เราจะมาดูโมเดล GPT Image ในปัจจุบันและสร้างแอปพลิเคชันสร้างภาพ",
+        "query": "สร้างภาพจากคำอธิบายข้อความได้อย่างไร"
+      }
+    ],
+    "negative": "ราคาแอปพลิเคชันค้นหา"
+  },
+  {
+    "locale": "ko",
+    "lessons": [
+      {
+        "title": "생성 AI 기반 채팅 애플리케이션 구축",
+        "body": "텍스트 생성 앱을 어떻게 구축하는지 알아봤으니, 이제 채팅 애플리케이션에 대해 살펴보겠습니다.",
+        "query": "채팅 애플리케이션"
+      },
+      {
+        "title": "검색 애플리케이션 구축하기",
+        "body": "LLM은 챗봇과 텍스트 생성만을 위한 것이 아닙니다. 임베딩을 사용해 검색 애플리케이션을 구축하는 것도 가능합니다. 임베딩은 벡터라고도 하는 데이터의 수치 표현이며, 데이터의 시맨틱 검색에 사용할 수 있습니다.",
+        "query": "검색 애플리케이션을 구축하는 방법"
+      },
+      {
+        "title": "이미지 생성 응용 프로그램 구축",
+        "body": "LLM은 텍스트 생성 이상의 기능을 갖추고 있습니다. 텍스트 설명에서 이미지를 생성할 수도 있습니다. 이미지 모달리티는 의료기술, 건축, 관광, 게임 개발, 마케팅 등 다양한 분야에서 유용합니다. 이 강의에서는 오늘날의 GPT 이미지 모델을 살펴보고 이미지 생성 앱을 만들어봅니다.",
+        "query": "텍스트 설명에서 이미지 생성"
+      }
+    ],
+    "negative": "검색 애플리케이션 결제 정책"
+  },
+  {
+    "locale": "km",
+    "lessons": [
+      {
+        "title": "ការបង្កើតកម្មវិធីជជែកដែលមានថាមពលដោយ AI បង្កើត",
+        "body": "ឥឡូវនេះដែលយើងបានឃើញពីរបៀបដែលយើងអាចបង្កើតកម្មវិធីបង្កើតអត្ថបទបាន មកមើលកម្មវិធីជជែក។",
+        "query": "របៀបបង្កើតកម្មវិធីជជែក"
+      },
+      {
+        "title": "ការបង្កើតកម្មវិធីស្វែងរក",
+        "body": "LLM មានអ្វីច្រើនជាងត្រឹមតែ chatbot និងការបង្កើតអត្ថបទ។ ក៏អាចបង្កើតកម្មវិធីស្វែងរកដោយប្រើ Embeddings បានដែរ។ Embeddings គឺជាតំណាងទិន្នន័យជាលេខ ដែលគេហៅម្យ៉ាងទៀតថា វ៉ិចទ័រ ហើយអាចប្រើសម្រាប់ស្វែងរកទិន្នន័យតាមន័យ។",
+        "query": "របៀបបង្កើតកម្មវិធីស្វែងរក"
+      },
+      {
+        "title": "ការសាងសង់កម្មវិធីបង្កើតរូបភាព",
+        "body": "មានច្រើនជាងការបង្កើតអត្ថបទតែម្ដងសម្រាប់ LLMs។ អ្នកក៏អាចបង្កើតរូបភាពពីការពិពណ៌នាអត្ថបទបានផងដែរ។ រូបភាពជារបៀបមួយមានប្រយោជន៍ទូលំទូលាយនៅក្នុងវិស័យមេឌិច, ស្ថាបត្យកម្ម, ទេសចរណ៍, ការអភិវឌ្ឍហ្គេម, ផ្សព្វផ្សាយ និងផ្សេងៗទៀត។ នៅក្នុងមេរៀននេះ យើងសំភារៈទៅលើម៉ូដែល GPT Image សព្វថ្ងៃ និងសាងសង់កម្មវិធីបង្កើតរូបភាព។",
+        "query": "របៀបបង្កើតរូបភាព"
+      }
+    ],
+    "negative": "តម្លៃកម្មវិធីស្វែងរក"
+  },
+  {
+    "locale": "my",
+    "lessons": [
+      {
+        "title": "ဂျိုးနေရာ AI ဖြင့် မောင်းနှင်ထားသော စကားပြောအက်ပ်လီကေးရှင်းများ တည်ဆောက်ခြင်း",
+        "body": "ယခုကျွန်ုပ်တို့သည် စာသားထုတ်လုပ်မှု အက်ပ်များ ချိတ်ဆက်နိုင်ပြီ ဖြစ်သောကြောင့် စကားပြောအက်ပ်များကို ကြည့်ရှုကြပါစို့။",
+        "query": "စကားပြောအက်ပ်လီကေးရှင်းများ"
+      },
+      {
+        "title": "ရှာဖွေရေးအက်ပလီကေးရှင်းများ တည်ဆောက်ခြင်း",
+        "body": "LLM များသည် chatbot များနှင့် စာသားထုတ်လုပ်ခြင်းတို့ထက် ပိုမိုကျယ်ပြန့်ပါသည်။ Embeddings ကို အသုံးပြုပြီး ရှာဖွေရေးအက်ပလီကေးရှင်းများကိုလည်း တည်ဆောက်နိုင်ပါသည်။ Embeddings များသည် vector များဟုလည်း ခေါ်ဆိုကြသည့် ဒေတာ၏ ကိန်းဂဏန်းကိုယ်စားပြုမှုများဖြစ်ပြီး၊ ဒေတာကို အဓိပ္ပာယ်အခြေပြု ရှာဖွေရာတွင် အသုံးပြုနိုင်ပါသည်။",
+        "query": "ရှာဖွေရေးအက်ပလီကေးရှင်းများ တည်ဆောက်နည်း"
+      },
+      {
+        "title": "ရုပ်ပုံ ဖန်တီးခြင်း အပလီကေးရှင်းများ တည်ဆောက်ခြင်း",
+        "body": "LLMs တွင် စာသားဖန်တီးမှုထက်ပိုသော အရာများရှိသည်။ သင်သည် စာသားဖော်ပြချက်မှ ရုပ်ပုံများကိုလည်း ဖန်တီးနိုင်သည်။ ရုပ်ပုံများသည် MedTech, အင်ဂျင်နီယာ, ခရီးသွားလုပ်ငန်း, ဂိမ်းဖွံ့ဖြိုးတိုးတက်မှု, မားကက်တင်းနှင့် အခြားများတွင် အသုံးဝင်သည်။ ဒီသင်ခန်းစာတွင် ကျွန်တော်တို့သည် ဒီနေ့ခေတ် GPT Image မော်ဒယ်များကို ကြည့်ရှု၍ ရုပ်ပုံဖန်တီးမှု အပလီကေးရှင်းတစ်ခု တည်ဆောက်ပါမည်။",
+        "query": "ရုပ်ပုံ ဖန်တီးခြင်း"
+      }
+    ],
+    "negative": "ရှာဖွေရေးအက်ပလီကေးရှင်း ဈေးနှုန်း"
+  },
+  {
+    "locale": "en",
+    "lessons": [
+      {
+        "title": "Building Generative AI-Powered Chat Applications",
+        "body": "Now that we've seen how we can build text-generation apps, let's look into chat applications.",
+        "query": "chat applications"
+      },
+      {
+        "title": "Building a Search Applications",
+        "body": "There's more to LLMs than chatbots and text generation. It's also possible to build search applications using Embeddings. Embeddings are numerical representations of data also known as vectors, and can be used for semantic search for data.",
+        "query": "search applications with embeddings"
+      },
+      {
+        "title": "Building Image Generation Applications",
+        "body": "There's more to LLMs than text generation. You can also generate images from text descriptions. Images as a modality are useful across MedTech, architecture, tourism, game development, marketing, and more. In this lesson we look at today's GPT Image models and build an image generation app.",
+        "query": "generate images from text descriptions"
+      }
+    ],
+    "negative": "search application billing policy"
+  },
+  {
+    "locale": "ru",
+    "lessons": [
+      {
+        "title": "Создание чат-приложений на базе генеративного ИИ",
+        "body": "Теперь, когда мы увидели, как можно создавать приложения для генерации текста, давайте рассмотрим чат-приложения.",
+        "query": "создание чат-приложений"
+      },
+      {
+        "title": "Создание поисковых приложений",
+        "body": "Большие языковые модели — это не только чат-боты и генерация текста. Также можно создавать поисковые приложения с использованием встраиваний (Embeddings). Встраивания — это числовые представления данных, также известные как векторы, и их можно использовать для семантического поиска данных.",
+        "query": "поисковых приложений"
+      },
+      {
+        "title": "Создание приложений для генерации изображений",
+        "body": "Возможности LLM выходят за рамки генерации текста. Вы также можете генерировать изображения по текстовым описаниям. Изображения как модальность полезны в MedTech, архитектуре, туризме, разработке игр, маркетинге и других областях. В этом уроке мы рассмотрим современные модели GPT Image и создадим приложение для генерации изображений.",
+        "query": "генерации изображений"
+      }
+    ],
+    "negative": "стоимость поискового приложения"
+  },
+  {
+    "locale": "es",
+    "lessons": [
+      {
+        "title": "Construcción de aplicaciones de chat impulsadas por IA generativa",
+        "body": "Ahora que hemos visto cómo podemos construir aplicaciones de generación de texto, analicemos las aplicaciones de chat.",
+        "query": "aplicaciones de chat"
+      },
+      {
+        "title": "Construyendo Aplicaciones de Búsqueda",
+        "body": "Hay más en los LLM que chatbots y generación de texto. También es posible construir aplicaciones de búsqueda usando Embeddings. Los Embeddings son representaciones numéricas de datos también conocidos como vectores, y pueden usarse para búsqueda semántica de datos.",
+        "query": "aplicaciones de búsqueda"
+      },
+      {
+        "title": "Construyendo aplicaciones de generación de imágenes",
+        "body": "Hay más en los LLM que la generación de texto. También puedes generar imágenes a partir de descripciones de texto. Las imágenes como modalidad son útiles en MedTech, arquitectura, turismo, desarrollo de juegos, marketing y más. En esta lección revisamos los modelos actuales de GPT Image y construimos una aplicación de generación de imágenes.",
+        "query": "generación de imágenes"
+      }
+    ],
+    "negative": "tarifas de aplicaciones de búsqueda"
+  },
+  {
+    "locale": "ar",
+    "lessons": [
+      {
+        "title": "بناء تطبيقات الدردشة المدعومة بالذكاء الاصطناعي التوليدي",
+        "body": "الآن بعد أن رأينا كيف يمكننا بناء تطبيقات توليد النصوص، دعونا نلقي نظرة على تطبيقات الدردشة.",
+        "query": "تطبيقات الدردشة"
+      },
+      {
+        "title": "بناء تطبيقات البحث",
+        "body": "هناك أكثر من روبوتات الدردشة وتوليد النصوص فيما يتعلق بنماذج اللغة الكبيرة. فمن الممكن أيضًا بناء تطبيقات بحث باستخدام التضمينات. التضمينات هي تمثيلات رقمية للبيانات تُعرف أيضًا باسم المتجهات، ويمكن استخدامها للبحث الدلالي عن البيانات.",
+        "query": "تطبيقات البحث"
+      },
+      {
+        "title": "بناء تطبيقات توليد الصور",
+        "body": "هناك أكثر من توليد النصوص في نماذج اللغة الكبيرة. يمكنك أيضًا توليد الصور من الأوصاف النصية. تعد الصور كوسيلة مفيدة عبر مجالات مثل التكنولوجيا الطبية، والهندسة المعمارية، والسياحة، وتطوير الألعاب، والتسويق، وأكثر. في هذا الدرس ننظر إلى نماذج GPT Image الحالية ونبني تطبيق توليد الصور.",
+        "query": "توليد الصور"
+      }
+    ],
+    "negative": "أسعار تطبيقات البحث"
+  },
+  {
+    "locale": "fr",
+    "lessons": [
+      {
+        "title": "Construire des applications de chat alimentées par l'IA générative",
+        "body": "Maintenant que nous avons vu comment construire des applications de génération de texte, intéressons-nous aux applications de chat.",
+        "query": "applications de chat"
+      },
+      {
+        "title": "Construire des applications de recherche",
+        "body": "Les grands modèles de langage ne se limitent pas aux chatbots et à la génération de texte. Il est également possible de construire des applications de recherche en utilisant les Embeddings. Les Embeddings sont des représentations numériques des données également appelées vecteurs, et peuvent être utilisés pour la recherche sémantique des données.",
+        "query": "applications de recherche"
+      },
+      {
+        "title": "Création d'applications de génération d'images",
+        "body": "Les LLM ne se limitent pas à la génération de texte. Vous pouvez également générer des images à partir de descriptions textuelles. Les images en tant que modalité sont utiles dans divers secteurs comme la MedTech, l’architecture, le tourisme, le développement de jeux, le marketing, et plus encore. Dans cette leçon, nous examinons les modèles GPT Image actuels et construisons une application de génération d’images.",
+        "query": "génération d’images"
+      }
+    ],
+    "negative": "tarification des applications de recherche"
+  }
+]
