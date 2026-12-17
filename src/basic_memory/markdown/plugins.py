@@ -28,13 +28,16 @@ def remove_links_to_directive(content: str) -> tuple[str, bool]:
     return content[: match.start()].rstrip(), True
 
 
-def _is_task_marker_category(category: str) -> bool:
+def is_task_marker(category: str) -> bool:
     """Recognize checkbox-marker shapes the GFM/Obsidian task family uses.
 
     `[ ]`, `[x]`, and `[-]` are excluded upstream, but the extended vocabulary
     (`[/]` in progress, `[>]` deferred, `[?]` question, uppercase `[X]`) shares the
     bracket shape and would otherwise mint junk one-character categories (#1241).
     Single-character alphanumeric categories other than x/X keep parsing as today.
+
+    `markdown/checklists.py` reads the same rule, so a task-marker line is never
+    both a checklist item and an observation.
     """
     if len(category) != 1:
         return False
@@ -47,7 +50,7 @@ def _observation_category_match(content: str) -> re.Match[str] | None:
     if not match:
         return None
     category = match.group(1).strip()
-    if _TIMESTAMP_CATEGORY.match(category) or _is_task_marker_category(category):
+    if _TIMESTAMP_CATEGORY.match(category) or is_task_marker(category):
         return None
     return match
 

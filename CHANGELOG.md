@@ -2,6 +2,79 @@
 
 ## Unreleased
 
+### Read a note's checklists when you ask for them
+
+`bm_read` (#1242) can now list a note's Markdown checklists — also known as task
+lists — instead of returning its text. Pass `checklists_only=True` and every
+`- [ ]` item comes back in authored order with its heading path, nesting depth,
+1-based line number and original marker, beside `total` and `completed` counts
+and the note's `checksum` for a follow-up `bm_read` or `bm_edit`. A normal read
+is unchanged and does no extra parsing. Check out only `x`/`X` as completed; an
+extended marker such as `[-]` is preserved without guessing what it means.
+
+A *checklist item* is not a *task note*. A task note is a structured note with
+its own `status` and `steps`; a checklist is Markdown that a note of any type may
+contain, and Basic Memory stores no checklist state. The items are read from the
+note's own bytes on request.
+
+This example ran on December 17, 2026 in `test-project`, against
+`plans/Launch Plan.md`:
+
+```markdown
+# Launch Plan
+
+## Steps
+
+- [ ] write the migration
+  - [x] run it on staging
+- [-] announce later
+```
+
+`bm cat plans/launch-plan --checklists` prints the counts, then the items grouped
+under the headings they sit beneath:
+
+```text
+# Markdown checklists
+title: Launch Plan
+permalink: demo/plans/launch-plan
+file_path: plans/Launch Plan.md
+section: unknown
+checksum: f8a77ea7e9bdc67ddea11bbb916a85abc45c062f108fcb41a5006c55cafb178f
+checklist_items: 3 total, 1 completed
+
+## Launch Plan › Steps
+- [ ] write the migration  (line 11)
+  - [x] run it on staging  (line 12)
+- [-] announce later  (line 13)
+```
+
+JSON carries the same items as data, so a script can check off its own progress.
+Name a `section` to count one heading only; a line range or a token budget is
+refused, because either would report a partial count as a whole one.
+
+```python
+await bm_read(
+    identifier="plans/launch-plan.md",
+    checklists_only=True,
+    section="Steps",
+    output_format="json",
+    project="demo",
+)
+```
+
+```json
+{"title": "Launch Plan", "permalink": "demo/plans/launch-plan",
+ "file_path": "plans/Launch Plan.md", "checksum": "f8a77ea7…",
+ "section": "Launch Plan/Steps", "total": 3, "completed": 1,
+ "checklist_items": [
+   {"line": 11, "depth": 1, "checked": false, "marker": " ",
+    "text": "write the migration", "headings": ["Steps"]},
+   {"line": 12, "depth": 2, "checked": true, "marker": "x",
+    "text": "run it on staging", "headings": ["Steps"]},
+   {"line": 13, "depth": 1, "checked": false, "marker": "-",
+    "text": "announce later", "headings": ["Steps"]}]}
+```
+
 ### Ask when you learned something and when it happened
 
 With `bm_observations` (#2355), you can ask about two dates in the same call.

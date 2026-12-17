@@ -20,7 +20,7 @@ verified: 0.24.1 mcp
 ```
 bm_read(identifier, project, section=None, start_line=None, end_line=None,
         max_tokens=None, include_frontmatter=True, include_content=True,
-        output_format="text", source_path=None)
+        checklists_only=False, output_format="text", source_path=None)
 ```
 
 Cloud additionally supports the following hosted signature. These options are not
@@ -51,6 +51,19 @@ continue.
 `updated_at`. The checksum is the `expected_checksum` that bm_write, bm_edit,
 bm_move and bm_delete take to guard a change.
 
+`checklists_only=true` reads the note's Markdown checklists — also known as task
+lists — instead of its text: every `- [ ]` / `- [x]` item in authored order, with
+its heading path, nesting depth, 1-based document line and original marker. The
+result carries the title, paths, checksum, `total`, `completed` and
+`checklist_items`, and no note body; the counts cover the whole note, or the
+whole of the `section` named, and never a partial one. Only `x`/`X` count as
+completed, and an extended marker such as `[-]`, `[/]` or `[>]` comes back
+uninterpreted. A *checklist item* is not a *task note*: a task note is a
+structured note (`type: Task`, with its own `status` and `steps`) read like any
+other note, while a checklist is Markdown that a note of any type may contain.
+Basic Memory stores no checklist state, so items are read from the note's own
+bytes on request.
+
 A text file that is not a note (`.txt`, `.json`, ...) takes `start_line` and
 `end_line` too, with the same coordinates and continuation (its header gives only
 the range, as there is no frontmatter); `section` and `max_tokens` apply to
@@ -70,6 +83,7 @@ The shell counterpart is cat(1).
 - **max_tokens** (integer | null, optional, default: None) — Approximate token budget. Longer content is cut at a section or paragraph boundary, and the result says which line to continue from.
 - **include_frontmatter** (boolean, optional, default: True) — Include the YAML frontmatter in a whole-note read.
 - **include_content** (boolean, optional, default: True) — False returns only title, paths, checksum and updated_at.
+- **checklists_only** (boolean, optional, default: False) — Read the note's Markdown checklists (task lists) on demand: every checklist item with its heading path, nesting depth and 1-based line number. Default False, so a normal read is unchanged.
 - **output_format** (string, optional, default: "text") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
 - **source_path** (string | null, optional, default: None) — Project-relative path of the note containing this wiki link. Prefer matches near that note.
 
@@ -120,6 +134,17 @@ bm_read(identifier="plans/launch-plan.md", start_line=1, end_line=4, project="de
 #   2: title: launch-plan
 #   ...
 
+bm_read(identifier="plans/launch-plan.md", checklists_only=True,
+        output_format="json", project="demo")
+# → {"title": "launch-plan", "permalink": "demo/plans/launch-plan",
+#    "file_path": "plans/launch-plan.md", "checksum": "13e0d14c…",
+#    "section": null, "total": 2, "completed": 1,
+#    "checklist_items": [
+#      {"line": 17, "depth": 1, "checked": false, "marker": " ",
+#       "text": "write the migration", "headings": ["Launch Plan", "Steps"]},
+#      {"line": 18, "depth": 2, "checked": true, "marker": "x",
+#       "text": "run it on staging", "headings": ["Launch Plan", "Steps"]}]}
+
 bm_read(identifier="plans/missing.md", project="demo")
 # → error: NOT_FOUND: No note matches 'plans/missing.md' in project 'demo'.
 #   Try instead: bm_search(query='plans/missing.md', project='<project external id>')
@@ -140,6 +165,16 @@ bm_read(identifier="plans/missing.md", project="demo")
 - The token budget is approximate. The first nonblank line is returned whole
   even when it exceeds the budget, so a read does not return only leading blank
   lines. Follow the returned line coordinates to continue.
+- `checklists_only=true` refuses `include_content=false`, `start_line`/
+  `end_line` and `max_tokens`, because a line range or a token cut would report
+  a partial count as a whole one. Scope a checklist read with `section`: the
+  counts then cover that section only, and each item's `headings` name the
+  headings inside it.
+- A checklist marker is never guessed at: only `x`/`X` count as completed, and
+  `[-]`, `[/]`, `[>]`, `[?]` and the rest are preserved as authored. Fenced and
+  indented code, frontmatter and prose yield no items, and `- [decision] …` is
+  an observation rather than a checklist item. `include_frontmatter` has no
+  effect on a checklist read, since no body comes back.
 
 ## SEE ALSO
 
