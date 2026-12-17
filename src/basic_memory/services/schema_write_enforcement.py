@@ -16,6 +16,10 @@ A schema note's accepted revision is the authority here, not its file: a write m
 satisfy the schema that the database already accepted, and the write path has no file
 service to prefer a newer on-disk copy. A schema change therefore governs the next
 write after it commits.
+
+Reading the project's schema notes is separate from judging a write: the mutation runner
+loads one `ProjectSchemaCoverage` ahead of any note lock, and the guard then judges the
+prepared bytes without further database access.
 """
 
 from collections.abc import Awaitable, Callable
@@ -48,109 +52,108 @@ class NoteSchemaViolation(Exception):
 
 
 @dataclass(frozen=True, slots=True)
-class AcceptedNoteSchemaGuard:
-    """Refuse a prepared write that an enforcing schema would not accept."""
+class ProjectSchemaCoverage:
+    """The schemas one write may be judged against, read once from the database."""
 
-    project_id: int
+    schema_entities: tuple[Entity, ...]
+    # Each schema note's frontmatter, keyed by external id: its accepted revision when
+    # there is one, else the indexed metadata.
+    schema_frontmatters: dict[str, dict[str, Any]]
 
-    async def reject_prepared_write(
-        self,
-        session: AsyncSession,
-        *,
-        prepared: PreparedEntityWrite,
-        existing_markdown: str | None,
-    ) -> None:
-        """Raise NoteSchemaViolation when an enforcing schema refuses this write.
 
-        `existing_markdown` is the note's last accepted revision, or None for a create.
-        The proposal and the existing note are both resolved: a write that removes or
-        switches `type:`/`schema:` must still satisfy the schema that governed the note
-        before, so retyping cannot bypass an enforcing schema.
-        """
-        proposed_frontmatter = _frontmatter_of(prepared.markdown_content)
-        existing_frontmatter = _frontmatter_of(existing_markdown or "")
+async def load_project_schema_coverage(
+    session: AsyncSession,
+    *,
+    project_id: int,
+) -> ProjectSchemaCoverage:
+    """Read this project's schema notes and their frontmatter.
 
-        # Trigger: neither revision names a note type or a schema reference.
-        # Why: no schema can apply, and ordinary notes must not pay for the lookups.
-        # Outcome: the guard returns without querying anything.
-        if not _names_a_schema_subject(proposed_frontmatter) and not _names_a_schema_subject(
-            existing_frontmatter
-        ):
-            return
-
-        schema_entities = await self._schema_entities(session)
-        schema_frontmatters = await self._schema_frontmatters(session, schema_entities)
-        resolved_schemas = await _resolved_schemas(
-            [proposed_frontmatter, existing_frontmatter],
-            schema_entities,
-            schema_frontmatters,
-        )
-
-        observations = [
-            ObservationData(observation.category or "Note", observation.content)
-            for observation in prepared.entity_markdown.observations
-        ]
-        relations = [
-            RelationData(relation_type=relation.type, target_name=relation.target)
-            for relation in prepared.entity_markdown.relations
-        ]
-
-        for resolved in resolved_schemas:
-            # Trigger: the schema opts in with settings.enforce_on_write: true.
-            # Why: a schema that only asks for reporting must keep accepting writes.
-            # Outcome: only an enforcing schema can refuse this write.
-            if not resolved.definition.enforce_on_write:
-                continue
-            result = validate_note(
-                prepared.entity_fields.file_path,
-                resolved.definition,
-                observations,
-                relations,
-                frontmatter=proposed_frontmatter,
-            )
-            # Trigger: any finding, whatever settings.validation calls its severity.
-            # Why: warn mode reports warnings with passed=True, so gating on passed
-            #   would let an enforcing warn-mode schema accept the write.
-            # Outcome: every finding refuses the write, so the note stays as it was.
-            if result.findings:
-                raise NoteSchemaViolation(_violation_message(prepared, resolved, result.findings))
-
-    async def _schema_entities(self, session: AsyncSession) -> list[Entity]:
-        """This project's schema notes, oldest first so a stable one wins."""
-        result = await session.execute(
-            select(Entity)
-            .where(Entity.project_id == self.project_id, Entity.note_type == "schema")
-            .order_by(Entity.id)
-        )
-        return list(result.scalars().all())
-
-    async def _schema_frontmatters(
-        self,
-        session: AsyncSession,
-        schema_entities: list[Entity],
-    ) -> dict[str, dict[str, Any]]:
-        """Each schema note's frontmatter, keyed by external id.
-
-        The accepted revision is what this write must satisfy, so it wins over the
-        indexed metadata. A schema note with no accepted row -- one indexed from disk,
-        say -- falls back to its indexed metadata, which stringifies settings values;
-        that is why the parser accepts `'True'` as well as `True`.
-        """
-        frontmatters = {
-            entity.external_id: dict(entity.entity_metadata or {}) for entity in schema_entities
-        }
-        if not frontmatters:
-            return frontmatters
-
+    The accepted revision is what a write must satisfy, so it wins over the indexed
+    metadata. A schema note with no accepted row -- one indexed from disk, say -- falls
+    back to its indexed metadata, which stringifies settings values; that is why the
+    parser accepts `'True'` as well as `True`.
+    """
+    result = await session.execute(
+        select(Entity)
+        .where(Entity.project_id == project_id, Entity.note_type == "schema")
+        .order_by(Entity.id)
+    )
+    schema_entities = tuple(result.scalars().all())
+    schema_frontmatters = {
+        entity.external_id: dict(entity.entity_metadata or {}) for entity in schema_entities
+    }
+    if schema_frontmatters:
         accepted = await session.execute(
             select(NoteContent.external_id, NoteContent.markdown_content).where(
-                NoteContent.project_id == self.project_id,
-                NoteContent.external_id.in_(list(frontmatters)),
+                NoteContent.project_id == project_id,
+                NoteContent.external_id.in_(list(schema_frontmatters)),
             )
         )
         for external_id, markdown_content in accepted:
-            frontmatters[external_id] = _frontmatter_of(markdown_content)
-        return frontmatters
+            schema_frontmatters[external_id] = _frontmatter_of(markdown_content)
+    return ProjectSchemaCoverage(
+        schema_entities=schema_entities,
+        schema_frontmatters=schema_frontmatters,
+    )
+
+
+async def reject_schema_violation(
+    *,
+    prepared: PreparedEntityWrite,
+    existing_markdown: str | None,
+    coverage: ProjectSchemaCoverage,
+) -> None:
+    """Raise NoteSchemaViolation when an enforcing schema refuses this write.
+
+    `existing_markdown` is the note's last accepted revision, or None for a create.
+    The proposal and the existing note are both resolved: a write that removes or
+    switches `type:`/`schema:` must still satisfy the schema that governed the note
+    before, so retyping cannot bypass an enforcing schema.
+    """
+    proposed_frontmatter = _frontmatter_of(prepared.markdown_content)
+    existing_frontmatter = _frontmatter_of(existing_markdown or "")
+
+    # Trigger: neither revision names a note type or a schema reference.
+    # Why: no schema can apply, so there is nothing to resolve or validate.
+    # Outcome: the guard returns without resolving anything.
+    if not _names_a_schema_subject(proposed_frontmatter) and not _names_a_schema_subject(
+        existing_frontmatter
+    ):
+        return
+
+    resolved_schemas = await _resolved_schemas(
+        [proposed_frontmatter, existing_frontmatter],
+        coverage,
+    )
+
+    observations = [
+        ObservationData(observation.category or "Note", observation.content)
+        for observation in prepared.entity_markdown.observations
+    ]
+    relations = [
+        RelationData(relation_type=relation.type, target_name=relation.target)
+        for relation in prepared.entity_markdown.relations
+    ]
+
+    for resolved in resolved_schemas:
+        # Trigger: the schema opts in with settings.enforce_on_write: true.
+        # Why: a schema that only asks for reporting must keep accepting writes.
+        # Outcome: only an enforcing schema can refuse this write.
+        if not resolved.definition.enforce_on_write:
+            continue
+        result = validate_note(
+            prepared.entity_fields.file_path,
+            resolved.definition,
+            observations,
+            relations,
+            frontmatter=proposed_frontmatter,
+        )
+        # Trigger: any finding, whatever settings.validation calls its severity.
+        # Why: warn mode reports warnings with passed=True, so gating on passed
+        #   would let an enforcing warn-mode schema accept the write.
+        # Outcome: every finding refuses the write, so the note stays as it was.
+        if result.findings:
+            raise NoteSchemaViolation(_violation_message(prepared, resolved, result.findings))
 
 
 def _dedupe_key(resolved: ResolvedSchema[SchemaSource]) -> tuple[str, str] | None:
@@ -169,18 +172,42 @@ def _dedupe_key(resolved: ResolvedSchema[SchemaSource]) -> tuple[str, str] | Non
 
 async def _resolved_schemas(
     frontmatters: list[dict[str, Any]],
-    schema_entities: list[Entity],
-    schema_frontmatters: dict[str, dict[str, Any]],
+    coverage: ProjectSchemaCoverage,
 ) -> list[ResolvedSchema[SchemaSource]]:
-    """Resolve each revision's schema, keeping one entry per named schema."""
+    """Resolve each revision's schema, keeping one entry per named schema.
+
+    Trigger: a revision's inline `schema:` dict or `settings` values do not parse, for
+    example `schema: {name: string}` with `settings: {validation: banana}`.
+
+    Why: an inline schema is advisory unless it opts in, so a typo in one must not
+    refuse every write that carries it. A revision that did opt in must fail closed,
+    or a typo would silently switch enforcement off.
+
+    Outcome: an advisory revision is re-resolved with its inline `schema:` dropped, so a
+    named schema reached through `type:` still governs it and a broken advisory inline
+    schema can never neutralise an enforcing type schema; a revision that resolves to
+    nothing after the drop is skipped. A revision that asked to enforce raises, which
+    the mutation runner maps to a 400 naming the bad setting. The retry covers inline
+    schemas only: resolution never selects a named schema that does not parse unless it
+    asked to enforce, so a named schema's parse error is always a fail-closed one.
+    """
+
+    async def resolve(frontmatter: dict[str, Any]) -> ResolvedSchema[SchemaSource] | None:
+        return await resolve_schema_with_source(
+            frontmatter,
+            _search_fn(coverage, frontmatter.get("schema")),
+            inline_source=None,
+        )
+
     resolved_schemas: list[ResolvedSchema[SchemaSource]] = []
     seen: set[tuple[str, str]] = set()
     for frontmatter in frontmatters:
-        resolved = await resolve_schema_with_source(
-            frontmatter,
-            _search_fn(schema_entities, schema_frontmatters, frontmatter.get("schema")),
-            inline_source=None,
-        )
+        try:
+            resolved = await resolve(frontmatter)
+        except ValueError:
+            if _requests_enforcement(frontmatter) or not _carries_inline_schema(frontmatter):
+                raise
+            resolved = await resolve(_without_inline_schema(frontmatter))
         if resolved is None:
             continue
         key = _dedupe_key(resolved)
@@ -193,8 +220,7 @@ async def _resolved_schemas(
 
 
 def _search_fn(
-    schema_entities: list[Entity],
-    schema_frontmatters: dict[str, dict[str, Any]],
+    coverage: ProjectSchemaCoverage,
     schema_ref: object,
 ) -> Callable[[str], Awaitable[list[SchemaCandidate[SchemaSource]]]]:
     """A resolver search over the project's schema notes.
@@ -205,17 +231,38 @@ def _search_fn(
 
     async def search(query: str) -> list[SchemaCandidate[SchemaSource]]:
         candidates = match_schema_entities(
-            schema_entities,
+            coverage.schema_entities,
             query,
             allow_reference_match=isinstance(schema_ref, str) and query == schema_ref,
         )
         return [
-            SchemaCandidate(schema_frontmatters[entity.external_id], entity)
+            SchemaCandidate(coverage.schema_frontmatters[entity.external_id], entity)
             for entity in candidates
-            if _defines_a_schema(schema_frontmatters[entity.external_id])
+            if _defines_a_schema(coverage.schema_frontmatters[entity.external_id])
         ]
 
     return search
+
+
+def _requests_enforcement(frontmatter: dict[str, Any]) -> bool:
+    """Whether a revision's own settings ask to enforce writes.
+
+    Raises the parser's ValueError when `settings.enforce_on_write` is not boolean, so a
+    malformed opt-in fails closed instead of being read as "off".
+    """
+    settings = frontmatter.get("settings")
+    requested = settings.get("enforce_on_write", False) if isinstance(settings, dict) else False
+    return parse_enforce_on_write(requested)
+
+
+def _carries_inline_schema(frontmatter: dict[str, Any]) -> bool:
+    """Whether this revision defines its own schema in frontmatter."""
+    return frontmatter.get("type") != "schema" and isinstance(frontmatter.get("schema"), dict)
+
+
+def _without_inline_schema(frontmatter: dict[str, Any]) -> dict[str, Any]:
+    """The same revision with its inline schema dropped, so `type:` can govern it."""
+    return {key: value for key, value in frontmatter.items() if key != "schema"}
 
 
 def _defines_a_schema(frontmatter: dict[str, Any]) -> bool:
@@ -238,9 +285,7 @@ def _defines_a_schema(frontmatter: dict[str, Any]) -> bool:
     try:
         parse_schema_note(frontmatter)
     except ValueError:
-        settings = frontmatter.get("settings")
-        requested = settings.get("enforce_on_write", False) if isinstance(settings, dict) else False
-        if parse_enforce_on_write(requested):
+        if _requests_enforcement(frontmatter):
             raise
         return False
     return True

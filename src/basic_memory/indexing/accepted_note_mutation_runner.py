@@ -47,8 +47,9 @@ from basic_memory.repository.accepted_note_search_row import AcceptedNoteSearchR
 from basic_memory.repository.note_file_vacate_repository import NoteFileVacateRepository
 from basic_memory.services.exceptions import EntityAlreadyExistsError
 from basic_memory.services.schema_write_enforcement import (
-    AcceptedNoteSchemaGuard,
     NoteSchemaViolation,
+    ProjectSchemaCoverage,
+    load_project_schema_coverage,
 )
 from basic_memory.services.note_authorship import (
     NoteAuthor,
@@ -893,6 +894,10 @@ async def _run_accepted_note_create(
         dependencies=dependencies,
     )
 
+    # Read the project's schema notes before anything below claims a row: the guard only
+    # judges the prepared bytes, so one read covers the whole create.
+    schema_coverage = await load_project_schema_coverage(session, project_id=project.id)
+
     data = await resolve_accepted_note_schema_directory(
         session,
         project_id=project.id,
@@ -917,7 +922,7 @@ async def _run_accepted_note_create(
         check_storage_exists=dependencies.verify_storage_absent_on_create,
         session=session,
         authorship=NoteAuthorship.for_write(request.actor.author, current_markdown=None),
-        schema_guard=AcceptedNoteSchemaGuard(project_id=project.id),
+        schema_coverage=schema_coverage,
     )
     await reject_unwritable_accepted_note_target(
         preparer, data.file_path, dependencies=dependencies
@@ -992,6 +997,9 @@ async def _run_accepted_note_update(
         project_external_id=request.project_external_id,
         dependencies=dependencies,
     )
+    # Read the project's schema notes before the note lock below; the guard then judges
+    # the prepared bytes without touching the database again.
+    schema_coverage = await load_project_schema_coverage(session, project_id=project.id)
     entity_repository = dependencies.lookup_repositories.entity_repository(project.id)
     entity = await entity_repository.get_by_external_id(
         session,
@@ -1103,7 +1111,7 @@ async def _run_accepted_note_update(
             check_storage_exists=dependencies.verify_storage_absent_on_create,
             session=session,
             authorship=NoteAuthorship.for_write(request.actor.author, current_markdown=None),
-            schema_guard=AcceptedNoteSchemaGuard(project_id=project.id),
+            schema_coverage=schema_coverage,
         )
         entity = await create_accepted_pending_entity(
             session,
@@ -1189,7 +1197,7 @@ async def _run_accepted_note_update(
                 user_profile_value=user_profile_value,
                 authorship=authorship,
                 replace_frontmatter=request.replace_frontmatter,
-                schema_guard=AcceptedNoteSchemaGuard(project_id=project.id),
+                schema_coverage=schema_coverage,
             )
         except (ParseError, ValueError, NoteSchemaViolation) as error:
             reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.bad_request, str(error))
@@ -1292,9 +1300,17 @@ async def _run_accepted_note_edit(
     user_profile_value = (
         str(request.actor.user_profile_id) if request.actor.user_profile_id is not None else None
     )
-    project, entity, current_note_content = await load_existing_markdown_note_content(
+    project = await load_accepted_note_mutation_project(
         session,
         project_external_id=request.project_external_id,
+        dependencies=dependencies,
+    )
+    # Read the project's schema notes before the note lock below; the guard then judges
+    # the prepared bytes without touching the database again.
+    schema_coverage = await load_project_schema_coverage(session, project_id=project.id)
+    entity, current_note_content = await load_locked_markdown_note_content(
+        session,
+        project=project,
         entity_external_id=request.entity_external_id,
         dependencies=dependencies,
     )
@@ -1332,7 +1348,7 @@ async def _run_accepted_note_edit(
                 request.actor.author,
                 current_markdown=str(current_note_content.markdown_content),
             ),
-            schema_guard=AcceptedNoteSchemaGuard(project_id=project.id),
+            schema_coverage=schema_coverage,
         )
     except (ParseError, ValueError, NoteSchemaViolation) as error:
         reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.bad_request, str(error))
@@ -1577,6 +1593,27 @@ async def load_existing_markdown_note_content(
         project_external_id=project_external_id,
         dependencies=dependencies,
     )
+    entity, note_content = await load_locked_markdown_note_content(
+        session,
+        project=project,
+        entity_external_id=entity_external_id,
+        dependencies=dependencies,
+    )
+    return project, entity, note_content
+
+
+async def load_locked_markdown_note_content(
+    session: AsyncSession,
+    *,
+    project: Project,
+    entity_external_id: NoteExternalId,
+    dependencies: AcceptedNoteMutationDependencies,
+) -> tuple[Entity, NoteContent]:
+    """Load an existing markdown note and claim the note lock on its content.
+
+    Split from the project lookup so a caller that reads project-scoped state first
+    -- the project's schema notes, say -- can do so ahead of the note lock.
+    """
     entity_repository = dependencies.lookup_repositories.entity_repository(project.id)
     entity = await entity_repository.get_by_external_id(
         session,
@@ -1601,7 +1638,7 @@ async def load_existing_markdown_note_content(
         dependencies=dependencies,
         missing_kind=AcceptedNoteMutationRejectKind.conflict,
     )
-    return project, entity, note_content
+    return entity, note_content
 
 
 async def load_required_accepted_note_content(
@@ -1743,7 +1780,7 @@ async def prepare_create_or_reject(
     check_storage_exists: bool,
     session: AsyncSession,
     authorship: NoteAuthorship | None,
-    schema_guard: AcceptedNoteSchemaGuard,
+    schema_coverage: ProjectSchemaCoverage,
 ) -> AcceptedPreparedNoteWrite:
     """Prepare a new accepted note or raise a typed mutation rejection."""
     try:
@@ -1771,7 +1808,7 @@ async def prepare_create_or_reject(
             skip_conflict_check=True,
             session=session,
             authorship=authorship,
-            schema_guard=schema_guard,
+            schema_coverage=schema_coverage,
         )
     except EntityAlreadyExistsError as error:
         # PUT-as-create over an unindexed on-disk file (local source-of-truth

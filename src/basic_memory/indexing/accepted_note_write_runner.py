@@ -60,7 +60,10 @@ from basic_memory.services.note_preparation import (
     PreparedEntityWrite,
     apply_prepared_entity_fields,
 )
-from basic_memory.services.schema_write_enforcement import AcceptedNoteSchemaGuard
+from basic_memory.services.schema_write_enforcement import (
+    ProjectSchemaCoverage,
+    reject_schema_violation,
+)
 
 
 class AcceptedNoteCreatePreparer(Protocol):
@@ -300,7 +303,7 @@ async def prepare_accepted_note_create(
     data: EntitySchema,
     *,
     check_storage_exists: bool,
-    schema_guard: AcceptedNoteSchemaGuard,
+    schema_coverage: ProjectSchemaCoverage,
     skip_conflict_check: bool = False,
     session: AsyncSession,
     authorship: NoteAuthorship | None = None,
@@ -318,7 +321,11 @@ async def prepare_accepted_note_create(
     # Why: judge the exact bytes the create would accept, and judge them before the
     #   entity row, note_content row, journal entry or file exists.
     # Outcome: a refused create leaves nothing behind.
-    await schema_guard.reject_prepared_write(session, prepared=prepared, existing_markdown=None)
+    await reject_schema_violation(
+        prepared=prepared,
+        existing_markdown=None,
+        coverage=schema_coverage,
+    )
     return AcceptedPreparedNoteWrite(
         prepared=prepared,
         db_checksum=await file_utils.compute_checksum(prepared.markdown_content),
@@ -333,7 +340,7 @@ async def prepare_accepted_note_replace(
     data: EntitySchema,
     current_note_content: NoteContent,
     user_profile_value: str | None,
-    schema_guard: AcceptedNoteSchemaGuard,
+    schema_coverage: ProjectSchemaCoverage,
     authorship: NoteAuthorship | None = None,
     replace_frontmatter: bool = False,
 ) -> AcceptedPreparedNoteWrite:
@@ -352,10 +359,10 @@ async def prepare_accepted_note_replace(
     #   exact bytes the write would accept, and it must judge them before any
     #   entity field, note_content row, journal entry or file changes.
     # Outcome: a rejected write leaves the note on its last accepted revision.
-    await schema_guard.reject_prepared_write(
-        session,
+    await reject_schema_violation(
         prepared=prepared,
         existing_markdown=str(current_note_content.markdown_content),
+        coverage=schema_coverage,
     )
     result = AcceptedPreparedNoteWrite(
         prepared=prepared,
@@ -385,7 +392,7 @@ async def prepare_accepted_note_edit(
     user_profile_value: str | None,
     metadata: dict[str, Any] | None = None,
     authorship: NoteAuthorship | None = None,
-    schema_guard: AcceptedNoteSchemaGuard,
+    schema_coverage: ProjectSchemaCoverage,
 ) -> AcceptedPreparedNoteWrite:
     """Prepare a partial accepted edit and apply its entity fields."""
     prepared = await preparer.prepare_edit_entity_content(
@@ -404,10 +411,10 @@ async def prepare_accepted_note_edit(
         prepared = stamp_note_authorship(prepared, authorship)
     # An unrelated edit must leave the whole note valid, so the final prepared bytes
     # are judged here, before the entity fields or any accepted row changes.
-    await schema_guard.reject_prepared_write(
-        session,
+    await reject_schema_violation(
         prepared=prepared,
         existing_markdown=str(current_note_content.markdown_content),
+        coverage=schema_coverage,
     )
     result = AcceptedPreparedNoteWrite(
         prepared=prepared,

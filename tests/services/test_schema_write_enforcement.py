@@ -2,7 +2,10 @@
 
 The guard is a write-boundary rule, so this file drives it with prepared values and a
 fake session: every branch is cheap to reach, and nothing here touches a real database
-or file. The end-to-end guarantee lives in test-int/test_schema_write_enforcement.py.
+or file. The mutation runner reads the project's schema coverage ahead of the note lock
+and hands it in, so each case loads coverage from the fake session first and then judges
+a prepared write over it. The end-to-end guarantee lives in
+test-int/test_schema_write_enforcement.py.
 """
 
 from datetime import UTC, datetime
@@ -17,12 +20,12 @@ from basic_memory.models import Entity
 from basic_memory.services.note_preparation import PreparedEntityFields, PreparedEntityWrite
 from basic_memory.services import schema_write_enforcement
 from basic_memory.services.schema_write_enforcement import (
-    AcceptedNoteSchemaGuard,
     NoteSchemaViolation,
+    load_project_schema_coverage,
+    reject_schema_violation,
 )
 
 NOW = datetime(2026, 12, 17, tzinfo=UTC)
-GUARD = AcceptedNoteSchemaGuard(project_id=1)
 
 
 # --- Test Helpers ---
@@ -94,12 +97,32 @@ def _session(
     schema_entities: list[Entity],
     accepted: dict[str, str] | None = None,
 ) -> AsyncMock:
-    """A session that answers the guard's two reads."""
+    """A session that answers the coverage loader's two reads."""
     entity_result = MagicMock()
     entity_result.scalars.return_value.all.return_value = schema_entities
     accepted_rows = list((accepted or {}).items())
     session = AsyncMock()
     session.execute.side_effect = [entity_result, accepted_rows]
+    return session
+
+
+async def _reject(
+    markdown: str,
+    *,
+    existing_markdown: str | None = None,
+    schema_entities: list[Entity] | None = None,
+    accepted: dict[str, str] | None = None,
+    observations: list[Observation] | None = None,
+    relations: list[Relation] | None = None,
+) -> AsyncMock:
+    """Load the project's schema coverage, then judge one prepared write over it."""
+    session = _session(schema_entities or [], accepted)
+    coverage = await load_project_schema_coverage(session, project_id=1)
+    await reject_schema_violation(
+        prepared=_prepared(markdown, observations=observations, relations=relations),
+        existing_markdown=existing_markdown,
+        coverage=coverage,
+    )
     return session
 
 
@@ -118,97 +141,59 @@ def _frontmatter(extra: str = "", *, note_type: str | None = "Pilot") -> str:
 
 
 class TestSkipsWritesNoSchemaCanCover:
+    @pytest.mark.parametrize(
+        ("markdown", "existing_markdown"),
+        [
+            ("# Just prose\n", None),
+            (_frontmatter(note_type=None), None),
+            (_frontmatter(note_type=None), "no frontmatter at all"),
+        ],
+        ids=["no-frontmatter", "no-type-or-schema", "unparseable-existing-frontmatter"],
+    )
     @pytest.mark.asyncio
-    async def test_markdown_without_frontmatter_does_no_work(self):
-        session = _session([])
+    async def test_a_revision_that_cannot_name_a_schema_is_never_resolved(
+        self, monkeypatch, markdown, existing_markdown
+    ):
+        resolved = AsyncMock()
+        monkeypatch.setattr(schema_write_enforcement, "_resolved_schemas", resolved)
 
-        await GUARD.reject_prepared_write(
-            session,
-            prepared=_prepared("# Just prose\n"),
-            existing_markdown=None,
-        )
+        await _reject(markdown, existing_markdown=existing_markdown)
 
-        session.execute.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_frontmatter_without_type_or_schema_does_no_work(self):
-        session = _session([])
-
-        await GUARD.reject_prepared_write(
-            session,
-            prepared=_prepared(_frontmatter(note_type=None)),
-            existing_markdown=None,
-        )
-
-        session.execute.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_malformed_existing_frontmatter_is_ignored(self):
-        session = _session([])
-
-        await GUARD.reject_prepared_write(
-            session,
-            prepared=_prepared(_frontmatter(note_type=None)),
-            existing_markdown="no frontmatter at all",
-        )
-
-        session.execute.assert_not_called()
+        resolved.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_project_without_schema_notes_accepts(self):
-        session = _session([])
-
-        await GUARD.reject_prepared_write(
-            session,
-            prepared=_prepared(_frontmatter()),
-            existing_markdown=None,
-        )
+        session = await _reject(_frontmatter())
 
         # One read of the project's schema notes; no schema row, so no accepted read.
         assert session.execute.await_count == 1
 
     @pytest.mark.asyncio
     async def test_no_matching_schema_accepts(self):
-        session = _session([_schema_entity(covered="Project")])
-
-        await GUARD.reject_prepared_write(
-            session,
-            prepared=_prepared(_frontmatter()),
-            existing_markdown=None,
-        )
+        await _reject(_frontmatter(), schema_entities=[_schema_entity(covered="Project")])
 
     @pytest.mark.asyncio
     async def test_explicit_reference_to_an_unknown_schema_accepts(self):
-        session = _session([_schema_entity()])
-
-        await GUARD.reject_prepared_write(
-            session,
-            prepared=_prepared(_frontmatter("schema: schema/Unknown")),
-            existing_markdown=None,
+        await _reject(
+            _frontmatter("schema: schema/Unknown"),
+            schema_entities=[_schema_entity()],
         )
 
     @pytest.mark.asyncio
     async def test_schema_reference_without_a_type_is_still_checked(self):
-        session = _session([_schema_entity()])
-
-        await GUARD.reject_prepared_write(
-            session,
-            prepared=_prepared(_frontmatter("schema: schema/Unknown", note_type=None)),
-            existing_markdown=None,
+        await _reject(
+            _frontmatter("schema: schema/Unknown", note_type=None),
+            schema_entities=[_schema_entity()],
         )
 
     @pytest.mark.asyncio
     async def test_explicit_reference_matches_a_schema_note_by_permalink(self):
-        session = _session(
-            [_schema_entity(settings={"enforce_on_write": True}, schema={"status": "string"})]
-        )
+        schema_entities = [
+            _schema_entity(settings={"enforce_on_write": True}, schema={"status": "string"})
+        ]
 
         with pytest.raises(NoteSchemaViolation, match="status"):
-            await GUARD.reject_prepared_write(
-                session,
-                prepared=_prepared(_frontmatter("schema: schema/Pilot")),
-                existing_markdown=None,
-            )
+            await _reject(_frontmatter("schema: schema/Pilot"), schema_entities=schema_entities)
 
 
 # --- Severity and enforcement are separate ---
@@ -217,38 +202,26 @@ class TestSkipsWritesNoSchemaCanCover:
 class TestSeverityAndEnforcementAreSeparate:
     @pytest.mark.asyncio
     async def test_strict_schema_without_enforcement_accepts(self):
-        session = _session(
-            [
-                _schema_entity(
-                    schema={"status": "string"},
-                    settings={"validation": "strict", "enforce_on_write": False},
-                )
-            ]
-        )
+        schema_entities = [
+            _schema_entity(
+                schema={"status": "string"},
+                settings={"validation": "strict", "enforce_on_write": False},
+            )
+        ]
 
-        await GUARD.reject_prepared_write(
-            session,
-            prepared=_prepared(_frontmatter()),
-            existing_markdown=None,
-        )
+        await _reject(_frontmatter(), schema_entities=schema_entities)
 
     @pytest.mark.asyncio
     async def test_enforcing_warn_schema_rejects(self):
-        session = _session(
-            [
-                _schema_entity(
-                    schema={"status": "string"},
-                    settings={"validation": "warn", "enforce_on_write": True},
-                )
-            ]
-        )
+        schema_entities = [
+            _schema_entity(
+                schema={"status": "string"},
+                settings={"validation": "warn", "enforce_on_write": True},
+            )
+        ]
 
         with pytest.raises(NoteSchemaViolation, match="status"):
-            await GUARD.reject_prepared_write(
-                session,
-                prepared=_prepared(_frontmatter()),
-                existing_markdown=None,
-            )
+            await _reject(_frontmatter(), schema_entities=schema_entities)
 
 
 # --- Enforcing schemas ---
@@ -257,32 +230,29 @@ class TestSeverityAndEnforcementAreSeparate:
 class TestEnforcingSchema:
     @pytest.mark.asyncio
     async def test_missing_frontmatter_key_and_invalid_enum_list_every_finding(self):
-        session = _session(
-            [
-                _schema_entity(
-                    schema={},
-                    settings={"enforce_on_write": True},
-                    entity_metadata={
-                        "type": "schema",
-                        "entity": "Pilot",
-                        "schema": {"role": "string"},
-                        "settings": {
-                            "enforce_on_write": "True",
-                            "frontmatter": {
-                                "owner": "string",
-                                "status(enum)": ["stable", "draft"],
-                            },
+        schema_entities = [
+            _schema_entity(
+                schema={},
+                settings={"enforce_on_write": True},
+                entity_metadata={
+                    "type": "schema",
+                    "entity": "Pilot",
+                    "schema": {"role": "string"},
+                    "settings": {
+                        "enforce_on_write": "True",
+                        "frontmatter": {
+                            "owner": "string",
+                            "status(enum)": ["stable", "draft"],
                         },
                     },
-                )
-            ]
-        )
+                },
+            )
+        ]
 
         with pytest.raises(NoteSchemaViolation) as error:
-            await GUARD.reject_prepared_write(
-                session,
-                prepared=_prepared(_frontmatter("status: retired")),
-                existing_markdown=None,
+            await _reject(
+                _frontmatter("status: retired"),
+                schema_entities=schema_entities,
             )
 
         message = str(error.value)
@@ -294,44 +264,34 @@ class TestEnforcingSchema:
 
     @pytest.mark.asyncio
     async def test_satisfied_schema_accepts_the_write(self):
-        session = _session(
-            [
-                _schema_entity(
-                    schema={"status": "string"},
-                    settings={"enforce_on_write": True},
-                )
-            ]
-        )
+        schema_entities = [
+            _schema_entity(
+                schema={"status": "string"},
+                settings={"enforce_on_write": True},
+            )
+        ]
 
-        await GUARD.reject_prepared_write(
-            session,
-            prepared=_prepared(
-                _frontmatter("status: draft"),
-                observations=[Observation(category="status", content="draft")],
-                relations=[Relation(type="works_on", target="Project")],
-            ),
-            existing_markdown=None,
+        await _reject(
+            _frontmatter("status: draft"),
+            schema_entities=schema_entities,
+            observations=[Observation(category="status", content="draft")],
+            relations=[Relation(type="works_on", target="Project")],
         )
 
     @pytest.mark.asyncio
     async def test_observation_without_category_counts_as_note(self):
-        session = _session(
-            [
-                _schema_entity(
-                    schema={"status": "string"},
-                    settings={"enforce_on_write": True},
-                )
-            ]
-        )
+        schema_entities = [
+            _schema_entity(
+                schema={"status": "string"},
+                settings={"enforce_on_write": True},
+            )
+        ]
 
         with pytest.raises(NoteSchemaViolation, match="status"):
-            await GUARD.reject_prepared_write(
-                session,
-                prepared=_prepared(
-                    _frontmatter(),
-                    observations=[Observation(category=None, content="unrelated")],
-                ),
-                existing_markdown=None,
+            await _reject(
+                _frontmatter(),
+                schema_entities=schema_entities,
+                observations=[Observation(category=None, content="unrelated")],
             )
 
 
@@ -341,15 +301,15 @@ class TestEnforcingSchema:
 class TestExistingRevisionStillGoverns:
     @pytest.mark.asyncio
     async def test_removing_the_type_cannot_bypass_the_schema(self):
-        session = _session(
-            [_schema_entity(settings={"enforce_on_write": True}, schema={"status": "string"})]
-        )
+        schema_entities = [
+            _schema_entity(settings={"enforce_on_write": True}, schema={"status": "string"})
+        ]
 
         with pytest.raises(NoteSchemaViolation, match="status"):
-            await GUARD.reject_prepared_write(
-                session,
-                prepared=_prepared(_frontmatter(note_type=None)),
+            await _reject(
+                _frontmatter(note_type=None),
                 existing_markdown=_frontmatter(),
+                schema_entities=schema_entities,
             )
 
     @pytest.mark.asyncio
@@ -368,14 +328,14 @@ class TestExistingRevisionStillGoverns:
             )
 
         monkeypatch.setattr(schema_write_enforcement, "validate_note", spy)
-        session = _session(
-            [_schema_entity(settings={"enforce_on_write": True}, schema={"status": "string"})]
-        )
+        schema_entities = [
+            _schema_entity(settings={"enforce_on_write": True}, schema={"status": "string"})
+        ]
 
-        await GUARD.reject_prepared_write(
-            session,
-            prepared=_prepared(_frontmatter("status: draft")),
+        await _reject(
+            _frontmatter("status: draft"),
             existing_markdown=_frontmatter(),
+            schema_entities=schema_entities,
         )
 
         assert validated == ["notes/Pilot.md"]
@@ -383,17 +343,62 @@ class TestExistingRevisionStillGoverns:
     @pytest.mark.asyncio
     async def test_inline_schema_on_the_proposal_enforces(self):
         markdown = _frontmatter("schema:\n  status: string\nsettings:\n  enforce_on_write: true")
-        session = _session([])
 
         with pytest.raises(NoteSchemaViolation) as error:
-            await GUARD.reject_prepared_write(
-                session,
-                prepared=_prepared(markdown),
-                existing_markdown=None,
-            )
+            await _reject(markdown)
 
         assert "inline schema" in str(error.value)
         assert "status" in str(error.value)
+
+
+# --- An advisory inline schema that cannot be parsed ---
+
+
+class TestUnparseableAdvisoryInlineSchema:
+    """A typo in an inline schema that never opted in must not refuse writes."""
+
+    BROKEN = _frontmatter("schema:\n  name: string\nsettings:\n  validation: banana")
+
+    @pytest.mark.asyncio
+    async def test_it_does_not_refuse_the_write(self):
+        # The MCP regression: `settings.validation: banana` under an advisory inline
+        # schema was raised out of resolution and turned into a 400 for the whole write.
+        schema_entities = [
+            _schema_entity(covered="Pilot", schema={"status": "string"}, settings={})
+        ]
+
+        await _reject(self.BROKEN, schema_entities=schema_entities)
+
+    @pytest.mark.asyncio
+    async def test_it_is_skipped_when_the_type_reaches_no_schema(self):
+        await _reject(_frontmatter("schema:\n  name: string", note_type="Unknown"))
+
+    @pytest.mark.asyncio
+    async def test_it_cannot_neutralise_an_enforcing_type_schema(self):
+        # Dropping the advisory inline schema falls through to `type:`, so the enforcing
+        # schema that governs Pilot still refuses this write.
+        schema_entities = [
+            _schema_entity(settings={"enforce_on_write": True}, schema={"status": "string"})
+        ]
+
+        with pytest.raises(NoteSchemaViolation, match="status"):
+            await _reject(self.BROKEN, schema_entities=schema_entities)
+
+    @pytest.mark.asyncio
+    async def test_an_inline_opt_in_with_an_invalid_validation_fails_closed(self):
+        markdown = _frontmatter(
+            "schema:\n  status: string\nsettings:\n  enforce_on_write: true\n  validation: banana"
+        )
+
+        with pytest.raises(ValueError, match="Invalid settings.validation value"):
+            await _reject(markdown)
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_inline_opt_in_value_fails_closed(self):
+        markdown = _frontmatter("schema:\n  status: string\nsettings:\n  enforce_on_write: banana")
+
+        with pytest.raises(ValueError, match="Invalid settings.enforce_on_write value"):
+            await _reject(markdown)
 
 
 # --- Where a schema's frontmatter comes from ---
@@ -420,112 +425,79 @@ class TestSchemaFrontmatterSource:
                 "# Pilot schema",
             ]
         )
-        session = _session([schema_entity], accepted={"schema-1": accepted_markdown})
 
         with pytest.raises(NoteSchemaViolation, match="status"):
-            await GUARD.reject_prepared_write(
-                session,
-                prepared=_prepared(_frontmatter()),
-                existing_markdown=None,
+            await _reject(
+                _frontmatter(),
+                schema_entities=[schema_entity],
+                accepted={"schema-1": accepted_markdown},
             )
 
     @pytest.mark.asyncio
     async def test_schema_note_without_accepted_row_uses_indexed_metadata(self):
         # Indexed metadata stringifies values, so enforcement must parse 'True'.
-        session = _session(
-            [
-                _schema_entity(
-                    settings={"enforce_on_write": "True"},
-                    schema={"status": "string"},
-                )
-            ]
-        )
+        schema_entities = [
+            _schema_entity(
+                settings={"enforce_on_write": "True"},
+                schema={"status": "string"},
+            )
+        ]
 
         with pytest.raises(NoteSchemaViolation, match="status"):
-            await GUARD.reject_prepared_write(
-                session,
-                prepared=_prepared(_frontmatter()),
-                existing_markdown=None,
-            )
+            await _reject(_frontmatter(), schema_entities=schema_entities)
 
     @pytest.mark.asyncio
     async def test_invalid_enforcement_setting_fails_closed(self):
         # A schema note that cannot say whether it enforces must not silently stop.
-        session = _session([_schema_entity(settings={"enforce_on_write": "banana"})])
+        schema_entities = [_schema_entity(settings={"enforce_on_write": "banana"})]
 
         with pytest.raises(ValueError, match="settings.enforce_on_write"):
-            await GUARD.reject_prepared_write(
-                session,
-                prepared=_prepared(_frontmatter()),
-                existing_markdown=None,
-            )
+            await _reject(_frontmatter(), schema_entities=schema_entities)
 
     @pytest.mark.asyncio
     async def test_unparseable_non_enforcing_schema_does_not_refuse_the_write(self):
         # `settings: {validation: off}` resolves to False in YAML, which the parser
         # rejects. This schema never asked to enforce, so it must not take writes of
         # its type down with it; bm_schema_validate reports the parse error instead.
-        session = _session([_schema_entity(settings={"validation": False})])
+        schema_entities = [_schema_entity(settings={"validation": False})]
 
-        await GUARD.reject_prepared_write(
-            session,
-            prepared=_prepared(_frontmatter()),
-            existing_markdown=None,
-        )
+        await _reject(_frontmatter(), schema_entities=schema_entities)
 
     @pytest.mark.asyncio
     async def test_unparseable_enforcing_schema_fails_closed(self):
-        session = _session(
-            [
-                _schema_entity(
-                    entity_metadata={
-                        "type": "schema",
-                        "entity": "Pilot",
-                        "settings": {"enforce_on_write": True},
-                    }
-                )
-            ]
-        )
+        schema_entities = [
+            _schema_entity(
+                entity_metadata={
+                    "type": "schema",
+                    "entity": "Pilot",
+                    "settings": {"enforce_on_write": True},
+                }
+            )
+        ]
 
         with pytest.raises(ValueError, match="missing required 'schema' dict"):
-            await GUARD.reject_prepared_write(
-                session,
-                prepared=_prepared(_frontmatter()),
-                existing_markdown=None,
-            )
+            await _reject(_frontmatter(), schema_entities=schema_entities)
 
     @pytest.mark.asyncio
     async def test_enforcing_schema_with_malformed_settings_fails_closed(self):
         # `validation: off` is another resistable typo, but this schema asked to
         # enforce, so the parse error must surface instead of switching enforcement off.
-        session = _session(
-            [
-                _schema_entity(
-                    schema={"owner": "string"},
-                    settings={"validation": False, "enforce_on_write": True},
-                )
-            ]
-        )
+        schema_entities = [
+            _schema_entity(
+                schema={"owner": "string"},
+                settings={"validation": False, "enforce_on_write": True},
+            )
+        ]
 
         with pytest.raises(ValueError, match="Invalid settings.validation value"):
-            await GUARD.reject_prepared_write(
-                session,
-                prepared=_prepared(_frontmatter()),
-                existing_markdown=None,
-            )
+            await _reject(_frontmatter(), schema_entities=schema_entities)
 
     @pytest.mark.asyncio
     async def test_schema_note_without_a_schema_dict_and_no_enforcement_is_skipped(self):
-        session = _session(
-            [
-                _schema_entity(
-                    entity_metadata={"type": "schema", "entity": "Pilot"},
-                )
-            ]
-        )
+        schema_entities = [
+            _schema_entity(
+                entity_metadata={"type": "schema", "entity": "Pilot"},
+            )
+        ]
 
-        await GUARD.reject_prepared_write(
-            session,
-            prepared=_prepared(_frontmatter()),
-            existing_markdown=None,
-        )
+        await _reject(_frontmatter(), schema_entities=schema_entities)
