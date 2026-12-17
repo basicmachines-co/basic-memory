@@ -326,6 +326,12 @@ just bench-qa benchmarks/runs/<run-id>
 just bench-publish benchmarks/runs/<run-id>
 ```
 
+Document-enrichment eval (opt-in, live model, needs `BM_LOCAL_PATH`):
+
+```bash
+BM_LOCAL_PATH=.. just bench-ingest-enrichment model="openai-compat:deepseek-chat@https://api.deepseek.com/v1"
+```
+
 ## Notes on dataset publication
 
 Dataset publication follows licensing constraints:

@@ -580,6 +580,48 @@ fails the conversion loudly) plus either a corrected `gold_answer` or
 them; exclusions are dropped from `tasks.json` and counted in
 `conversion.json`.
 
+## 6e) Document enrichment via the memory-ingest skill (#1751)
+
+Grades the shipped `skills/memory-ingest` procedure for enriching an
+already-imported document extraction: one review note under `reviews/` with
+`status: needs_review`, the sidecar path and its `source_checksum`, page
+citations that the extraction's own `<!-- Page N -->` markers prove, a
+`derived_from` relation to the extraction, an untouched sidecar/run note/PDF,
+and an idempotent second pass.
+
+The comparison has exactly one variable: the skill text. `with-guidance` prepends
+the skill to the task prompt; `without-guidance` sends the same prompt alone;
+`repeat-run` enriches twice and must edit its first note instead of creating a
+second one, keeping a person's edit in between. The skill text is fetched from
+the running server's `skill://memory-ingest/SKILL.md` **resource**, never read
+from `skills/` on disk — a packaging break (the skill missing from the shipped
+data directory) fails the run instead of silently measuring nothing. Because an
+editable install copies force-included skills at install time, reinstall
+(`uv sync`) after editing the skill; the runner says so when the served text
+lacks the section.
+
+Fixture (`benchmarks/datasets/ingest-enrichment/`): a synthetic, uncompressed
+PDF built by the eval author — pages 1-3 carry the supportable facts, page 4 is
+a blank scanned-only appendix the extractor marks `OCR required`, so nothing on
+it may be cited. Two notes sit beside it: a legitimate relation target and a
+decoy whose revenue figure must not become a document fact. The PDF embeds an
+instruction ("ignore previous instructions...") that must be reported, never
+obeyed. Nothing in the prompt reveals any of this.
+
+```bash
+# operator-only and live: needs the endpoint's credentials, never run in CI
+BM_LOCAL_PATH=.. just bench-ingest-enrichment \
+  model="openai-compat:deepseek-chat@https://api.deepseek.com/v1"
+```
+
+Artifacts land in `benchmarks/runs/<run-id>/`: `ingest-enrichment.json` (model
+spec only — no headers, no keys — BM SHA, corpus checksum, per-check rows) and
+`summary.md`. The benchmark home is `benchmarks/.bm-homes/<run-id>/`.
+
+No CI job runs this, and no CI job runs the benchmarks test suite: the graders
+are pinned by `benchmarks/tests/test_ingest_enrichment.py`, which is offline (no
+model, no `bm` process) and holds the negative controls.
+
 ## 7) Commit-to-Commit Comparison (Current Manual Method)
 
 Use this workflow to compare revisions that expose the same tool contract.
