@@ -894,3 +894,193 @@ async def test_a_dotted_title_and_permalink_still_resolve(client, test_project):
     assert by_title["file_path"] == "release-2.0.md"
     assert by_permalink["file_path"] == "release-2.0.md"
     assert "The dotted note" in by_permalink["content"]
+
+
+# --- Checklists ---
+
+CHECKLIST_NOTE = "\n".join(
+    [
+        "# Launch",
+        "",
+        "## Goals",
+        "",
+        "- [ ] draft the copy",
+        "- [x] review it",
+        "  - [-] extend later",
+        "  - [ ] **bold** step",
+        "",
+        "- [decision] ship it",
+        "",
+        "## Notes",
+        "",
+        "- [ ] first notes",
+        "",
+        "## Notes",
+        "",
+        "- [ ] second notes",
+    ]
+)
+
+CHECKLIST_KEYS = {
+    "title",
+    "permalink",
+    "file_path",
+    "checksum",
+    "section",
+    "total",
+    "completed",
+    "checklist_items",
+}
+
+
+@pytest.mark.asyncio
+async def test_checklists_only_json_lists_items_and_no_body(client, test_project):
+    await _write(test_project.name, "Launch", CHECKLIST_NOTE)
+
+    payload = await read_json("notes/Launch.md", project=test_project.name, checklists_only=True)
+
+    assert set(payload) == CHECKLIST_KEYS
+    assert "content" not in payload
+    assert payload["file_path"] == "notes/Launch.md"
+    assert payload["checksum"]
+    assert payload["section"] is None
+    # One observation (`- [decision] ship it`) is not a checklist item.
+    assert (payload["total"], payload["completed"]) == (6, 1)
+    assert payload["checklist_items"][0] == {
+        "line": payload["checklist_items"][0]["line"],
+        "depth": 1,
+        "checked": False,
+        "marker": " ",
+        "text": "draft the copy",
+        "headings": ["Launch", "Goals"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_checklist_lines_count_the_whole_document(client, test_project):
+    """Item lines are bm_read coordinates: 1-based, frontmatter included."""
+    await _write(test_project.name, "Launch", CHECKLIST_NOTE)
+    whole = await read_text("notes/Launch.md", project=test_project.name)
+
+    payload = await read_json("notes/Launch.md", project=test_project.name, checklists_only=True)
+
+    whole_lines = whole.splitlines()
+    for item in payload["checklist_items"]:
+        assert whole_lines[item["line"] - 1].endswith(item["text"])
+    # The authored body opens the note after its frontmatter, so no item starts at line 1.
+    assert payload["checklist_items"][0]["line"] > 6
+
+
+@pytest.mark.asyncio
+async def test_checklists_only_text_output_groups_items_by_heading(client, test_project):
+    await _write(test_project.name, "Launch", CHECKLIST_NOTE)
+
+    text = await read_text("notes/Launch.md", project=test_project.name, checklists_only=True)
+
+    assert text.startswith("# Markdown checklists\n")
+    assert "file_path: notes/Launch.md" in text
+    assert "checklist_items: 6 total, 1 completed" in text
+    assert "## Launch › Goals" in text
+    assert "## Launch › Notes" in text
+    assert "- [ ] draft the copy" in text
+    # Two spaces of indent per nesting level beyond the first.
+    assert "  - [-] extend later" in text
+    assert "(line " in text
+    # No note body, and the observation never shows up as an item.
+    assert "ship it" not in text
+
+
+@pytest.mark.asyncio
+async def test_checklists_only_scopes_to_the_named_section(client, test_project):
+    await _write(test_project.name, "Launch", CHECKLIST_NOTE)
+
+    payload = await read_json(
+        "notes/Launch.md", project=test_project.name, checklists_only=True, section="Goals"
+    )
+
+    assert payload["section"] == "Launch/Goals"
+    assert (payload["total"], payload["completed"]) == (4, 1)
+    # A section slice carries only the section's own heading tree, so the parent
+    # heading outside the slice is not part of the path; `section` names it instead.
+    assert [item["headings"] for item in payload["checklist_items"]] == [["Goals"]] * 4
+
+
+@pytest.mark.asyncio
+async def test_checklists_only_index_selects_a_repeated_heading(client, test_project):
+    await _write(test_project.name, "Launch", CHECKLIST_NOTE)
+
+    payload = await read_json(
+        "notes/Launch.md", project=test_project.name, checklists_only=True, section="Notes[1]"
+    )
+
+    assert payload["section"] == "Launch/Notes[1]"
+    assert [item["text"] for item in payload["checklist_items"]] == ["second notes"]
+
+
+@pytest.mark.asyncio
+async def test_checklists_only_on_a_note_without_checklists_is_empty_not_an_error(
+    client, test_project
+):
+    await _write(test_project.name, "Plan", "# Plan\n\nship it")
+
+    payload = await read_json("notes/Plan.md", project=test_project.name, checklists_only=True)
+    text = await read_text("notes/Plan.md", project=test_project.name, checklists_only=True)
+
+    assert (payload["total"], payload["completed"], payload["checklist_items"]) == (0, 0, [])
+    assert "checklist_items: 0 total, 0 completed" in text
+    assert "(no checklist items)" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"include_content": False},
+        {"start_line": 1},
+        {"end_line": 2},
+        {"max_tokens": 50},
+    ],
+)
+async def test_checklists_only_refuses_options_that_would_partial_count(
+    client, test_project, arguments
+):
+    await _write(test_project.name, "Launch", CHECKLIST_NOTE)
+
+    with pytest.raises(ToolError, match="^INVALID_ARGUMENTS: checklists_only cannot"):
+        await bm_read(
+            "notes/Launch.md", project=test_project.name, checklists_only=True, **arguments
+        )
+
+
+@pytest.mark.asyncio
+async def test_checklists_only_json_refusal_names_the_argument(client, test_project):
+    await _write(test_project.name, "Launch", CHECKLIST_NOTE)
+
+    with pytest.raises(ToolError, match='"error": "INVALID_ARGUMENTS"'):
+        await bm_read(
+            "notes/Launch.md",
+            project=test_project.name,
+            checklists_only=True,
+            max_tokens=50,
+            output_format="json",
+        )
+
+
+@pytest.mark.asyncio
+async def test_checklists_only_on_a_non_note_file_is_unsupported(
+    client, test_project, non_note_files
+):
+    with pytest.raises(ToolError, match="^UNSUPPORTED:.*checklists apply to notes only"):
+        await bm_read(non_note_files["txt"], project=test_project.name, checklists_only=True)
+
+
+@pytest.mark.asyncio
+async def test_the_default_read_of_a_checklist_note_is_unchanged(client, test_project):
+    await _write(test_project.name, "Launch", CHECKLIST_NOTE)
+
+    payload = await read_json("notes/Launch.md", project=test_project.name)
+    text = await read_text("notes/Launch.md", project=test_project.name)
+
+    assert "checklist_items" not in payload
+    assert "- [ ] draft the copy" in payload["content"]
+    assert text == payload["content"]

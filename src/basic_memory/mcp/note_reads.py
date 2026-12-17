@@ -35,6 +35,39 @@ class ReadNoteJsonPayload(TypedDict):
     continue_line: NotRequired[int]
 
 
+class ChecklistItemPayload(TypedDict):
+    """One item of a ``bm_read(checklists_only=True)`` result.
+
+    ``line`` counts the whole document, frontmatter included; ``marker`` is the
+    authored character between the brackets and ``checked`` is True only for
+    ``x``/``X``.
+    """
+
+    line: int
+    depth: int
+    checked: bool
+    marker: str
+    text: str
+    headings: list[str]
+
+
+class ChecklistReadPayload(TypedDict):
+    """Successful ``bm_read(checklists_only=True)`` payload.
+
+    It carries no note body: ``total`` and ``completed`` count the whole note, or
+    the whole of the ``section`` that was read.
+    """
+
+    title: str
+    permalink: str | None
+    file_path: str
+    checksum: str | None
+    section: str | None
+    total: int
+    completed: int
+    checklist_items: list[ChecklistItemPayload]
+
+
 class KnowledgeEntityReader(Protocol):
     """Entity-read capability required by exact-ID note reads."""
 
@@ -101,6 +134,34 @@ def format_note_metadata(metadata: dict[str, Any]) -> str:
     lines.extend(
         f"{key}: {value if value is not None else 'unknown'}" for key, value in metadata.items()
     )
+    return "\n".join(lines)
+
+
+def format_checklist_read(payload: ChecklistReadPayload) -> str:
+    """Format a checklist read as plain key/value lines, then the items.
+
+    Items keep their authored order and are grouped under the heading path they
+    sit beneath, since a line number alone does not say where in the note it is.
+    The marker prints as authored: an extended marker such as ``[-]`` keeps its
+    own character rather than being guessed at.
+    """
+    lines = ["# Markdown checklists"]
+    for key in ("title", "permalink", "file_path", "section", "checksum"):
+        value = payload[key]
+        lines.append(f"{key}: {value if value is not None else 'unknown'}")
+    total, completed = payload["total"], payload["completed"]
+    lines.append(f"checklist_items: {total} total, {completed} completed")
+    if not payload["checklist_items"]:
+        lines.extend(["", "(no checklist items)"])
+        return "\n".join(lines)
+
+    heading_path: list[str] = []
+    for item in payload["checklist_items"]:
+        if item["headings"] != heading_path:
+            heading_path = item["headings"]
+            lines.extend(["", f"## {' › '.join(heading_path) or '(no heading)'}"])
+        indent = "  " * (item["depth"] - 1)
+        lines.append(f"{indent}- [{item['marker']}] {item['text']}  (line {item['line']})")
     return "\n".join(lines)
 
 

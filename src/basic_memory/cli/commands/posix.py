@@ -117,6 +117,12 @@ def cat(
             help="Include the YAML frontmatter in a whole-note read",
         ),
     ] = True,
+    checklists: Annotated[
+        bool,
+        typer.Option(
+            "--checklists", help="List the note's Markdown checklists instead of its text"
+        ),
+    ] = False,
     project: ProjectOption = None,
     json_output: JsonOption = False,
     local: LocalOption = False,
@@ -130,6 +136,7 @@ def cat(
     bm cat specs/search --lines 20-40
     bm cat specs/search --section Decisions
     bm cat specs/search --max-tokens 500
+    bm cat specs/search --checklists
     """
     from basic_memory.mcp.tools import bm_read
 
@@ -142,6 +149,7 @@ def cat(
         section=section,
         max_tokens=max_tokens,
         include_frontmatter=include_frontmatter,
+        checklists_only=checklists,
         project=project,
         json_output=json_output,
         local=local,

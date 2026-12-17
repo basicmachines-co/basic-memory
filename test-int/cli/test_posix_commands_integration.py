@@ -207,6 +207,30 @@ def check_cat_sections_and_token_budget() -> None:
     assert kept + rest["content"].splitlines() == budget_lines[truncated["start_line"] - 1 :]
 
 
+def check_cat_checklists() -> None:
+    """`bm cat --checklists` reaches bm_read's checklist read (#1242)."""
+    write_note(
+        "Checklist Note",
+        "test",
+        "# Checklist Note\n\n## Steps\n\n- [ ] one\n- [x] two\n  - [-] three",
+    )
+
+    payload = bm_json("cat", "Checklist Note", "--checklists")
+    assert (payload["total"], payload["completed"]) == (3, 1)
+    assert "content" not in payload
+
+    text = bm_text("cat", "Checklist Note", "--checklists")
+    assert text.startswith("# Markdown checklists\n")
+    assert "checklist_items: 3 total, 1 completed" in text
+    assert "## Checklist Note › Steps" in text
+    assert "  - [-] three" in text
+    # The tool's own spelling reaches the same read.
+    assert bm_json("tool", "read", "Checklist Note", "--checklists-only")["total"] == 3
+    assert "checklists_only cannot be combined" in refusal(
+        "cat", "Checklist Note", "--checklists", "--lines", "1-2"
+    )
+
+
 def check_head_prints_the_first_lines() -> None:
     write_note("Head Note", "test", "alpha\nbravo\ncharlie\ndelta")
     lines = bm_json("cat", "Head Note")["content"].splitlines()
@@ -249,6 +273,7 @@ def check_text_source_reads_by_line() -> None:
 def test_cat_and_head(text_source):
     check_cat_whole_notes_and_slices()
     check_cat_sections_and_token_budget()
+    check_cat_checklists()
     check_head_prints_the_first_lines()
     check_text_source_reads_by_line()
 

@@ -2,6 +2,79 @@
 
 ## Unreleased
 
+### Read a note's checklists when you ask for them
+
+`bm_read` (#1242) can now list a note's Markdown checklists — also known as task
+lists — instead of returning its text. Pass `checklists_only=True` and every
+`- [ ]` item comes back in authored order with its heading path, nesting depth,
+1-based line number and original marker, beside `total` and `completed` counts
+and the note's `checksum` for a follow-up `bm_read` or `bm_edit`. A normal read
+is unchanged and does no extra parsing. Check out only `x`/`X` as completed; an
+extended marker such as `[-]` is preserved without guessing what it means.
+
+A *checklist item* is not a *task note*. A task note is a structured note with
+its own `status` and `steps`; a checklist is Markdown that a note of any type may
+contain, and Basic Memory stores no checklist state. The items are read from the
+note's own bytes on request.
+
+This example ran on December 17, 2026 in `test-project`, against
+`plans/Launch Plan.md`:
+
+```markdown
+# Launch Plan
+
+## Steps
+
+- [ ] write the migration
+  - [x] run it on staging
+- [-] announce later
+```
+
+`bm cat plans/launch-plan --checklists` prints the counts, then the items grouped
+under the headings they sit beneath:
+
+```text
+# Markdown checklists
+title: Launch Plan
+permalink: demo/plans/launch-plan
+file_path: plans/Launch Plan.md
+section: unknown
+checksum: f8a77ea7e9bdc67ddea11bbb916a85abc45c062f108fcb41a5006c55cafb178f
+checklist_items: 3 total, 1 completed
+
+## Launch Plan › Steps
+- [ ] write the migration  (line 11)
+  - [x] run it on staging  (line 12)
+- [-] announce later  (line 13)
+```
+
+JSON carries the same items as data, so a script can check off its own progress.
+Name a `section` to count one heading only; a line range or a token budget is
+refused, because either would report a partial count as a whole one.
+
+```python
+await bm_read(
+    identifier="plans/launch-plan.md",
+    checklists_only=True,
+    section="Steps",
+    output_format="json",
+    project="demo",
+)
+```
+
+```json
+{"title": "Launch Plan", "permalink": "demo/plans/launch-plan",
+ "file_path": "plans/Launch Plan.md", "checksum": "f8a77ea7…",
+ "section": "Launch Plan/Steps", "total": 3, "completed": 1,
+ "checklist_items": [
+   {"line": 11, "depth": 1, "checked": false, "marker": " ",
+    "text": "write the migration", "headings": ["Steps"]},
+   {"line": 12, "depth": 2, "checked": true, "marker": "x",
+    "text": "run it on staging", "headings": ["Steps"]},
+   {"line": 13, "depth": 1, "checked": false, "marker": "-",
+    "text": "announce later", "headings": ["Steps"]}]}
+```
+
 ### Ask when you learned something and when it happened
 
 With `bm_observations` (#2355), you can ask about two dates in the same call.
@@ -148,7 +221,71 @@ await bm_observations(
 )
 ```
 
-### Breaking Changes
+### See what each note is about before you read it
+
+A note can carry an author-written `summary` in its frontmatter. `bm_context`
+(#663) returns it when you ask, so a scan of a folder reads like a table of
+contents without pulling a single note body. Pass `include_summaries=True`
+(`--include-summaries` on the CLI) and every note with one shows it, on the
+primary result and on related notes alike. Core never generates a summary, and
+it never truncates, rewrites or synthesizes one: a note without a usable summary
+reads exactly as it does today, with no `summary` key at all.
+
+These examples ran on December 17, 2026 in a local `demo` project holding
+`specs/launch-plan.md` (with a summary) and `specs/handover.md` (without one).
+
+```python
+await bm_context(
+    identifier="specs/*",
+    project="demo",
+    compact=True,
+    include_summaries=True,
+    output_format="text",
+)
+```
+
+```text
+# Context: demo/specs*
+
+## Launch plan
+permalink: demo/specs/launch-plan
+path: specs/launch-plan.md
+summary: Launch checklist owner and cutover date.
+
+---
+
+## Handover notes
+permalink: demo/specs/handover
+path: specs/handover.md
+
+---
+*2 primary, 0 related | depth=1 | project: demo*
+```
+
+The second note has no summary, so it shows no `summary:` line. Write one with
+`bm_write(identifier=..., metadata={"summary": "..."})`, which puts it in the
+note's frontmatter where the next scan finds it. Summaries can be stale, so read
+the note before quoting it. Generating them is Cloud's work (#12981); Core only
+reads what an author wrote.
+
+### Features
+
+- **`bm_recent` leaves out the wiki projector's own `index.md` and `log.md` by
+  default.** The projector rewrites them after every accepted change, so they filled
+  the recent list and made a project with no new notes look like the busiest one
+  (#2146). A file is left out only when it is the projector's (a reserved name plus the
+  projector's `generated` and `bm` frontmatter), so a note you named `index.md` still
+  appears. Pass `include_system=True` to `bm_recent` (or `include_system=true` to
+  `GET /v2/projects/{id}/memory/recent`) to list them as before.
+- **Schemas can require Markdown headings.** A schema's `settings.sections` lists
+  headings a note must contain, and each listed name must appear at least once
+  anywhere in the note body. Nested and repeated headings count, and level and order
+  are free. A missing heading is a warning in `warn` mode and an error in `strict`
+  mode, reported through the same `warnings`/`errors` that `bm_schema_validate` and
+  `bm schema validate` already show. Headings inside fenced code do not count, and
+  matching is exact and case-sensitive (#547).
+
+### Breaking change for Pi users
 
 - **Basic Memory for Pi no longer supports `pi-mcp-adapter`.** The extension stopped
   registering a runtime MCP server and listening for the adapter's registration event,
@@ -163,16 +300,6 @@ await bm_observations(
   (`bm hook --harness pi`, auto recall, auto capture, `/bm-recall`, `/bm-capture`,
   `bm_recall`, `bm_capture`); note browsing and editing use Pi's native MCP connection
   (#1488).
-
-### Features
-
-- **`bm_recent` leaves out the wiki projector's own `index.md` and `log.md` by
-  default.** The projector rewrites them after every accepted change, so they filled
-  the recent list and made a project with no new notes look like the busiest one
-  (#2146). A file is left out only when it is the projector's (a reserved name plus the
-  projector's `generated` and `bm` frontmatter), so a note you named `index.md` still
-  appears. Pass `include_system=True` to `bm_recent` (or `include_system=true` to
-  `GET /v2/projects/{id}/memory/recent`) to list them as before.
 
 ## v1.1.0 (2026-12-06)
 

@@ -531,6 +531,51 @@ async def test_get_memory_context_skips_observations_when_asked(
 
 
 @pytest.mark.asyncio
+async def test_get_memory_context_adds_author_summaries_when_asked(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+):
+    """include_summaries surfaces the author's frontmatter summary and nothing else (#663)."""
+    for title, metadata in (
+        ("Planned", {"summary": "Planned work, one line."}),
+        ("Unannotated", None),
+    ):
+        body: dict[str, Any] = {
+            "title": title,
+            "directory": "summaries",
+            "content": f"# {title}\n\nA note in the summaries folder.",
+            "note_type": "note",
+        }
+        if metadata is not None:
+            body["entity_metadata"] = metadata
+        created = await client.post(f"{v2_project_url}/knowledge/entities", json=body)
+        assert created.status_code == 202, created.text
+
+    default = await client.get(f"{v2_project_url}/memory/{test_project.name}/summaries/*")
+    asked = await client.get(
+        f"{v2_project_url}/memory/{test_project.name}/summaries/*",
+        params={"include_summaries": True},
+    )
+
+    assert default.status_code == 200, default.text
+    assert asked.status_code == 200, asked.text
+
+    # The REST response carries the field either way; unasked-for summaries are null.
+    assert [r["primary_result"]["summary"] for r in default.json()["results"]] == [None, None]
+
+    summaries = {
+        result["primary_result"]["title"]: result["primary_result"]["summary"]
+        for result in asked.json()["results"]
+    }
+    assert summaries == {"Planned": "Planned work, one line.", "Unannotated": None}
+    # Only the summary is read from the note's stored frontmatter.
+    assert all(
+        "entity_metadata" not in result["primary_result"] for result in asked.json()["results"]
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("locator", "expected_detail"),
     [

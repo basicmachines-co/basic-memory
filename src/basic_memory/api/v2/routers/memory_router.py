@@ -165,6 +165,7 @@ async def get_memory_context(
         le=MAX_CONTEXT_RELATED_RESULTS,
     ),
     include_observations: bool = Query(True),
+    include_summaries: bool = Query(False),
 ) -> GraphContext:
     """Get rich context from memory:// URI.
 
@@ -184,6 +185,9 @@ async def get_memory_context(
         max_related: Maximum total related entities to include
         include_observations: Load each entity's observations. Graph-shape callers
             (compact discovery) pass False so the observation query never runs.
+        include_summaries: Add each note's author-written frontmatter `summary` when it
+            is a nonblank string. Off by default: the metadata column is not loaded and
+            the response is exactly what a caller gets today.
 
     Returns:
         GraphContext with the entity and its related context
@@ -236,6 +240,7 @@ async def get_memory_context(
                     session=session,
                     page=page,
                     page_size=page_size,
+                    include_summaries=include_summaries,
                 )
 
     with logfire.span(
