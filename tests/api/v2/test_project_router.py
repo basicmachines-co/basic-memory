@@ -871,6 +871,189 @@ async def test_resolve_project_empty_identifier(client: AsyncClient, v2_projects
     assert response.status_code == 422  # Validation error
 
 
+async def _resolve(
+    client: AsyncClient, v2_projects_url: str, body: dict[str, Any]
+) -> ProjectResolveResponse:
+    """Send one resolve request and return its validated answer."""
+    response = await client.request("QUERY", f"{v2_projects_url}/resolve", json=body)
+    assert response.status_code == 200, response.text
+    return ProjectResolveResponse.model_validate(response.json())
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["external_id", "permalink", "name"])
+async def test_resolve_project_reports_the_typed_kind(
+    client: AsyncClient, test_project: Project, v2_projects_url, kind: str
+):
+    """A typed lookup resolves by exactly the kind named and reports it."""
+    from basic_memory.utils import generate_permalink
+
+    value = {
+        "external_id": test_project.external_id,
+        "permalink": generate_permalink(test_project.name),
+        # The name kind stays case-insensitive, like the legacy name step.
+        "name": test_project.name.upper(),
+    }[kind]
+
+    resolved = await _resolve(client, v2_projects_url, {"kind": kind, "value": value})
+
+    assert resolved.external_id == test_project.external_id
+    assert resolved.resolution_method == kind
+
+
+@pytest.mark.asyncio
+async def test_resolve_project_typed_kind_keeps_a_uuid_shaped_name_a_name(
+    client: AsyncClient, test_project: Project, project_service, v2_projects_url
+):
+    """Three lookups of one UUID-shaped value answer three different ways.
+
+    A typed value is the caller's exact identifier: a project *named* the UUID
+    string resolves by the name kind, the UUID itself resolves by the external id
+    kind, and the legacy body keeps external id first.
+    """
+    uuid_shaped_name = str(test_project.external_id)
+    await project_service.add_project(uuid_shaped_name, "/tmp/uuid-named-project")
+
+    by_name = await _resolve(client, v2_projects_url, {"kind": "name", "value": uuid_shaped_name})
+    by_external_id = await _resolve(
+        client, v2_projects_url, {"kind": "external_id", "value": uuid_shaped_name}
+    )
+    legacy = await _resolve(client, v2_projects_url, {"identifier": uuid_shaped_name})
+
+    assert by_name.name == uuid_shaped_name
+    assert by_name.external_id != test_project.external_id
+    assert by_external_id.external_id == test_project.external_id
+    assert by_external_id.resolution_method == "external_id"
+    assert legacy.external_id == test_project.external_id
+    assert legacy.resolution_method == "external_id"
+
+
+@pytest.mark.asyncio
+async def test_resolve_project_typed_kind_has_no_fallback(
+    client: AsyncClient, project_service, v2_projects_url
+):
+    """A typed miss is a miss: no other kind, no permalink normalisation."""
+    await project_service.add_project("Typed Name", "/tmp/typed-name")
+
+    by_permalink = await _resolve(
+        client, v2_projects_url, {"kind": "permalink", "value": "typed-name"}
+    )
+    assert by_permalink.name == "Typed Name"
+    assert by_permalink.resolution_method == "permalink"
+
+    # "typed-name" is the permalink, not the name, so the name kind misses.
+    by_name_miss = await client.request(
+        "QUERY",
+        f"{v2_projects_url}/resolve",
+        json={"kind": "name", "value": "typed-name"},
+    )
+    assert by_name_miss.status_code == 404
+
+    by_name = await _resolve(client, v2_projects_url, {"kind": "name", "value": "typed name"})
+    assert by_name.name == "Typed Name"
+
+    # No generate_permalink on a typed permalink: "Typed Name" is not a permalink.
+    by_permalink_miss = await client.request(
+        "QUERY",
+        f"{v2_projects_url}/resolve",
+        json={"kind": "permalink", "value": "Typed Name"},
+    )
+    assert by_permalink_miss.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_resolve_project_typed_value_is_never_split(
+    client: AsyncClient, project_service, v2_projects_url
+):
+    """A typed value with a ``/`` is one identifier, not a workspace/project form."""
+    await project_service.add_project("team/ledger", "/tmp/team-ledger")
+
+    by_name = await _resolve(client, v2_projects_url, {"kind": "name", "value": "team/ledger"})
+    assert by_name.name == "team/ledger"
+
+    by_segment = await client.request(
+        "QUERY", f"{v2_projects_url}/resolve", json={"kind": "name", "value": "ledger"}
+    )
+    assert by_segment.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"identifier": "x", "kind": "name", "value": "x"},
+        {"identifier": "x", "kind": "name"},
+        {"identifier": "x", "value": "x"},
+        {"kind": "name"},
+        {"value": "x"},
+        {},
+        {"identifier": "x", "bogus": 1},
+    ],
+)
+async def test_resolve_project_rejects_mixed_and_partial_bodies(
+    client: AsyncClient, v2_projects_url, body: dict[str, Any]
+):
+    """One closed request shape: mixed, partial and unknown keys are 422."""
+    response = await client.request("QUERY", f"{v2_projects_url}/resolve", json=body)
+
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_resolve_project_typed_miss_keeps_the_404_contract(
+    client: AsyncClient, test_project: Project, v2_projects_url
+):
+    """A typed miss answers with the same not-found detail as the legacy body."""
+    response = await client.request(
+        "QUERY",
+        f"{v2_projects_url}/resolve",
+        json={"kind": "name", "value": "nonexistent-project"},
+    )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Project not found: 'nonexistent-project'"
+
+
+class _RecordingCounter:
+    """Stands in for a logfire metric counter and keeps what it recorded."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[int, dict[str, str]]] = []
+
+    def add(self, amount: int, attributes: dict[str, str]) -> None:
+        self.calls.append((amount, attributes))
+
+
+@pytest.mark.asyncio
+async def test_resolve_project_counts_request_forms_without_identifiers(
+    client: AsyncClient, test_project: Project, v2_projects_url, monkeypatch
+):
+    """The legacy-use counter labels form and kind, never the identifier."""
+    from importlib import import_module
+
+    # The routers package rebinds `project_router` to the APIRouter, so the module
+    # holding the counter is reached by import_module, not attribute access.
+    project_router_module = import_module("basic_memory.api.v2.routers.project_router")
+
+    counter = _RecordingCounter()
+    monkeypatch.setattr(project_router_module, "_project_resolve_requests", counter)
+
+    await _resolve(client, v2_projects_url, {"identifier": test_project.name})
+    await _resolve(
+        client,
+        v2_projects_url,
+        {"kind": "name", "value": test_project.name.upper()},
+    )
+
+    assert counter.calls == [
+        (1, {"form": "legacy", "kind": "none"}),
+        (1, {"form": "typed", "kind": "name"}),
+    ]
+    recorded = repr(counter.calls)
+    assert test_project.name not in recorded
+    assert test_project.external_id not in recorded
+
+
 @pytest.mark.asyncio
 async def test_obsolete_proxy_project_alias_is_gone(
     client: AsyncClient,
