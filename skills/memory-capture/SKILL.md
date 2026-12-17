@@ -92,6 +92,7 @@ If the user explicitly asks for a separate note (e.g., "capture this as a new no
 title: <descriptive title for the thread>
 type: note
 thread_id: <thread-id, if your agent exposes one>
+summary: <one factual sentence about where the thread landed>
 tags:
 - relevant
 - tags
@@ -286,3 +287,7 @@ Notice that:
 4. **Always run the same-thread lookup** before deciding to create or update.
 5. **Use observations for the structured layer.** Decisions, insights, tradeoffs go in `## Observations` so they're searchable.
 6. **Link relations liberally.** Notes the user might want to reach from this one.
+7. **Write a `summary` when the captured note is substantial.** One factual sentence in the
+   frontmatter lets a later `bm_context(compact=True, include_summaries=True)` scan pick the
+   checkpoint without reading it. On re-capture keep it current, and preserve any summary the
+   user wrote rather than replacing it with your own phrasing.

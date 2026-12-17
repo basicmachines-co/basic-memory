@@ -191,6 +191,51 @@ class TestNoSchema:
         assert result is None
 
 
+# --- Required headings (#547) ---
+
+
+class TestRequiredSections:
+    @pytest.mark.asyncio
+    async def test_inline_schema_reads_sections_from_the_note_settings(self, mock_search_fn):
+        frontmatter = {
+            "type": "Meeting",
+            "schema": {"note?": "string"},
+            "settings": {"validation": "warn", "sections": ["Attendees", "Decisions"]},
+        }
+        result = await resolve_schema(frontmatter, mock_search_fn)
+
+        assert result is not None
+        assert result.sections == ("Attendees", "Decisions")
+
+    @pytest.mark.asyncio
+    async def test_inline_schema_with_non_dict_settings_requires_no_headings(self, mock_search_fn):
+        frontmatter = {
+            "type": "Test",
+            "schema": {"name": "string"},
+            "settings": [],
+        }
+        result = await resolve_schema(frontmatter, mock_search_fn)
+
+        assert result is not None
+        assert result.validation_mode == "warn"
+        assert result.sections == ()
+
+    @pytest.mark.asyncio
+    async def test_a_named_schema_picks_up_its_own_sections(self, mock_search_fn):
+        mock_search_fn.return_value = [
+            {
+                "entity": "Meeting",
+                "schema": {"note?": "string"},
+                "settings": {"sections": ["Decisions"]},
+            }
+        ]
+
+        result = await resolve_schema({"type": "Meeting"}, mock_search_fn)
+
+        assert result is not None
+        assert result.sections == ("Decisions",)
+
+
 # --- Priority order ---
 
 

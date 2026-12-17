@@ -10,6 +10,7 @@ from basic_memory.picoschema.parser import (
     parse_enforce_on_write,
     parse_picoschema,
     parse_schema_note,
+    parse_sections,
     _field_name,
     _parse_field_key,
     _parse_field_key_parts,
@@ -572,6 +573,34 @@ class TestParseSchemaNote:
         with pytest.raises(ValueError, match="settings.enforce_on_write"):
             parse_schema_note(frontmatter)
 
+    def test_settings_sections_parsed_into_sections(self):
+        frontmatter = {
+            "entity": "Meeting",
+            "schema": {"note?": "string"},
+            "settings": {"validation": "warn", "sections": ["Attendees", " Decisions "]},
+        }
+        result = parse_schema_note(frontmatter)
+        assert result.sections == ("Attendees", "Decisions")
+
+    def test_no_settings_sections_defaults_to_empty(self):
+        frontmatter = {
+            "entity": "Meeting",
+            "schema": {"note?": "string"},
+        }
+        result = parse_schema_note(frontmatter)
+        assert result.sections == ()
+
+    def test_a_sections_key_inside_schema_stays_an_ordinary_field(self):
+        """Only settings.sections is a setting; schema.sections declares a field."""
+        frontmatter = {
+            "entity": "Meeting",
+            "schema": {"sections": "string"},
+            "settings": {"validation": "warn"},
+        }
+        result = parse_schema_note(frontmatter)
+        assert result.sections == ()
+        assert [f.name for f in result.fields] == ["sections"]
+
 
 # --- parse_enforce_on_write ---
 
@@ -636,3 +665,33 @@ class TestNonStringFieldNames:
         )
         with pytest.raises(ValueError, match="not a string"):
             parse_schema_note(frontmatter)
+
+
+# --- parse_sections (#547) ---
+
+
+class TestParseSections:
+    def test_absent_setting_requires_no_headings(self):
+        assert parse_sections(None) == ()
+
+    def test_an_empty_list_requires_no_headings(self):
+        assert parse_sections([]) == ()
+
+    def test_names_are_stripped_and_keep_authored_order(self):
+        assert parse_sections([" Attendees ", "Decisions"]) == ("Attendees", "Decisions")
+
+    def test_a_repeated_entry_collapses(self):
+        assert parse_sections(["Decisions", "Attendees", " Decisions "]) == (
+            "Decisions",
+            "Attendees",
+        )
+
+    @pytest.mark.parametrize("value", ["Attendees", 5, {"a": 1}])
+    def test_a_non_list_raises(self, value: object):
+        with pytest.raises(ValueError, match="expected a list of heading names"):
+            parse_sections(value)
+
+    @pytest.mark.parametrize("value", [[""], ["   "], [None], [42], [["Decisions"]]])
+    def test_a_blank_or_non_string_entry_raises(self, value: object):
+        with pytest.raises(ValueError, match="expected a nonblank heading name"):
+            parse_sections(value)

@@ -58,6 +58,8 @@ class SchemaDefinition:
     fields: list[SchemaField]  # Parsed fields
     validation_mode: ValidationMode
     frontmatter_fields: list[SchemaField] = field(default_factory=list)  # From settings.frontmatter
+    # From settings.sections: headings the note body must contain
+    sections: tuple[str, ...] = field(default_factory=tuple)
     # Trigger: a schema note opts in with settings.enforce_on_write: true.
     # Why: severity (settings.validation) only decides whether a finding is a warning
     #   or an error; enforcement decides whether any finding refuses a write.
@@ -92,6 +94,35 @@ def parse_validation_mode(value: object = "warn") -> ValidationMode:
                 f"Invalid settings.validation value {value!r}; expected one of: "
                 "'warn', 'strict', or 'error' (alias for 'strict')"
             )
+
+
+# --- Required Section Parsing ---
+
+
+def parse_sections(value: object) -> tuple[str, ...]:
+    """Parse a schema's `settings.sections` setting into the headings it requires.
+
+    Each name is a Markdown heading that must appear at least once in the note body.
+    Heading level, nesting and document order are free. A name listed twice asks for
+    no more than its first occurrence already does, so repeats collapse.
+    """
+    if value is None:
+        return ()
+
+    if not isinstance(value, list):
+        raise ValueError(
+            f"Invalid settings.sections value {value!r}; expected a list of heading names"
+        )
+
+    names: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(
+                f"Invalid settings.sections entry {item!r}; expected a nonblank heading name"
+            )
+        names.append(item.strip())
+
+    return tuple(dict.fromkeys(names))
 
 
 # --- Field Name Parsing ---
@@ -424,11 +455,19 @@ def parse_schema_note(frontmatter: dict[str, Any]) -> SchemaDefinition:
         parse_picoschema(frontmatter_dict) if isinstance(frontmatter_dict, dict) else []
     )
 
+    # --- Required headings ---
+    # Trigger: settings.sections names headings the note body must contain
+    # Why: a meeting note that drops "Decisions" no longer holds what the schema promises
+    # Outcome: sections carries the names for the validator, which reports what is absent
+    sections_value = settings.get("sections") if isinstance(settings, dict) else None
+    sections = parse_sections(sections_value)
+
     return SchemaDefinition(
         entity=entity,
         version=version,
         fields=fields,
         validation_mode=validation_mode,
         frontmatter_fields=frontmatter_fields,
+        sections=sections,
         enforce_on_write=enforce_on_write,
     )

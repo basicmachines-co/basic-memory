@@ -361,7 +361,7 @@ class NoteSliceError:
     message: str
 
 
-def _frontmatter_line_count(full_text: str) -> int:
+def frontmatter_line_count(full_text: str) -> int:
     """Count the leading lines occupied by a well-formed opening frontmatter block.
 
     Structural, delimiter-only rule (top-of-file ``---`` fence pairs, matching
@@ -555,7 +555,7 @@ def locate_section(
     loses text.
     """
     doc_lines = _split_lines(full_text)
-    frontmatter_lines = _frontmatter_line_count(full_text)
+    frontmatter_lines = frontmatter_line_count(full_text)
     sections = scan_sections("\n".join(doc_lines[frontmatter_lines:]))
     found = _find_section(sections, selector, note_title, for_edit=True)
     if isinstance(found, NoteSliceError):
@@ -658,7 +658,7 @@ def slice_note_content(
 
     section_label: str | None = None
     if section is not None:
-        frontmatter_lines = _frontmatter_line_count(full_text)
+        frontmatter_lines = frontmatter_line_count(full_text)
         # _split_lines strips terminators, so this join is the terminator-
         # normalized document suffix: re-splitting it yields these exact lines,
         # and scanned coordinates translate by the frontmatter offset.
@@ -680,7 +680,7 @@ def slice_note_content(
         end_line = min(lines.end, total_lines) if lines.end is not None else total_lines
     else:
         # max_tokens alone budgets the whole body: slices never carry frontmatter.
-        frontmatter_lines = _frontmatter_line_count(full_text)
+        frontmatter_lines = frontmatter_line_count(full_text)
         start_line = frontmatter_lines + 1
         end_line = total_lines
 
