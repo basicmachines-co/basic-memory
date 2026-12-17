@@ -8,6 +8,7 @@ way a Sprite reaches them through a gateway.
 from __future__ import annotations
 
 import json
+import os
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -22,6 +23,50 @@ GITHUB_FIXTURES = FIXTURES / "github"
 RECORDED_REPO = "basicmachines-co/basic-memory"
 RECORDED_PR = 2260
 RECORDED_RUN = 48180813603
+
+
+# --- Isolated CLI home ---
+
+
+@pytest.fixture(autouse=True)
+def isolated_cli_home(tmp_path: Path, monkeypatch, isolate_data_dir_env) -> Path:
+    """Point every `bm ci` test at its own Basic Memory config and database.
+
+    Trigger: a test in this directory invokes the CLI app, whose callback calls
+    ``ensure_initialization()`` and so migrates a SQLite database.
+    Why: without a redirect, ``resolve_data_dir()`` answers the runner's own
+    ``~/.basic-memory``, so every xdist worker migrated one shared ``memory.db``
+    at the same time and the shard failed with ``table entity already exists``,
+    ``No such index uix_entity_permalink`` and an ``alembic_version`` update
+    that matched zero rows.
+    Outcome: config and DB live under ``tmp_path``, one per test, and the
+    runner's home is never written.
+
+    Depends on ``isolate_data_dir_env`` (tests/conftest.py) so that fixture has
+    already cleared ``BASIC_MEMORY_CONFIG_DIR`` and ``XDG_CONFIG_HOME`` before
+    the redirects below take effect.
+    """
+    from basic_memory import config as config_module
+
+    # ConfigManager caches the config file by mtime and size only, so a new home
+    # needs the cache dropped or the previous test's config answers instead.
+    config_module._CONFIG_CACHE = None
+    config_module._CONFIG_MTIME = None
+    config_module._CONFIG_SIZE = None
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    if os.name == "nt":
+        monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("BASIC_MEMORY_HOME", str(home / "basic-memory"))
+    # resolve_data_dir() prefers this over XDG_CONFIG_HOME and Path.home(); it
+    # isolates config.json and the default SQLite database together.
+    monkeypatch.setenv("BASIC_MEMORY_CONFIG_DIR", str(home / ".basic-memory"))
+    # No default project is seeded: `bm ci` verbs take --config explicitly, and
+    # the promo and auto-update notices are gated non-interactive, so an empty
+    # config stays silent.
+    return home
 
 
 @dataclass(frozen=True)
