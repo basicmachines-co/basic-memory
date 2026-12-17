@@ -903,12 +903,15 @@ async def run_accepted_note_delete(
     if note_content is not None:
         await session.refresh(note_content)
         reject_locked_note(note_content)
-    # Trigger: strict mode, and the note exists but the caller sent no pin.
-    # Why: deleting is a mutation of the existing note, so it needs the revision
-    #   the caller read; the idempotent return above stays, because a note that is
-    #   already gone is not an existing note.
-    # Outcome: 428 CHECKSUM_REQUIRED before the checksum comparison and the delete.
-    dependencies.checksum_policy.require_caller_checksum(request.base_checksum, action="delete")
+        # Trigger: strict mode, and this entity has accepted note content but the
+        #   caller sent no pin.
+        # Why: the pin is the checksum of a note revision, so only a note that has
+        #   one can carry it. A file entity (csv/png/pdf) indexed without a
+        #   note_content row has no such revision, and demanding one it cannot
+        #   produce would make that file undeletable (#1033).
+        # Outcome: 428 CHECKSUM_REQUIRED before the comparison and the delete; a
+        #   file entity keeps deleting on its path alone.
+        dependencies.checksum_policy.require_caller_checksum(request.base_checksum, action="delete")
     # Checked against the row locked above, as edits are (issue #1552).
     if request.base_checksum is not None and (
         note_content is None or note_content.db_checksum != request.base_checksum

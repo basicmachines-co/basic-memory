@@ -580,3 +580,53 @@ async def test_strict_mode_allows_a_pinned_move_across_projects(
 
     assert isinstance(result, str)
     assert (await _read(second_project, "inbox/plan.md"))["title"] == "Plan"
+
+
+@pytest.mark.asyncio
+async def test_a_blank_pin_is_missing_not_stale_across_projects(
+    client, test_project, second_project, app_config
+):
+    """Whitespace names no revision, so it is the 428 path, never the 409 path."""
+    created = await _write(test_project, "notes/plan.md")
+    app_config.require_note_checksum = True
+
+    with pytest.raises(ToolError) as refused:
+        await bm_move(
+            identifier="notes/plan.md",
+            destination="inbox/plan.md",
+            destination_project=second_project.name,
+            expected_checksum="   ",
+            project=test_project.name,
+        )
+
+    message = str(refused.value)
+    assert message.startswith("CHECKSUM_REQUIRED")
+    assert created["checksum"] not in message
+    assert (await _read(test_project, "notes/plan.md"))["title"] == "Plan"
+    assert await _missing(second_project, "inbox/plan.md")
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_a_directory_move_and_copies_nothing(
+    client, test_project, second_project, app_config
+):
+    """One pin cannot cover a directory, so nothing reaches the target project."""
+    await _write(test_project, "drafts/a.md")
+    await _write(test_project, "drafts/b.md")
+    app_config.require_note_checksum = True
+
+    with pytest.raises(ToolError) as refused:
+        await bm_move(
+            path="drafts",
+            destination="imported/",
+            destination_project=second_project.name,
+            project=test_project.name,
+        )
+
+    message = str(refused.value)
+    assert message.startswith("CHECKSUM_REQUIRED")
+    # Source intact, target empty: no note was copied one file at a time.
+    assert (await _read(test_project, "drafts/a.md"))["title"] == "Plan"
+    assert (await _read(test_project, "drafts/b.md"))["title"] == "Plan"
+    assert await _missing(second_project, "imported/a.md")
+    assert await _missing(second_project, "imported/b.md")

@@ -36,7 +36,8 @@ When the server sets `require_note_checksum`, deleting an existing note without
 `expected_checksum`, and any directory delete, is refused with
 `CHECKSUM_REQUIRED` (HTTP 428) and nothing is removed. Read the note with
 `include_content=false`, reconcile, then retry with its checksum; delete a
-directory's notes one at a time.
+directory's notes one at a time. A non-markdown file entity has no note
+revision, so it deletes without a checksum.
 
 ## PARAMETERS
 

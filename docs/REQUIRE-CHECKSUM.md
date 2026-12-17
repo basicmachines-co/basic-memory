@@ -97,6 +97,12 @@ Some operations cannot say which revision they read:
 
 ## What it does not cover
 
+- **Non-note file entities.** A non-markdown file (csv, png, pdf, ...) is indexed
+  as a `note_type="file"` entity with no accepted note content, so it has no
+  revision a checksum could name. Deleting such a file needs no checksum even in
+  this mode — the guard applies to notes that have an accepted revision (#1033).
+  A directory delete that contains them is still refused as a bulk change; delete
+  the files individually, or with the setting off.
 - **Imports** (`importers/base.py`), the **file watcher**, **sync**, **storage
   repair** and **materialization** observe or replay disk state. They have no
   editor's read token, so they keep their own generation and storage checks and

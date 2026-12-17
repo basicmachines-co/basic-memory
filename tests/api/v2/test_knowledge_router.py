@@ -3773,3 +3773,41 @@ async def test_strict_mode_refuses_directory_move_and_delete(
     entity = await client.get(f"{v2_project_url}/knowledge/entities/{created.external_id}")
     assert entity.status_code == 200
     assert entity.json()["file_path"] == created.file_path
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_deletes_a_file_entity_without_a_pin(
+    client: AsyncClient,
+    test_project: Project,
+    project_config,
+    v2_project_url,
+    entity_repository,
+    session_maker,
+    app_config,
+):
+    """A file entity has no accepted note content, so there is no revision to pin.
+
+    Non-markdown files are indexed as note_type="file" entities with no note_content
+    row. Strict mode guards existing notes, not files a checksum cannot describe, and
+    refusing them would make #1033's single-entity delete impossible to satisfy.
+    """
+    csv_path = project_config.home / "strict-file.csv"
+    csv_path.write_text("id,name\n1,alpha\n")
+    index_result = await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+    )
+    assert index_result.enqueued_files == 1
+
+    async with db.scoped_session(session_maker) as session:
+        entity = await entity_repository.get_by_file_path(session, "strict-file.csv")
+    assert entity is not None
+    assert entity.note_type == "file"
+
+    _strict(app_config)
+
+    response = await client.delete(f"{v2_project_url}/knowledge/entities/{entity.external_id}")
+
+    assert response.status_code == 202
+    assert response.json()["deleted"] is True
+    assert not csv_path.exists()

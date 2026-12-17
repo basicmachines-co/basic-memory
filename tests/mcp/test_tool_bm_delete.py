@@ -261,3 +261,22 @@ async def test_strict_mode_refuses_an_unpinned_delete(client, test_project, app_
         project=test_project.name,
     )
     assert text == "Deleted notes/plan.md"
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_a_directory_delete_and_lists_its_notes(
+    client, test_project, app_config
+):
+    """A directory delete is refused up front, with nothing removed."""
+    await bm_write(
+        identifier="drafts/a.md", content="A", output_format="json", project=test_project.name
+    )
+    app_config.require_note_checksum = True
+
+    with pytest.raises(ToolError) as refused:
+        await bm_delete(path="drafts", recursive=True, project=test_project.name)
+
+    message = str(refused.value)
+    assert message.startswith("CHECKSUM_REQUIRED")
+    assert "bm_list(path='drafts'" in message
+    assert "A" in await bm_read("drafts/a.md", project=test_project.name)

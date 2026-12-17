@@ -71,6 +71,18 @@ async def _source_requires_pin(source: ProjectTarget) -> bool:
     return project.require_note_checksum
 
 
+def _is_pinned(expected_checksum: str | None) -> bool:
+    """Whether the caller supplied a revision pin rather than absent or blank text.
+
+    Trigger: a caller passes whitespace, or nothing.
+    Why: strict mode treats blank as missing every other place it is checked
+        (`NoteChecksumPolicy.require_caller_checksum` strips), and the stale path
+        would otherwise answer with the source's current checksum.
+    Outcome: the cross-project guard refuses with the same 428 a plain move gets.
+    """
+    return expected_checksum is not None and bool(expected_checksum.strip())
+
+
 async def move_note_across(
     source: ProjectTarget,
     target: ProjectTarget,
@@ -80,12 +92,15 @@ async def move_note_across(
     output_format: OutputFormat,
 ) -> str | dict[str, Any]:
     """Move one note into the target project; refuse with both projects unchanged."""
-    # Trigger: the source project requires a revision pin and the caller sent none.
+    # Trigger: the source requires a revision pin and the caller sent none, or only
+    #   whitespace.
     # Why: the mover reads the source revision itself to guard its delete, so an
     #   accepted internally read checksum would let a blind caller move a note it
-    #   never read. The source decides this, so ask it before anything is copied.
+    #   never read. Blank is the same refusal as absent, as it is inside one
+    #   project: neither names a revision, and the stale path would answer a
+    #   caller that never read the note with the source's current checksum.
     # Outcome: refused with both projects unchanged, as an unpinned move within one.
-    if expected_checksum is None and await _source_requires_pin(source):
+    if not _is_pinned(expected_checksum) and await _source_requires_pin(source):
         raise refusal(
             "CHECKSUM_REQUIRED",
             f"Project '{source.project.name}' requires expected_checksum for changes "
