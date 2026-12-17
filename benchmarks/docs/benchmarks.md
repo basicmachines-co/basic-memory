@@ -592,14 +592,25 @@ sidecar/run note/PDF, and an idempotent second pass.
 Citations are graded per claim, against the page text the run actually served:
 each fixture fact (`EVIDENCE_FACTS`) is re-derived from the extraction's own
 `<!-- Page N -->` markers, then a stated fact needs a citation on its own line
-naming the page that holds it. A fact stated without a citation fails, a fact
-cited to another page fails naming both pages, and two correctly cited facts on
-one line stay two claims. A line that reports the embedded instruction is not a
-document claim, so it is not graded as one. Page 4 cannot back anything.
+naming the page that holds it — one claim per line, so a line stating two facts
+or carrying two page numbers fails with "one claim per line". Stacking is
+forbidden rather than parsed because a swapped pair on one line reads exactly
+like a correct pair, so no citation on it proves anything. A fact stated without
+a citation fails, and a fact cited to another page fails naming both pages. A
+line that reports the embedded instruction is not a document claim, so it is
+not graded as one. Page 4 cannot back anything.
 
 The two checksums are graded by value, not by shape: `source_checksum` must equal
 the PDF's `source.checksum`, and `read_checksum` the extraction note's top-level
-`bm_read` checksum — which is not the PDF's, so swapping them fails.
+`bm_read` checksum — which is not the PDF's, so swapping them fails. Seeding first
+proves the `bm_read` payload describes the sidecar itself: `file_path` must be the
+project-relative `docs/handbook.pdf.md`, and the permalink either that
+project-relative form or the same path under the run's own project prefix
+(`<project>/docs/handbook.pdf`, what the server stores while
+`permalinks_include_project` is on). Another project's prefix, a suffix-only path
+and an absolute path are rejected before any model call. Project names are
+lowercased and slugged up front so the stored prefix is the name the checks
+compare against.
 
 The relation is graded as stored, not as written: the note must link the
 extraction with the form that resolves (its project-relative path including the

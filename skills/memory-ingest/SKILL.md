@@ -373,7 +373,9 @@ bm_write(
 is the top-level `checksum` from that read — the extraction note's own revision,
 not the document's. `source.checksum` nested in the sidecar's frontmatter
 identifies the PDF and belongs under `source_checksum`, the document bytes the
-evidence came from; never swap the two.
+evidence came from; never swap the two. `bm_read` may report the sidecar's
+`permalink` with the project's prefix (`<project>/docs/report.pdf`): that prefix
+names the project, it is not part of the path, and `source_path` never includes it.
 
 The body is a 2-4 line summary, then observations and relations:
 
@@ -399,6 +401,10 @@ is trustworthy only when the evidence sits between that marker and the next one.
 Never cite a page with no marker, and never cite a page marked
 `<!-- Page N: OCR required -->`: that content is not in the extraction, so a fact
 from it would be invented. Omit the page instead of guessing.
+
+Write one claim per observation line, each ending with that claim's own `(p. N)`.
+Never stack two facts and two page numbers on one line: a swapped pair then reads
+exactly like a correct one, so the citation proves nothing.
 
 ### Keep the imported artifacts untouched
 

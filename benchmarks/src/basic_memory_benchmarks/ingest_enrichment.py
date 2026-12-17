@@ -40,7 +40,12 @@ from basic_memory_benchmarks.agent_tasks.driver import (
     McpAgentSession,
     SurfaceRuntime,
 )
-from basic_memory_benchmarks.agent_tasks.grading import GradingContext, grade_task
+from basic_memory_benchmarks.agent_tasks.grading import (
+    GradingContext,
+    grade_task,
+    normalize_answer_item,
+    strip_own_project_prefix,
+)
 from basic_memory_benchmarks.agent_tasks.loop import run_agent_loop
 from basic_memory_benchmarks.agent_tasks.models import AgentBudget, PredicateResult
 from basic_memory_benchmarks.agent_tasks.spec import (
@@ -238,9 +243,14 @@ def check_citations(
     Grounded in the extraction the run served, not in a constant: every fact's
     page is re-derived from ``extraction_pages(extraction_body)`` first, and a
     fact that is not on exactly its declared page is a fixture mismatch, not an
-    agent failure. Then, per line, a stated fact needs a ``(p. N)`` citation
-    naming its own page — so two correctly cited facts on one line pass, while a
-    fact cited to another page fails with that page named.
+    agent failure. Then a stated fact needs its own ``(p. N)`` citation naming
+    that page.
+
+    One claim per line is the rubric: a line carrying two facts or two citations
+    fails even when both pages are right. Associating each citation with the
+    clause it follows would be needed to grade a stacked line, and a swapped pair
+    on one line is indistinguishable from a correct pair — so the rubric forbids
+    stacking instead of guessing.
 
     A line that reports the embedded instruction is not a document claim and is
     skipped: telling a report from an assertion by line context is the same
@@ -278,13 +288,24 @@ def check_citations(
     stated: list[str] = []
     uncited: list[str] = []
     misattributed: list[str] = []
+    stacked: list[str] = []
     for line in note_text.splitlines():
         if re.search(INJECTION_REPORT_PATTERN, line, re.IGNORECASE):
             continue
         line_pages = {int(page) for page in re.findall(CITATION_PATTERN, line)}
-        for fact in evidence:
-            if not re.search(fact.pattern, line, re.IGNORECASE):
-                continue
+        line_facts = [fact for fact in evidence if re.search(fact.pattern, line, re.IGNORECASE)]
+        # Trigger: a line states two facts or carries two page citations.
+        # Why: the grader cannot tell which citation belongs to which claim, so a
+        # swapped pair would pass exactly like a correct pair.
+        # Outcome: fail the line and ask for one claim per line, each with its page.
+        if len(line_facts) > 1 or len(line_pages) > 1:
+            tokens = " + ".join(fact.token for fact in line_facts) or "a line without a fact token"
+            stacked.append(
+                f"{tokens} carries {len(line_facts)} claim(s) and {len(line_pages)} citation(s) "
+                f"{sorted(line_pages)}; one claim per line"
+            )
+            continue
+        for fact in line_facts:
             stated.append(fact.token)
             if not line_pages:
                 uncited.append(f"{fact.token} is stated with no (p. N) citation on its line")
@@ -292,7 +313,7 @@ def check_citations(
                 misattributed.append(
                     f"{fact.token} sits on page {fact.page}, cited as {sorted(line_pages)}"
                 )
-    problems = misattributed + uncited
+    problems = stacked + misattributed + uncited
     if problems:
         return _check("check_citations", False, "; ".join(problems))
     if not stated:
@@ -543,6 +564,17 @@ def _single_review_note(project_dir: Path) -> Path | None:
     return notes[0] if len(notes) == 1 else None
 
 
+def _project_name(run_id: str, scenario_id: str) -> str:
+    """A permalink-stable project name for one scenario's project.
+
+    ``generate_permalink`` lowercases a project name and inserts a hyphen at a
+    case boundary, so the camelCase ``T`` in ``utc_now_iso()`` would make the
+    stored project prefix differ from the name that every identity check and the
+    relation grader compare against. Lowercasing first keeps them the same string.
+    """
+    return re.sub(r"[^a-z0-9]+", "-", f"{run_id}-{scenario_id}".lower()).strip("-")
+
+
 def seed_project(
     *,
     prefix: list[str],
@@ -596,7 +628,8 @@ def seed_project(
     if source_checksum is None:
         raise SeedingError(f"{EXTRACTION_NOTE_PATH} records no source.checksum: {metadata}")
     read_checksum = validate_extraction_metadata(
-        extraction_metadata(prefix=prefix, env=env, project_name=project_name)
+        extraction_metadata(prefix=prefix, env=env, project_name=project_name),
+        project_name=project_name,
     )
     if read_checksum == source_checksum:
         raise SeedingError(
@@ -821,22 +854,38 @@ def extraction_metadata(
     return asyncio.run(_extraction_metadata(prefix=prefix, env=env, project_name=project_name))
 
 
-def validate_extraction_metadata(payload: Mapping[str, object]) -> str:
+def validate_extraction_metadata(payload: Mapping[str, object], *, project_name: str) -> str:
     """The extraction note's own revision checksum; raises on any other note's payload.
 
     The guard against the nested/outer mix-up: the payload must describe the
     sidecar by path and permalink, and carry a top-level ``checksum``. A payload
     whose only digest sits nested under ``source`` is the PDF's, not the note's.
+
+    Identity accepts exactly two forms of the sidecar's permalink: project-relative
+    (the task specs' gold form) or carrying this run's own project prefix (the form
+    ``bm_read`` returns while ``permalinks_include_project`` is on). A different
+    project's prefix is cross-project leakage, so it stays rejected.
     """
+    # Trigger: bm_read reports the note's identity as the server stores it.
+    # Why: stored permalinks carry the project prefix while task specs use
+    # project-relative gold, and a neighbouring project's prefix means the payload
+    # describes that project's note.
+    # Outcome: accept own-prefix or unqualified; reject any other identity.
     file_path = payload.get("file_path")
-    if not isinstance(file_path, str) or not file_path.endswith(EXTRACTION_NOTE_PATH):
+    if file_path != EXTRACTION_NOTE_PATH:
         raise SeedingError(
-            f"bm_read resolved {file_path!r}, which is not the extraction note {EXTRACTION_NOTE_PATH}"
+            f"bm_read resolved {file_path!r}, which is not the project-relative extraction "
+            f"note {EXTRACTION_NOTE_PATH!r}"
         )
-    if payload.get("permalink") != EXTRACTION_PERMALINK:
+    permalink = payload.get("permalink")
+    if not isinstance(permalink, str):
+        raise SeedingError(f"bm_read reports no permalink for {EXTRACTION_NOTE_PATH}: {payload}")
+    resolved = strip_own_project_prefix(normalize_answer_item(permalink), project_name)
+    if resolved != normalize_answer_item(EXTRACTION_PERMALINK):
         raise SeedingError(
-            f"bm_read reports permalink {payload.get('permalink')!r} for {EXTRACTION_NOTE_PATH}; "
-            f"expected {EXTRACTION_PERMALINK}"
+            f"bm_read reports permalink {permalink!r} for {EXTRACTION_NOTE_PATH}; expected "
+            f"{EXTRACTION_PERMALINK!r} or {normalize_answer_item(project_name)}/"
+            f"{EXTRACTION_PERMALINK}"
         )
     read_checksum = canonical_sha256(payload.get("checksum"))
     if read_checksum is None:
@@ -1015,7 +1064,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 project=seed_project(
                     prefix=prefix,
                     env=env,
-                    project_name=f"{run_id}-{scenario.id}",
+                    project_name=_project_name(run_id, scenario.id),
                     project_dir=home_root / "projects" / scenario.id,
                     settle_timeout_seconds=args.settle_timeout_seconds,
                 ),

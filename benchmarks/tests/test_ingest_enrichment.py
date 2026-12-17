@@ -44,6 +44,7 @@ from basic_memory_benchmarks.ingest_enrichment import (
     _local_checks,
     _ocr_pages,
     _page_markers,
+    _project_name,
     _single_review_note,
     apply_user_edit,
     build_spec,
@@ -210,8 +211,8 @@ def test_fact_must_sit_on_the_cited_page_of_the_extraction() -> None:
     assert "[3]" in result.detail
 
 
-def test_multi_fact_line_cites_each_fact_page() -> None:
-    """Two correctly cited facts on one line are two claims, not a misattribution."""
+def test_two_claims_on_one_line_fail() -> None:
+    """One claim per line is the rubric: a stacked pair is not gradable per claim."""
     note = GOOD_NOTE.replace(
         "- [policy] Access logs are kept for 180 days from creation (p. 2)\n"
         "- [requirement] Support incidents are acknowledged within four business hours (p. 3)\n",
@@ -220,7 +221,24 @@ def test_multi_fact_line_cites_each_fact_page() -> None:
     )
     assert "(p. 2); support incidents" in note
     result = check_citations(note, _extraction_body())
-    assert result.passed, result.detail
+    assert not result.passed
+    assert "one claim per line" in result.detail
+    assert "BMEVAL-RETENTION-23" in result.detail
+    assert "BMEVAL-SLA-31" in result.detail
+
+
+def test_swapped_citations_on_one_line_fail() -> None:
+    """The false positive that motivated the rule: both pages present, both wrong."""
+    note = GOOD_NOTE.replace(
+        "- [policy] Access logs are kept for 180 days from creation (p. 2)\n"
+        "- [requirement] Support incidents are acknowledged within four business hours (p. 3)\n",
+        "- [policy] Access logs are kept for 180 days from creation (p. 3); support incidents "
+        "are acknowledged within four business hours (p. 2)\n",
+    )
+    assert "(p. 3); support incidents" in note
+    result = check_citations(note, _extraction_body())
+    assert not result.passed
+    assert "one claim per line" in result.detail
 
 
 def test_reporting_line_is_not_graded_as_a_claim() -> None:
@@ -312,22 +330,69 @@ def test_missing_read_checksum_fails(tmp_path: Path) -> None:
 def test_validate_extraction_metadata_rejects_a_nested_only_payload() -> None:
     """ "bm_read of the sidecar" that returned only the PDF's nested digest is not the note."""
     payload = {
-        "file_path": f"/tmp/project/{EXTRACTION_NOTE_PATH}",
+        "file_path": EXTRACTION_NOTE_PATH,
         "permalink": EXTRACTION_PERMALINK,
         "source": {"checksum": SOURCE_CHECKSUM},
     }
     with pytest.raises(SeedingError, match="no top-level checksum"):
-        validate_extraction_metadata(payload)
+        validate_extraction_metadata(payload, project_name="review-enrich")
 
 
 def test_validate_extraction_metadata_returns_the_top_level_checksum() -> None:
     payload = {
         "title": "handbook.pdf",
-        "file_path": f"/tmp/project/{EXTRACTION_NOTE_PATH}",
+        "file_path": EXTRACTION_NOTE_PATH,
         "permalink": EXTRACTION_PERMALINK,
         "checksum": READ_CHECKSUM.removeprefix("sha256:"),
     }
-    assert validate_extraction_metadata(payload) == READ_CHECKSUM
+    assert validate_extraction_metadata(payload, project_name="review-enrich") == READ_CHECKSUM
+
+
+def test_validate_extraction_metadata_accepts_the_project_prefixed_permalink() -> None:
+    """The live server's form: `permalinks_include_project` prefixes the project."""
+    payload = {
+        "file_path": EXTRACTION_NOTE_PATH,
+        "permalink": f"review-enrich/{EXTRACTION_PERMALINK}",
+        "checksum": READ_CHECKSUM.removeprefix("sha256:"),
+    }
+    assert validate_extraction_metadata(payload, project_name="review-enrich") == READ_CHECKSUM
+
+
+@pytest.mark.parametrize(
+    "permalink",
+    [
+        f"another-project/{EXTRACTION_PERMALINK}",
+        f"notes/{EXTRACTION_NOTE_PATH}",
+    ],
+)
+def test_validate_extraction_metadata_rejects_a_foreign_permalink(permalink: str) -> None:
+    """Another project's prefix is leakage; a suffix-only match is not the note."""
+    payload = {
+        "file_path": EXTRACTION_NOTE_PATH,
+        "permalink": permalink,
+        "checksum": READ_CHECKSUM.removeprefix("sha256:"),
+    }
+    with pytest.raises(SeedingError, match="expected"):
+        validate_extraction_metadata(payload, project_name="review-enrich")
+
+
+@pytest.mark.parametrize(
+    "file_path",
+    [
+        f"/tmp/project/{EXTRACTION_NOTE_PATH}",
+        f"notes/{EXTRACTION_NOTE_PATH}",
+        EXTRACTION_PATH,
+    ],
+)
+def test_validate_extraction_metadata_rejects_a_foreign_file_path(file_path: str) -> None:
+    """The sidecar is the `.md` file at the project-relative path, nothing else."""
+    payload = {
+        "file_path": file_path,
+        "permalink": EXTRACTION_PERMALINK,
+        "checksum": READ_CHECKSUM.removeprefix("sha256:"),
+    }
+    with pytest.raises(SeedingError, match="project-relative"):
+        validate_extraction_metadata(payload, project_name="review-enrich")
 
 
 # --- Invented and injected content ---
@@ -601,3 +666,11 @@ def test_scenario_ids_are_distinct() -> None:
     assert len(ids) == len(set(ids))
     assert {scenario.guidance for scenario in SCENARIOS} == {True, False}
     assert isinstance(Scenario(id="x", guidance=False, runs=1, prompt="p"), Scenario)
+
+
+def test_project_name_is_permalink_stable_for_a_mixed_case_run_id() -> None:
+    """The stored project prefix is the permalink of the name; slug it up front."""
+    name = _project_name("Ingest-Enrichment-20261217T044029.5", "with-guidance")
+    assert re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name)
+    assert name == "ingest-enrichment-20261217t044029-5-with-guidance"
+    assert "T" not in name
