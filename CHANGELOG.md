@@ -294,6 +294,22 @@ reads what an author wrote.
   `bm schema validate` already show. Headings inside fenced code do not count, and
   matching is exact and case-sensitive (#547).
 
+### Breaking change for Pi users
+
+- **Basic Memory for Pi no longer supports `pi-mcp-adapter`.** The extension stopped
+  registering a runtime MCP server and listening for the adapter's registration event,
+  and it now rejects `transport: "mcp"` and `mcpServerName` with migration guidance
+  instead of honoring them, without changing anything on disk or switching your
+  project and credentials. Configs that omit `transport`, or set `transport: "cli"`,
+  keep working and still report `cli` in `/bm-status`. To upgrade, remove the adapter
+  package, add Basic Memory to Pi's native MCP (`pi mcp add basic-memory --local
+  --exposure deferred -- bm mcp`, or the Cloud URL form), and delete `transport` and
+  `mcpServerName` from `.pi/basic-memory.json`. Users who need the adapter can stay on
+  their current release. The lifecycle flows still run `bm` and need it on Pi's PATH
+  (`bm hook --harness pi`, auto recall, auto capture, `/bm-recall`, `/bm-capture`,
+  `bm_recall`, `bm_capture`); note browsing and editing use Pi's native MCP connection
+  (#1488).
+
 ## v1.1.0 (2026-12-06)
 
 Basic Memory 1.1 gives every MCP tool one operation: `bm_project` and `bm_schema` are

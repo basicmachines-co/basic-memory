@@ -14,11 +14,7 @@ It ships:
 - User README in `README.md`.
 - AGPL-3.0-or-later license.
 
-The package does not bundle `pi-mcp-adapter`; MCP mode is an opt-in dependency installed separately by the user:
-
-```bash
-pi install npm:pi-mcp-adapter
-```
+The package does not support `pi-mcp-adapter`. Pi owns MCP setup: connect Basic Memory through Pi's native MCP (`pi mcp add …`), and leave the extension config free of the retired `transport: "mcp"` and `mcpServerName` keys.
 
 ## Maintainer checks
 
@@ -73,9 +69,9 @@ Use isolated temp state. Do not mutate live Basic Memory projects or live Pi con
 Minimum scenarios:
 
 1. CLI capture to Basic Memory, then fresh Pi session CLI recall.
-2. CLI-written note recalled through `pi-mcp-adapter` MCP mode.
-3. MCP adapter `bm_write`, then CLI recall/search finds the MCP-written note.
-4. Missing adapter in MCP mode reports a warning and leaves Pi usable.
+2. A CLI-written note is recalled through Pi's native MCP connection.
+3. Native MCP `bm_write`, then CLI recall/search finds the note the model wrote.
+4. A legacy `transport: "mcp"` config reports the migration guidance and leaves Pi usable.
 5. Missing or broken `bmPath` reports a visible capture/recall failure and does not claim persistence.
 
 Latest manual evidence: `docs/PI_MEMORY_E2E_RESULTS.md`.

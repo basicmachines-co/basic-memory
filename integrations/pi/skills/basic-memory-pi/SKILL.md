@@ -25,8 +25,9 @@ The slash commands `/bm-recall`, `/bm-capture`, and `/bm-status` provide the sam
 
 ## Transport notes
 
-- CLI mode exposes only the Pi tools above.
-- MCP mode registers Basic Memory through `pi-mcp-adapter`; direct Basic Memory tool names depend on the adapter's model-facing tool naming and should not be assumed by bundled skills.
+- The Pi tools (`bm_recall`, `bm_capture`) and the lifecycle hooks always run `bm` over the CLI; they need `bm` on Pi's PATH.
+- Model-facing note tools come from Pi's own native MCP connection (`/mcp`), which you configure with `pi mcp add` and which needs no Basic Memory extension support.
+- `pi-mcp-adapter` is retired. Its tool names are no longer a supported surface, and a config that still sets `transport: "mcp"` reports migration guidance instead of loading.
 
 ## References
 
