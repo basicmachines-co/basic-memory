@@ -142,6 +142,51 @@ describe("bm_search", () => {
     expect(text).toContain("...")
   })
 
+  it("keeps both the qualifier and the project-relative path on a merged hit", () => {
+    // A merged multi-project search sends the qualifier and the prefixed path
+    // on one row, so both hints have to survive the same render.
+    const text = renderBmToolResult("bm_search", {
+      results: [
+        {
+          title: "Canary",
+          type: "observation",
+          category: "decision",
+          score: 0.91,
+          content: "Launch on Thursday",
+          file_path: "oc-check/scratch/Canary.md",
+          project: "oc-check",
+          project_external_id: "ext-2",
+          temporal: [
+            {
+              kind: "effective",
+              valid_during: {
+                axis: "date",
+                literal: "[2026-07-27,)",
+                lower: "2026-07-27",
+                upper: null,
+                lower_inclusive: false,
+                upper_inclusive: false,
+                is_empty: false,
+              },
+              source_text: "@effective:2026-07-27",
+            },
+          ],
+        },
+      ],
+      current_page: 1,
+      page_size: 10,
+      has_more: false,
+    })
+    expect(text).toContain("   @effective:2026-07-27 Launch on Thursday")
+    expect(text).toContain("\n   scratch/Canary.md — project oc-check")
+    expect(text).toContain(
+      'Read it: bm_read(identifier="scratch/Canary.md", project="oc-check")',
+    )
+    // The emitted path carries the project prefix; printing it would send the
+    // agent to a project-relative read of "oc-check/scratch/Canary.md".
+    expect(text).not.toContain("oc-check/scratch/Canary.md")
+  })
+
   it("leaves an unqualified note preview alone", () => {
     const text = renderBmToolResult("bm_search", {
       results: [

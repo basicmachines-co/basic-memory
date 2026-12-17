@@ -274,6 +274,12 @@ if (!RUN_INTEGRATION) {
         expect(found.content[0].text).toContain(
           `bm_read(identifier="scratch/Canary.md", project="${row.project}")`,
         )
+        // The location line names the same project-relative path the hint
+        // reads, and never the project-prefixed path the payload emits.
+        expect(found.content[0].text).toContain(
+          `scratch/Canary.md — project ${row.project}`,
+        )
+        expect(found.content[0].text).not.toContain(row.file_path)
       }
 
       // The hint it printed is the call that reaches the other project's note.
