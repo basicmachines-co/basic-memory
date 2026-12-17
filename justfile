@@ -669,14 +669,14 @@ check: lint format typecheck
 # Run all code quality checks and all test suites, including semantic benchmarks
 check-all: lint format typecheck test test-semantic
 
-# Validate every consolidated agent package (Claude Code, Codex, skills, Hermes, OpenClaw, Tau, Pi)
-package-check: package-check-claude-code package-check-codex package-check-skills package-check-hermes package-check-openclaw package-check-tau package-check-pi
+# Validate every consolidated agent package (Claude Code, Codex, skills, Hermes, OpenClaw, Pi)
+package-check: package-check-claude-code package-check-codex package-check-skills package-check-hermes package-check-openclaw package-check-pi
 
 # Alias for plugin/package validation during consolidation work
 plugins-check: package-check
 
 # Validate the host-native agent harnesses
-agent-harness-check: package-check-claude-code package-check-hermes package-check-openclaw package-check-tau package-check-pi
+agent-harness-check: package-check-claude-code package-check-hermes package-check-openclaw package-check-pi
 
 # Claude Code plugin: manifests, bundled skills, bundled agent, and strict plugin validation
 package-check-claude-code:
@@ -698,10 +698,6 @@ package-check-hermes:
 package-check-openclaw:
     just --justfile integrations/openclaw/justfile --working-directory integrations/openclaw install
     just --justfile integrations/openclaw/justfile --working-directory integrations/openclaw release-check
-
-# Tau extension: real MCP transport, runtime loading, and lifecycle checks
-package-check-tau:
-    just --justfile integrations/tau/justfile --working-directory integrations/tau check
 
 # Pi package: install deps, copy skills, typecheck, test, and npm pack dry-run
 package-check-pi:

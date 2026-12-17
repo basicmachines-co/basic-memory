@@ -148,6 +148,15 @@ await bm_observations(
 )
 ```
 
+### Breaking Changes
+
+- **The experimental Tau integration is retired** (#1496). `bm install tau`,
+  `integrations/tau`, the pinned `basicmachines-co/tau` fork dependency and the Tau
+  wheel data are gone, with no alias. Existing installs are untouched: nothing under
+  `~/.tau` is read, moved or deleted, and `tau_session_id` keeps read compatibility.
+  Use `bm install pi` or another maintained host package. Shared skills and schemas
+  are unchanged.
+
 ### Features
 
 - **`bm_recent` leaves out the wiki projector's own `index.md` and `log.md` by
