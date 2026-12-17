@@ -40,7 +40,7 @@ All 36 exact titles ranked first on both.
 | Current | 20 | 20 | .556 | 0 | 16 | 6 |
 | 90% | 23 | 23 | .639 | 0 | 13 | 6 |
 | 85% | 27 | 27 | .750 | 0 | 9 | 6 |
-| 80% | 33 | 33 | .917 | 0 | 3 | 8 |
+| 80% | 33 | 33 | .917 | 1 | 2 | 8 |
 | 70% | 35 | 36 | .986 | 1 | 0 | 10 |
 
 | Locale | Current first / 3 | 85% first / 3 | 80% first / 3 |
@@ -54,6 +54,6 @@ All 36 exact titles ranked first on both.
 | Korean, English, Russian, Spanish, Arabic, French (each) | 3 | 3 | 3 |
 
 The last six locales already returned pricing hits. At 80% Thai and Burmese join
-them. At 70% the Japanese chat query ranks the search lesson first. The 85% row
+them. At 80% and 70% the Japanese chat query ranks the search lesson first. The 85% row
 is a regression reference selected on this fixture. Validate on held-out queries,
 longer notes, near misses and larger indexes before considering a production threshold.
