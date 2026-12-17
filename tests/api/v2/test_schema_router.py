@@ -1339,6 +1339,305 @@ async def test_validation_reads_raw_types_without_changing_search_metadata(
     assert drift.json()["dropped_fields"] == []
 
 
+# --- Required headings (#547) ---
+
+
+async def create_required_sections_schema(
+    entity_service,
+    search_service,
+    *,
+    entity: str,
+    sections: list[str],
+    validation: str = "warn",
+):
+    """Create a schema note whose settings.sections requires note headings."""
+    schema_entity, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title=f"{entity} Schema",
+            directory="schemas",
+            note_type="schema",
+            entity_metadata={
+                "entity": entity,
+                "version": 1,
+                "schema": {"note?": "string"},
+                "settings": {"validation": validation, "sections": sections},
+            },
+            content="Schema with required headings.\n",
+        )
+    )
+    await search_service.index_entity(schema_entity)
+    return schema_entity
+
+
+async def create_sectioned_note(
+    entity_service,
+    search_service,
+    *,
+    title: str,
+    note_type: str,
+    body: str,
+):
+    """Create a note whose body is exactly the Markdown under test."""
+    note_entity, _ = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title=title,
+            directory="notes",
+            note_type=note_type,
+            content=body,
+        )
+    )
+    await search_service.index_entity(note_entity)
+    return note_entity
+
+
+def assert_no_heading_warning(result: dict[str, Any]) -> None:
+    """The report carries no heading diagnostic at all."""
+    assert not [msg for msg in result["warnings"] + result["errors"] if "Missing heading" in msg]
+
+
+@pytest.mark.asyncio
+async def test_validate_reports_no_warning_for_a_present_heading(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """A note carrying the required heading is clean."""
+    await create_required_sections_schema(
+        entity_service, search_service, entity="heading_present", sections=["Decisions"]
+    )
+    note_entity = await create_sectioned_note(
+        entity_service,
+        search_service,
+        title="Standup with decisions",
+        note_type="heading_present",
+        body=dedent("""\
+            ## Decisions
+
+            We ship on Friday.
+        """),
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["warnings"] == []
+    assert result["errors"] == []
+
+
+@pytest.mark.asyncio
+async def test_validate_warns_about_a_missing_heading(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """In warn mode a missing heading is a warning and the note still passes."""
+    await create_required_sections_schema(
+        entity_service, search_service, entity="heading_warn", sections=["Decisions"]
+    )
+    note_entity = await create_sectioned_note(
+        entity_service,
+        search_service,
+        title="Standup without decisions",
+        note_type="heading_warn",
+        body="## Agenda\n\nWe ship on Friday.\n",
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["errors"] == []
+    assert result["warnings"] == ["Missing heading: Decisions"]
+
+
+@pytest.mark.asyncio
+async def test_validate_errors_about_a_missing_heading_in_strict_mode(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """The same absence fails the note under settings.validation: strict."""
+    await create_required_sections_schema(
+        entity_service,
+        search_service,
+        entity="heading_strict",
+        sections=["Decisions"],
+        validation="strict",
+    )
+    note_entity = await create_sectioned_note(
+        entity_service,
+        search_service,
+        title="Strict standup without decisions",
+        note_type="heading_strict",
+        body="## Agenda\n\nWe ship on Friday.\n",
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is False
+    assert result["warnings"] == []
+    assert result["errors"] == ["Missing heading: Decisions"]
+
+
+@pytest.mark.asyncio
+async def test_validate_does_not_count_a_heading_inside_fenced_code(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """A heading shown as an example is text, not structure."""
+    await create_required_sections_schema(
+        entity_service, search_service, entity="heading_fenced", sections=["Decisions"]
+    )
+    note_entity = await create_sectioned_note(
+        entity_service,
+        search_service,
+        title="Standup with a template",
+        note_type="heading_fenced",
+        body=dedent("""\
+            ## Agenda
+
+            ```markdown
+            ## Decisions
+            ```
+        """),
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["warnings"] == ["Missing heading: Decisions"]
+
+
+@pytest.mark.asyncio
+async def test_validate_reports_the_same_headings_by_identifier_and_by_note_type(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """Single and batch validation see the same body, so they report the same absence."""
+    await create_required_sections_schema(
+        entity_service,
+        search_service,
+        entity="heading_parity",
+        sections=["Attendees", "Decisions"],
+        validation="strict",
+    )
+    note_entity = await create_sectioned_note(
+        entity_service,
+        search_service,
+        title="Parity standup",
+        note_type="heading_parity",
+        body="## Attendees\n\nPaul and Claude.\n",
+    )
+
+    single = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    response = await client.post(
+        f"{v2_project_url}/schema/validate", params={"note_type": "heading_parity"}
+    )
+    assert response.status_code == 200
+    batch = response.json()["results"][0]
+
+    assert single["passed"] == batch["passed"]
+    assert single["warnings"] == batch["warnings"]
+    assert single["errors"] == ["Missing heading: Decisions"]
+    assert batch["errors"] == single["errors"]
+
+
+@pytest.mark.asyncio
+async def test_validate_reads_headings_from_the_accepted_revision(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+    session_maker,
+):
+    """The accepted revision supplies the body too, even while the file lags behind it."""
+    await create_required_sections_schema(
+        entity_service, search_service, entity="heading_pending", sections=["Decisions"]
+    )
+    # Created without the heading, so the materialized file has none either.
+    note_entity = await create_sectioned_note(
+        entity_service,
+        search_service,
+        title="Accepted heading",
+        note_type="heading_pending",
+        body="## Agenda\n\nWe ship on Friday.\n",
+    )
+    repository = NoteContentRepository(project_id=test_project.id)
+    async with db.scoped_session(session_maker) as session:
+        await repository.upsert(
+            session,
+            {
+                "entity_id": note_entity.id,
+                "markdown_content": dedent("""\
+                    ---
+                    title: Accepted heading
+                    permalink: notes/accepted-heading
+                    type: heading_pending
+                    ---
+
+                    ## Decisions
+
+                    We ship on Friday, accepted but not yet materialized.
+                """),
+                "db_version": 45,
+                "db_checksum": "accepted-heading-checksum",
+                "file_write_status": "pending",
+                "last_source": "test",
+            },
+        )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert_no_heading_warning(result)
+
+
+@pytest.mark.asyncio
+async def test_validate_reads_headings_from_the_file_when_no_revision_is_accepted(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+    session_maker,
+):
+    """Without an accepted row the file's body is the one scanned."""
+    await create_required_sections_schema(
+        entity_service, search_service, entity="heading_file", sections=["Decisions"]
+    )
+    note_entity = await create_sectioned_note(
+        entity_service,
+        search_service,
+        title="File heading",
+        note_type="heading_file",
+        body=dedent("""\
+            ## Decisions
+
+            We ship on Friday.
+        """),
+    )
+    repository = NoteContentRepository(project_id=test_project.id)
+    async with db.scoped_session(session_maker) as session:
+        assert await repository.delete_by_entity_id(session, note_entity.id)
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert_no_heading_warning(result)
+
+
 # --- Diff Endpoint Tests ---
 
 

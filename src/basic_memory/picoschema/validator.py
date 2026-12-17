@@ -11,6 +11,7 @@ definition. The mapping rules ground schema fields in the existing Basic Memory 
   field?(array): EntityType -> multiple 'field' relations
   field?(enum): [values]    -> frontmatter or observation value where value is in set
   settings.frontmatter      -> that key's presence, declared type and enum membership
+  settings.sections         -> a Markdown heading present in the note body
 
 Frontmatter is checked first: when a note has the key, its observations of the same
 name are not consulted.
@@ -44,6 +45,7 @@ from basic_memory.markdown.entity_parser import (
     normalize_frontmatter_metadata,
     normalize_frontmatter_value,
 )
+from basic_memory.markdown.sections import scan_sections
 from basic_memory.picoschema.inference import ObservationData, RelationData, frontmatter_values
 from basic_memory.picoschema.parser import SchemaDefinition, SchemaField, ValidationMode
 from basic_memory.utils import parse_tags
@@ -85,6 +87,7 @@ def validate_note(
     observations: list[ObservationData],
     relations: list[RelationData],
     frontmatter: dict[str, Any] | None = None,
+    body: str | None = None,
 ) -> ValidationResult:
     """Validate a note against a schema definition.
 
@@ -95,6 +98,8 @@ def validate_note(
         relations: List of RelationData from the note's relations.
         frontmatter: The note's frontmatter dict. Its keys satisfy schema fields before
             observations do, and settings.frontmatter rules validate it.
+        body: The note's frontmatter-stripped Markdown body, or None when the caller
+            could not read it. settings.sections checks read its headings.
 
     Returns:
         A ValidationResult with per-field results, unmatched items, and warnings/errors.
@@ -167,6 +172,15 @@ def validate_note(
             elif field_result.status == "type_mismatch":
                 msg = field_result.message or f"Frontmatter key '{fm_field.name}' has invalid type"
                 _record_validation_issue(result, msg, schema.validation_mode)
+
+    # --- Validate required headings ---
+    # Trigger: the schema lists settings.sections and the caller supplied a note body
+    # Why: presence is structural, so the scan runs once and only when it can say something
+    # Outcome: each absent heading is a warning, or an error in strict mode; a None body
+    #   means "no snapshot available", so heading checks are skipped rather than guessed
+    if schema.sections and body is not None:
+        for heading in _missing_sections(schema.sections, body):
+            _record_validation_issue(result, f"Missing heading: {heading}", schema.validation_mode)
 
     # --- Collect unmatched observations ---
     for category, values in obs_by_category.items():
@@ -498,6 +512,18 @@ def _record_validation_issue(
             result.passed = False
         case unreachable:
             assert_never(unreachable)
+
+
+def _missing_sections(required: tuple[str, ...], body: str) -> list[str]:
+    """The required headings the note body does not carry, in authored order.
+
+    One scan decides every name, so a heading repeated in the body satisfies its
+    requirement once. Matching is exact and case-sensitive against the scanned heading
+    text -- the rule section selectors follow -- and fenced code never scans as a
+    heading, so an unrendered example does not satisfy the requirement.
+    """
+    present = {section.heading for section in scan_sections(body)}
+    return [heading for heading in required if heading not in present]
 
 
 def _values_by_key(frontmatter: dict[str, Any]) -> dict[str, list[str]]:

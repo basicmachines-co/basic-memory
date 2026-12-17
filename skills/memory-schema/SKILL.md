@@ -99,6 +99,23 @@ settings:
 
 Use `strict` as the canonical enforcing mode. `error` is accepted only as a compatibility alias.
 
+### Required headings
+
+```yaml
+settings:
+  validation: warn
+  sections: [Attendees, Decisions, Action Items]
+```
+
+Each listed name must appear at least once as a Markdown heading anywhere in the note body:
+
+- **Nesting and repetition count.** `### Decisions` under `## Planning` satisfies `Decisions`, and a heading the note repeats still needs naming only once.
+- **Level and order are free.** Where the heading sits, and how deep, does not matter.
+- **Fenced code does not count.** A heading shown inside a ``` block is an example, not structure.
+- **Matching is exact and case-sensitive**, so `- decisions` does not satisfy `Decisions`.
+- **Mode decides severity.** A missing heading is a warning in `warn` and an error in `strict`.
+- **Repeats collapse**, and a `sections` key inside `schema:` is still an ordinary field declaration — only `settings.sections` requires headings.
+
 ### Complete Example
 
 ```yaml
@@ -189,7 +206,8 @@ bm_schema_validate(identifier="meetings/2026-02-10-standup", project="<project>"
 **Important:** `bm_schema_validate` checks for schema fields as **observation categories** in the note body — e.g., a `status` field expects `- [status] active` as an observation. Fields stored only in frontmatter metadata won't satisfy validation. To pass cleanly, include schema fields as both frontmatter values (for metadata search) and observations (for schema validation).
 
 Validation reports **missing required fields** (as observation categories, or relations
-for entity-reference fields) and **invalid enum values**. Undeclared observation categories
+for entity-reference fields), **invalid enum values**, and **missing required headings**
+from `settings.sections`. Undeclared observation categories
 and relations are listed as informational "unmatched" items. Scalar values are not
 type-checked.
 
