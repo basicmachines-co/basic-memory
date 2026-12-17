@@ -203,7 +203,7 @@ export const BM_TOOL_CONTRACT: readonly BmToolSpec[] = [
     name: "bm_context",
     title: "Build context",
     description:
-      "Follow the Basic Memory knowledge graph from a note: the note, its observations, and the notes its relations reach, up to `depth` hops (1-5). `identifier` is a path, permalink, memory:// URL, or a pattern such as 'specs/*'. `since` limits related results to recent changes; all_time removes the time filter. `compact` returns the graph without note bodies; read chosen notes with bm_read. When `relations_pending` is true, a link that names a returned note has been written but not resolved yet: a missing backlink is not proof the note has none. Retry shortly instead of concluding or sleeping. `output_format='json'`, the default, returns results (each primary result with its observations, relations and related results), the metadata block, has_more and relations_pending. Text output prints each observation as `- [<category>] ...`; treat idea, hypothesis, question, assumption and open-loop observations as unconfirmed, not as facts.",
+      "Follow the Basic Memory knowledge graph from a note: the note, its observations, and the notes its relations reach, up to `depth` hops (1-5). `identifier` is a path, permalink, memory:// URL, or a pattern such as 'specs/*'. `since` limits related results to recent changes; all_time removes the time filter. `compact` returns the graph without note bodies; read chosen notes with bm_read. `include_summaries=True` adds each note's author-written `summary` from its frontmatter, which may be stale: read the note before relying on it. When `relations_pending` is true, a link that names a returned note has been written but not resolved yet: a missing backlink is not proof the note has none. Retry shortly instead of concluding or sleeping. `output_format='json'`, the default, returns results (each primary result with its observations, relations and related results), the metadata block, has_more and relations_pending. Text output prints each observation as `- [<category>] ...`; treat idea, hypothesis, question, assumption and open-loop observations as unconfirmed, not as facts.",
     inputSchema: {
       type: "object",
       properties: {
@@ -242,6 +242,12 @@ export const BM_TOOL_CONTRACT: readonly BmToolSpec[] = [
           default: false,
           description:
             "Omit note bodies and observations; keep the graph shape.",
+          type: "boolean",
+        },
+        include_summaries: {
+          default: false,
+          description:
+            "Add each note's author-written frontmatter `summary` when it is a nonblank string. A summary may be stale; read the note before relying on it.",
           type: "boolean",
         },
         page: {
@@ -1217,7 +1223,7 @@ export const BM_TOOL_CONTRACT: readonly BmToolSpec[] = [
     name: "bm_read",
     title: "Read note",
     description:
-      "Read a Basic Memory note or file by path, permalink, memory:// URL or exact title. Slice a long note with `section` (a heading), `start_line`/`end_line` or `max_tokens`; line numbers count the whole file, frontmatter included. A text file such as .txt takes start_line/end_line too. `include_content=false` returns only the metadata and the checksum that bm_write and bm_edit take as expected_checksum. Images come back as images and other binary files as documents. A missing note is an error: find notes with bm_search. `output_format='json'` returns title, permalink, file_path, content, frontmatter and checksum for a note; a slice adds section, start_line, end_line, total_lines, has_more, next_start_line and next_end_line (a token-budget cut adds continue_line); include_content=false returns only title, permalink, file_path, checksum and updated_at. A file that is not a note returns title, file_path, content_type, content and checksum instead; a text file's line slice returns title, file_path, content_type, content, start_line, end_line, total_lines, has_more, next_start_line and next_end_line, with no checksum. An image or document ignores output_format: it comes back as the file itself, with file_path and checksum in the content block's _meta.",
+      "Read a Basic Memory note or file by path, permalink, memory:// URL or exact title. Slice a long note with `section` (a heading), `start_line`/`end_line` or `max_tokens`; line numbers count the whole file, frontmatter included. A text file such as .txt takes start_line/end_line too. `include_content=false` returns only the metadata and the checksum that bm_write and bm_edit take as expected_checksum. `checklists_only=true` reads the note's Markdown checklists (task lists) instead of its text. Images come back as images and other binary files as documents. A missing note is an error: find notes with bm_search. `output_format='json'` returns title, permalink, file_path, content, frontmatter and checksum for a note; a slice adds section, start_line, end_line, total_lines, has_more, next_start_line and next_end_line (a token-budget cut adds continue_line); include_content=false returns only title, permalink, file_path, checksum and updated_at. A file that is not a note returns title, file_path, content_type, content and checksum instead; a text file's line slice returns title, file_path, content_type, content, start_line, end_line, total_lines, has_more, next_start_line and next_end_line, with no checksum. An image or document ignores output_format: it comes back as the file itself, with file_path and checksum in the content block's _meta. checklists_only=true returns title, permalink, file_path, checksum, section, total, completed and checklist_items, and no note body; each item has line, depth, checked, marker, text and headings (a whole-note read, or the section given).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1291,6 +1297,12 @@ export const BM_TOOL_CONTRACT: readonly BmToolSpec[] = [
           default: true,
           description:
             "False returns only title, paths, checksum and updated_at.",
+          type: "boolean",
+        },
+        checklists_only: {
+          default: false,
+          description:
+            "Read the note's Markdown checklists (task lists) on demand: every checklist item with its heading path, nesting depth and 1-based line number. Default False, so a normal read is unchanged.",
           type: "boolean",
         },
         output_format: {
