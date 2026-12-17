@@ -53,7 +53,7 @@ from basic_memory.picoschema.inference import infer_schema, NoteData, Observatio
 from basic_memory.picoschema.diff import diff_schema
 from basic_memory.services.note_content_reads import NoteContentQueryService
 from basic_memory.utils import generate_permalink
-from basic_memory.file_utils import loads_post
+from basic_memory.file_utils import loads_post, remove_frontmatter
 from basic_memory.yaml_policy import SimpleYamlHandler
 from typing import Any
 
@@ -111,8 +111,10 @@ def _entity_frontmatter(entity: Entity) -> dict[str, Any]:
 class NoteSnapshot:
     """What one validated note says, from the revision the report is about.
 
-    `body` is None when the request could not read the note's content, which is the
-    only case a schema's heading requirements go unchecked.
+    `body` is what follows the closing frontmatter fence, with the whitespace it has
+    there -- indentation included, so an indented code block stays code. It is None when
+    the request could not read the note's content, which is the only case a schema's
+    heading requirements go unchecked.
     """
 
     frontmatter: dict[str, Any]
@@ -168,7 +170,8 @@ async def _note_snapshots_under_validation(
     """Accepted-revision frontmatter and body, keyed by entity id.
 
     Prefers the accepted note_content revision -- canonical, and possibly ahead of
-    the materialized file -- then the file, then the entity's indexed metadata.
+    the materialized file -- then the file, then the entity's indexed metadata. The
+    body keeps the whitespace it has after the closing fence.
     """
     # Trigger: entity_metadata is the indexed search projection, which stringifies
     #   every value, so `description: 123` and `tags: not-list` both look like text
@@ -193,7 +196,16 @@ async def _note_snapshots_under_validation(
             if content is None:
                 content = await file_service.read_file_content(entity.file_path)
             post = loads_post(content, handler=SimpleYamlHandler())
-            snapshots[entity.id] = NoteSnapshot(frontmatter=dict(post.metadata), body=post.content)
+            # Trigger: post.content is frontmatter.parse's body, which ends in
+            #   content.strip(), so the first body line loses its indentation
+            # Why: scan_sections needs that indentation to read an indented code block
+            #   as code; `    # Code` arrives as `# Code` and counts as a heading
+            # Outcome: the body is exactly what follows the closing fence, the same rule
+            #   rewrite_frontmatter_fields and the section indexer use
+            snapshots[entity.id] = NoteSnapshot(
+                frontmatter=dict(post.metadata),
+                body=remove_frontmatter(content, strip=False),
+            )
         except Exception:
             # Trigger: no accepted content row and the file is missing, unreadable,
             #   or has malformed frontmatter

@@ -1516,6 +1516,43 @@ async def test_validate_does_not_count_a_heading_inside_fenced_code(
 
 
 @pytest.mark.asyncio
+async def test_validate_does_not_count_an_indented_code_block_as_a_heading(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url: str,
+    entity_service,
+    search_service,
+):
+    """An indented code block on the first body line is code, not a heading.
+
+    The first body line is the one a stripping frontmatter parse would flatten, so the
+    "## Decisions" control below proves this note really is scanned past that line.
+    """
+    await create_required_sections_schema(
+        entity_service, search_service, entity="heading_indented", sections=["Code", "Decisions"]
+    )
+    note_entity = await create_sectioned_note(
+        entity_service,
+        search_service,
+        title="Indented example",
+        note_type="heading_indented",
+        body=(
+            "    # Code\n"  # first body line: an indented code block, not a heading
+            "\n"
+            "## Decisions\n"  # control: a real heading after the code block
+            "\n"
+            "We ship on Friday.\n"
+        ),
+    )
+
+    result = await validate_note_by_identifier(client, v2_project_url, note_entity.permalink)
+
+    assert result["passed"] is True
+    assert result["errors"] == []
+    assert result["warnings"] == ["Missing heading: Code"]
+
+
+@pytest.mark.asyncio
 async def test_validate_reports_the_same_headings_by_identifier_and_by_note_type(
     client: AsyncClient,
     test_project: Project,

@@ -111,7 +111,7 @@ Each listed name must appear at least once as a Markdown heading anywhere in the
 
 - **Nesting and repetition count.** `### Decisions` under `## Planning` satisfies `Decisions`, and a heading the note repeats still needs naming only once.
 - **Level and order are free.** Where the heading sits, and how deep, does not matter.
-- **Fenced code does not count.** A heading shown inside a ``` block is an example, not structure.
+- **Fenced or indented code does not count.** A heading shown inside a ``` block, or indented four spaces as a code block, is an example, not structure.
 - **Matching is exact and case-sensitive**, so `- decisions` does not satisfy `Decisions`.
 - **Mode decides severity.** A missing heading is a warning in `warn` and an error in `strict`.
 - **Repeats collapse**, and a `sections` key inside `schema:` is still an ordinary field declaration — only `settings.sections` requires headings.

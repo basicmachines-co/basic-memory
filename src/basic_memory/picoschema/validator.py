@@ -519,8 +519,9 @@ def _missing_sections(required: tuple[str, ...], body: str) -> list[str]:
 
     One scan decides every name, so a heading repeated in the body satisfies its
     requirement once. Matching is exact and case-sensitive against the scanned heading
-    text -- the rule section selectors follow -- and fenced code never scans as a
-    heading, so an unrendered example does not satisfy the requirement.
+    text -- the rule section selectors follow -- and fenced or indented code never scans as
+    a heading, so an unrendered example does not satisfy the requirement. The body keeps
+    the indentation that makes an indented block code.
     """
     present = {section.heading for section in scan_sections(body)}
     return [heading for heading in required if heading not in present]
