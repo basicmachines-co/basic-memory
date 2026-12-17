@@ -485,9 +485,10 @@ function contextText(payload: Record<string, unknown>): string {
       const rels = result.related_results
         .map((r) => {
           // Same gate as the primary result: core prints a neighbor's summary
-          // only when the call asked for summaries and the note has one.
-          const summary = asString(r.summary)
-          const note = summary ? ` — summary: ${summary}` : ""
+          // only when the call asked for summaries and the note has one. Named
+          // apart from the primary `summary` so the two do not shadow.
+          const relatedSummary = asString(r.summary)
+          const note = relatedSummary ? ` — summary: ${relatedSummary}` : ""
           if (r.type === "relation") {
             return r.to_entity
               ? `- ${r.relation_type} → **${r.to_entity}**${note}`
