@@ -808,23 +808,26 @@ async def _seed_summaries(project: str) -> None:
     )
 
 
-def _summary_keys(payload: dict[str, Any]) -> list[str | None]:
-    return [
-        item.get("summary")
-        for result in payload["results"]
-        for item in (result["primary_result"], *result["related_results"])
-    ]
-
-
 @pytest.mark.asyncio
 async def test_default_context_never_carries_a_summary_key(client, test_project):
     """Without the flag the JSON keeps today's keys, even for notes that have one."""
     await _seed_summaries(test_project.name)
 
     graph = await context_json(identifier="summaries/*", project=test_project.name)
-
-    assert all(value is None for value in _summary_keys(graph))
     assert graph["results"], "the seed notes must be found"
+
+    # Absent, not null: dropping the key is what keeps today's payloads unchanged, so
+    # this must fail if a `summary: null` ever slips into the default response.
+    for result in graph["results"]:
+        assert "summary" not in result["primary_result"], result["primary_result"]
+        for item in result["related_results"]:
+            assert "summary" not in item, item
+
+    # The same notes do carry one when asked, so the absence above is the flag's doing.
+    asked = await context_json(
+        identifier="summaries/*", include_summaries=True, project=test_project.name
+    )
+    assert any(result["primary_result"]["summary"] for result in asked["results"])
 
 
 @pytest.mark.asyncio

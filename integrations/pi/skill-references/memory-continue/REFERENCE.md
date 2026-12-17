@@ -78,9 +78,14 @@ permalink: demo/specs/launch-plan
 path: specs/launch-plan.md
 summary: Launch checklist owner and cutover date.
 
+---
+
 ## Handover notes
 permalink: demo/specs/handover
 path: specs/handover.md
+
+---
+*2 primary, 0 related | depth=1 | project: demo*
 ```
 
 Read the chosen notes (`bm_read`) before quoting them; `Handover notes` has no summary,

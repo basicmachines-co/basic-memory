@@ -107,9 +107,14 @@ permalink: demo/specs/launch-plan
 path: specs/launch-plan.md
 summary: Launch checklist owner and cutover date.
 
+---
+
 ## Handover notes
 permalink: demo/specs/handover
 path: specs/handover.md
+
+---
+*2 primary, 0 related | depth=1 | project: demo*
 ```
 
 `Handover notes` has no summary, so it shows no `summary:` line. Read any chosen note
