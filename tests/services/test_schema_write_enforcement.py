@@ -317,14 +317,10 @@ class TestExistingRevisionStillGoverns:
         validated: list[str] = []
         real_validate_note = schema_write_enforcement.validate_note
 
-        def spy(note_identifier, definition, observations, relations, *, frontmatter=None):
+        def spy(note_identifier, definition, observations, relations, **kwargs):
             validated.append(note_identifier)
             return real_validate_note(
-                note_identifier,
-                definition,
-                observations,
-                relations,
-                frontmatter=frontmatter,
+                note_identifier, definition, observations, relations, **kwargs
             )
 
         monkeypatch.setattr(schema_write_enforcement, "validate_note", spy)
@@ -450,6 +446,66 @@ class TestNonStringSchemaFieldNames:
 
         with pytest.raises(ValueError, match="not a string"):
             await _reject(markdown)
+
+
+# --- A required heading is an enforcing rule too ---
+
+
+class TestRequiredSectionsEnforce:
+    """The guard hands the validator the prepared body, so settings.sections gates writes."""
+
+    @staticmethod
+    def _schema(*, sections: list[str] | None = None) -> list[Entity]:
+        return [
+            _schema_entity(
+                settings={"enforce_on_write": True, "sections": sections or ["Decisions"]},
+                schema={"status": "string"},
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_missing_heading_refuses_a_write_whose_frontmatter_is_fine(self):
+        markdown = "\n".join(["---", "type: Pilot", "status: active", "---", "", "A pilot note."])
+
+        with pytest.raises(NoteSchemaViolation, match="Missing heading: Decisions"):
+            await _reject(markdown, schema_entities=self._schema())
+
+    @pytest.mark.asyncio
+    async def test_the_heading_present_accepts_the_same_write(self):
+        markdown = "\n".join(
+            [
+                "---",
+                "type: Pilot",
+                "status: active",
+                "---",
+                "",
+                "## Decisions",
+                "",
+                "A pilot note.",
+            ]
+        )
+
+        await _reject(markdown, schema_entities=self._schema())
+
+    @pytest.mark.asyncio
+    async def test_an_indented_heading_is_code_not_the_heading(self):
+        # strip=False is load-bearing: a stripped body promotes `    # Decisions` to a
+        # countable heading and lets an invalid note through (#2385).
+        markdown = "\n".join(
+            [
+                "---",
+                "type: Pilot",
+                "status: active",
+                "---",
+                "",
+                "    # Decisions",
+                "",
+                "A pilot note.",
+            ]
+        )
+
+        with pytest.raises(NoteSchemaViolation, match="Missing heading: Decisions"):
+            await _reject(markdown, schema_entities=self._schema())
 
 
 # --- Where a schema's frontmatter comes from ---

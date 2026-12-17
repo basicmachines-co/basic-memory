@@ -250,6 +250,13 @@ A note that sets `settings.enforce_on_write: true`, or whose `enforce_on_write` 
 a boolean, fails closed instead: the parser's `ValueError` becomes a 400 on the next write,
 because a typo in an enforcing schema must not silently switch enforcement off.
 
+One write is exempt: a verified person's unlock of a locked note. The unlock is a whole-note
+save that changes no frontmatter apart from `locked` and no body byte, so it cannot make a
+finding better or worse; refusing it would deadlock a note a tightened schema made
+unrepairable, because the repair cannot ride along with the unlock. Every other write — an
+ordinary edit of a locked note, an agent's unlock, a mixed unlock-and-repair — is still
+refused, and nothing repairs the note automatically: the repair is the next content write.
+
 ### Validation Output
 
 For a note missing required fields:

@@ -9,7 +9,6 @@ Flow: Entity loaded with eager observations/relations -> convert to tuples -> co
 """
 
 from dataclasses import dataclass
-from pathlib import Path as FilePath
 
 from fastapi import APIRouter, HTTPException, Path, Query, status
 from loguru import logger

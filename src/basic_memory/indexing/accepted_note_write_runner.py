@@ -26,6 +26,11 @@ from basic_memory.indexing.relation_persistence import (
     TemporalGenerationStore,
 )
 from basic_memory.models import Entity, NoteContent
+from basic_memory.markdown.note_lock import (
+    AGENT_WRITER,
+    NoteLockAuthority,
+    verified_human_unlock_only,
+)
 from basic_memory.repository import (
     AcceptedNoteContentWrite,
     AcceptedObservationWrite,
@@ -343,6 +348,7 @@ async def prepare_accepted_note_replace(
     schema_coverage: ProjectSchemaCoverage,
     authorship: NoteAuthorship | None = None,
     replace_frontmatter: bool = False,
+    lock_authority: NoteLockAuthority = AGENT_WRITER,
 ) -> AcceptedPreparedNoteWrite:
     """Prepare a full accepted replacement and apply its entity fields."""
     prepared = await preparer.prepare_update_entity_content(
@@ -354,16 +360,31 @@ async def prepare_accepted_note_replace(
     )
     if authorship is not None:
         prepared = stamp_note_authorship(prepared, authorship)
-    # Trigger: an enforcing schema covers this note's previous or proposed type.
-    # Why: authorship stamping rewrites frontmatter, so the refusal must judge the
-    #   exact bytes the write would accept, and it must judge them before any
-    #   entity field, note_content row, journal entry or file changes.
-    # Outcome: a rejected write leaves the note on its last accepted revision.
-    await reject_schema_violation(
-        prepared=prepared,
-        existing_markdown=str(current_note_content.markdown_content),
-        coverage=schema_coverage,
-    )
+    # Trigger: a verified person's write to a locked note that only removes the lock.
+    # Why: such a write changes no schema-relevant byte -- no frontmatter apart from
+    #   `locked`, no body content -- so it cannot make a finding better or worse.
+    #   Refusing it would permanently deadlock a note that a tightened enforcing schema
+    #   made unrepairable, since the repair can never ride along with the unlock.
+    # Outcome: the schema guard steps aside for this one write and the lock check below
+    #   still decides; every other write, including a mixed unlock-and-repair, is judged
+    #   here first. The repair lands in the next content write.
+    if not verified_human_unlock_only(
+        lock_authority=lock_authority,
+        locked_markdown=str(current_note_content.markdown_content),
+        proposed_markdown=prepared.markdown_content,
+        entity_permalink=entity.permalink,
+        stamped_updated_by=authorship.updated_by if authorship is not None else None,
+    ):
+        # Trigger: an enforcing schema covers this note's previous or proposed type.
+        # Why: authorship stamping rewrites frontmatter, so the refusal must judge the
+        #   exact bytes the write would accept, and it must judge them before any
+        #   entity field, note_content row, journal entry or file changes.
+        # Outcome: a rejected write leaves the note on its last accepted revision.
+        await reject_schema_violation(
+            prepared=prepared,
+            existing_markdown=str(current_note_content.markdown_content),
+            coverage=schema_coverage,
+        )
     result = AcceptedPreparedNoteWrite(
         prepared=prepared,
         db_checksum=await file_utils.compute_checksum(prepared.markdown_content),

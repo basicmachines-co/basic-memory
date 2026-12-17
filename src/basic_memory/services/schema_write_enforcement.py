@@ -29,7 +29,8 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from basic_memory.file_utils import ParseError, parse_frontmatter
+from basic_memory.file_utils import ParseError, parse_frontmatter, remove_frontmatter
+from basic_memory.markdown.note_lock import note_is_locked
 from basic_memory.models import Entity, NoteContent
 from basic_memory.picoschema.inference import ObservationData, RelationData
 from basic_memory.picoschema.parser import parse_enforce_on_write, parse_schema_note
@@ -157,13 +158,21 @@ async def reject_schema_violation(
             observations,
             relations,
             frontmatter=proposed_frontmatter,
+            body=_body_of(prepared.markdown_content),
         )
         # Trigger: any finding, whatever settings.validation calls its severity.
         # Why: warn mode reports warnings with passed=True, so gating on passed
         #   would let an enforcing warn-mode schema accept the write.
         # Outcome: every finding refuses the write, so the note stays as it was.
         if result.findings:
-            raise NoteSchemaViolation(_violation_message(prepared, resolved, result.findings))
+            raise NoteSchemaViolation(
+                _violation_message(
+                    prepared,
+                    resolved,
+                    result.findings,
+                    locked=note_is_locked(existing_markdown or ""),
+                )
+            )
 
 
 def _dedupe_key(resolved: ResolvedSchema[SchemaSource]) -> tuple[str, str] | None:
@@ -315,6 +324,20 @@ def _frontmatter_of(markdown: str) -> dict[str, Any]:
         return {}
 
 
+def _body_of(markdown: str) -> str | None:
+    """A note's body exactly as it follows the closing fence, or None if unreadable.
+
+    `strip=False` is the rule the indexer and the validation router use, and it is the
+    reason a heading check can be trusted: `frontmatter.parse` strips the body, which
+    promotes an indented `    # Code` to a countable heading (#2385). None means the
+    frontmatter cannot be parsed, so heading checks are skipped rather than guessed at.
+    """
+    try:
+        return remove_frontmatter(markdown, strip=False)
+    except ParseError:
+        return None
+
+
 def _names_a_schema_subject(frontmatter: dict[str, Any]) -> bool:
     """Whether a revision can resolve to a schema at all."""
     return frontmatter.get("type") is not None or frontmatter.get("schema") is not None
@@ -324,6 +347,8 @@ def _violation_message(
     prepared: PreparedEntityWrite,
     resolved: ResolvedSchema[SchemaSource],
     findings: list[str],
+    *,
+    locked: bool,
 ) -> str:
     """The refusal detail: which rule applies, what it found, and how to recover."""
     subject = resolved.definition.entity
@@ -332,14 +357,25 @@ def _violation_message(
         if resolved.source is not None
         else f"this note's inline schema enforces writes to {subject!r}"
     )
+    # Trigger: the note this write would replace is locked.
+    # Why: the lock check runs after this guard, so a person's unlock-and-repair write is
+    #   refused here first; without saying so, the refusal looks like a dead end. The
+    #   unlock has to change nothing else, so the repair cannot ride along with it.
+    # Outcome: the detail names the only route -- a person unlocks, then repairs.
+    locked_line = (
+        "This note is locked, so a person must unlock it in the Basic Memory web app "
+        "first, in a change that alters nothing else; an unlock that also edits is "
+        "refused. The repair must land in the next edit."
+    )
     return "\n".join(
         [
             f"Schema enforcement refused this write to {prepared.entity_fields.file_path}: "
             f"{origin}.",
             "Nothing was written: the note keeps its last accepted revision and file bytes.",
             *(f"- {finding}" for finding in findings),
-            "Fix every item in the same write (add the missing frontmatter key or "
-            "observation), then retry. Use bm_schema_validate to find notes that need "
-            "attention.",
+            *([locked_line] if locked else []),
+            "Fix every item in the same write (add the missing frontmatter key, observation "
+            "or required heading), then retry. Use bm_schema_validate to find notes that "
+            "need attention.",
         ]
     )

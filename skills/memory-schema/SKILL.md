@@ -149,6 +149,14 @@ still read and search normally. The rule applies to the **next** write:
    `bm_edit` that is `metadata={"owner": "sam"}`. A `- [owner] sam` observation does not
    satisfy a `settings.frontmatter` rule.
 
+**A locked note is unlocked first, then repaired.** A note a schema now refuses cannot be
+fixed while it is locked: a person must unlock it in the Basic Memory web app, in a change
+that alters nothing else. That unlock-only save is not judged by the schema, so it always
+goes through, and it repairs nothing — the note is exactly as invalid as before and
+`bm_schema_validate` still reports it. Agents cannot unlock, and an unlock that also edits
+is refused, so the repair is always the **next** content edit. A required heading
+(`settings.sections`) is enforced the same way, and is not a way out of the lock either.
+
 A real call, and exactly what it prints:
 
 ```text
@@ -176,7 +184,8 @@ value is not a boolean, the parse error surfaces as a 400 on the next write, so 
 cannot silently switch enforcement off. Only the note-content boundary is gated: files
 indexed from disk, imports and `index-file` are not. A write that removes or switches
 `type:`/`schema:` is still judged by the schema that governed the note before, so the way
-out of an enforcing schema is to fix the note in that same write (or delete it).
+out of an enforcing schema is to fix the note in that same write (or delete it) — and out
+of a locked one, to have a person unlock it first.
 
 ### Required headings
 
@@ -194,6 +203,7 @@ Each listed name must appear at least once as a Markdown heading anywhere in the
 - **Matching is exact and case-sensitive**, so `- decisions` does not satisfy `Decisions`.
 - **Mode decides severity.** A missing heading is a warning in `warn` and an error in `strict`.
 - **Repeats collapse**, and a `sections` key inside `schema:` is still an ordinary field declaration — only `settings.sections` requires headings.
+- **Enforcement covers headings too.** With `enforce_on_write: true`, a missing required heading refuses the write exactly as a missing field does, so one write has to satisfy both. A locked note still has to be unlocked by a person before that write can land.
 
 ### Complete Example
 

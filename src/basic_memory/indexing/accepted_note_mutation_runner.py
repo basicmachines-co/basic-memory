@@ -39,8 +39,8 @@ from basic_memory.markdown.note_lock import (
     AgentWriter,
     NoteLockAuthority,
     PersonInWebApp,
-    is_unlock_only,
     note_is_locked,
+    verified_human_unlock_only,
 )
 from basic_memory.repository import NoteContentVersionConflict
 from basic_memory.repository.accepted_note_search_row import AcceptedNoteSearchRow
@@ -1279,17 +1279,18 @@ async def _run_accepted_note_update(
                 authorship=authorship,
                 replace_frontmatter=request.replace_frontmatter,
                 schema_coverage=schema_coverage,
+                lock_authority=request.actor.lock_authority,
             )
         except (ParseError, ValueError, NoteSchemaViolation) as error:
             reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.bad_request, str(error))
         # Agents were already refused above; only a person's write reaches here locked.
-        if isinstance(request.actor.lock_authority, PersonInWebApp):
-            reject_locked_note_unless_unlock_only(
-                current_note_content,
-                proposed_markdown=prepared_write.prepared.markdown_content,
-                entity_permalink=entity.permalink,
-                stamped_updated_by=authorship.updated_by if authorship is not None else None,
-            )
+        reject_locked_note_unless_unlock_only(
+            current_note_content,
+            lock_authority=request.actor.lock_authority,
+            proposed_markdown=prepared_write.prepared.markdown_content,
+            entity_permalink=entity.permalink,
+            stamped_updated_by=authorship.updated_by if authorship is not None else None,
+        )
 
     # Both branches above prepared the accepted bytes; probe the resolved path
     # here so a create-as-PUT and a replace/rename are both covered, and before
@@ -1941,19 +1942,26 @@ def reject_accepted_note_file_path_conflict(
 def reject_locked_note_unless_unlock_only(
     note_content: NoteContent,
     *,
+    lock_authority: NoteLockAuthority,
     proposed_markdown: str,
     entity_permalink: str | None,
     stamped_updated_by: str | None,
 ) -> None:
     """Let a locked note's replacement through only when it does nothing but unlock."""
     locked_markdown = str(note_content.markdown_content)
-    if note_is_locked(locked_markdown) and not is_unlock_only(
+    if not note_is_locked(locked_markdown):
+        return
+    # The schema guard skips exactly this write, so both decisions read one predicate
+    # rather than two copies of the same conjunction that could drift apart.
+    if verified_human_unlock_only(
+        lock_authority=lock_authority,
         locked_markdown=locked_markdown,
         proposed_markdown=proposed_markdown,
         entity_permalink=entity_permalink,
         stamped_updated_by=stamped_updated_by,
     ):
-        reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.locked, LOCKED_NOTE_MESSAGE)
+        return
+    reject_accepted_note_mutation(AcceptedNoteMutationRejectKind.locked, LOCKED_NOTE_MESSAGE)
 
 
 def reject_locked_note(note_content: NoteContent) -> None:

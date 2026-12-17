@@ -29,7 +29,9 @@ PILOT_NOTE = "notes/Pilot One.md"
 # --- Notes under test ---
 
 
-def schema_markdown(*, require_owner: bool, enforce_on_write: bool) -> str:
+def schema_markdown(
+    *, require_owner: bool, enforce_on_write: bool, require_section: bool = False
+) -> str:
     """A Pilot schema note; `require_owner` tightens it, `enforce_on_write` arms it."""
     lines = [
         "---",
@@ -46,20 +48,30 @@ def schema_markdown(*, require_owner: bool, enforce_on_write: bool) -> str:
     ]
     if require_owner:
         lines.append("    owner: string")
+    if require_section:
+        lines.extend(["  sections:", "    - Decisions"])
     if enforce_on_write:
         lines.append("  enforce_on_write: true")
     lines.extend(["---", "", "# Pilot schema"])
     return "\n".join(lines)
 
 
-def pilot_note_markdown(*, owner: str | None = "sam", note_type: str | None = "Pilot") -> str:
+def pilot_note_markdown(
+    *,
+    owner: str | None = "sam",
+    note_type: str | None = "Pilot",
+    with_section: bool = False,
+) -> str:
     lines = ["---"]
     if note_type is not None:
         lines.append(f"type: {note_type}")
     lines.extend(["description: First pilot", "status: draft"])
     if owner is not None:
         lines.append(f"owner: {owner}")
-    lines.extend(["---", "", "- [role] lead", "", "A pilot note."])
+    lines.extend(["---", ""])
+    if with_section:
+        lines.extend(["## Decisions", ""])
+    lines.extend(["- [role] lead", "", "A pilot note."])
     return "\n".join(lines)
 
 
@@ -92,13 +104,18 @@ async def write_schema(
     *,
     require_owner: bool,
     enforce_on_write: bool,
+    require_section: bool = False,
 ) -> Response:
     return await write_note(
         client,
         project,
         title="Pilot",
         directory="schema",
-        content=schema_markdown(require_owner=require_owner, enforce_on_write=enforce_on_write),
+        content=schema_markdown(
+            require_owner=require_owner,
+            enforce_on_write=enforce_on_write,
+            require_section=require_section,
+        ),
         overwrite=True,
     )
 
@@ -540,6 +557,93 @@ async def test_a_root_create_is_still_gated_without_the_note_path_scan(
     )
     assert written.status_code == 200, written.text
     assert Path(test_project.path, "Pilot Root.md").exists()
+
+
+# --- A required heading enforces beside frontmatter ---
+
+
+@pytest.mark.asyncio
+async def test_a_required_heading_enforces_beside_frontmatter(
+    client: AsyncClient,
+    test_project: Project,
+    engine_factory: tuple[AsyncEngine, async_sessionmaker[AsyncSession]],
+) -> None:
+    # settings.sections is a rule like any other, so it refuses a write on its own and
+    # alongside the frontmatter rules: one write has to satisfy the whole note.
+    _, session_maker = engine_factory
+    assert (
+        await write_schema(
+            client, test_project, require_owner=True, enforce_on_write=True, require_section=True
+        )
+    ).status_code == 200
+
+    # The frontmatter is complete, so only the missing heading refuses this create.
+    missing_heading = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content=pilot_note_markdown(),
+    )
+    assert missing_heading.status_code == 400, missing_heading.text
+    detail = missing_heading.json()["detail"]
+    assert "Missing heading: Decisions" in detail
+    assert "owner" not in detail
+    assert not Path(test_project.path, PILOT_NOTE).exists()
+
+    # The heading alone is not enough: the field is part of the same rule.
+    missing_field = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content=pilot_note_markdown(owner=None, with_section=True),
+    )
+    assert missing_field.status_code == 400, missing_field.text
+    assert "owner" in missing_field.json()["detail"]
+    assert "Missing heading" not in missing_field.json()["detail"]
+
+    # One write that adds the heading and the field satisfies both.
+    created = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content=pilot_note_markdown(with_section=True),
+    )
+    assert created.status_code == 200, created.text
+    note = created.json()["entity"]
+    url = f"/v2/projects/{test_project.external_id}/knowledge/entities/{note['external_id']}"
+    accepted = await accepted_state(session_maker, test_project, note["external_id"])
+    head = await journal_head(session_maker, test_project)
+
+    # Dropping the heading is refused and leaves the revision, bytes and journal alone.
+    dropped = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content=pilot_note_markdown(),
+        overwrite=True,
+    )
+    assert dropped.status_code == 400, dropped.text
+    assert "Missing heading: Decisions" in dropped.json()["detail"]
+    assert await accepted_state(session_maker, test_project, note["external_id"]) == accepted
+    assert await journal_head(session_maker, test_project) == head
+
+    # An overwrite that keeps both still lands.
+    kept = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content=pilot_note_markdown(with_section=True).replace(
+            "A pilot note.", "An edited pilot note."
+        ),
+        overwrite=True,
+    )
+    assert kept.status_code == 200, kept.text
+    assert "An edited pilot note." in (await client.get(url)).json()["content"]
 
 
 # --- A non-string schema field name is a malformed schema either way ---

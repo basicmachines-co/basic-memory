@@ -370,6 +370,12 @@ the write would leave behind:
 - **Retyping is not a way out.** A write that removes or switches `type:`/`schema:` is
   still judged by the schema that governed the note before, so fix the note in that write
   (or delete it).
+- **A locked note is unlocked first, then repaired.** A note a tightened schema now refuses
+  cannot be fixed while it is locked: a person unlocks it in the Basic Memory web app, in a
+  save that changes nothing else. That unlock is not judged by the schema and repairs
+  nothing, agents cannot unlock, and an unlock that also edits is refused — the repair is
+  the next content write. A missing required heading (`settings.sections`) is enforced the
+  same way and is no more a way out of the lock.
 - `validation: strict` on its own never refuses a write.
 - Files indexed from disk, imports and `index-file` are not gated; only note-content
   writes through the API, CLI and MCP tools are.

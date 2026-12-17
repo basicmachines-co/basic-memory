@@ -81,7 +81,10 @@ class NotePlacement:
         "hold frontmatter, observations "
         "('- [category] fact #tag') and relations ('- relation_type [[Other Note]]'). "
         "A schema with settings.enforce_on_write: true refuses a write that would leave "
-        "the note invalid (INVALID_ARGUMENTS), and then nothing is written. "
+        "the note invalid (INVALID_ARGUMENTS), and then nothing is written. That includes a "
+        "missing required heading (settings.sections). A locked note must be unlocked by a "
+        "person in the Basic Memory web app first, in a save that changes nothing else; the "
+        "repair cannot ride along with the unlock. "
         "`output_format='json'` returns action, title, permalink, file_path and checksum, "
         "and for a new note the similar_notes it found."
     ),

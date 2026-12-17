@@ -52,10 +52,15 @@ mode, an error in `strict` mode. A schema that should refuse writes sets
 or overwrite that would leave a covered note with any finding is refused with a 400, and
 the note keeps its last accepted revision and file bytes. A write that removes or
 switches `type:`/`schema:` is still judged by the schema that governed the note before.
-Fix every item in one write — add the missing frontmatter key or observation in the same
-edit. A schema whose `settings.frontmatter` declares the key needs the key in the note's
-YAML frontmatter; an observation does not satisfy it. This tool reports the same problems
-without blocking anything.
+Fix every item in one write — add the missing frontmatter key, observation or required
+heading (`settings.sections`) in the same edit. A schema whose `settings.frontmatter`
+declares the key needs the key in the note's YAML frontmatter; an observation does not
+satisfy it. This tool reports the same problems without blocking anything.
+
+A locked note cannot be repaired until a person unlocks it in the Basic Memory web app.
+That unlock must change nothing else and is not judged by the schema, agents cannot
+unlock, and an unlock that also edits is refused — so the repair is a separate, later
+write that satisfies the current schema.
 
 A schema note that cannot be parsed at all (say `settings: {validation: off}`, which YAML
 resolves to `False`, or a missing `schema:` dict) is skipped by write enforcement when it
