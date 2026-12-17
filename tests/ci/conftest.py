@@ -63,9 +63,13 @@ def isolated_cli_home(tmp_path: Path, monkeypatch, isolate_data_dir_env) -> Path
     # resolve_data_dir() prefers this over XDG_CONFIG_HOME and Path.home(); it
     # isolates config.json and the default SQLite database together.
     monkeypatch.setenv("BASIC_MEMORY_CONFIG_DIR", str(home / ".basic-memory"))
-    # No default project is seeded: `bm ci` verbs take --config explicitly, and
-    # the promo and auto-update notices are gated non-interactive, so an empty
-    # config stays silent.
+    # Trigger: the first CLI run in a test finds no config.json.
+    # Why: BASIC_MEMORY_HOME seeds `main` (BasicMemoryConfig.projects, and
+    #   bootstrap_default_project when the file is missing) and
+    #   ensure_project_paths_exists creates that directory.
+    # Outcome: `main` points under tmp_path with no default_project set, so
+    #   nothing here touches the runner's own notes directory. The `bm ci` verbs
+    #   take --config explicitly, so they never need a default project.
     return home
 
 
