@@ -1,8 +1,6 @@
 """Unit tests for the pure helpers in __init__.py."""
 
-import importlib.util
 import json
-from pathlib import Path
 
 import pytest
 
@@ -56,7 +54,10 @@ def test_truncate_none(bm):
     "secret",
     [
         "sk-" + "a1B2" * 8,
+        "bmc_" + "a" * 20,
         "ghp_" + "x" * 36,
+        "github_pat_" + "x" * 20,
+        "hf_" + "y" * 20,
         "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl",
         "Bearer abc.def-ghi",
         "Bearer sk-aaaaaaaaaaaaaaaa/secret-suffix",
@@ -77,17 +78,6 @@ def test_public_text_leaves_plain_text_alone(bm):
 
 def test_public_text_none(bm):
     assert bm._public_text(None) == ""
-
-
-def test_credential_patterns_match_tau(bm):
-    """The copy in this plugin stays identical to integrations/tau/privacy.py."""
-    path = Path(__file__).resolve().parents[2] / "tau" / "privacy.py"
-    spec = importlib.util.spec_from_file_location("tau_privacy", path)
-    tau = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(tau)
-    assert [(p.pattern, p.flags) for p in bm._CREDENTIAL_PATTERNS] == [
-        (p.pattern, p.flags) for p in tau.PATTERNS
-    ]
 
 
 # ---- _join_message_content ----

@@ -537,3 +537,14 @@ def test_config_unset_writes_the_default_for_an_env_overridden_key(
 
     assert result.exit_code == 0, result.output
     assert json.loads(config_file.read_text())["cli_output_style"] == "rich"
+
+
+def test_config_set_require_note_checksum(runner, write_config):
+    """The strict-mode switch is one of the settings `bm config set` offers."""
+    config_file = write_config(_base_config())
+
+    result = runner.invoke(app, ["config", "set", "require_note_checksum", "true"])
+
+    assert result.exit_code == 0, result.output
+    assert "require_note_checksum = True" in result.output
+    assert json.loads(config_file.read_text())["require_note_checksum"] is True

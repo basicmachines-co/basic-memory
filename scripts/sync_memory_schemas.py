@@ -9,7 +9,6 @@ ROOT = Path(__file__).resolve().parents[1]
 BUNDLES = {
     "plugins/claude-code/schemas": ["coding-session.md", "session.md", "task.md", "decision.md"],
     "plugins/codex/schemas": ["coding-session.md", "task.md", "decision.md"],
-    "integrations/tau/schemas": ["coding-session.md", "session.md", "task.md", "decision.md"],
 }
 
 

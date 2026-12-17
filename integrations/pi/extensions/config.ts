@@ -2,7 +2,23 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 
-export type BasicMemoryTransport = "cli" | "mcp";
+export type BasicMemoryTransport = "cli";
+
+// Trigger: a config still carries the retired pi-mcp-adapter settings.
+// Why: Pi owns MCP setup now; silently dropping the keys or switching the
+// user's credentials/project would hide a breaking change.
+// Outcome: parsing fails with the migration path and changes nothing on disk.
+export const LEGACY_MCP_GUIDANCE = [
+  "Basic Memory for Pi no longer supports pi-mcp-adapter; nothing was switched or written.",
+  "To move to Pi's native MCP:",
+  "(1) remove the pi-mcp-adapter package from Pi's package settings;",
+  "(2) add Basic Memory to Pi native MCP: "
+    + "pi mcp add basic-memory --local --exposure deferred -- bm mcp, "
+    + "or for Cloud: pi mcp add basic-memory-cloud --local --url "
+    + "https://cloud.basicmemory.com/mcp --exposure deferred;",
+  "(3) delete transport (and mcpServerName) from .pi/basic-memory.json.",
+  "If you need the adapter, stay on your current release.",
+].join("\n");
 
 export interface BasicMemoryPiConfig {
   transport: BasicMemoryTransport;
@@ -15,7 +31,6 @@ export interface BasicMemoryPiConfig {
   autoRecall: boolean;
   autoCapture: boolean;
   captureMinChars: number;
-  mcpServerName: string;
   useHookFlow: boolean;
   debug: boolean;
 }
@@ -28,7 +43,6 @@ const DEFAULT_CONFIG: BasicMemoryPiConfig = {
   autoRecall: true,
   autoCapture: true,
   captureMinChars: 80,
-  mcpServerName: "basic-memory",
   useHookFlow: true,
   debug: false,
 };
@@ -52,8 +66,6 @@ const ALLOWED_KEYS = new Set([
   "auto_capture",
   "captureMinChars",
   "capture_min_chars",
-  "mcpServerName",
-  "mcp_server_name",
   "useHookFlow",
   "use_hook_flow",
   "debug",
@@ -157,14 +169,21 @@ export function parseConfig(raw: unknown = {}): BasicMemoryPiConfig {
   }
   const data = raw as Record<string, unknown>;
 
+  // The retired adapter keys are checked before the unknown-key check so a real
+  // legacy config reports the migration path instead of a cryptic key error.
+  const legacyServerName = configValue(data, "mcpServerName", "mcp_server_name");
+  if (data.transport === "mcp" || legacyServerName !== undefined) {
+    throw new Error(LEGACY_MCP_GUIDANCE);
+  }
+
   const unknown = Object.keys(data).filter((key) => !ALLOWED_KEYS.has(key));
   if (unknown.length > 0) {
     throw new Error(`basic-memory Pi config has unknown keys: ${unknown.join(", ")}`);
   }
 
   const rawTransport = data.transport ?? DEFAULT_CONFIG.transport;
-  if (rawTransport !== "cli" && rawTransport !== "mcp") {
-    throw new Error('basic-memory Pi config transport must be "cli" or "mcp"');
+  if (rawTransport !== "cli") {
+    throw new Error('basic-memory Pi config transport must be "cli"');
   }
 
   return {
@@ -197,12 +216,6 @@ export function parseConfig(raw: unknown = {}): BasicMemoryPiConfig {
       "captureMinChars",
       DEFAULT_CONFIG.captureMinChars,
       "capture_min_chars",
-    ),
-    mcpServerName: requiredStringValue(
-      data,
-      "mcpServerName",
-      DEFAULT_CONFIG.mcpServerName,
-      "mcp_server_name",
     ),
     useHookFlow: booleanConfigValue(data, "useHookFlow", DEFAULT_CONFIG.useHookFlow, "use_hook_flow"),
     debug: booleanConfigValue(data, "debug", DEFAULT_CONFIG.debug),

@@ -79,6 +79,7 @@ from basic_memory.index.schedulers import (
 from basic_memory.indexing.accepted_note_mutation_runner import (
     AcceptedNoteMutationDependencies,
     AcceptedNoteMutationMovePolicy,
+    NoteChecksumPolicy,
 )
 from basic_memory.indexing.batch_indexer import BatchIndexer
 from basic_memory.indexing.directory_delete_runner import (
@@ -358,6 +359,11 @@ async def get_note_content_mutation_service(
             # target file already exists on disk but is not yet indexed (#1002
             # review), rather than diverging DB/search from the file.
             verify_storage_absent_on_create=True,
+            # The single place the strict-mode setting becomes a policy value:
+            # every route, MCP tool and CLI call inherits it from this service.
+            checksum_policy=NoteChecksumPolicy(
+                require_checksum=app_config.require_note_checksum,
+            ),
         ),
         content_freshener=LocalCurrentNoteContentFreshener(
             entity_repository=entity_repository,

@@ -1987,3 +1987,17 @@ class TestAtomicConfigSave:
 
             assert config_file.exists()
             assert not list(temp_path.glob("*.tmp"))
+
+
+class TestRequireNoteChecksum:
+    """The strict-mode setting is off unless the operator opts in."""
+
+    def test_off_by_default(self, monkeypatch):
+        monkeypatch.delenv("BASIC_MEMORY_REQUIRE_NOTE_CHECKSUM", raising=False)
+        config = BasicMemoryConfig(env="test", projects={}, default_project=None)
+        assert config.require_note_checksum is False
+
+    def test_reads_its_env_var(self, monkeypatch):
+        monkeypatch.setenv("BASIC_MEMORY_REQUIRE_NOTE_CHECKSUM", "true")
+        config = BasicMemoryConfig(env="test", projects={}, default_project=None)
+        assert config.require_note_checksum is True

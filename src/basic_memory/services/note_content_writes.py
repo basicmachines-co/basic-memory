@@ -22,6 +22,7 @@ from basic_memory.file_utils import ParseError, has_frontmatter, parse_frontmatt
 from basic_memory.indexing.accepted_note_mutation_runner import (
     ACCEPTED_NOTE_DELETE_SOURCE,
     AcceptedNoteBaseChecksumConflict,
+    AcceptedNoteChecksumAction,
     AcceptedNoteCreateMutation,
     AcceptedNoteDeleteMutation,
     AcceptedNoteEditMutation,
@@ -33,6 +34,7 @@ from basic_memory.indexing.accepted_note_mutation_runner import (
     AcceptedNoteMutationRejection,
     AcceptedNoteMutationResult,
     AcceptedNoteUpdateMutation,
+    NoteChecksumPolicy,
     load_accepted_note_mutation_project,
     resolve_accepted_note_schema_directory,
     run_accepted_note_create,
@@ -321,6 +323,26 @@ class NoteContentMutationService:
             if lock_timeout_seconds is None
             else lock_timeout_seconds
         )
+
+    @property
+    def note_checksum_policy(self) -> NoteChecksumPolicy:
+        """The resolved policy for caller-supplied revision pins, from composition."""
+        return self.mutation_dependencies.checksum_policy
+
+    def require_note_checksum(
+        self, base_checksum: str | None, *, action: AcceptedNoteChecksumAction
+    ) -> None:
+        """Refuse a caller-initiated existing-note mutation that carries no pin.
+
+        The policy raises a runner rejection; this translates it once into the
+        service error every route adapter already answers with the right status.
+        Callers place it before any freshening or transaction, so a refusal does
+        no side work at all.
+        """
+        try:
+            self.note_checksum_policy.require_caller_checksum(base_checksum, action=action)
+        except AcceptedNoteMutationRejected as error:
+            raise note_content_mutation_error_from_rejection(error.rejection) from error
 
     @asynccontextmanager
     async def accept_transaction(
@@ -1058,6 +1080,7 @@ class NoteContentMutationService:
         actor_name: str | None,
     ) -> AcceptedNoteChange:
         """The steps `edit_note` times, each in its own span."""
+        self.require_note_checksum(base_checksum, action="edit")
         actor_context = self._resolve_actor(
             "edit",
             user_profile_id=user_profile_id,
@@ -1125,6 +1148,7 @@ class NoteContentMutationService:
         ``base_checksum`` is the optional db_checksum the caller last read; a stale
         value refuses the move with the same structured 409 edits use.
         """
+        self.require_note_checksum(base_checksum, action="move")
         actor_context = self._resolve_actor(
             "move",
             user_profile_id=user_profile_id,
