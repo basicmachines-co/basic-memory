@@ -28,7 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from basic_memory.file_utils import ParseError, parse_frontmatter
 from basic_memory.models import Entity, NoteContent
 from basic_memory.picoschema.inference import ObservationData, RelationData
-from basic_memory.picoschema.parser import parse_schema_note
+from basic_memory.picoschema.parser import parse_enforce_on_write, parse_schema_note
 from basic_memory.picoschema.resolver import (
     ResolvedSchema,
     SchemaCandidate,
@@ -212,26 +212,36 @@ def _search_fn(
         return [
             SchemaCandidate(schema_frontmatters[entity.external_id], entity)
             for entity in candidates
-            if _parses_as_a_schema(schema_frontmatters[entity.external_id])
+            if _defines_a_schema(schema_frontmatters[entity.external_id])
         ]
 
     return search
 
 
-def _parses_as_a_schema(frontmatter: dict[str, Any]) -> bool:
-    """Whether a schema note's frontmatter yields a definition at all.
+def _defines_a_schema(frontmatter: dict[str, Any]) -> bool:
+    """Whether a schema note yields a definition the write path can consult.
 
     Trigger: a schema note whose `schema:` dict or `settings` values are malformed,
-    for example `settings: {validation: off}` or a missing `schema:` block.
-    Why: enforcement is opt-in, so a broken schema note must not turn every write of
-    its type into a 400 for a note type that never asked to be enforced. Reporting is
-    where that error belongs, and `bm_schema_validate` still raises it.
-    Outcome: the write path treats an unparseable schema note as not covering the
-    type, so resolution falls through to another schema note or to none.
+    for example `settings: {validation: off}` (YAML `off` is False) or a missing
+    `schema:` block.
+
+    Why: enforcement is opt-in, so a schema that never asked to enforce must not take
+    every write of its type down with it. A schema that *did* ask to enforce must fail
+    closed instead, or a typo in it would silently switch enforcement off.
+
+    Outcome: True when the definition parses; False when it does not parse and the note
+    never asked to enforce, so resolution falls through to another schema note or to
+    none; and the parser's ValueError when the note asked to enforce (or its
+    `settings.enforce_on_write` value is itself invalid), which the mutation runner maps
+    to a 400 naming the problem.
     """
     try:
         parse_schema_note(frontmatter)
     except ValueError:
+        settings = frontmatter.get("settings")
+        requested = settings.get("enforce_on_write", False) if isinstance(settings, dict) else False
+        if parse_enforce_on_write(requested):
+            raise
         return False
     return True
 

@@ -244,10 +244,11 @@ are untouched until their next write. Files indexed from disk, imports, `index-f
 delete are not gated.
 
 A schema note that cannot be parsed at all — `settings: {validation: off}` (YAML resolves
-`off` to `False`) or a missing `schema:` dict, for example — is skipped by enforcement
-rather than refusing every write of its type. The parse error surfaces in
-`bm_schema_validate`, where a schema owner can fix it, so a broken schema never turns into a
-write-availability outage.
+`off` to `False`) or a missing `schema:` dict, for example — is skipped by enforcement when
+it never asked to enforce, so it cannot turn into a write-availability outage for its type.
+A note that sets `settings.enforce_on_write: true`, or whose `enforce_on_write` value is not
+a boolean, fails closed instead: the parser's `ValueError` becomes a 400 on the next write,
+because a typo in an enforcing schema must not silently switch enforcement off.
 
 ### Validation Output
 

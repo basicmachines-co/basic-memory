@@ -168,9 +168,11 @@ async def test_tightening_a_schema_leaves_notes_untouched_until_the_next_write(
     search_before = await client.request(
         "QUERY",
         f"/v2/projects/{test_project.external_id}/search/",
-        json={"query": "First pilot"},
+        json={"text": "pilot"},
     )
     assert search_before.status_code == 200, search_before.text
+    hits_before = search_before.json()["results"]
+    assert any(hit.get("file_path") == PILOT_NOTE for hit in hits_before), hits_before
 
     # 2) Tighten the schema: the note keeps its revision, bytes and search hit.
     tightened = await write_schema(client, test_project, require_owner=True, enforce_on_write=False)
@@ -182,9 +184,11 @@ async def test_tightening_a_schema_leaves_notes_untouched_until_the_next_write(
     search_after = await client.request(
         "QUERY",
         f"/v2/projects/{test_project.external_id}/search/",
-        json={"query": "First pilot"},
+        json={"text": "pilot"},
     )
-    assert search_after.json()["results"] == search_before.json()["results"]
+    assert search_after.status_code == 200, search_after.text
+    hits_after = search_after.json()["results"]
+    assert any(hit.get("file_path") == PILOT_NOTE for hit in hits_after), hits_after
 
     report = await client.post(
         f"/v2/projects/{test_project.external_id}/schema/validate",
@@ -409,6 +413,53 @@ async def test_a_schema_note_that_cannot_be_parsed_does_not_block_writes(
         overwrite=True,
     )
     assert rewritten.status_code == 200, rewritten.text
+
+
+# --- An enforcing schema that cannot be parsed fails closed ---
+
+
+@pytest.mark.asyncio
+async def test_an_enforcing_schema_that_cannot_be_parsed_refuses_the_write(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    # `validation: off` is YAML False, which schema parsing rejects. This schema asked to
+    # enforce, so the malformed definition must surface instead of silently switching
+    # enforcement off: the write is refused and the detail names the bad setting.
+    written_schema = await write_note(
+        client,
+        test_project,
+        title="Pilot",
+        directory="schema",
+        content="\n".join(
+            [
+                "---",
+                "type: schema",
+                "entity: Pilot",
+                "schema:",
+                "  name: string",
+                "settings:",
+                "  validation: off",
+                "  enforce_on_write: true",
+                "---",
+                "",
+                "# Pilot schema",
+            ]
+        ),
+    )
+    assert written_schema.status_code == 200, written_schema.text
+
+    refused = await write_note(
+        client,
+        test_project,
+        title="Pilot One",
+        directory="notes",
+        content=pilot_note_markdown(),
+    )
+
+    assert refused.status_code == 400, refused.text
+    assert "settings.validation" in refused.json()["detail"]
+    assert not Path(test_project.path, PILOT_NOTE).exists()
 
 
 # --- What the validation report actually says ---

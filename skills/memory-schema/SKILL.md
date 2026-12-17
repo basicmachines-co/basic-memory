@@ -115,7 +115,7 @@ version: 1
 schema:
   role: string
 settings:
-  validation: warn
+  validation: strict
   enforce_on_write: true
   frontmatter:
     description: string
@@ -126,6 +126,11 @@ settings:
 With that in place, `bm_write` and `bm_edit` refuse a create, edit or overwrite that
 would leave a `Pilot` note with any finding — a missing required field or an invalid
 enum value — returning `INVALID_ARGUMENTS` with the schema's own messages.
+
+Enforcement does not need `strict`: a `warn` schema with `enforce_on_write: true` refuses
+exactly the same writes, and `bm_schema_validate` reports its findings as warnings
+(`Valid: 1 | Warnings: 1`) rather than errors. This example uses `strict` so the report
+below shows the same problem as an error.
 
 **Existing notes are not touched.** Tightening a schema leaves notes as they are: they
 still read and search normally. The rule applies to the **next** write:
@@ -158,12 +163,15 @@ under the current schema, even if you only change an unrelated paragraph. If the
 now requires status, add a valid status in the same edit. A rejected write leaves the
 original note unchanged. Use bm_schema_validate to find notes that need attention.
 
-Enforcement is off unless a schema opts in, `validation: strict` on its own never rejects a
-write, and a schema note that cannot be parsed is skipped by enforcement (`bm_schema_validate`
-still reports it), so a broken schema never blocks writes. Only the note-content boundary is
-gated: files indexed from disk, imports and `index-file` are not. A write that removes or
-switches `type:`/`schema:` is still judged by the schema that governed the note before, so the
-way out of an enforcing schema is to fix the note in that same write (or delete it).
+Enforcement is off unless a schema opts in, and `validation: strict` on its own never
+rejects a write. A schema note that cannot be parsed is skipped when it never asked to
+enforce, so a stray `validation: off` (YAML `off` is `false`) cannot take writes of its
+type down; but if it has `settings.enforce_on_write: true`, or its `enforce_on_write`
+value is not a boolean, the parse error surfaces as a 400 on the next write, so a typo
+cannot silently switch enforcement off. Only the note-content boundary is gated: files
+indexed from disk, imports and `index-file` are not. A write that removes or switches
+`type:`/`schema:` is still judged by the schema that governed the note before, so the way
+out of an enforcing schema is to fix the note in that same write (or delete it).
 
 ### Complete Example
 

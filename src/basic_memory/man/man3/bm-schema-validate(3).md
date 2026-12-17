@@ -58,8 +58,11 @@ YAML frontmatter; an observation does not satisfy it. This tool reports the same
 without blocking anything.
 
 A schema note that cannot be parsed at all (say `settings: {validation: off}`, which YAML
-resolves to `False`, or a missing `schema:` dict) is skipped by write enforcement rather
-than refusing every write of its type; this tool is where that parse error surfaces.
+resolves to `False`, or a missing `schema:` dict) is skipped by write enforcement when it
+never asked to enforce, so it cannot block writes of its type. One that sets
+`settings.enforce_on_write: true` fails closed instead: its parse error comes back as a 400
+on the next write, because a typo in an enforcing schema must not silently switch
+enforcement off.
 
 ## PARAMETERS
 
