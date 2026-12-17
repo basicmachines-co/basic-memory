@@ -34,13 +34,12 @@ If the user chooses native MCP, reuse an existing Basic Memory connection. For B
 pi mcp add basic-memory-cloud --local --url https://cloud.basicmemory.com/mcp --exposure deferred
 ```
 
-Pi must trust the project to load `.pi/mcp.json`. Ask the user to `/reload` and, if needed, run `/mcp login basic-memory-cloud`. For a local Basic Memory installation, use a stdio MCP server (`pi mcp add basic-memory --local --exposure deferred -- bm mcp`) instead. Don't install `pi-mcp-adapter` for native MCP: it replaces Pi's built-in MCP support. If native MCP isn't available, offer the CLI instead of silently switching.
+Pi must trust the project to load `.pi/mcp.json`. Ask the user to `/reload` and, if needed, run `/mcp login basic-memory-cloud`. For a local Basic Memory installation, use a stdio MCP server (`pi mcp add basic-memory --local --exposure deferred -- bm mcp`) instead. `pi-mcp-adapter` is no longer supported: if it is installed, tell the user to remove it and use Pi's native MCP. If native MCP isn't available, offer the CLI instead of silently switching.
 
-For checkpoints, create or update `.pi/basic-memory.json`. Use the selected project name if unambiguous, `workspace/project` for overlapping names, or `projectId` with the exact external ID if names still don't resolve uniquely. Use the same explicit project when calling native MCP tools for Pi sessions; `.pi/basic-memory.json` does not scope a native MCP connection. Keep `transport: "cli"` for the checkpoint extension in either setup. Write the user's choices; this example uses shared hooks but leaves recall and capture manual:
+For checkpoints, create or update `.pi/basic-memory.json`. Use the selected project name if unambiguous, `workspace/project` for overlapping names, or `projectId` with the exact external ID if names still don't resolve uniquely. Use the same explicit project when calling native MCP tools for Pi sessions; `.pi/basic-memory.json` does not scope a native MCP connection. Omit `transport`; CLI is the default for the checkpoint extension in either setup. Write the user's choices; this example uses shared hooks but leaves recall and capture manual:
 
 ```json
 {
-  "transport": "cli",
   "project": "PROJECT_NAME",
   "captureFolder": "pi/sessions",
   "useHookFlow": true,
@@ -58,7 +57,7 @@ Verify that `bm` can reach the selected project (for example, `bm tool list --pr
 
 ## Defaults and escape hatches
 
-- The checkpoint extension's `transport: "mcp"` is a legacy adapter setting, not the switch for Pi's native MCP. Keep it only if the user explicitly wants the legacy adapter setup.
+- `pi-mcp-adapter` is retired. If the config still has `transport: "mcp"` (or `mcpServerName`), explain the migration: remove the adapter, configure Pi's native MCP, then delete those keys. Do not rewrite the file, and do not switch credentials or projects for the user; the config error reports the same guidance.
 - For local Basic Memory development in a trusted workspace, set `BASIC_MEMORY_PI_TRUST_BM_COMMAND=1` and use `bmCommand` as an argv array such as `["uv", "run", "--project", "/path/to/basic-memory", "basic-memory"]`; it overrides `bmPath` without using a shell.
 
 ## Safety rules

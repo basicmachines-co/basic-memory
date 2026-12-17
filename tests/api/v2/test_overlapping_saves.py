@@ -14,7 +14,10 @@ import asyncio
 import pytest
 from httpx import AsyncClient
 
+from basic_memory import db
+from basic_memory.repository.note_content_repository import NoteContentRepository
 from basic_memory.repository.postgres_search_repository import PostgresSearchRepository
+from basic_memory.runtime.note_content import NOTE_CONTENT_BASE_CHECKSUM_HEADER
 from basic_memory.schemas.v2 import EntityResponseV2
 from basic_memory.services import note_content_writes
 
@@ -101,3 +104,48 @@ async def test_a_failed_post_commit_search_refresh_does_not_fail_the_save(
     assert saved.file_write_status == "synced"
     file_content, _ = await file_service.read_file(file_service.get_entity_path(saved))
     assert "second version" in file_content
+
+
+async def _accepted_checksum(session_maker, project, entity_id: int) -> str:
+    repository = NoteContentRepository(project_id=project.id)
+    async with db.scoped_session(session_maker) as session:
+        note_content = await repository.get_by_entity_id(session, entity_id)
+    assert note_content is not None
+    return note_content.db_checksum
+
+
+async def test_strict_mode_saves_from_one_read_leave_exactly_one_winner(
+    client: AsyncClient, v2_project_url: str, test_project, session_maker, app_config
+):
+    """Two writers that pinned the same revision: one 202, one 409, never a 500."""
+    app_config.require_note_checksum = True
+
+    response = await client.post(
+        f"{v2_project_url}/knowledge/entities",
+        json={"title": "Pinned Race", "directory": "race", "content": "Original"},
+    )
+    assert response.status_code == 202
+    created = EntityResponseV2.model_validate(response.json())
+    checksum = await _accepted_checksum(session_maker, test_project, created.id)
+
+    url = f"{v2_project_url}/knowledge/entities/{created.external_id}"
+    headers = {NOTE_CONTENT_BASE_CHECKSUM_HEADER: checksum}
+    responses = await asyncio.gather(
+        client.put(
+            url,
+            json={"title": "Pinned Race", "directory": "race", "content": "First"},
+            headers=headers,
+        ),
+        client.put(
+            url,
+            json={"title": "Pinned Race", "directory": "race", "content": "Second"},
+            headers=headers,
+        ),
+    )
+
+    assert sorted(response.status_code for response in responses) == [202, 409]
+    winner = next(response for response in responses if response.status_code == 202)
+    loser = next(response for response in responses if response.status_code == 409)
+    # The loser gets the current revision to rebase on, as every stale pin does.
+    assert loser.json()["detail"]["db_checksum"] != checksum
+    assert winner.json()["external_id"] == created.external_id

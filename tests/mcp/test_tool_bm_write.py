@@ -694,3 +694,39 @@ async def test_create_requires_an_exact_match(client, test_project, changed):
     with pytest.raises(ToolError, match="^ALREADY_EXISTS:"):
         await write_text(**(args | changed))
     assert (await write_json(**args))["checksum"] == first["checksum"]
+
+
+# --- Strict mode: require_note_checksum ---
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_creates_but_refuses_an_unpinned_replace(
+    client, test_project, app_config
+):
+    """Creating needs no pin; replacing the note just created does."""
+    app_config.require_note_checksum = True
+
+    created = await write_json(
+        identifier="notes/pinned.md", content="Original", project=test_project.name
+    )
+    assert created["action"] == "created"
+
+    with pytest.raises(ToolError) as refused:
+        await write_json(
+            identifier="notes/pinned.md",
+            content="Blind",
+            overwrite=True,
+            project=test_project.name,
+        )
+    assert "CHECKSUM_REQUIRED" in str(refused.value)
+    assert "bm_read(identifier='notes/pinned.md'" in str(refused.value)
+    assert "Original" in await bm_read("notes/pinned.md", project=test_project.name)
+
+    replaced = await write_json(
+        identifier="notes/pinned.md",
+        content="Guarded",
+        overwrite=True,
+        expected_checksum=created["checksum"],
+        project=test_project.name,
+    )
+    assert replaced["action"] == "updated"

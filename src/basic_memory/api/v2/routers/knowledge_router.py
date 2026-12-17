@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import logfire
 from basic_memory import db
 from basic_memory.file_utils import has_frontmatter
+from basic_memory.indexing.accepted_note_mutation_runner import AcceptedNoteChecksumRequired
 from basic_memory.models import Project
 from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.services.exceptions import AmbiguousIdentifierError
@@ -1657,6 +1658,26 @@ async def move_directory(
             f"API v2 request: move_directory source='{data.source_directory}', destination='{data.destination_directory}'"
         )
 
+        # Trigger: the server requires a revision pin per note, and a directory
+        #   move carries at most one checksum for many notes.
+        # Why: moving each note without its own pin is exactly the blind bulk
+        #   change strict mode refuses, and a per-item refusal halfway through
+        #   would leave the directory partly moved.
+        # Outcome: 428 CHECKSUM_REQUIRED before any note is touched.
+        if note_content_mutation_service.note_checksum_policy.require_checksum:
+            raise HTTPException(
+                status_code=428,
+                detail=AcceptedNoteChecksumRequired(
+                    action="move",
+                    message=(
+                        "This server requires expected_checksum for changes to existing "
+                        "notes, and a directory move would change every note under it "
+                        "without one. Nothing was moved. Move the notes individually, "
+                        "each with the checksum you read."
+                    ),
+                ).as_json_dict(),
+            )
+
         def schedule_followups(entity_id: int) -> None:
             _schedule_post_write_followups(
                 relation_resolution_scheduler=relation_resolution_scheduler,
@@ -1704,6 +1725,7 @@ async def delete_directory(
         str, Path(alias="project_id", description="Project external UUID")
     ],
     directory_delete_service: DirectoryDeleteServiceDep,
+    note_content_mutation_service: NoteContentMutationServiceDep,
     read_cache: ReadCacheDep,
 ) -> Response:
     """Delete all entities in a directory.
@@ -1726,6 +1748,25 @@ async def delete_directory(
         action="delete_directory",
     ):
         logger.debug(f"API v2 request: delete_directory directory='{data.directory}'")
+
+        # Trigger: strict mode, where a delete must carry the revision it read.
+        # Why: this route deletes entities in bulk without the note mutation
+        #   runner, so the guard here is the only protection a directory delete
+        #   gets; refusing first keeps the directory whole.
+        # Outcome: 428 CHECKSUM_REQUIRED before any entity or file is removed.
+        if note_content_mutation_service.note_checksum_policy.require_checksum:
+            raise HTTPException(
+                status_code=428,
+                detail=AcceptedNoteChecksumRequired(
+                    action="delete",
+                    message=(
+                        "This server requires expected_checksum for changes to existing "
+                        "notes, and a directory delete would remove every note under it "
+                        "without one. Nothing was deleted. Delete the notes "
+                        "individually, each with the checksum you read."
+                    ),
+                ).as_json_dict(),
+            )
 
         try:
             result = await directory_delete_service.delete_directory(
