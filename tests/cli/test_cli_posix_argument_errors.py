@@ -48,6 +48,28 @@ def test_cat_refuses_bad_slice_arguments(args, message):
     assert_refused(["cat", "anything", *args], message)
 
 
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--checklists", "--lines", "1-2"], "checklists_only cannot be combined with start_line"),
+        (
+            ["--checklists", "--max-tokens", "5"],
+            "checklists_only cannot be combined with max_tokens",
+        ),
+    ],
+)
+def test_cat_refuses_checklists_with_a_partial_read(args, message):
+    """A line range or a token budget would report a partial checklist count."""
+    assert_refused(["cat", "anything", *args], message)
+
+
+def test_tool_read_refuses_checklists_with_a_line_range():
+    assert_refused(
+        ["tool", "read", "anything", "--checklists-only", "--start-line", "1"],
+        "checklists_only cannot be combined with start_line",
+    )
+
+
 # --- grep (bm_search) ---
 
 

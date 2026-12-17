@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 
 import pytest
 import pytest_asyncio
-from sqlalchemy import event, select
+from sqlalchemy import event, inspect, select
 from sqlalchemy.engine import Connection, ExecutionContext
 
 from basic_memory import db
@@ -1160,6 +1160,26 @@ async def test_find_by_ids_for_hydration_can_include_cross_project_entities(
 
     assert {entity.id for entity in project_scoped} == {sample_entity.id}
     assert {entity.id for entity in cross_project} == {sample_entity.id, other_entity_id}
+
+
+@pytest.mark.asyncio
+async def test_find_by_ids_for_hydration_loads_metadata_only_when_asked(
+    entity_repository: EntityRepository, sample_entity: Entity, session_maker
+):
+    """The default column set stays minimal; summaries opt into the frontmatter JSON."""
+    async with db.scoped_session(session_maker) as session:
+        (default_lookup,) = await entity_repository.find_by_ids_for_hydration(
+            session, [sample_entity.id]
+        )
+        assert "entity_metadata" in inspect(default_lookup).unloaded
+
+    async with db.scoped_session(session_maker) as session:
+        (with_metadata,) = await entity_repository.find_by_ids_for_hydration(
+            session, [sample_entity.id], include_metadata=True
+        )
+        assert "entity_metadata" not in inspect(with_metadata).unloaded
+        # The sample note pin nothing, so opting in reports the absence honestly.
+        assert with_metadata.entity_metadata is None
 
 
 @pytest.mark.asyncio

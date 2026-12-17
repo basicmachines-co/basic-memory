@@ -19,8 +19,8 @@ verified: 0.24.1 mcp
 
 ```
 bm_context(identifier, project, depth=1, since="7d", all_time=False,
-           max_related=10, compact=False, page=1, page_size=10,
-           output_format="json")
+           max_related=10, compact=False, include_summaries=False, page=1,
+           page_size=10, output_format="json")
 ```
 
 ## DESCRIPTION
@@ -39,6 +39,13 @@ notes with bm_read. Output defaults to JSON because the result is a graph; text
 output names each note's path and ends with the next-page call when there is
 one.
 
+`include_summaries=True` adds each note's author-written frontmatter `summary`,
+shown as a `summary:` line under the note's path in text. Core never generates
+one: the words are the author's, they can be stale, and a note with no summary
+(or a blank, or non-string one) reads exactly as it does today. Read the note
+with bm_read before relying on its summary. Observations and relations carry no
+summary.
+
 JSON and compact JSON carry `relations_pending`. It is true when a note that
 links to a returned note has been written but its target is not resolved yet, so
 a missing backlink is not proof that the note has none. It never means
@@ -54,6 +61,7 @@ than concluding "no backlinks": do not sleep, and do not reindex.
 - **all_time** (boolean, optional, default: False) — Ignore since and include older connections.
 - **max_related** (integer, optional, default: 10) — Most related results to return; 0 returns none.
 - **compact** (boolean, optional, default: False) — Omit note bodies and observations; keep the graph shape.
+- **include_summaries** (boolean, optional, default: False) — Add each note's author-written frontmatter `summary` when it is a nonblank string. A summary may be stale; read the note before relying on it.
 - **page** (integer, optional, default: 1) — Page number, counted from 1. A result that has more names the call that fetches the next page.
 - **page_size** (integer, optional, default: 10) — Primary results per page.
 - **output_format** (string, optional, default: "json") — `text` renders the result to read; `json` returns the same result as structured content, in the shape this tool's description gives. A refusal is an error in both formats, and an image or document comes back as the file itself, not as structured content. The default differs per tool.
@@ -75,6 +83,30 @@ bm_context(identifier="plans/launch-plan.md", compact=True, output_format="text"
 #   ### Related
 #   - [[Release Checklist]] (plans/Release Checklist.md)
 ```
+
+Scan a folder with the authors' summaries, then read the note that matters:
+
+```
+bm_context(identifier="specs/*", project="demo", compact=True,
+           include_summaries=True, output_format="text")
+# → # Context: demo/specs*
+#
+#   ## Launch plan
+#   permalink: demo/specs/launch-plan
+#   path: specs/launch-plan.md
+#   summary: Launch checklist owner and cutover date.
+#
+#   ---
+#
+#   ## Handover notes
+#   permalink: demo/specs/handover
+#   path: specs/handover.md
+#   ...
+```
+
+The second note has no summary, so it shows no `summary:` line. Both are shown
+body-less; bm_read follows for the one worth reading. (Run 2026-12-17 against a
+local `demo` project.)
 
 ## SEE ALSO
 

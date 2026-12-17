@@ -2,65 +2,78 @@
 
 ## Unreleased
 
-### OpenClaw plugin speaks the 1.0 tool names
+### Read a note's checklists when you ask for them
 
-The OpenClaw plugin (`@basicmemory/openclaw-basic-memory` 2.0.0) registers the
-Basic Memory tool set instead of its own pre-1.0 wrappers. The tool names and
-arguments are now the server's: the plugin generates `tools/contract.generated.ts`
-from a real `bm mcp` `tools/list` (`just fetch-contract`), registers those 15
-tools, and forwards each call unchanged. There are no aliases, so a prompt or
-skill that calls an old name gets "tool not found" rather than a silent
-translation.
+`bm_read` (#1242) can now list a note's Markdown checklists — also known as task
+lists — instead of returning its text. Pass `checklists_only=True` and every
+`- [ ]` item comes back in authored order with its heading path, nesting depth,
+1-based line number and original marker, beside `total` and `completed` counts
+and the note's `checksum` for a follow-up `bm_read` or `bm_edit`. A normal read
+is unchanged and does no extra parsing. Check out only `x`/`X` as completed; an
+extended marker such as `[-]` is preserved without guessing what it means.
 
-| Before | After | Argument change |
-|--------|-------|-----------------|
-| `search_notes` | `bm_search` | `query` is optional; `project_id` → `project` |
-| `read_note` | `bm_read` | `include_frontmatter` now defaults to `true` |
-| `write_note` | `bm_write` | `folder` → `directory`, `project_id` → `project` |
-| `edit_note` | `bm_edit` | `operation` → `command`; adds `expected_checksum`, `replace_subsections`, `set_metadata` |
-| `delete_note` | `bm_delete` | — |
-| `move_note` | `bm_move` | `newFolder` → `destination` |
-| `build_context` | `bm_context` | `url` → `identifier`; adds `since`, `all_time`, `max_related`, `compact` |
-| `list_memory_projects` | `bm_project_list` | — |
-| `schema_validate` | `bm_schema_validate` | `noteType` → `note_type` |
-| `schema_infer` | `bm_schema_infer` | `noteType` → `note_type` |
-| `schema_diff` | `bm_schema_diff` | `noteType` → `note_type` |
-| `recent_activity` | `bm_recent` | — (was only reachable through the skills) |
-| `list_directory` | `bm_list` | `path`, `glob`, `sort`, `page`, `page_size` (`depth` moved to `bm_find`) |
-| — | `bm_find`, `bm_observations` | new |
+A *checklist item* is not a *task note*. A task note is a structured note with
+its own `status` and `steps`; a checklist is Markdown that a note of any type may
+contain, and Basic Memory stores no checklist state. The items are read from the
+note's own bytes on request.
 
-`list_workspaces` stays as the plugin's one non-`bm_` tool: it lists the
-workspaces represented by `bm_project_list`, since Basic Memory has no
-workspace-listing tool of its own. `bm_project_list` itself takes no workspace
-filter, so the plugin's old client-side one is gone; read `workspace_name` /
-`workspace_slug` off the listing, or call `list_workspaces`. `bm_project_create`,
-`bm_project_delete`, `bm_man`, `bm_graph` and `bm_changes` are not registered.
+This example ran on December 17, 2026 in `test-project`, against
+`plans/Launch Plan.md`:
 
-The bundled skills grow from 13 to 17: `memory-capture`, `memory-continue`,
-`memory-curate` and `memory-quest` now ship with the plugin, because the tools
-they call are registered. `memory-agents` (Cloud-only agent tools) and
-`memory-doctor` (needs a `bm` shell) stay out, and are now dropped when the
-skills are packaged, so the copied skills, the manifest and the slash commands
-all list the same 17.
+```markdown
+# Launch Plan
 
-What an agent sees at call time also changes with the contract:
+## Steps
 
-- `project` is optional on every tool that declares it. The plugin's configured
-  project is the default; the registered schema drops only `project` from the
-  server's `required` list, so the host no longer rejects a call that means to
-  use the configured project.
-- `output_format: "text"` is forwarded as asked, and text results — including
-  the image and document blocks `bm_read` returns — reach the agent instead of
-  failing as a missing structured payload.
-- A refused write keeps its structured details: `note_already_exists` and
-  `note_revision_conflict` with the server's message and current checksum,
-  instead of a generic `bm_write_failed`.
-- A sliced `bm_read` carries its line window and its `start_line=` continuation
-  in the text, and a `lines` search shows the matching lines and each hit's
-  project.
-- A hit from a multi-project `bm_search` names its project and a
-  project-relative path, with the `bm_read` call that continues it, so two
-  projects holding the same note name are both readable.
+- [ ] write the migration
+  - [x] run it on staging
+- [-] announce later
+```
+
+`bm cat plans/launch-plan --checklists` prints the counts, then the items grouped
+under the headings they sit beneath:
+
+```text
+# Markdown checklists
+title: Launch Plan
+permalink: demo/plans/launch-plan
+file_path: plans/Launch Plan.md
+section: unknown
+checksum: f8a77ea7e9bdc67ddea11bbb916a85abc45c062f108fcb41a5006c55cafb178f
+checklist_items: 3 total, 1 completed
+
+## Launch Plan › Steps
+- [ ] write the migration  (line 11)
+  - [x] run it on staging  (line 12)
+- [-] announce later  (line 13)
+```
+
+JSON carries the same items as data, so a script can check off its own progress.
+Name a `section` to count one heading only; a line range or a token budget is
+refused, because either would report a partial count as a whole one.
+
+```python
+await bm_read(
+    identifier="plans/launch-plan.md",
+    checklists_only=True,
+    section="Steps",
+    output_format="json",
+    project="demo",
+)
+```
+
+```json
+{"title": "Launch Plan", "permalink": "demo/plans/launch-plan",
+ "file_path": "plans/Launch Plan.md", "checksum": "f8a77ea7…",
+ "section": "Launch Plan/Steps", "total": 3, "completed": 1,
+ "checklist_items": [
+   {"line": 11, "depth": 1, "checked": false, "marker": " ",
+    "text": "write the migration", "headings": ["Steps"]},
+   {"line": 12, "depth": 2, "checked": true, "marker": "x",
+    "text": "run it on staging", "headings": ["Steps"]},
+   {"line": 13, "depth": 1, "checked": false, "marker": "-",
+    "text": "announce later", "headings": ["Steps"]}]}
+```
 
 ### Ask when you learned something and when it happened
 
@@ -208,6 +221,113 @@ await bm_observations(
 )
 ```
 
+### OpenClaw plugin speaks the 1.0 tool names
+
+The OpenClaw plugin (`@basicmemory/openclaw-basic-memory` 2.0.0) registers the
+Basic Memory tool set instead of its own pre-1.0 wrappers. The tool names and
+arguments are now the server's: the plugin generates `tools/contract.generated.ts`
+from a real `bm mcp` `tools/list` (`just fetch-contract`), registers those 15
+tools, and forwards each call unchanged. There are no aliases, so a prompt or
+skill that calls an old name gets "tool not found" rather than a silent
+translation.
+
+| Before | After | Argument change |
+|--------|-------|-----------------|
+| `search_notes` | `bm_search` | `query` is optional; `project_id` → `project` |
+| `read_note` | `bm_read` | `include_frontmatter` now defaults to `true` |
+| `write_note` | `bm_write` | `folder` → `directory`, `project_id` → `project` |
+| `edit_note` | `bm_edit` | `operation` → `command`; adds `expected_checksum`, `replace_subsections`, `set_metadata` |
+| `delete_note` | `bm_delete` | — |
+| `move_note` | `bm_move` | `newFolder` → `destination` |
+| `build_context` | `bm_context` | `url` → `identifier`; adds `since`, `all_time`, `max_related`, `compact` |
+| `list_memory_projects` | `bm_project_list` | — |
+| `schema_validate` | `bm_schema_validate` | `noteType` → `note_type` |
+| `schema_infer` | `bm_schema_infer` | `noteType` → `note_type` |
+| `schema_diff` | `bm_schema_diff` | `noteType` → `note_type` |
+| `recent_activity` | `bm_recent` | — (was only reachable through the skills) |
+| `list_directory` | `bm_list` | `path`, `glob`, `sort`, `page`, `page_size` (`depth` moved to `bm_find`) |
+| — | `bm_find`, `bm_observations` | new |
+
+`list_workspaces` stays as the plugin's one non-`bm_` tool: it lists the
+workspaces represented by `bm_project_list`, since Basic Memory has no
+workspace-listing tool of its own. `bm_project_list` itself takes no workspace
+filter, so the plugin's old client-side one is gone; read `workspace_name` /
+`workspace_slug` off the listing, or call `list_workspaces`. `bm_project_create`,
+`bm_project_delete`, `bm_man`, `bm_graph` and `bm_changes` are not registered.
+
+The bundled skills grow from 13 to 17: `memory-capture`, `memory-continue`,
+`memory-curate` and `memory-quest` now ship with the plugin, because the tools
+they call are registered. `memory-agents` (Cloud-only agent tools) and
+`memory-doctor` (needs a `bm` shell) stay out, and are now dropped when the
+skills are packaged, so the copied skills, the manifest and the slash commands
+all list the same 17.
+
+What an agent sees at call time also changes with the contract:
+
+- `project` is optional on every tool that declares it. The plugin's configured
+  project is the default; the registered schema drops only `project` from the
+  server's `required` list, so the host no longer rejects a call that means to
+  use the configured project.
+- `output_format: "text"` is forwarded as asked, and text results — including
+  the image and document blocks `bm_read` returns — reach the agent instead of
+  failing as a missing structured payload.
+- A refused write keeps its structured details: `note_already_exists` and
+  `note_revision_conflict` with the server's message and current checksum,
+  instead of a generic `bm_write_failed`.
+- A sliced `bm_read` carries its line window and its `start_line=` continuation
+  in the text, and a `lines` search shows the matching lines and each hit's
+  project.
+- A hit from a multi-project `bm_search` names its project and a
+  project-relative path, with the `bm_read` call that continues it, so two
+  projects holding the same note name are both readable.
+
+### See what each note is about before you read it
+
+A note can carry an author-written `summary` in its frontmatter. `bm_context`
+(#663) returns it when you ask, so a scan of a folder reads like a table of
+contents without pulling a single note body. Pass `include_summaries=True`
+(`--include-summaries` on the CLI) and every note with one shows it, on the
+primary result and on related notes alike. Core never generates a summary, and
+it never truncates, rewrites or synthesizes one: a note without a usable summary
+reads exactly as it does today, with no `summary` key at all.
+
+These examples ran on December 17, 2026 in a local `demo` project holding
+`specs/launch-plan.md` (with a summary) and `specs/handover.md` (without one).
+
+```python
+await bm_context(
+    identifier="specs/*",
+    project="demo",
+    compact=True,
+    include_summaries=True,
+    output_format="text",
+)
+```
+
+```text
+# Context: demo/specs*
+
+## Launch plan
+permalink: demo/specs/launch-plan
+path: specs/launch-plan.md
+summary: Launch checklist owner and cutover date.
+
+---
+
+## Handover notes
+permalink: demo/specs/handover
+path: specs/handover.md
+
+---
+*2 primary, 0 related | depth=1 | project: demo*
+```
+
+The second note has no summary, so it shows no `summary:` line. Write one with
+`bm_write(identifier=..., metadata={"summary": "..."})`, which puts it in the
+note's frontmatter where the next scan finds it. Summaries can be stale, so read
+the note before quoting it. Generating them is Cloud's work (#12981); Core only
+reads what an author wrote.
+
 ### Features
 
 - **`bm_recent` leaves out the wiki projector's own `index.md` and `log.md` by
@@ -217,6 +337,13 @@ await bm_observations(
   projector's `generated` and `bm` frontmatter), so a note you named `index.md` still
   appears. Pass `include_system=True` to `bm_recent` (or `include_system=true` to
   `GET /v2/projects/{id}/memory/recent`) to list them as before.
+- **Schemas can require Markdown headings.** A schema's `settings.sections` lists
+  headings a note must contain, and each listed name must appear at least once
+  anywhere in the note body. Nested and repeated headings count, and level and order
+  are free. A missing heading is a warning in `warn` mode and an error in `strict`
+  mode, reported through the same `warnings`/`errors` that `bm_schema_validate` and
+  `bm schema validate` already show. Headings inside fenced code do not count, and
+  matching is exact and case-sensitive (#547).
 
 ## v1.1.0 (2026-12-06)
 

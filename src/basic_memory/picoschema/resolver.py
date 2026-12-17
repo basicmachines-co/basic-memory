@@ -18,6 +18,7 @@ from basic_memory.picoschema.parser import (
     SchemaDefinition,
     parse_picoschema,
     parse_schema_note,
+    parse_sections,
     parse_validation_mode,
 )
 from typing import Any, Literal
@@ -142,10 +143,13 @@ def _schema_from_inline(
     settings = frontmatter.get("settings", {})
     validation_value = settings.get("validation", "warn") if isinstance(settings, dict) else "warn"
     validation_mode = parse_validation_mode(validation_value)
+    # An inline schema's headings come from the note's own settings, like its mode.
+    sections = parse_sections(settings.get("sections") if isinstance(settings, dict) else None)
 
     return SchemaDefinition(
         entity=entity,
         version=1,
         fields=fields,
         validation_mode=validation_mode,
+        sections=sections,
     )

@@ -3,6 +3,7 @@
 from basic_memory.schemas.v2.entity import (
     EntityResolveRequest,
     EntityResolveResponse,
+    LegacyProjectLookup,
     LinkResolveBatchAmbiguous,
     LinkResolveBatchItem,
     LinkResolveBatchMissing,
@@ -18,8 +19,11 @@ from basic_memory.schemas.v2.entity import (
     MoveDirectoryRequestV2,
     DeleteDirectoryRequestV2,
     IndexFileRequest,
+    ProjectLookup,
+    ProjectLookupKind,
     ProjectResolveRequest,
     ProjectResolveResponse,
+    TypedProjectLookup,
 )
 from basic_memory.schemas.v2.graph import (
     GraphEdge,
@@ -56,8 +60,12 @@ __all__ = [
     "MoveDirectoryRequestV2",
     "DeleteDirectoryRequestV2",
     "IndexFileRequest",
+    "LegacyProjectLookup",
+    "ProjectLookup",
+    "ProjectLookupKind",
     "ProjectResolveRequest",
     "ProjectResolveResponse",
+    "TypedProjectLookup",
     "GraphEdge",
     "GraphNode",
     "GraphResponse",
