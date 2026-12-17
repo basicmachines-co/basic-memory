@@ -364,7 +364,12 @@ class EntityRepository(Repository[Entity]):
         return list(result.scalars().all())
 
     async def find_by_ids_for_hydration(
-        self, session: AsyncSession, ids: List[int], *, include_cross_project: bool = False
+        self,
+        session: AsyncSession,
+        ids: List[int],
+        *,
+        include_cross_project: bool = False,
+        include_metadata: bool = False,
     ) -> Sequence[Entity]:
         """Fetch minimal entity fields needed for context hydration.
 
@@ -376,15 +381,23 @@ class EntityRepository(Repository[Entity]):
             ids: Entity IDs to hydrate.
             include_cross_project: Include IDs outside this repository's project scope.
                 Use only for IDs already reached through validated graph traversal.
+            include_metadata: Also load the stored frontmatter JSON, for callers that
+                surface an author-written field from it.
         """
         if not ids:
             return []
 
-        query = (
-            select(Entity)
-            .where(Entity.id.in_(ids))
-            .options(load_only(Entity.id, Entity.title, Entity.external_id))
-        )
+        # Trigger: a caller surfaces an author-written frontmatter field (a summary).
+        # Why: that field already lives in the stored frontmatter JSON, so it costs one
+        #     extra column on the batch this query already runs -- never a per-note
+        #     query and never a note-body read.
+        # Outcome: the default column set is unchanged, so existing payload sizes and
+        #     query budgets do not move.
+        columns = [Entity.id, Entity.title, Entity.external_id]
+        if include_metadata:
+            columns.append(Entity.entity_metadata)
+
+        query = select(Entity).where(Entity.id.in_(ids)).options(load_only(*columns))
         if not include_cross_project:
             query = self._add_project_filter(query)
 

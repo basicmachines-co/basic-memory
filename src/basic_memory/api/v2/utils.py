@@ -45,6 +45,7 @@ class EntityBatchLookup(Protocol):
         ids: List[int],
         *,
         include_cross_project: bool = False,
+        include_metadata: bool = False,
     ) -> Sequence[Any]: ...
 
 
@@ -147,6 +148,21 @@ def _required_str(value: str | None, field_name: str) -> str:
     return value
 
 
+def frontmatter_summary(metadata: Mapping[str, Any] | None) -> str | None:
+    """Return the note's author-written frontmatter summary, when it has a usable one.
+
+    Only a plain string counts. A list, number or mapping is not a summary, and a
+    blank one says nothing, so both fall back to the response a caller gets today
+    rather than being rendered or synthesized into prose.
+    """
+    if metadata is None:
+        return None
+    value = metadata.get("summary")
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
 def _search_item_type(value: str | SearchItemType) -> SearchItemType:
     """Normalize repository row type strings into the public search enum."""
     return value if isinstance(value, SearchItemType) else SearchItemType(value)
@@ -158,6 +174,7 @@ async def to_graph_context(
     session: AsyncSession,
     page: Optional[int] = None,
     page_size: Optional[int] = None,
+    include_summaries: bool = False,
 ) -> GraphContext:
     with logfire.span(
         "memory.hydrate_context",
@@ -195,6 +212,7 @@ async def to_graph_context(
         # Batch fetch just the entity fields needed to shape the response.
         entity_title_lookup: dict[int, str] = {}
         entity_external_id_lookup: dict[int, str] = {}
+        entity_summary_lookup: dict[int, str] = {}
         if entity_ids_needed:
             with logfire.span(
                 "memory.hydrate_context.lookup_entities",
@@ -210,10 +228,20 @@ async def to_graph_context(
                     session,
                     list(entity_ids_needed),
                     include_cross_project=context_result.metadata.cross_project,
+                    include_metadata=include_summaries,
                 )
             for e in entities:
                 entity_title_lookup[e.id] = e.title
                 entity_external_id_lookup[e.id] = e.external_id
+                # Trigger: the caller asked for author-written summaries.
+                # Why: the frontmatter JSON is only loaded when it was asked for, and
+                #     reading an unloaded column on an async entity raises.
+                # Outcome: summaries ride the batch lookup that already ran; the
+                #     default path reads no extra column and no note body.
+                if include_summaries:
+                    summary = frontmatter_summary(e.entity_metadata)
+                    if summary is not None:
+                        entity_summary_lookup[e.id] = summary
 
         # Helper function to convert items to summaries
         def to_summary(
@@ -228,6 +256,7 @@ async def to_graph_context(
                         title=_required_str(item.title, "title"),
                         permalink=item.permalink,
                         content=item.content,
+                        summary=entity_summary_lookup.get(item.id),
                         file_path=_required_str(item.file_path, "file_path"),
                         created_at=item.created_at,
                         updated_at=(item.updated_at if isinstance(item, SearchIndexRow) else None),

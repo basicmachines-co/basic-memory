@@ -148,6 +148,53 @@ await bm_observations(
 )
 ```
 
+### See what each note is about before you read it
+
+A note can carry an author-written `summary` in its frontmatter. `bm_context`
+(#663) returns it when you ask, so a scan of a folder reads like a table of
+contents without pulling a single note body. Pass `include_summaries=True`
+(`--include-summaries` on the CLI) and every note with one shows it, on the
+primary result and on related notes alike. Core never generates a summary, and
+it never truncates, rewrites or synthesizes one: a note without a usable summary
+reads exactly as it does today, with no `summary` key at all.
+
+These examples ran on December 17, 2026 in a local `demo` project holding
+`specs/launch-plan.md` (with a summary) and `specs/handover.md` (without one).
+
+```python
+await bm_context(
+    identifier="specs/*",
+    project="demo",
+    compact=True,
+    include_summaries=True,
+    output_format="text",
+)
+```
+
+```text
+# Context: demo/specs*
+
+## Launch plan
+permalink: demo/specs/launch-plan
+path: specs/launch-plan.md
+summary: Launch checklist owner and cutover date.
+
+---
+
+## Handover notes
+permalink: demo/specs/handover
+path: specs/handover.md
+
+---
+*2 primary, 0 related | depth=1 | project: demo*
+```
+
+The second note has no summary, so it shows no `summary:` line. Write one with
+`bm_write(identifier=..., metadata={"summary": "..."})`, which puts it in the
+note's frontmatter where the next scan finds it. Summaries can be stale, so read
+the note before quoting it. Generating them is Cloud's work (#12981); Core only
+reads what an author wrote.
+
 ### Features
 
 - **`bm_recent` leaves out the wiki projector's own `index.md` and `log.md` by
