@@ -286,6 +286,69 @@ if (!RUN_INTEGRATION) {
       expect(read.content[0].text).not.toContain("Body of the default project.")
     })
 
+    it("keeps the authored valid time on an observation hit in the text", async () => {
+      await call("bm_write", {
+        title: "Launch Decisions",
+        directory: "integration",
+        content: [
+          "# Launch Decisions",
+          "",
+          "- [decision] @effective[2026-06-10,2026-07-27) Launch on Friday",
+          "- [decision] @effective:2026-07-27 Launch on Thursday",
+        ].join("\n"),
+      })
+
+      type Row = {
+        type: string
+        temporal?: Array<{ source_text: string }>
+      }
+      const search = async (params: Record<string, unknown>) => {
+        const found = await call("bm_search", {
+          query: "Launch",
+          ...params,
+        })
+        expect(found.details.error).toBeUndefined()
+        return {
+          text: found.content[0].text,
+          rows: (found.details.results ?? []) as Row[],
+        }
+      }
+
+      // Core hydrates `temporal` only when the caller asked a valid-time
+      // question, so these are the searches whose observation hits carry the
+      // qualifier `content` no longer has.
+      const filters: Array<[Record<string, unknown>, string]> = [
+        [
+          { valid_at: "2026-07-27", time_kind: "effective" },
+          "@effective:2026-07-27",
+        ],
+        [
+          { valid_overlaps: "[2026-06-01,2026-06-30)" },
+          "@effective[2026-06-10,2026-07-27)",
+        ],
+      ]
+      for (const [params, qualifier] of filters) {
+        // Indexing is asynchronous; wait for the hit the filter selects.
+        const deadline = Date.now() + 30_000
+        let found = await search(params)
+        while (!found.text.includes(qualifier) && Date.now() < deadline) {
+          await delay(250)
+          found = await search(params)
+        }
+        expect(found.text).toContain(`   ${qualifier} `)
+        const observations = found.rows.filter(
+          (row) => row.type === "observation",
+        )
+        expect(observations.length).toBeGreaterThan(0)
+        for (const row of observations) {
+          expect(row.temporal?.length ?? 0).toBeGreaterThan(0)
+          for (const assertion of row.temporal ?? []) {
+            expect(found.text).toContain(assertion.source_text)
+          }
+        }
+      }
+    })
+
     it("forwards a text-format read of a real note", async () => {
       const read = await call("bm_read", {
         identifier: "integration/contract-round-trip",

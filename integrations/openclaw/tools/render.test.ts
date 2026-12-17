@@ -41,6 +41,126 @@ describe("bm_search", () => {
     expect(text).toContain("stated in the plan")
   })
 
+  it("keeps the authored qualifier on an observation hit", () => {
+    // Core's own row shape: it strips the qualifier out of `content` and keeps
+    // it in `temporal` only, so two successive decisions from one note would
+    // otherwise read alike.
+    const text = renderBmToolResult("bm_search", {
+      results: [
+        {
+          title: "Launch plan",
+          type: "observation",
+          category: "decision",
+          score: 0.91,
+          content: "Launch on Friday",
+          file_path: "notes/a.md",
+          temporal: [
+            {
+              kind: "effective",
+              valid_during: {
+                axis: "date",
+                literal: "[2026-06-10,2026-07-27)",
+                lower: "2026-06-10",
+                upper: "2026-07-27",
+                lower_inclusive: true,
+                upper_inclusive: false,
+                is_empty: false,
+              },
+              source_text: "@effective[2026-06-10,2026-07-27)",
+            },
+          ],
+        },
+        {
+          title: "Launch plan",
+          type: "observation",
+          category: "decision",
+          score: 0.88,
+          content: "Launch on Thursday",
+          file_path: "notes/a.md",
+          temporal: [
+            {
+              kind: "effective",
+              valid_during: {
+                axis: "date",
+                literal: "[2026-07-27,)",
+                lower: "2026-07-27",
+                upper: null,
+                lower_inclusive: false,
+                upper_inclusive: false,
+                is_empty: false,
+              },
+              source_text: "@effective:2026-07-27",
+            },
+          ],
+        },
+      ],
+      current_page: 1,
+      has_more: false,
+    })
+    expect(text).toContain(
+      "   @effective[2026-06-10,2026-07-27) Launch on Friday",
+    )
+    expect(text).toContain("   @effective:2026-07-27 Launch on Thursday")
+    expect(text).toContain("2026-06-10")
+    expect(text).toContain("2026-07-27")
+  })
+
+  it("keeps the date visible when the preview is truncated", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [
+        {
+          title: "a",
+          type: "observation",
+          category: "decision",
+          score: 0.5,
+          content: "x".repeat(600),
+          matched_chunk: "y".repeat(600),
+          file_path: "notes/a.md",
+          temporal: [
+            {
+              kind: "effective",
+              valid_during: {
+                axis: "date",
+                literal: "[2026-07-27,)",
+                lower: "2026-07-27",
+                upper: null,
+                lower_inclusive: false,
+                upper_inclusive: false,
+                is_empty: false,
+              },
+              source_text: "@effective:2026-07-27",
+            },
+          ],
+        },
+      ],
+      current_page: 1,
+      has_more: false,
+    })
+    // The qualifier leads the body, so the cut 500 characters into the preview
+    // text cannot take the date with it.
+    expect(text).toContain(`\n   @effective:2026-07-27 ${"y".repeat(10)}`)
+    expect(text).toContain("...")
+  })
+
+  it("leaves an unqualified note preview alone", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [
+        {
+          title: "a",
+          type: "note",
+          score: 0.5,
+          content: "body",
+          file_path: "notes/a.md",
+          temporal: null,
+        },
+      ],
+      current_page: 1,
+      has_more: false,
+    })
+    expect(text).toContain("\n   body")
+    expect(text).not.toContain("@")
+  })
+
   it("names the project and path of a hit from another project", () => {
     const text = renderBmToolResult("bm_search", {
       results: [

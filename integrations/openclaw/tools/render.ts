@@ -57,6 +57,24 @@ function semanticFreshnessNote(payload: Record<string, unknown>): string {
   ].join(" ")
 }
 
+/**
+ * The authored valid-time qualifier a hit carries, ready to prefix its text.
+ *
+ * Why: core strips the qualifier out of `content` and keeps it only in the
+ *   temporal assertions, so a past decision and the one that replaced it read
+ *   alike without it.
+ * Outcome: the qualifiers and the trailing space that separates them from the
+ *   text, or `""` for an ordinary note hit (whose `temporal` is `null`, not an
+ *   empty list) — its preview must not change.
+ */
+function authoredQualifier(row: Record<string, unknown>): string {
+  const qualifiers =
+    recordsOf(row.temporal)
+      ?.map((assertion) => asString(assertion.source_text))
+      .filter((text): text is string => !!text) ?? []
+  return qualifiers.length > 0 ? `${qualifiers.join(" ")} ` : ""
+}
+
 // --- Search ---
 
 /**
@@ -150,8 +168,11 @@ function searchText(payload: Record<string, unknown>): string {
         typeof result.score === "number"
           ? ` (score ${result.score.toFixed(2)})`
           : ""
+      // The qualifier stays outside `preview()` so truncation cuts only the
+      // text and the authored date survives on a long observation hit.
       const body =
-        linesPreview(row) ?? `   ${preview(searchResultText(result))}`
+        linesPreview(row) ??
+        `   ${authoredQualifier(row)}${preview(searchResultText(result))}`
       // A multi-project search merges hits from every project, so the same
       // title can arrive twice; the path and owning project are how the agent
       // tells them apart and reads the one it picked.
@@ -406,11 +427,7 @@ function observationsText(payload: Record<string, unknown>): string {
     // The qualifier the author wrote (`@effective[2026-06-10,2026-07-27)`) lives
     // only in the temporal assertions: `content` arrives stripped of it, so
     // without this a past decision and the one that replaced it read alike.
-    const qualifiers =
-      recordsOf(observation.temporal)
-        ?.map((assertion) => asString(assertion.source_text))
-        .filter((text): text is string => !!text) ?? []
-    const qualifier = qualifiers.length > 0 ? `${qualifiers.join(" ")} ` : ""
+    const qualifier = authoredQualifier(observation)
     const where = filePath ? ` — ${filePath}` : ""
     const stamps = `${recordedStamp(observation)}${entityStamp(observation)}`
     return `- [${category}]${score} ${qualifier}${content}${where}${stamps}`
