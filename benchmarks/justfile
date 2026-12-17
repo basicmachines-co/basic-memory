@@ -317,6 +317,19 @@ bench-agent-tasks surfaces="bm" model="openai-compat:qwen3@http://localhost:1143
       --model "{{model}}" \
       --bm-local-path "{{bm_local_path}}"
 
+# Document enrichment through the memory-ingest skill (opt-in, live model; see
+# docs/benchmarks.md 6e). The skill text is read from the MCP skills resource.
+bench-ingest-enrichment model="openai-compat:deepseek-chat@https://api.deepseek.com/v1":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -z "{{bm_local_path}}" ]]; then
+        echo "BM_LOCAL_PATH must point to the Basic Memory git checkout under test" >&2
+        exit 2
+    fi
+    uv run python -m basic_memory_benchmarks.ingest_enrichment \
+      --model "{{model}}" \
+      --bm-local-path "{{bm_local_path}}"
+
 # --- Artifacts and comparison ---
 
 bench-latest-run:

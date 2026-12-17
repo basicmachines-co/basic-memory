@@ -47,6 +47,7 @@ BEAM nugget scoring (post-hoc, after `run qa` on a BEAM run):
 Agent-task eval (1.0 bm_* tool surface, issue #1401; see docs/benchmarks.md 6c):
 - `uv run bm-bench run agent-tasks --surfaces bm --model openai-compat:<model>@<base_url> --bm-local-path <bm-checkout>`
 - `BM_LOCAL_PATH=.. just bench-agent-smoke` (LLM-free scripted smoke)
+- `BM_LOCAL_PATH=.. just bench-ingest-enrichment model="openai-compat:<model>@<base_url>"` (opt-in, live; document-enrichment eval from the `memory-ingest` skill, docs 6e)
 
 Validate and publish:
 - `uv run bm-bench validate-artifacts --run-dir benchmarks/runs/<run-id>`
