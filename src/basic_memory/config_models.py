@@ -676,6 +676,15 @@ class BasicMemoryConfig(BaseSettings):
         ),
     )
 
+    require_note_checksum: bool = Field(
+        default=False,
+        description=(
+            "Require a caller-supplied expected_checksum for edits, replacements, "
+            "single-note moves and deletes of existing notes. Creates need none. "
+            "Env: BASIC_MEMORY_REQUIRE_NOTE_CHECKSUM"
+        ),
+    )
+
     mcp_events_poll_interval_ms: int = Field(
         default=5000,
         ge=1000,

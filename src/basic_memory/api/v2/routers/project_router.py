@@ -19,6 +19,7 @@ from loguru import logger
 
 from basic_memory import db
 from basic_memory.deps import (
+    AppConfigDep,
     ProjectServiceDep,
     ProjectRepositoryDep,
     ProjectConfigV2ExternalDep,
@@ -170,6 +171,7 @@ def _is_configured_default(project: Project | ProjectItem, default_project: str 
 @router.get("/", response_model=ProjectList)
 async def list_projects(
     project_service: ProjectServiceDep,
+    app_config: AppConfigDep,
 ) -> ProjectList:
     """List all configured projects.
 
@@ -188,6 +190,7 @@ async def list_projects(
             name=project.name,
             path=normalize_project_path(project.path),
             is_default=_is_configured_default(project, default_project),
+            require_note_checksum=app_config.require_note_checksum,
         )
         for project in projects
     ]
@@ -632,6 +635,7 @@ async def get_project_by_id(
     session: SessionDep,
     project_repository: ProjectRepositoryDep,
     project_service: ProjectServiceDep,
+    app_config: AppConfigDep,
     project_id: str = Path(..., description="Project external ID (UUID)"),
 ) -> ProjectItem:
     """Get project by its external ID (UUID).
@@ -668,6 +672,7 @@ async def get_project_by_id(
         name=project.name,
         path=normalize_project_path(project.path),
         is_default=_is_configured_default(project, default_project),
+        require_note_checksum=app_config.require_note_checksum,
     )
 
 

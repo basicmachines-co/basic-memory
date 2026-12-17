@@ -412,3 +412,27 @@ def test_workspace_qualified_destination_drops_the_whole_prefix(destination, rel
     )
 
     assert move_module._project_relative_destination(target, destination, "text") == relative
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_an_unpinned_move(client, test_project, app_config):
+    """A move needs the revision the caller read, and the note stays put without it."""
+    created = await _note(test_project.name)
+    app_config.require_note_checksum = True
+
+    with pytest.raises(ToolError) as refused:
+        await bm_move(
+            identifier="notes/plan.md",
+            destination="notes/moved.md",
+            project=test_project.name,
+        )
+    assert "CHECKSUM_REQUIRED" in str(refused.value)
+    assert "Body" in await bm_read("notes/plan.md", project=test_project.name)
+
+    moved = await move_json(
+        identifier="notes/plan.md",
+        destination="notes/moved.md",
+        expected_checksum=created["checksum"],
+        project=test_project.name,
+    )
+    assert moved["action"] == "moved"

@@ -8,7 +8,7 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import delete, event, update
+from sqlalchemy import delete, event, select, update
 
 from basic_memory import db
 from basic_memory.api.v2.routers.knowledge_router import _canonical_file_path
@@ -19,7 +19,12 @@ from basic_memory.index.local_project import (
     LocalProjectIndexRuntimeFactory,
     run_local_project_index_for_project,
 )
-from basic_memory.models import Entity as EntityModel, NoteContent, Project
+from basic_memory.models import (
+    AcceptedProjectNoteChange,
+    Entity as EntityModel,
+    NoteContent,
+    Project,
+)
 from basic_memory.repository.entity_repository import EntityRepository
 from basic_memory.repository.note_content_repository import NoteContentRepository
 from basic_memory.repository.project_repository import ProjectRepository
@@ -3526,3 +3531,245 @@ async def test_placement_refuses_paths_outside_the_project_without_probing(
     # The first reading that escapes is reported; with a traversal the literal one can
     # escape too, so either reading may be the one named.
     assert body["path"] in body["readings"]
+
+
+# --- Strict mode: require_note_checksum ---
+
+
+def _strict(app_config) -> None:
+    """Opt the standalone server into requiring a revision pin per mutation."""
+    app_config.require_note_checksum = True
+
+
+async def _create_strict_note(
+    client: AsyncClient, v2_project_url: str, *, title: str, content: str
+) -> EntityResponseV2:
+    response = await client.post(
+        f"{v2_project_url}/knowledge/entities",
+        json={"title": title, "directory": "test", "content": content},
+    )
+    assert response.status_code == 202
+    return EntityResponseV2.model_validate(response.json())
+
+
+async def _note_state(session_maker, project: Project, entity_id: int):
+    note_content = await _get_note_content(session_maker, project.id, entity_id)
+    assert note_content is not None
+    return note_content.db_version, note_content.db_checksum, note_content.markdown_content
+
+
+async def _journal_head(session_maker, project: Project) -> int:
+    async with db.scoped_session(session_maker) as session:
+        position = await session.scalar(
+            select(AcceptedProjectNoteChange.partition_position)
+            .where(AcceptedProjectNoteChange.project_id == project.id)
+            .order_by(AcceptedProjectNoteChange.partition_position.desc())
+            .limit(1)
+        )
+    return position or 0
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_unpinned_replace_and_keeps_the_note(
+    client: AsyncClient,
+    test_project: Project,
+    v2_project_url,
+    session_maker,
+    app_config,
+):
+    """A replace without a pin is a 428 that leaves accepted state and journal untouched."""
+    created = await _create_strict_note(client, v2_project_url, title="Strict", content="Original")
+    version, checksum, markdown = await _note_state(session_maker, test_project, created.id)
+    journal = await _journal_head(session_maker, test_project)
+    file_path = Path(test_project.path) / created.file_path
+    file_bytes = file_path.read_bytes()
+    _strict(app_config)
+
+    url = f"{v2_project_url}/knowledge/entities/{created.external_id}"
+    replacement = {"title": "Strict", "directory": "test", "content": "Blind replace"}
+
+    response = await client.put(url, json=replacement)
+    assert response.status_code == 428
+    detail = response.json()["detail"]
+    assert detail["code"] == "CHECKSUM_REQUIRED"
+    assert detail["action"] == "write"
+    assert checksum not in response.text
+
+    # A blank pin is the same refusal as no pin: neither names a revision read.
+    response = await client.put(
+        url, json=replacement, headers={NOTE_CONTENT_BASE_CHECKSUM_HEADER: "   "}
+    )
+    assert response.status_code == 428
+    assert response.json()["detail"]["code"] == "CHECKSUM_REQUIRED"
+
+    # Refused calls wrote nothing: same accepted revision, journal head and file bytes.
+    assert await _note_state(session_maker, test_project, created.id) == (
+        version,
+        checksum,
+        markdown,
+    )
+    assert await _journal_head(session_maker, test_project) == journal
+    assert file_path.read_bytes() == file_bytes
+
+    # A stale pin keeps the existing 409 wire contract with the current checksum.
+    response = await client.put(
+        url, json=replacement, headers={NOTE_CONTENT_BASE_CHECKSUM_HEADER: "stale-checksum"}
+    )
+    assert response.status_code == 409
+    assert response.json()["detail"] == {
+        "message": "Note changed since your last sync",
+        "db_checksum": checksum,
+    }
+
+    # The revision the caller read still replaces the note.
+    response = await client.put(
+        url, json=replacement, headers={NOTE_CONTENT_BASE_CHECKSUM_HEADER: checksum}
+    )
+    assert response.status_code == 202
+    new_version, _, new_markdown = await _note_state(session_maker, test_project, created.id)
+    assert new_version == version + 1
+    assert "Blind replace" in new_markdown
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_unpinned_edit_move_and_delete(
+    client: AsyncClient,
+    v2_project_url,
+    session_maker,
+    test_project: Project,
+    app_config,
+):
+    """Append, move and delete of an existing note each need their own pin."""
+    created = await _create_strict_note(
+        client, v2_project_url, title="Strict Moves", content="Original"
+    )
+    _, checksum, markdown = await _note_state(session_maker, test_project, created.id)
+    journal = await _journal_head(session_maker, test_project)
+    _strict(app_config)
+
+    url = f"{v2_project_url}/knowledge/entities/{created.external_id}"
+
+    response = await client.patch(url, json={"operation": "append", "content": "Blind"})
+    assert response.status_code == 428
+    assert response.json()["detail"]["action"] == "edit"
+
+    response = await client.put(f"{url}/move", json={"destination_path": "test/renamed.md"})
+    assert response.status_code == 428
+    assert response.json()["detail"]["action"] == "move"
+
+    response = await client.delete(url)
+    assert response.status_code == 428
+    assert response.json()["detail"]["action"] == "delete"
+
+    # None of the three landed: the note is where it was, at the revision it was.
+    assert await _note_state(session_maker, test_project, created.id) == (
+        1,
+        checksum,
+        markdown,
+    )
+    assert await _journal_head(session_maker, test_project) == journal
+
+    # Materialization keeps the file in step with the accepted revision.
+    entity = await client.get(f"{v2_project_url}/knowledge/entities/{created.external_id}")
+    assert entity.status_code == 200
+    assert entity.json()["file_path"] == created.file_path
+
+    # Each pinned call goes through.
+    headers = {NOTE_CONTENT_BASE_CHECKSUM_HEADER: checksum}
+    response = await client.patch(
+        url, json={"operation": "append", "content": "Guarded"}, headers=headers
+    )
+    assert response.status_code == 202
+    _, checksum, _ = await _note_state(session_maker, test_project, created.id)
+    response = await client.put(
+        f"{url}/move",
+        json={"destination_path": "test/renamed.md"},
+        headers={NOTE_CONTENT_BASE_CHECKSUM_HEADER: checksum},
+    )
+    assert response.status_code == 202
+    _, checksum, _ = await _note_state(session_maker, test_project, created.id)
+    response = await client.delete(url, headers={NOTE_CONTENT_BASE_CHECKSUM_HEADER: checksum})
+    assert response.status_code == 202
+    assert response.json()["deleted"] is True
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_allows_create_but_refuses_implicit_overwrite(
+    client: AsyncClient,
+    v2_project_url,
+    session_maker,
+    test_project: Project,
+    app_config,
+):
+    """Creates need no pin; a write that lands on an existing note does."""
+    _strict(app_config)
+
+    # Trigger: the note does not exist yet, so there is no revision to pin.
+    response = await client.post(
+        f"{v2_project_url}/knowledge/entities",
+        json={"title": "Fresh", "directory": "test", "content": "New"},
+    )
+    assert response.status_code == 202
+    created = EntityResponseV2.model_validate(response.json())
+
+    # A second create with the same title is not a replacement, even unpinned.
+    response = await client.post(
+        f"{v2_project_url}/knowledge/entities",
+        json={"title": "Fresh", "directory": "test", "content": "Newer"},
+    )
+    assert response.status_code == 409
+    _, _, unchanged = await _note_state(session_maker, test_project, created.id)
+    assert "Newer" not in unchanged
+
+    # POST /write with overwrite=True addresses an existing note, so it needs a pin.
+    response = await client.post(
+        f"{v2_project_url}/knowledge/write",
+        json={
+            "note": {"title": "Fresh", "directory": "test", "content": "Blind overwrite"},
+            "overwrite": True,
+        },
+    )
+    assert response.status_code == 428
+    assert response.json()["detail"]["action"] == "write"
+
+    # A fresh path is a create, so the same route succeeds without one.
+    response = await client.post(
+        f"{v2_project_url}/knowledge/write",
+        json={
+            "note": {"title": "Another", "directory": "test", "content": "Another"},
+            "overwrite": True,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["kind"] == "created"
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_directory_move_and_delete(
+    client: AsyncClient,
+    v2_project_url,
+    test_project: Project,
+    app_config,
+):
+    """One pin cannot cover a directory, so bulk move and delete refuse up front."""
+    created = await _create_strict_note(client, v2_project_url, title="Bulk", content="Original")
+    _strict(app_config)
+
+    response = await client.post(
+        f"{v2_project_url}/knowledge/move-directory",
+        json={"source_directory": "test", "destination_directory": "elsewhere"},
+    )
+    assert response.status_code == 428
+    assert response.json()["detail"]["code"] == "CHECKSUM_REQUIRED"
+
+    response = await client.post(
+        f"{v2_project_url}/knowledge/delete-directory",
+        json={"directory": "test"},
+    )
+    assert response.status_code == 428
+    assert response.json()["detail"]["code"] == "CHECKSUM_REQUIRED"
+
+    # Both directories are whole: the note is still at its path, still accepted.
+    entity = await client.get(f"{v2_project_url}/knowledge/entities/{created.external_id}")
+    assert entity.status_code == 200
+    assert entity.json()["file_path"] == created.file_path

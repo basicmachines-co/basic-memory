@@ -11,7 +11,7 @@ from httpx import AsyncClient, HTTPStatusError
 # level loads fastmcp.exceptions and the mcp SDK during CLI startup,
 # so each method defers the import to call time instead (#886).
 from basic_memory.schemas import ProjectIndexStatusResponse, ProjectInfoResponse
-from basic_memory.schemas.project_info import ProjectList, ProjectStatusResponse
+from basic_memory.schemas.project_info import ProjectItem, ProjectList, ProjectStatusResponse
 from basic_memory.schemas.v2 import ProjectResolveResponse
 from basic_memory.schemas.v2.project_changes import (
     CursorAheadOfHeadDetail,
@@ -61,6 +61,24 @@ class ProjectClient:
             "/v2/projects/",
         )
         return ProjectList.model_validate(response.json())
+
+    async def get_project(self, project_external_id: str) -> ProjectItem:
+        """Get one project by its external ID.
+
+        The cross-project mover reads this to learn the project's own mutation
+        policy: the project answers for itself, so a Cloud or older server that
+        does not report the field validates with the default (off).
+
+        Raises:
+            ToolError: If the request fails
+        """
+        from basic_memory.mcp.api_calls import call_get
+
+        response = await call_get(
+            self.http_client,
+            f"/v2/projects/{project_external_id}",
+        )
+        return ProjectItem.model_validate(response.json())
 
     async def create_project(self, project_data: dict[str, Any]) -> ProjectStatusResponse:
         """Create a new project.

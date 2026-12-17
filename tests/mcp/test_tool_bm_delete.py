@@ -242,3 +242,22 @@ async def test_a_literal_path_cannot_delete_a_shorter_file(client, test_project)
         await bm_delete(identifier=f"{project}/docs/Note.md", project=project)
 
     assert await bm_read(identifier="docs/Note.md", project=project)
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_an_unpinned_delete(client, test_project, app_config):
+    """A delete needs the revision the caller read, and the note survives without it."""
+    created = await _note(test_project.name)
+    app_config.require_note_checksum = True
+
+    with pytest.raises(ToolError) as refused:
+        await bm_delete(identifier="notes/plan.md", project=test_project.name)
+    assert "CHECKSUM_REQUIRED" in str(refused.value)
+    assert "Body" in await bm_read("notes/plan.md", project=test_project.name)
+
+    text = await bm_delete(
+        identifier="notes/plan.md",
+        expected_checksum=created["checksum"],
+        project=test_project.name,
+    )
+    assert text == "Deleted notes/plan.md"

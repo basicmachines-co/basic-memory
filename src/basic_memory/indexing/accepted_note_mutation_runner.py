@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import NoReturn, Protocol, assert_never
+from typing import Literal, NoReturn, Protocol, assert_never
 from uuid import UUID
 
 from sqlalchemy import select
@@ -97,6 +97,8 @@ class AcceptedNoteMutationRejectKind(StrEnum):
     locked = "locked"
     # The local filesystem refuses the note's destination (a permission failure).
     forbidden = "forbidden"
+    # The server requires a caller-supplied revision pin for existing-note mutations.
+    checksum_required = "checksum_required"
 
     @property
     def http_status_code(self) -> int:
@@ -114,6 +116,8 @@ class AcceptedNoteMutationRejectKind(StrEnum):
                 return 423
             case AcceptedNoteMutationRejectKind.forbidden:
                 return 403
+            case AcceptedNoteMutationRejectKind.checksum_required:
+                return 428
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,7 +138,74 @@ class AcceptedNoteBaseChecksumConflict:
         return {"message": self.message, "db_checksum": self.db_checksum}
 
 
-type AcceptedNoteMutationRejectionDetail = str | AcceptedNoteBaseChecksumConflict
+type AcceptedNoteChecksumAction = Literal["write", "edit", "move", "delete"]
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptedNoteChecksumRequired:
+    """Structured 428 detail for an existing-note mutation with no revision pin.
+
+    It deliberately carries no checksum: a blind writer must read the note and
+    reconcile before retrying, so the retry is a real compare-and-set rather than
+    an echo of whatever the server would have supplied.
+    """
+
+    action: AcceptedNoteChecksumAction
+    message: str = (
+        "This server requires expected_checksum for changes to existing notes. "
+        "Read the note with bm_read(include_content=false), reconcile, and pass its "
+        "checksum. Nothing was written."
+    )
+    code: str = "CHECKSUM_REQUIRED"
+
+    def as_json_dict(self) -> dict[str, str]:
+        """Serialize to the wire shape route adapters place in the HTTP body."""
+        return {"message": self.message, "code": self.code, "action": self.action}
+
+
+@dataclass(frozen=True, slots=True)
+class NoteChecksumPolicy:
+    """Whether mutations of existing notes must carry the caller's revision pin.
+
+    One resolved value per server, built at the composition root from config. It
+    is never read from a request, so a caller cannot opt itself out of a policy
+    the operator set.
+    """
+
+    require_checksum: bool = False
+
+    def require_caller_checksum(
+        self,
+        base_checksum: str | None,
+        *,
+        action: AcceptedNoteChecksumAction,
+    ) -> None:
+        """Refuse a mutation of an existing note that carries no revision pin.
+
+        Trigger: strict mode is on and the caller sent no checksum, or whitespace
+            only. Absent and blank are the same refusal because neither pins a
+            revision the caller read.
+        Why: an unpinned replace, edit, move or delete overwrites whatever the
+            note says now; strict mode makes that a deliberate act.
+        Outcome: the CHECKSUM_REQUIRED refusal (HTTP 428), raised before any lock,
+            journal, file or accepted-state work. A pin that is stale still takes
+            the ordinary 409 path.
+        """
+        if not self.require_checksum:
+            return
+        if base_checksum is not None and base_checksum.strip():
+            return
+        raise AcceptedNoteMutationRejected(
+            AcceptedNoteMutationRejection(
+                kind=AcceptedNoteMutationRejectKind.checksum_required,
+                detail=AcceptedNoteChecksumRequired(action=action),
+            )
+        )
+
+
+type AcceptedNoteMutationRejectionDetail = (
+    str | AcceptedNoteBaseChecksumConflict | AcceptedNoteChecksumRequired
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -388,6 +459,12 @@ class AcceptedNoteMutationDependencies:
     #   (409) and a writable destination (403). False skips both, so no filesystem
     #   is probed or written on a cloud runtime.
     verify_storage_absent_on_create: bool = False
+    # Trigger: the operator opted into strict mode (require_note_checksum).
+    # Why: the resolve happens once at the composition root, so a request can
+    #   never widen or narrow its own policy.
+    # Outcome: existing-note mutations without a caller pin are refused with 428;
+    #   the frozen default keeps every construction that predates the setting off.
+    checksum_policy: NoteChecksumPolicy = NoteChecksumPolicy()
 
 
 @dataclass(frozen=True, slots=True)
@@ -826,6 +903,12 @@ async def run_accepted_note_delete(
     if note_content is not None:
         await session.refresh(note_content)
         reject_locked_note(note_content)
+    # Trigger: strict mode, and the note exists but the caller sent no pin.
+    # Why: deleting is a mutation of the existing note, so it needs the revision
+    #   the caller read; the idempotent return above stays, because a note that is
+    #   already gone is not an existing note.
+    # Outcome: 428 CHECKSUM_REQUIRED before the checksum comparison and the delete.
+    dependencies.checksum_policy.require_caller_checksum(request.base_checksum, action="delete")
     # Checked against the row locked above, as edits are (issue #1552).
     if request.base_checksum is not None and (
         note_content is None or note_content.db_checksum != request.base_checksum
@@ -1036,6 +1119,13 @@ async def _run_accepted_note_update(
         # Outcome: the same structured stale-revision 409 the checksum check uses.
         if request.base_file_path is not None and entity.file_path != request.base_file_path:
             reject_stale_base_checksum(current_db_checksum=current_note_content.db_checksum)
+        # Trigger: the addressed note exists (including an implicit overwrite from
+        #   write_note_overwrite_default) and the server requires a caller pin.
+        # Why: this is the first point that knows the note exists, so it decides
+        #   between "replace" and "create" before any preparation or journal work.
+        # Outcome: a missing or blank pin is refused with 428 CHECKSUM_REQUIRED and
+        #   no accepted state, journal or file changes; a new note stays allowed.
+        dependencies.checksum_policy.require_caller_checksum(request.base_checksum, action="write")
 
     existing_file_path = entity.file_path if entity is not None else None
     previous_identity = (entity.title, entity.permalink) if entity is not None else None

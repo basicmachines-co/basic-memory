@@ -537,3 +537,46 @@ async def test_the_listing_reads_every_page(client, test_project):
         "drafts/b.md",
         "drafts/c.md",
     ]
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_refuses_an_unpinned_move_and_copies_nothing(
+    client, test_project, second_project, app_config
+):
+    """The source project's policy refuses before anything reaches the target."""
+    await _write(test_project, "notes/plan.md")
+    app_config.require_note_checksum = True
+
+    with pytest.raises(ToolError) as refused:
+        await bm_move(
+            identifier="notes/plan.md",
+            destination="inbox/plan.md",
+            destination_project=second_project.name,
+            project=test_project.name,
+        )
+
+    assert "CHECKSUM_REQUIRED" in str(refused.value)
+    assert "plan it" not in str(refused.value)
+    # Both projects are unchanged: the note is still here, and never arrived there.
+    assert (await _read(test_project, "notes/plan.md"))["title"] == "Plan"
+    assert await _missing(second_project, "inbox/plan.md")
+
+
+@pytest.mark.asyncio
+async def test_strict_mode_allows_a_pinned_move_across_projects(
+    client, test_project, second_project, app_config
+):
+    """The pin the caller read is enough: the move lands in both projects."""
+    created = await _write(test_project, "notes/plan.md")
+    app_config.require_note_checksum = True
+
+    result = await bm_move(
+        identifier="notes/plan.md",
+        destination="inbox/plan.md",
+        destination_project=second_project.name,
+        expected_checksum=created["checksum"],
+        project=test_project.name,
+    )
+
+    assert isinstance(result, str)
+    assert (await _read(second_project, "inbox/plan.md"))["title"] == "Plan"

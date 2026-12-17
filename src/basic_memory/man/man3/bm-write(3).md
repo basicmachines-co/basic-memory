@@ -43,6 +43,11 @@ Different Markdown at the same path raises `ALREADY_EXISTS` unless
 `overwrite=true`. Pass `expected_checksum` (from bm_read) to replace a note only
 if it is still the revision you read. To change part of a note, use bm_edit.
 
+When the server sets `require_note_checksum`, replacing an existing note without
+`expected_checksum` is refused with `CHECKSUM_REQUIRED` (HTTP 428) and nothing is
+written; creating a new note never needs a checksum. Read the note with
+`include_content=false`, reconcile the change, then retry with its checksum.
+
 Overwriting replaces the body and merges the frontmatter. A key the note already
 has is kept unless the new content's frontmatter, `tags`, `note_type` or
 `metadata` sets it. To write the whole document, pass `replace_frontmatter=true`

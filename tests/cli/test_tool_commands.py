@@ -4,9 +4,11 @@ the tool's parameters."""
 import inspect
 
 import pytest
+import typer
 
-from basic_memory.cli.commands.tool import tool_app
+from basic_memory.cli.commands.tool import call_tool, tool_app
 from basic_memory.mcp import tools
+from basic_memory.mcp.refusals import refusal
 
 # Parameters every subcommand adds for the shell, not passed to the tool.
 SHELL_ONLY = {"json_output", "local", "cloud"}
@@ -44,3 +46,27 @@ def test_flags_are_the_tool_parameters(name: str) -> None:
     tool_parameters = set(inspect.signature(COMMAND_TOOLS[name]).parameters) - SET_BY_SHELL
 
     assert cli_parameters == tool_parameters
+
+
+def test_a_required_checksum_refusal_exits_1(capsys: pytest.CaptureFixture[str]) -> None:
+    """A refusal prints its code to stderr and exits 1, so a shell script can branch."""
+
+    async def refuse(**arguments: object) -> str:
+        raise refusal(
+            "CHECKSUM_REQUIRED",
+            "This server requires expected_checksum for changes to existing notes.",
+            try_instead="bm_read(identifier='notes/plan.md', include_content=false)",
+        )
+
+    with pytest.raises(typer.Exit) as exited:
+        call_tool(
+            refuse,
+            project="main",
+            output_format="text",
+            local=False,
+            cloud=False,
+            default_to_config_project=False,
+        )
+
+    assert exited.value.exit_code == 1
+    assert "CHECKSUM_REQUIRED" in capsys.readouterr().err
