@@ -15,7 +15,7 @@ from basic_memory.markdown.sections import (
     NoteSliceError,
     SectionSpan,
     TRUNCATION_MARKER_TEMPLATE,
-    _frontmatter_line_count,
+    frontmatter_line_count,
     _token_budget_line_count,
     locate_section,
     parse_line_range,
@@ -279,27 +279,27 @@ def test_parse_line_range_rejects_malformed_forms(value):
     assert parse_line_range(value) is None
 
 
-# --- _frontmatter_line_count ---
+# --- frontmatter_line_count ---
 
 
 def test_frontmatter_line_count_counts_well_formed_block():
     text = "---\ntitle: T\ntags: [a]\n---\n\nbody"
-    assert _frontmatter_line_count(text) == 4
+    assert frontmatter_line_count(text) == 4
 
 
 def test_frontmatter_line_count_zero_without_opening_fence():
-    assert _frontmatter_line_count("# Heading\n---\n") == 0
-    assert _frontmatter_line_count("") == 0
+    assert frontmatter_line_count("# Heading\n---\n") == 0
+    assert frontmatter_line_count("") == 0
 
 
 def test_frontmatter_line_count_zero_for_unterminated_block():
-    assert _frontmatter_line_count("---\ntitle: T\nbody without closing fence") == 0
+    assert frontmatter_line_count("---\ntitle: T\nbody without closing fence") == 0
 
 
 def test_frontmatter_line_count_counts_carriage_return_terminated_block():
     # Lone \r terminators count as line boundaries, matching the document line
     # table the count indexes into.
-    assert _frontmatter_line_count("---\rtitle: T\r---\rbody") == 3
+    assert frontmatter_line_count("---\rtitle: T\r---\rbody") == 3
 
 
 # --- slice_note_content: section selection ---

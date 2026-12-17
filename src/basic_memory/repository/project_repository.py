@@ -114,6 +114,20 @@ async def _load_sqlite_vec_on_session(session) -> bool:
     return True
 
 
+# LIKE reads % and _ as wildcards and backslash as its escape character, so a
+# project name containing one of them matches more than itself unless escaped.
+_LIKE_ESCAPE_CHARACTER = "\\"
+
+
+def _literal_like_pattern(value: str) -> str:
+    """Escape LIKE's wildcards so ``value`` matches itself and nothing else."""
+    return (
+        value.replace(_LIKE_ESCAPE_CHARACTER, _LIKE_ESCAPE_CHARACTER * 2)
+        .replace("%", f"{_LIKE_ESCAPE_CHARACTER}%")
+        .replace("_", f"{_LIKE_ESCAPE_CHARACTER}_")
+    )
+
+
 class ProjectRepository(Repository[Project]):
     """Repository for Project model.
 
@@ -146,6 +160,19 @@ class ProjectRepository(Repository[Project]):
             Project if found, None otherwise
         """
         query = self.select().where(Project.name.ilike(name))
+        return await self.find_one(session, query)
+
+    async def get_by_name_case_insensitive_literal(
+        self, session: AsyncSession, name: str
+    ) -> Optional[Project]:
+        """Get project by name, case-insensitively, with every character literal.
+
+        Unlike `get_by_name_case_insensitive`, a `%` or `_` in `name` is a name
+        character, not a wildcard, so one name can only ever answer for itself.
+        """
+        query = self.select().where(
+            Project.name.ilike(_literal_like_pattern(name), escape=_LIKE_ESCAPE_CHARACTER)
+        )
         return await self.find_one(session, query)
 
     async def get_by_permalink(self, session: AsyncSession, permalink: str) -> Optional[Project]:

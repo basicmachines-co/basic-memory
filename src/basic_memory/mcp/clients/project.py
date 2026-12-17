@@ -12,7 +12,7 @@ from httpx import AsyncClient, HTTPStatusError
 # so each method defers the import to call time instead (#886).
 from basic_memory.schemas import ProjectIndexStatusResponse, ProjectInfoResponse
 from basic_memory.schemas.project_info import ProjectItem, ProjectList, ProjectStatusResponse
-from basic_memory.schemas.v2 import ProjectResolveResponse
+from basic_memory.schemas.v2 import ProjectLookupKind, ProjectResolveResponse
 from basic_memory.schemas.v2.project_changes import (
     CursorAheadOfHeadDetail,
     ProjectChangesResponse,
@@ -128,10 +128,13 @@ class ProjectClient:
         return ProjectStatusResponse.model_validate(response.json())
 
     async def resolve_project(self, identifier: str) -> ProjectResolveResponse:
-        """Resolve a project name/permalink to its full project record.
+        """Resolve a project name/permalink/external id to its full project record.
+
+        This sends the compatibility body ``{"identifier": identifier}``, which
+        every released server understands.
 
         Args:
-            identifier: Project name or permalink
+            identifier: Project external id, name or permalink
 
         Returns:
             ProjectResolveResponse with project metadata
@@ -145,6 +148,35 @@ class ProjectClient:
             self.http_client,
             "/v2/projects/resolve",
             json={"identifier": identifier},
+        )
+        return ProjectResolveResponse.model_validate(response.json())
+
+    async def resolve_project_by_kind(
+        self, kind: ProjectLookupKind, value: str
+    ) -> ProjectResolveResponse:
+        """Resolve a project by an identifier whose kind the caller already knows.
+
+        Rollout boundary: a server released before the typed contract answers 422,
+        and Basic Memory Cloud forwards only the legacy body until
+        basic-memory-cloud#12690 authorizes the typed shape, so no call site uses
+        this yet. Callers on the same revision (local ASGI) may.
+
+        Args:
+            kind: Which identifier ``value`` is: external_id, permalink or name
+            value: The identifier, looked up as exactly that kind
+
+        Returns:
+            ProjectResolveResponse with project metadata
+
+        Raises:
+            ToolError: If the request fails
+        """
+        from basic_memory.mcp.api_calls import call_query
+
+        response = await call_query(
+            self.http_client,
+            "/v2/projects/resolve",
+            json={"kind": kind, "value": value},
         )
         return ProjectResolveResponse.model_validate(response.json())
 

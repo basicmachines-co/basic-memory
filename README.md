@@ -95,6 +95,26 @@ uv tool install "basic-memory[milvus]"
 </tr>
 </table>
 
+### Windows and Smart App Control
+
+`uv tool install` creates the `basic-memory.exe` launcher locally at install
+time; we do not provide a separately Authenticode-signed launcher. On Windows
+with Smart App Control enabled, an existing 0.24.1 tool install may block that
+launcher before it starts. Keep Smart App Control enabled.
+
+If policy already permits the installation, start the server through the tool
+environment's interpreter instead of the launcher:
+
+```powershell
+& "$(uv tool dir)\basic-memory\Scripts\python.exe" -m basic_memory.cli.main mcp
+```
+
+That interpreter is the installed tool environment, so your pinned version stays
+the one that runs. This is a module entry point, not a signing fix: an MCP client
+config needs that resolved path, because JSON does not expand `$(uv tool dir)`.
+If Smart App Control blocks the interpreter or a dependency, stop and consult
+your administrator rather than disabling protections or adding exclusions.
+
 ## What people are saying
 
 > Basic Memory changed my whole relationship with LLMs. I switched from GPT

@@ -54,6 +54,7 @@ class MemoryClient:
         page_size: int = DEFAULT_CONTEXT_PAGE_SIZE,
         max_related: int = DEFAULT_CONTEXT_RELATED_RESULTS,
         include_observations: bool = True,
+        include_summaries: bool = False,
     ) -> GraphContext:
         """Build context from a memory path.
 
@@ -66,6 +67,9 @@ class MemoryClient:
             max_related: Maximum total related items across the page
             include_observations: Ask the server to load entity observations;
                 False skips that query for graph-shape discovery
+            include_summaries: Ask the server to add each note's author-written
+                frontmatter `summary`. An older server ignores the parameter and
+                returns no summaries, which the schema default already tolerates.
 
         Returns:
             GraphContext with hierarchical results
@@ -81,6 +85,7 @@ class MemoryClient:
             "page_size": page_size,
             "max_related": max_related,
             "include_observations": include_observations,
+            "include_summaries": include_summaries,
         }
         if timeframe:
             params["timeframe"] = timeframe

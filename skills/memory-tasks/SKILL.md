@@ -25,6 +25,38 @@ returned paths, paginating, or recovering from a refusal.
 - **Pre-compaction flush** — update all active tasks with current state
 - **On demand** — user asks to create, check, or manage tasks
 
+## Task Notes vs. Checklists
+
+A *task note* is a structured note: `type: Task`, with `status`, `current_step`
+and `steps` in its metadata, so `bm_search` and `bm_schema_validate` can query
+it. Read it whole, like any note:
+
+```python
+bm_read(identifier="tasks/ship-1.0.md", output_format="json", project="<project>")
+```
+
+A *checklist* is Markdown: the `- [ ]` / `- [x]` items inside a note of any
+type — a plan, a spec, a meeting note. Basic Memory stores no checklist state;
+the items come from the note's bytes when you ask for them, so editing the note
+is the only way to change them:
+
+```python
+bm_read(
+  identifier="plans/launch.md",
+  checklists_only=True,
+  section="Launch steps",   # optional: count one heading only
+  project="<project>",
+)
+```
+
+The result carries `total` and `completed`, the note's `checksum`, and one entry
+per item with its `line` (1-based, frontmatter included), `depth` (1 is
+top-level), `marker` and `checked` (only `x`/`X` are completed, and an extended
+marker such as `[-]` is preserved uninterpreted) and `headings` (the path it sits
+beneath). Reach for a task note when the work needs state that survives
+compaction; reach for a checklist when you only need to know which boxes in a
+note are ticked.
+
 ## Task Schema
 
 Tasks use the BM schema system. The schema note lives at `schema/Task.md`:
