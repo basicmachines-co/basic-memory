@@ -211,6 +211,81 @@ if (!RUN_INTEGRATION) {
       expect(found.details.error).toBeUndefined()
     })
 
+    it("reads a two-project search hit by the project and relative path it names", async () => {
+      const otherName = `${projectName}-other`
+      const otherPath = join(rootDir, "other")
+      await mkdir(join(projectPath, "scratch"), { recursive: true })
+      await mkdir(join(otherPath, "scratch"), { recursive: true })
+      // Not the default project: the plugin's injected project must stay put.
+      await execFileAsync(BM_BIN, ["project", "add", otherName, otherPath], {
+        env,
+        timeout: 30_000,
+      }).catch((err: unknown) => {
+        if (!String(err).toLowerCase().includes("already exists")) throw err
+      })
+
+      // The same note name at the same relative path in two projects is the
+      // ambiguity a merged hit's path has to resolve.
+      await writeFile(
+        join(projectPath, "scratch", "Canary.md"),
+        "# Canary\n\nBody of the default project.\n",
+      )
+      await writeFile(
+        join(otherPath, "scratch", "Canary.md"),
+        "# Canary\n\nBody of the other project.\n",
+      )
+      for (const name of [projectName, otherName]) {
+        await execFileAsync(BM_BIN, ["project", "index", name], {
+          env,
+          timeout: 60_000,
+        })
+      }
+
+      const deadline = Date.now() + 30_000
+      const search = () =>
+        call("bm_search", {
+          query: "Canary",
+          projects: [projectName, otherName],
+        })
+      let found = await search()
+      while (
+        found.details.error === undefined &&
+        ((found.details.results as unknown[]) ?? []).length < 2 &&
+        Date.now() < deadline
+      ) {
+        await delay(250)
+        found = await search()
+      }
+      expect(found.details.error).toBeUndefined()
+      const rows = found.details.results as Array<{
+        file_path: string
+        project: string
+      }>
+      const canaries = rows.filter((row) =>
+        row.file_path.endsWith("scratch/Canary.md"),
+      )
+      expect(canaries.length).toBe(2)
+      expect(canaries.map((row) => row.project)).toContain(projectName)
+      expect(canaries.map((row) => row.project)).toContain(otherName)
+
+      for (const row of canaries) {
+        // The raw details keep the prefixed path; the text says what to read.
+        expect(row.file_path).not.toBe("scratch/Canary.md")
+        expect(found.content[0].text).toContain(
+          `bm_read(identifier="scratch/Canary.md", project="${row.project}")`,
+        )
+      }
+
+      // The hint it printed is the call that reaches the other project's note.
+      const read = await call("bm_read", {
+        identifier: "scratch/Canary.md",
+        project: otherName,
+      })
+      expect(read.details.error).toBeUndefined()
+      expect(read.content[0].text).toContain("Body of the other project.")
+      expect(read.content[0].text).not.toContain("Body of the default project.")
+    })
+
     it("forwards a text-format read of a real note", async () => {
       const read = await call("bm_read", {
         identifier: "integration/contract-round-trip",

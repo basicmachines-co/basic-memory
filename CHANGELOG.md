@@ -58,6 +58,9 @@ What an agent sees at call time also changes with the contract:
 - A sliced `bm_read` carries its line window and its `start_line=` continuation
   in the text, and a `lines` search shows the matching lines and each hit's
   project.
+- A hit from a multi-project `bm_search` names its project and a
+  project-relative path, with the `bm_read` call that continues it, so two
+  projects holding the same note name are both readable.
 
 ### Ask when you learned something and when it happened
 

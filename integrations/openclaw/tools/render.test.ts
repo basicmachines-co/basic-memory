@@ -47,7 +47,9 @@ describe("bm_search", () => {
         {
           title: "a",
           content: "body",
-          file_path: "notes/a.md",
+          // Core prefixes a merged hit's path once with the project's
+          // permalink; the explicit project makes the read project-relative.
+          file_path: "research/notes/a.md",
           project: "research",
         },
       ],
@@ -55,6 +57,124 @@ describe("bm_search", () => {
       has_more: false,
     })
     expect(text).toContain("notes/a.md — project research")
+    expect(text).toContain(
+      'bm_read(identifier="notes/a.md", project="research")',
+    )
+    expect(text).not.toContain("research/notes/a.md")
+  })
+
+  it("keeps a single-project hit's path whole, even under a folder named like the project", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [
+        { title: "a", content: "body", file_path: "research/notes/a.md" },
+      ],
+      current_page: 1,
+      has_more: false,
+    })
+    expect(text).toContain("research/notes/a.md")
+    expect(text).not.toContain("bm_read(identifier=")
+  })
+
+  it("counts a display name as one path segment", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [
+        {
+          title: "a",
+          content: "body",
+          file_path: "my-research/notes/a.md",
+          project: "My Research",
+        },
+      ],
+      current_page: 1,
+      has_more: false,
+    })
+    expect(text).toContain(
+      'bm_read(identifier="notes/a.md", project="My Research")',
+    )
+  })
+
+  it("counts a workspace-qualified project as two path segments", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [
+        {
+          title: "a",
+          content: "body",
+          file_path: "team/docs/notes/a.md",
+          project: "team/docs",
+        },
+      ],
+      current_page: 1,
+      has_more: false,
+    })
+    expect(text).toContain(
+      'bm_read(identifier="notes/a.md", project="team/docs")',
+    )
+  })
+
+  it("gives two projects with the same note name distinct reads", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [
+        {
+          title: "Canary",
+          content: "one",
+          file_path: "oc-check/scratch/Canary.md",
+          project: "oc-check",
+        },
+        {
+          title: "Canary",
+          content: "two",
+          file_path: "oc-other/scratch/Canary.md",
+          project: "oc-other",
+        },
+      ],
+      current_page: 1,
+      has_more: false,
+    })
+    expect(text).toContain(
+      'bm_read(identifier="scratch/Canary.md", project="oc-check")',
+    )
+    expect(text).toContain(
+      'bm_read(identifier="scratch/Canary.md", project="oc-other")',
+    )
+  })
+
+  it("never strips a path down to nothing", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [
+        {
+          title: "a",
+          content: "body",
+          file_path: "oc-check",
+          project: "oc-check",
+        },
+      ],
+      current_page: 1,
+      has_more: false,
+    })
+    expect(text).toContain("oc-check — project oc-check")
+    expect(text).not.toContain('bm_read(identifier="")')
+  })
+
+  it("carries the read hint for a lines hit from another project", () => {
+    const text = renderBmToolResult("bm_search", {
+      results: [
+        {
+          title: "a",
+          file_path: "research/notes/a.md",
+          project: "research",
+          match_count: 1,
+          windows: [
+            { start_line: 3, end_line: 3, content: "the freeze window" },
+          ],
+        },
+      ],
+      current_page: 1,
+      has_more: false,
+    })
+    expect(text).toContain("lines 3-3:")
+    expect(text).toContain(
+      'bm_read(identifier="notes/a.md", project="research")',
+    )
   })
 
   it("says the page is empty when more pages follow", () => {

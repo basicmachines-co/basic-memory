@@ -93,6 +93,27 @@ function linesPreview(row: Record<string, unknown>): string | null {
   return [heading, ...blocks].join("\n")
 }
 
+/**
+ * The path `bm_read` needs for a hit that a multi-project search merged in.
+ *
+ * Trigger: a hit carries `project`, which only a merged multi-project search
+ *   adds.
+ * Why: core prefixes such a hit's `file_path` once with the project's
+ *   permalink, while `bm_read` with an explicit project reads the identifier as
+ *   project-relative — so the printed path never resolves. The permalink only
+ *   rewrites path segments (it never adds or drops a `/`), so the project's own
+ *   spelling already says how many leading segments it owns; no slug is
+ *   recomputed here, and `workspace/project` counts as two segments.
+ * Outcome: the project-relative path to read, or the emitted path unchanged
+ *   when there is no prefix to drop.
+ */
+function projectRelativePath(filePath: string, project: string): string {
+  const owned = project.split("/").length
+  const segments = filePath.split("/")
+  if (owned < 1 || segments.length <= owned) return filePath
+  return segments.slice(owned).join("/")
+}
+
 function searchText(payload: Record<string, unknown>): string {
   const results = recordsOf(payload.results)
   if (results === null) return prettyJson(payload)
@@ -135,11 +156,21 @@ function searchText(payload: Record<string, unknown>): string {
       // title can arrive twice; the path and owning project are how the agent
       // tells them apart and reads the one it picked.
       const project = asString(row.project)
-      const where = [result.file_path, project ? `project ${project}` : null]
+      const emitted = asString(row.file_path)
+      const path =
+        project && emitted ? projectRelativePath(emitted, project) : emitted
+      const where = [path, project ? `project ${project}` : null]
         .filter((part): part is string => typeof part === "string" && !!part)
         .join(" — ")
       const location = where ? `\n   ${where}` : ""
-      return `${index + 1}. **${result.title}**${score}\n${body}${location}`
+      // Only a merged hit needs the call spelled out, and only when its path
+      // really carried the project prefix; a single-project hit's path is
+      // already what the configured project reads.
+      const readIt =
+        project && path && path !== emitted
+          ? `\n   Read it: bm_read(identifier=${JSON.stringify(path)}, project=${JSON.stringify(project)})`
+          : ""
+      return `${index + 1}. **${result.title}**${score}\n${body}${location}${readIt}`
     })
     .join("\n\n")
 
