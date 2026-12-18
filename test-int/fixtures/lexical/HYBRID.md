@@ -54,6 +54,11 @@ databases agreed on the lesson suites.
 | 19 controls, SQLite | 13 / 17 | 13 / 17 | 13 / 17 |
 | 19 controls, PostgreSQL | 14 / 17 | 14 / 17 | 14 / 17 |
 
+The `topic_first` count accepts any translation of the target lesson. It stays
+at 36/36 excerpts and 8/12 full lessons across all three rankings at 0.40.
+The first-place gains come from choosing a different translation. For controls,
+`topic_first` uses the original relevance and passage checks.
+
 No previous first-place hit was displaced at this weight and floor. Neither
 variant changes which prompts return hits. All four unrelated prompts in each
 of the control and full suites stayed empty. Eleven of twelve pricing questions
