@@ -795,6 +795,87 @@ async def test_find_by_directory_prefix_basic_fields_only(
 
 
 @pytest.mark.asyncio
+async def test_find_by_directory_prefix_root_skips_eager_loading(
+    entity_repository: EntityRepository, session_maker
+):
+    """A root listing reads entity rows only, never the graph behind them."""
+    async with db.scoped_session(session_maker) as session:
+        source = Entity(
+            project_id=entity_repository.project_id,
+            title="Source",
+            note_type="test",
+            permalink="docs/source",
+            file_path="docs/source.md",
+            content_type="text/markdown",
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+        )
+        target = Entity(
+            project_id=entity_repository.project_id,
+            title="Target",
+            note_type="test",
+            permalink="notes/target",
+            file_path="notes/target.md",
+            content_type="text/markdown",
+            created_at=datetime.now(timezone.utc),
+            updated_at=datetime.now(timezone.utc),
+        )
+        session.add_all([source, target])
+        await session.flush()
+        session.add_all(
+            [
+                Observation(
+                    project_id=entity_repository.project_id,
+                    entity_id=source.id,
+                    content="Source observation",
+                ),
+                Relation(
+                    project_id=entity_repository.project_id,
+                    from_id=source.id,
+                    to_id=target.id,
+                    to_name="notes/target",
+                    relation_type="links_to",
+                ),
+            ]
+        )
+
+    for root in ("", "/"):
+        statements: list[str] = []
+
+        def record_statement(
+            connection: Connection,
+            cursor: object,
+            statement: str,
+            parameters: Sequence[object] | Mapping[str, object],
+            context: ExecutionContext,
+            executemany: bool,
+        ) -> None:
+            statements.append(statement)
+
+        async with db.scoped_session(session_maker) as session:
+            engine = session.get_bind()
+            event.listen(engine, "before_cursor_execute", record_statement)
+            try:
+                entities = await entity_repository.find_by_directory_prefix(session, root)
+            finally:
+                event.remove(engine, "before_cursor_execute", record_statement)
+
+        assert {entity.file_path for entity in entities} == {
+            "docs/source.md",
+            "notes/target.md",
+        }
+        for entity in entities:
+            # `Entity.relations` is a Python property over both mapped collections,
+            # so the mapped relationship names are what `unloaded` reports.
+            assert {
+                "observations",
+                "incoming_relations",
+                "outgoing_relations",
+            } <= set(inspect(entity).unloaded)
+        assert len(statements) == 1
+
+
+@pytest.mark.asyncio
 async def test_get_all_file_paths(entity_repository: EntityRepository, session_maker):
     """Test getting all file paths for deletion detection during sync."""
     # Create test entities with various file paths
