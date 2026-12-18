@@ -58,3 +58,28 @@ async def test_short_query_keeps_plain_fusion() -> None:
         result = await search.hybrid(replace(HYBRID_QUERY, search_text="東京駅"), limit=1, offset=0)
     assert result[0].id == 1
     assert result[0].score == 0.9
+
+
+@pytest.mark.asyncio
+async def test_lexical_only_hit_gets_the_same_spelling_evidence() -> None:
+    phrase = "モデルを選択する方法"
+    vector = replace(fake_vector_retrieval(), embedding_model=MULTILINGUAL_MINILM_MODEL)
+    fts = FakeFts([FakeRow(id=1, score=1, content_snippet=phrase)])
+    search = OfflineSemanticSearch(AsyncMock(), ProjectScope.single(1), fts, vector)
+    rows = [FakeRow(id=2, score=0.9, matched_chunk_text=phrase)]
+    with patch.object(search, "_vector_window", vector_leg(rows)):
+        result = await search.hybrid(replace(HYBRID_QUERY, search_text=phrase), limit=2, offset=0)
+    assert [row.id for row in result] == [1, 2]
+    assert result[0].matched_chunk_text is None
+
+
+@pytest.mark.asyncio
+async def test_incidental_preview_overlap_cannot_displace_a_cross_language_hit() -> None:
+    vector = replace(fake_vector_retrieval(), embedding_model=MULTILINGUAL_MINILM_MODEL)
+    fts = FakeFts([FakeRow(id=1, score=1, content_snippet="File mirror"), FakeRow(id=2, score=0.1)])
+    search = OfflineSemanticSearch(AsyncMock(), ProjectScope.single(1), fts, vector)
+    rows = [FakeRow(id=2, score=0.98, matched_chunk_text="ファイル監視")]
+    query = replace(HYBRID_QUERY, search_text="Which file changes did the watcher miss?")
+    with patch.object(search, "_vector_window", vector_leg(rows)):
+        result = await search.hybrid(query, limit=1, offset=0)
+    assert result[0].id == 2

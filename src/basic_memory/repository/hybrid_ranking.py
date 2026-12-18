@@ -27,7 +27,17 @@ class LocalRanking:
     def score(self, row: SearchIndexRow) -> float:
         # A long note shouldn't win by scattering the query across unrelated sections.
         # Probe the small query set directly instead of building sets for ten notes.
-        fields = [row.title or "", *(row.matched_chunk_text or "").split("\n---\n")]
-        normalized = (unicodedata.normalize("NFC", text.casefold()) for text in fields)
-        overlap = max(sum(gram in text for gram in self.grams) for text in normalized)
-        return (row.score or 0.0) + OVERLAP_BONUS * overlap / len(self.grams)
+        def coverage(text: str) -> float:
+            normalized = unicodedata.normalize("NFC", text.casefold())
+            return sum(gram in normalized for gram in self.grams) / len(self.grams)
+
+        overlap = coverage(row.title or "")
+        if row.matched_chunk_text:
+            overlap = max(overlap, *(coverage(p) for p in row.matched_chunk_text.split("\n---\n")))
+        elif row.content_snippet:
+            # The lexical preview starts at the top of the note regardless of the
+            # match location. Require substantial evidence before rewarding it.
+            preview = coverage(row.content_snippet)
+            if preview >= 0.5:
+                overlap = max(overlap, preview)
+        return (row.score or 0.0) + OVERLAP_BONUS * overlap
