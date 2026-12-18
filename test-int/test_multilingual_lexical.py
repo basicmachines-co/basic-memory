@@ -9,7 +9,7 @@ from httpx import AsyncClient
 from pydantic import BaseModel, TypeAdapter
 
 from basic_memory import db
-from basic_memory.mcp.clients.search import SearchClient
+from basic_memory.mcp.clients.search import ScopedSearchClient, SearchClient
 from basic_memory.models.project import Project
 from basic_memory.repository.script_ngrams import script_run_grams, script_runs
 from basic_memory.schemas.search import SearchResult
@@ -143,9 +143,8 @@ async def test_multilingual_lexical(
 
     # Allow the production path to improve without freezing today's misses.
     assert len(ranks[None]) == 36
-    assert ranks[None].count(1) >= 20
-    assert ranks[0.85].count(1) >= 27
-    assert len(false_hits[None]) <= 6
+    assert ranks[None].count(1) == 36
+    assert set(false_hits[None]) <= {"ko", "en", "ru", "es", "ar", "fr"}
     assert false_hits[0.85] == false_hits[None]
 
 
@@ -166,8 +165,102 @@ async def test_sentence_queries_with_insertions(
     for index, (query, _) in enumerate(examples):
         paths = [hit.file_path for hit in await search(api, query, 5)]
         print(query, "baseline", paths)
-        if not paths:
-            paths = [path for score, path in await overlap(api, query) if score >= 0.85]
         assert paths[:1] == [f"notes/{index}.md"]
         if index == 0:
             assert "notes/other.md" not in paths
+
+
+@pytest.mark.asyncio
+async def test_unseen_sentences_and_qualifiers(
+    client: AsyncClient, test_project: Project, search_service: SearchService
+) -> None:
+    # Different topics from the course. The distractor changes a meaningful qualifier.
+    examples = [
+        ("図書館の来年の開館予定", "図書館の来年の春の開館予定", "図書館の今年の開館予定"),
+        ("城市公共交通线路规划", "城市公共交通年度线路规划", "城市公共交通线路规划收费标准"),
+        ("如何备份服务器配置文件", "备份服务器配置文件", "备份服务器配置文件价格"),
+        ("도서관자료대출안내", "도서관자료온라인대출안내", "도서관자료반납안내"),
+        ("การจองที่พักในกรุงเทพ", "การจองที่พักราคาถูกในกรุงเทพ", "การจองที่พักในภูเก็ต"),
+    ]
+    api = SearchClient(client, test_project.external_id)
+    for i, (_, body, _) in enumerate(examples):
+        await index_note(search_service, f"travel/{i}.md", f"Example {i}", body)
+    for i, (query, _, negative) in enumerate(examples):
+        assert [hit.file_path for hit in await search(api, query, 5)] == [f"travel/{i}.md"]
+        assert await search(api, negative, 5) == []
+
+
+@pytest.mark.asyncio
+async def test_scoped_retry_pagination_and_strict_precedence(
+    client: AsyncClient, test_project: Project, search_service: SearchService
+) -> None:
+    api = ScopedSearchClient(client)
+    query = {"text": "都市計画の公開資料一覧", "file_path_prefix": "plans/"}
+    for directory in ("plans", "excluded"):
+        for i in range(2):
+            await index_note(
+                search_service,
+                f"{directory}/{i}.md",
+                f"{directory} {i}",
+                "都市計画の最新公開資料一覧",
+            )
+    pages = [
+        await api.search(query, project_ids=[test_project.id], page_size=1, page=page)
+        for page in (1, 2)
+    ]
+    assert [page.has_more for page in pages] == [True, False]
+    assert {hit.file_path for page in pages for hit in page.results} == {"plans/0.md", "plans/1.md"}
+
+    await index_note(search_service, "plans/exact.md", "Exact", query["text"])
+    first = await api.search(query, project_ids=[test_project.id], page_size=1)
+    assert [hit.file_path for hit in first.results] == ["plans/exact.md"]
+    later = await api.search(query, project_ids=[test_project.id], page_size=1, page=2)
+    assert later.results == []
+
+
+@pytest.mark.asyncio
+async def test_common_endpoints_do_not_fill_the_candidate_page(
+    client: AsyncClient, test_project: Project, search_service: SearchService
+) -> None:
+    # More short matches for the outer bigrams than fit in the bounded retry.
+    for i in range(24):
+        await index_note(search_service, f"other/{i}.md", f"都市一覧 {i}", "都市の駅一覧")
+    await index_note(
+        search_service, "long.md", "Plans", "都市計画の最新公開資料一覧\n" + "長い本文" * 1200
+    )
+    api = SearchClient(client, test_project.external_id)
+    hits = await search(api, "都市計画の公開資料一覧", 5)
+    assert [hit.file_path for hit in hits] == ["long.md"]
+
+
+@pytest.mark.asyncio
+async def test_grammatical_variants_keep_meaningful_terms(
+    client: AsyncClient, test_project: Project, search_service: SearchService
+) -> None:
+    examples = [
+        ("根据用户偏好来调整通知", "根据用户偏好调整通知", "根据用户偏好不调整通知"),
+        ("公開鍵で署名を確認", "公開鍵を使って署名を確認", "秘密鍵で署名を確認"),
+        ("顧客データを保護する方法", "顧客データの保護", "顧客データを削除する方法"),
+        ("ဝဘ်ဆိုဒ်များ ဖန်တီးနည်း", "ဝဘ်ဆိုဒ်များ ဖန်တီးခြင်း", "ဝဘ်ဆိုဒ်များ ဖန်တီးစျေးနှုန်း"),
+    ]
+    api = SearchClient(client, test_project.external_id)
+    for i, (_, body, _) in enumerate(examples):
+        await index_note(search_service, f"variants/{i}.md", f"Variant {i}", body)
+    for i, (query, _, negative) in enumerate(examples):
+        assert [hit.file_path for hit in await search(api, query, 5)] == [f"variants/{i}.md"]
+        assert await search(api, negative, 5) == []
+
+
+@pytest.mark.asyncio
+async def test_topic_must_be_in_title_when_terms_cross_sentences(
+    client: AsyncClient, test_project: Project, search_service: SearchService
+) -> None:
+    api = SearchClient(client, test_project.external_id)
+    for i, (topic, connector, detail) in enumerate(
+        [("公共交通", "的", "运营时间"), ("図書館資料", "の", "返却手続")]
+    ):
+        body = f"{topic}。{detail}"
+        await index_note(search_service, f"topic/{i}.md", topic, body)
+        await index_note(search_service, f"other/{i}.md", "Other", body)
+        hits = await search(api, topic + connector + detail, 5)
+        assert [hit.file_path for hit in hits] == [f"topic/{i}.md"]

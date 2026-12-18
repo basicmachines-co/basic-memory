@@ -15,6 +15,7 @@ from fastapi import APIRouter, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from basic_memory import db
+from basic_memory.services.script_search import search_page
 from basic_memory.api.v2.utils import (
     load_temporal_metadata,
     search_error_boundary,
@@ -90,9 +91,7 @@ async def search_scope(
             # The probe row is sliced away below, so retrieval hydrates preview text
             #   for the page_size rows that are returned and not for the probe (#1746).
             #   Reads, ranking and offsets are unchanged: it is still one row too many.
-            results = await service.search(
-                query, limit=page_size + 1, offset=offset, display_limit=page_size
-            )
+            results = await search_page(service, query, offset=offset, page_size=page_size)
             has_more = len(results) > page_size
             results = results[:page_size]
             total = offset + len(results) if results else 0

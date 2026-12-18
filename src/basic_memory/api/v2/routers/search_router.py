@@ -8,6 +8,7 @@ from fastapi import APIRouter, Path, Response
 
 import logfire
 from basic_memory import db
+from basic_memory.services.script_search import search_page
 from basic_memory.api.v2.utils import (
     load_temporal_metadata,
     temporal_result_metadata,
@@ -140,8 +141,8 @@ async def search(
                 #   and then discarded -- the largest per-row cost after ranking (#1746).
                 # Outcome: retrieval reads limit=page_size + 1 rows as before, and
                 #   hydrates preview text for the page_size rows that are returned.
-                results = await search_service.search(
-                    query, limit=page_size + 1, offset=offset, display_limit=page_size
+                results = await search_page(
+                    search_service, query, offset=offset, page_size=page_size
                 )
 
         with logfire.span(
