@@ -950,17 +950,19 @@ class EntityService(BaseService[EntityModel]):
         new_content: str,
         position: str,
     ) -> str:
-        """Insert content before or after a section heading without consuming it.
+        """Insert content before or after a section without consuming its heading.
 
         Unlike replace_section_content, this preserves the section heading and its
-        existing content. The new content is inserted immediately before or after
-        the heading line.
+        existing content. The new content goes before the heading, or after the
+        section's whole body (subsections included), before the next heading of the
+        same or higher level.
 
         Args:
             current_content: The current markdown content
             section_header: The section header to anchor on (e.g., "## Section Name")
             new_content: The content to insert
-            position: "before" to insert above the heading, "after" to insert below it
+            position: "before" to insert above the heading, "after" to insert below
+                the section's body
 
         Returns:
             The updated content with new_content inserted relative to the heading

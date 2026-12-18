@@ -1836,7 +1836,7 @@ async def test_edit_entity_insert_before_section(
 async def test_edit_entity_insert_after_section(
     entity_service: EntityService, file_service: FileService
 ):
-    """Test inserting content after a section heading."""
+    """Test inserting content after a section's body."""
     content = dedent("""
         # Main Title
 
@@ -1868,19 +1868,19 @@ async def test_edit_entity_insert_after_section(
     assert "Inserted after section 1 heading" in file_content
     assert "## Section 1" in file_content
     assert "Section 1 content" in file_content
-    # Inserted content should appear after the heading but content is also preserved
+    # Inserted content should appear after the heading's body, before the next heading.
     assert file_content.index("## Section 1") < file_content.index(
         "Inserted after section 1 heading"
     )
-    # A paragraph inserted above a paragraph keeps a blank line, so they stay apart.
-    assert "Inserted after section 1 heading\n\nSection 1 content" in file_content
+    # A paragraph inserted below a paragraph keeps a blank line, so they stay apart.
+    assert "Section 1 content\n\nInserted after section 1 heading\n\n## Section 2" in file_content
 
 
 @pytest.mark.asyncio
 async def test_edit_entity_insert_after_section_keeps_a_list_tight(
     entity_service: EntityService, file_service: FileService
 ):
-    """A list item inserted above a list item does not split the list (#1720)."""
+    """A list item inserted after a list does not split the list (#1720, #2883)."""
     entity = await entity_service.create_entity(
         EntitySchema(
             title="Insert Into List",
@@ -1899,7 +1899,7 @@ async def test_edit_entity_insert_after_section_keeps_a_list_tight(
 
     file_content, _ = await file_service.read_file(file_service.get_entity_path(updated))
     assert (
-        "## Observations\n- [origin] Kenya\n- [origin] Ethiopia\n- [origin] Colombia"
+        "## Observations\n- [origin] Ethiopia\n- [origin] Colombia\n- [origin] Kenya"
         in file_content
     )
 
@@ -1908,7 +1908,7 @@ async def test_edit_entity_insert_after_section_keeps_a_list_tight(
 async def test_edit_entity_insert_after_section_keeps_a_spaced_list_tight(
     entity_service: EntityService, file_service: FileService
 ):
-    """With a blank line under the heading, the item joins the list below it (#1720)."""
+    """With a blank line under the heading, the item still joins the list's end (#1720)."""
     entity = await entity_service.create_entity(
         EntitySchema(
             title="Insert Into Spaced List",
@@ -1927,7 +1927,7 @@ async def test_edit_entity_insert_after_section_keeps_a_spaced_list_tight(
 
     file_content, _ = await file_service.read_file(file_service.get_entity_path(updated))
     assert (
-        "## Observations\n\n- [origin] Kenya\n- [origin] Ethiopia\n- [origin] Colombia"
+        "## Observations\n\n- [origin] Ethiopia\n- [origin] Colombia\n- [origin] Kenya"
         in file_content
     )
 
@@ -2073,6 +2073,9 @@ async def test_edit_entity_insert_after_section_at_end_of_document(
     assert "Inserted after the last section heading" in file_content
     assert "## Only Section" in file_content
     assert "Some content here" in file_content
+    assert file_content.rstrip("\n").endswith(
+        "Some content here\n\nInserted after the last section heading"
+    )
 
 
 @pytest.mark.asyncio
@@ -2106,8 +2109,8 @@ async def test_edit_entity_insert_after_section_preserves_paragraph_separation(
 
     file_path = file_service.get_entity_path(updated)
     file_content, _ = await file_service.read_file(file_path)
-    # The inserted line and existing content should be separated by a blank line
-    assert "Inserted line\n\nExisting paragraph text" in file_content
+    # The inserted line lands below the existing paragraph, with a blank line between
+    assert "Existing paragraph text\n\nInserted line" in file_content
 
 
 # Move entity tests
