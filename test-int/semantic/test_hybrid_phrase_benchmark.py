@@ -168,6 +168,7 @@ async def test_hybrid_phrase_replay(
     floor = config.resolved_semantic_min_similarity()
     for threshold in (0.0, floor, 0.55):
         ranks: dict[str, list[int]] = {"hybrid": [], "title": [], "chunk": []}
+        topic_first = dict.fromkeys(ranks, 0)
         negative_hits = 0
         for prompt in prompts:
             hits = await service.search(
@@ -182,10 +183,21 @@ async def test_hybrid_phrase_replay(
             if not prompt.targets:
                 negative_hits += bool(hits)
                 continue
-            ranks["hybrid"].append(prompt.rank(hits))
-            for mode in ("title", "chunk"):
-                ordered = replay(hits, prompt.text, include_chunk=mode == "chunk")
+            # Lesson keys end in the lesson number. Count any translation separately
+            # so a better language match cannot look like a newly discovered topic.
+            topic = prompt
+            if suite != "control":
+                suffix = "-" + prompt.targets[0].rsplit("-", 1)[1]
+                translations = tuple(d.permalink for d in docs if d.permalink.endswith(suffix))
+                topic = Prompt(prompt.text, translations)
+            for mode in ranks:
+                ordered = (
+                    hits
+                    if mode == "hybrid"
+                    else replay(hits, prompt.text, include_chunk=mode == "chunk")
+                )
                 ranks[mode].append(prompt.rank(ordered))
+                topic_first[mode] += topic.rank(ordered) == 1
         assert any(ranks["hybrid"]), "No relevant results. Check the model and vector index."
         for mode, values in ranks.items():
             print(
@@ -198,6 +210,7 @@ async def test_hybrid_phrase_replay(
                         mode=mode,
                         positives=len(values),
                         first=values.count(1),
+                        topic_first=topic_first[mode],
                         top5=sum(0 < r <= 5 for r in values),
                         absent=values.count(0),
                         lost_first=sum(
