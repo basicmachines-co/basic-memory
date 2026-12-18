@@ -7,6 +7,7 @@ are difficult to reach in integration tests.
 
 import hashlib
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -489,6 +490,99 @@ class TestBatchPrepareWindow:
         assert upserted_entity_ids == [1, 2, 3, 4]
         assert write_scope_entries == 2
         assert [session.commit.await_count for session in sessions] == [0, 1, 0, 1]
+
+
+class TestBatchPrepareWindowEntityLocks:
+    """Cover the per-entity advisory lock ordering inside one prepare window."""
+
+    @pytest.mark.asyncio
+    async def test_window_locks_entities_before_upserts_in_ascending_order(self, monkeypatch):
+        from basic_memory.repository.vector_chunk_locks import entity_vector_chunk_lock_key
+
+        repo = _make_repo(
+            embedding_provider=StubEmbeddingProvider(),
+            semantic_postgres_prepare_concurrency=4,
+        )
+        repo._semantic_embedding_sync_batch_size = 8
+        repo._vector_tables_initialized = True
+
+        events: list[tuple[str, int]] = []
+
+        async def _stub_fetch_source_rows(session, entity_ids: list[int]):
+            return {entity_id: [entity_id] for entity_id in entity_ids}
+
+        async def _stub_fetch_existing_rows(session, entity_ids: list[int]):
+            return {entity_id: [] for entity_id in entity_ids}
+
+        def _stub_build_chunk_records(source_rows):
+            entity_id = source_rows[0]
+            return [
+                {
+                    "chunk_key": f"entity:{entity_id}:0",
+                    "chunk_text": f"chunk {entity_id}",
+                    "source_hash": f"hash-{entity_id}",
+                    "source_type": "entity",
+                    "source_row_id": entity_id,
+                    "chunk_index": 0,
+                }
+            ]
+
+        async def _stub_upsert(
+            session,
+            *,
+            entity_id: int,
+            scheduled_records,
+            existing_by_key,
+            entity_fingerprint: str,
+            embedding_model: str,
+        ):
+            events.append(("upsert", entity_id))
+            return []
+
+        async def _execute(statement, params=None):
+            sql = str(statement)
+            if "pg_advisory_xact_lock" not in sql:
+                raise AssertionError(f"Unexpected SQL: {sql}")
+            events.append(("lock", int((params or {})["lock_key"])))
+            return MagicMock()
+
+        @asynccontextmanager
+        async def fake_scoped_session(_session_maker):
+            session = AsyncMock()
+            session.connection.return_value = SimpleNamespace(
+                dialect=SimpleNamespace(name="postgresql")
+            )
+            session.execute.side_effect = _execute
+            yield session
+
+        monkeypatch.setattr(repo, "_ensure_vector_tables", AsyncMock())
+        monkeypatch.setattr(
+            "basic_memory.repository.search_repository_base.db.scoped_session",
+            fake_scoped_session,
+        )
+        monkeypatch.setattr(repo, "_fetch_prepare_window_source_rows", _stub_fetch_source_rows)
+        monkeypatch.setattr(repo, "_fetch_prepare_window_existing_rows", _stub_fetch_existing_rows)
+        monkeypatch.setattr(
+            repo, "_fetch_prepare_window_projector_owned_entity_ids", AsyncMock(return_value=set())
+        )
+        monkeypatch.setattr(repo, "_prepare_vector_session", AsyncMock())
+        monkeypatch.setattr(repo, "_build_chunk_records", _stub_build_chunk_records)
+        monkeypatch.setattr(repo, "_upsert_scheduled_chunk_records", _stub_upsert)
+
+        result = await repo.sync_entity_vectors_batch([4, 2])
+
+        assert result.entities_synced == 2
+        locks = [value for kind, value in events if kind == "lock"]
+        upserts = [value for kind, value in events if kind == "upsert"]
+        assert locks[:2] == [
+            entity_vector_chunk_lock_key(1, 2),
+            entity_vector_chunk_lock_key(1, 4),
+        ]
+        assert upserts == [2, 4]
+        first_upsert = next(
+            index for index, (kind, _value) in enumerate(events) if kind == "upsert"
+        )
+        assert first_upsert >= 2
 
 
 @pytest.mark.asyncio

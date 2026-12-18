@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Concurrent embedding syncs for one note no longer deadlock
+
+Two embedding syncs of the same note used to take `search_vector_chunks` row locks in
+inconsistent statement order — stage-pending `UPDATE`s, the `WITH moved ... UPDATE` metadata
+repair, the multi-row `INSERT ... ON CONFLICT DO UPDATE`, and the locking finalize delete — so
+each transaction held a row the other needed and PostgreSQL killed one with `deadlock detected`
+(#2454). On PostgreSQL, every transaction that mutates one entity's chunk rows now first takes a
+transaction-scoped advisory lock keyed on that entity, and a multi-entity prepare window takes its
+entity locks in ascending order. Same-note syncs serialize; different notes still run in parallel.
+
+SQLite is unchanged: one writer at a time already serializes these transactions, so no lock
+statement is issued there. There is no migration and no schema change — the lock is runtime-only
+and released at commit.
+
 ### Read a note at a heading
 
 `bm_read` takes a heading in the identifier (#135):

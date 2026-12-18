@@ -383,6 +383,7 @@ async def test_external_postgres_upsert_holds_manifest_lock_through_ready_commit
     session.connection.return_value = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
     session.execute.side_effect = [
         SimpleNamespace(),
+        SimpleNamespace(),
         SimpleNamespace(
             mappings=lambda: SimpleNamespace(
                 all=lambda: [
@@ -413,10 +414,12 @@ async def test_external_postgres_upsert_holds_manifest_lock_through_ready_commit
     )
 
     project_lock_statement = session.execute.await_args_list[0].args[0]
-    manifest_lock_statement = session.execute.await_args_list[1].args[0]
-    ready_statement = session.execute.await_args_list[2].args[0]
+    entity_lock_statement = session.execute.await_args_list[1].args[0]
+    manifest_lock_statement = session.execute.await_args_list[2].args[0]
+    ready_statement = session.execute.await_args_list[3].args[0]
     assert str(project_lock_statement).startswith("SELECT id FROM project")
     assert "FOR UPDATE" in str(project_lock_statement)
+    assert str(entity_lock_statement).startswith("SELECT pg_advisory_xact_lock")
     assert "FOR UPDATE" in str(manifest_lock_statement)
     assert "embedding_status = 'ready'" in str(ready_statement)
     assert context_count == 1
@@ -943,6 +946,9 @@ async def test_external_entity_cleanup_uses_matching_project_adapter(monkeypatch
         if sql.startswith("SELECT id FROM project"):
             events.append("project_lock")
             return SimpleNamespace()
+        if sql.startswith("SELECT pg_advisory_xact_lock"):
+            events.append("entity_lock")
+            return SimpleNamespace()
         if sql.startswith("SELECT DISTINCT vector_index"):
             events.append("ownership_read")
             return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: ["milvus"]))
@@ -967,6 +973,8 @@ async def test_external_entity_cleanup_uses_matching_project_adapter(monkeypatch
     assert adapter.delete_entity.await_args_list == [((1, 41), {}), ((1, 42), {})]
     assert events == [
         "project_lock",
+        "entity_lock",
+        "entity_lock",
         "ownership_read",
         "stage",
         "marker_commit",
@@ -990,6 +998,7 @@ async def test_external_entity_cleanup_rejects_mismatched_adapter() -> None:
     session = AsyncMock()
     session.connection.return_value = SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
     session.execute.side_effect = [
+        SimpleNamespace(),
         SimpleNamespace(),
         SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: ["pinecone"])),
     ]
