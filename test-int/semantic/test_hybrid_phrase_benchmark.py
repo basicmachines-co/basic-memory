@@ -2,6 +2,7 @@
 
 import json
 import os
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -94,15 +95,16 @@ def corpus(suite: str) -> tuple[list[MultilingualDocument], list[Prompt]]:
         "02-exploring-and-comparing-different-llms",
         "04-prompt-engineering-fundamentals",
     )
-    questions = TypeAdapter(dict[str, list[str]]).validate_json(
-        (FIXTURES / "full_queries.json").read_bytes()
-    )
+    filename = "passage_queries.json" if suite == "passage" else "full_queries.json"
+    questions = TypeAdapter(dict[str, list[str]]).validate_json((FIXTURES / filename).read_bytes())
     for locale, queries in questions.items():
         for lesson, query in zip(lessons, queries, strict=True):
             body = (root / locale / lesson / "README.md").read_text(encoding="utf-8")
             key = f"{locale.lower()}-{lesson[:2]}"
             docs.append(MultilingualDocument(body.splitlines()[0].strip("# "), key, locale, body))
             prompts.append(Prompt(query, (key,)))
+    if suite == "passage":
+        return docs, prompts
     prompts.extend(
         Prompt(text)
         for text in (
@@ -134,6 +136,25 @@ def replay(hits: list[SearchIndexRow], text: str, *, include_chunk: bool) -> lis
     return sorted(hits, key=score, reverse=True)
 
 
+def trigrams(text: str) -> set[str]:
+    normalized = unicodedata.normalize("NFC", text.casefold())
+    return {word[i : i + 3] for word in normalized.split() for i in range(len(word) - 2)}
+
+
+def best_passage(hits: list[SearchIndexRow], text: str) -> list[SearchIndexRow]:
+    """Reward evidence concentrated in one field, using the same rule for every script."""
+    grams = trigrams(text)
+    if len(grams) < 3:
+        return hits
+
+    def score(hit: SearchIndexRow) -> float:
+        passages = (hit.matched_chunk_text or "").split("\n---\n")
+        overlap = max(len(grams & trigrams(part)) for part in [hit.title or "", *passages])
+        return (hit.score or 0.0) + 0.2 * overlap / len(grams)
+
+    return sorted(hits, key=score, reverse=True)
+
+
 @pytest.fixture
 def hybrid_engine(request: pytest.FixtureRequest) -> EngineFactory | None:
     backend = os.getenv("BASIC_MEMORY_MULTILINGUAL_BACKEND", "sqlite")
@@ -143,11 +164,11 @@ def hybrid_engine(request: pytest.FixtureRequest) -> EngineFactory | None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("suite", ["control", "excerpts", "full"])
+@pytest.mark.parametrize("suite", ["control", "excerpts", "full", "passage"])
 async def test_hybrid_phrase_replay(
     suite: str, hybrid_engine: EngineFactory | None, tmp_path: Path
 ) -> None:
-    if suite == "full" and not os.getenv("BM_LESSON_DIR"):
+    if suite in ("full", "passage") and not os.getenv("BM_LESSON_DIR"):
         pytest.skip("Set BM_LESSON_DIR to the pinned translations directory")
     if hybrid_engine is None:
         pytest.skip("Selected database unavailable")
@@ -167,7 +188,7 @@ async def test_hybrid_phrase_replay(
     await seed_multilingual_documents(service, docs)
     floor = config.resolved_semantic_min_similarity()
     for threshold in (0.0, floor, 0.55):
-        ranks: dict[str, list[int]] = {"hybrid": [], "title": [], "chunk": []}
+        ranks: dict[str, list[int]] = {"hybrid": [], "title": [], "chunk": [], "best": []}
         topic_first = dict.fromkeys(ranks, 0)
         negative_hits = 0
         for prompt in prompts:
@@ -190,12 +211,12 @@ async def test_hybrid_phrase_replay(
                 suffix = "-" + prompt.targets[0].rsplit("-", 1)[1]
                 translations = tuple(d.permalink for d in docs if d.permalink.endswith(suffix))
                 topic = Prompt(prompt.text, translations)
-            for mode in ranks:
-                ordered = (
-                    hits
-                    if mode == "hybrid"
-                    else replay(hits, prompt.text, include_chunk=mode == "chunk")
-                )
+            for mode, ordered in (
+                ("hybrid", hits),
+                ("title", replay(hits, prompt.text, include_chunk=False)),
+                ("chunk", replay(hits, prompt.text, include_chunk=True)),
+                ("best", best_passage(hits, prompt.text)),
+            ):
                 ranks[mode].append(prompt.rank(ordered))
                 topic_first[mode] += topic.rank(ordered) == 1
         assert any(ranks["hybrid"]), "No relevant results. Check the model and vector index."
