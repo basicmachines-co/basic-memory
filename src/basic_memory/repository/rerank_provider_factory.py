@@ -7,6 +7,7 @@ thread budget — reranker and embedder models live in the same cache under
 distinct model subdirs.
 """
 
+import os
 from threading import Lock
 
 from loguru import logger
@@ -69,6 +70,16 @@ def create_rerank_provider(app_config: BasicMemoryConfig) -> RerankProvider | No
     # Outcome: no provider, no import of fastembed/litellm rerank paths.
     if not app_config.reranker_enabled:
         return None
+
+    # Jev has no local weights. Keep the host's gateway credential out of
+    # serialized configuration and the process-wide provider cache.
+    if app_config.reranker_provider == "jev":
+        from basic_memory.repository.jev_rerank_provider import JevRerankProvider
+
+        key = os.environ.get("PYDANTIC_AI_GATEWAY_API_KEY", "").strip()
+        if not key:
+            raise ValueError("Jev requires PYDANTIC_AI_GATEWAY_API_KEY")
+        return JevRerankProvider(api_key=key, timeout=app_config.reranker_timeout)
 
     cache_key = _rerank_cache_key(app_config)
     with _RERANK_PROVIDER_CACHE_LOCK:

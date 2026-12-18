@@ -502,7 +502,7 @@ class BasicMemoryConfig(BaseSettings):
     reranker_provider: str = Field(
         default="fastembed",
         description="Reranker provider: 'fastembed' (local ONNX cross-encoder) or 'litellm' "
-        "(Cohere/Jina/Voyage/etc. via API).",
+        "(Cohere/Jina/Voyage/etc. via API), or 'jev' (multilingual hybrid via Pydantic Gateway).",
     )
     reranker_model: str = Field(
         default=DEFAULT_FASTEMBED_RERANK_MODEL,
@@ -1136,13 +1136,18 @@ class BasicMemoryConfig(BaseSettings):
         if not self.reranker_enabled:
             return self
         provider = self.reranker_provider.strip().lower()
-        if provider not in {"fastembed", "litellm"}:
-            raise ValueError("reranker_provider must be one of: fastembed, litellm")
+        if provider not in {"fastembed", "litellm", "jev"}:
+            raise ValueError("reranker_provider must be one of: fastembed, litellm, jev")
         model = self.reranker_model.strip()
         if not model:
             raise ValueError("reranker_model must not be blank when reranker_enabled=True")
         self.reranker_provider = provider
         self.reranker_model = model
+        if provider == "jev":
+            if model != "jev-latest":
+                raise ValueError("Set reranker_model='jev-latest' for Jev")
+            if self.reranker_api_base or self.reranker_api_key:
+                raise ValueError("Jev uses the jev Gateway route and PYDANTIC_AI_GATEWAY_API_KEY")
         if provider == "fastembed":
             try:
                 from fastembed.rerank.cross_encoder import TextCrossEncoder

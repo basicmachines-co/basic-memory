@@ -25,6 +25,7 @@ from basic_memory.config_models import DEFAULT_FASTEMBED_RERANK_MODEL
 from basic_memory.embedding_models import is_multilingual_embedding_model
 from basic_memory.repository.embedding_provider import EmbeddingProvider
 from basic_memory.repository.hybrid_ranking import LocalRanking, OVERLAP_BONUS, trigrams
+from basic_memory.repository.jev_rerank_provider import JevRerankProvider
 from basic_memory.repository.rerank_provider import (
     RerankProvider,
     build_rerank_document,
@@ -444,6 +445,10 @@ class SemanticSearch:
         already exercises, so candidate and row sizing stay consistent.
         """
         if not query_text or self.rerank is None:
+            return None
+        # Jev may only see the bounded, locally ranked hybrid prefix. In
+        # particular, vector-only queries must never send passages to it.
+        if isinstance(self.rerank.provider, JevRerankProvider):
             return None
         if rerank_cannot_read_query(
             reranker_model=self.rerank.provider.model_name,
@@ -938,6 +943,11 @@ class SemanticSearch:
             # same [0, 1] scale as other rerankers without changing its ordering.
             ceiling = 1 + FUSION_BONUS + OVERLAP_BONUS
             scores = [rerank.score(row) / ceiling for row in pool]
+            if self.rerank and isinstance(self.rerank.provider, JevRerankProvider):
+                model_name = self.rerank.provider.model_name
+                scores = await self.rerank.provider.adjust(
+                    query_text, pool, scores, self.rerank.max_document_chars
+                )
         else:
             model_name = rerank.provider.model_name
             documents = [rerank_document_text(row, rerank.max_document_chars) for row in pool]
@@ -1625,7 +1635,10 @@ class SemanticSearch:
         if rerank is None and is_multilingual_embedding_model(self.vector.embedding_model):
             grams = trigrams(query_text)
             if len(grams) >= 3:
-                rerank = LocalRanking(grams)
+                count = 10
+                if self.rerank and isinstance(self.rerank.provider, JevRerankProvider):
+                    count = min(count, self.rerank.candidates)
+                rerank = LocalRanking(grams, candidates=count)
                 candidate_limit = max(candidate_limit, self._rerank_candidate_limit(rerank))
                 row_target = max(row_target, rerank.candidates)
 
