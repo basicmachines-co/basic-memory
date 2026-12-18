@@ -24,6 +24,7 @@ from basic_memory import db
 from basic_memory.config_models import DEFAULT_FASTEMBED_RERANK_MODEL
 from basic_memory.embedding_models import is_multilingual_embedding_model
 from basic_memory.repository.embedding_provider import EmbeddingProvider
+from basic_memory.repository.hybrid_ranking import LocalRanking, OVERLAP_BONUS, trigrams
 from basic_memory.repository.rerank_provider import (
     RerankProvider,
     build_rerank_document,
@@ -463,7 +464,7 @@ class SemanticSearch:
             return None
         return max(SNIPPET_READ_LIMIT, rerank.max_document_chars)
 
-    def _rerank_candidate_limit(self, rerank: Reranking) -> int:
+    def _rerank_candidate_limit(self, rerank: Reranking | LocalRanking) -> int:
         """Return the fixed chunk window that owns reranker-prefix membership."""
         return max(self.vector.vector_k, rerank.candidates * RERANK_POOL_CHUNK_FANOUT)
 
@@ -864,7 +865,7 @@ class SemanticSearch:
         window: CandidateWindow,
         count: int,
         query: PreparedSearchQuery,
-        rerank: Reranking,
+        rerank: Reranking | LocalRanking,
     ) -> tuple[list[SearchIndexRow], int]:
         """The first ``count`` vector rows exactly as the fixed rerank window sees them.
 
@@ -894,7 +895,7 @@ class SemanticSearch:
 
     async def _rerank_and_paginate(
         self,
-        rerank: Reranking,
+        rerank: Reranking | LocalRanking,
         query_text: str,
         pool: list[SearchIndexRow],
         tail: list[SearchIndexRow],
@@ -930,27 +931,34 @@ class SemanticSearch:
         pre_rerank_scores = None
         if trace is not None:
             pre_rerank_scores = {(row.type, row.id): row.score or 0.0 for row in ordered_rows}
-        documents = [rerank_document_text(row, rerank.max_document_chars) for row in pool]
-        # A transient provider failure must surface instead of switching this page
-        # back to retrieval order. A prior page may already have returned reranked
-        # order, so degrading here can duplicate one result and omit another.
         rerank_start = time.perf_counter() if trace is not None else None
-        with logfire.span(
-            "search.rerank",
-            candidate_count=len(pool),
-            document_chars=sum(map(len, documents)),
-        ):
-            scores = validate_rerank_scores(
-                await rerank.provider.rerank(query_text, documents),
-                len(pool),
-            )
+        if isinstance(rerank, LocalRanking):
+            model_name = "local-trigrams"
+            # Fusion tops out at 1 + FUSION_BONUS. Keep the ranked prefix on the
+            # same [0, 1] scale as other rerankers without changing its ordering.
+            ceiling = 1 + FUSION_BONUS + OVERLAP_BONUS
+            scores = [rerank.score(row) / ceiling for row in pool]
+        else:
+            model_name = rerank.provider.model_name
+            documents = [rerank_document_text(row, rerank.max_document_chars) for row in pool]
+            # A transient failure must surface. Switching rankings between pages
+            # can duplicate one result and omit another.
+            with logfire.span(
+                "search.rerank",
+                candidate_count=len(pool),
+                document_chars=sum(map(len, documents)),
+            ):
+                scores = validate_rerank_scores(
+                    await rerank.provider.rerank(query_text, documents),
+                    len(pool),
+                )
 
         order = sorted(range(len(pool)), key=lambda i: scores[i], reverse=True)
         reranked = [replace(pool[i], score=scores[i]) for i in order]
         logger.debug(
             "Reranked candidates: pool={pool} model={model}",
             pool=len(pool),
-            model=rerank.provider.model_name,
+            model=model_name,
         )
         tail_floor = reranked[-1].score or 0.0
         demoted_tail = demote_tail(tail, floor=tail_floor)
@@ -958,7 +966,7 @@ class SemanticSearch:
         if trace is not None:
             assert pre_rerank_scores is not None and rerank_start is not None
             trace.rerank = build_rerank_stage(
-                provider_model=rerank.provider.model_name,
+                provider_model=model_name,
                 reranker_candidates=rerank.candidates,
                 pre_rerank_scores=pre_rerank_scores,
                 pool_keys=[(row.type, row.id) for row in pool],
@@ -1607,10 +1615,19 @@ class SemanticSearch:
         if self.scope.is_empty:
             return []
         query_text = (query.search_text or "").strip()
-        rerank = self._active_rerank(query_text)
+        rerank: Reranking | LocalRanking | None = self._active_rerank(query_text)
         query_start = time.perf_counter()
         candidate_limit = self._candidate_limit(limit, offset, query_text)
         row_target = self._row_target(limit, offset, query_text)
+
+        # Keep explicit rerankers in charge. A few shared characters in short
+        # queries are too weak to justify reading a fixed prefix of passages.
+        if rerank is None and is_multilingual_embedding_model(self.vector.embedding_model):
+            grams = trigrams(query_text)
+            if len(grams) >= 3:
+                rerank = LocalRanking(grams)
+                candidate_limit = max(candidate_limit, self._rerank_candidate_limit(rerank))
+                row_target = max(row_target, rerank.candidates)
 
         async def fts_leg() -> tuple[list[SearchIndexRow], float]:
             started = time.perf_counter()
@@ -1738,7 +1755,11 @@ class SemanticSearch:
                 window,
                 vector_keys=prefix_fusion.vector_scores.keys(),
                 position_bound=prefix_bound,
-                lexical_snippet_limit=self._rerank_snippet_limit(rerank),
+                lexical_snippet_limit=(
+                    self._rerank_snippet_limit(rerank)
+                    if isinstance(rerank, Reranking)
+                    else SNIPPET_READ_LIMIT
+                ),
             )
             prefix_keys = {row_key(row) for row in prefix}
 
