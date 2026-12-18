@@ -137,3 +137,12 @@ async def test_deadline_covers_the_entire_pass() -> None:
         pytest.raises(RerankTransientError, match="timed out"),
     ):
         await provider.rerank("query", ["one", "two"])
+
+
+@pytest.mark.asyncio
+async def test_gateway_transport_respects_longer_configured_timeout() -> None:
+    provider = JevRerankProvider("test", 30)
+    with patch.object(httpx.AsyncClient, "send", autospec=True, return_value=response(0.9)) as send:
+        await provider.rerank("query", ["one", "two"])
+    request = send.call_args.args[1]
+    assert request.extensions["timeout"]["read"] == 30
