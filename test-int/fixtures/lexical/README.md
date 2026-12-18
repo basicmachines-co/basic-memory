@@ -60,17 +60,24 @@ longer notes, near misses and larger indexes before considering a production thr
 
 ## Ordered phrase retry for #2395
 
-The table above preserves the original experiment. The executable baseline now
-includes the API retry. On SQLite and PostgreSQL it ranks 30/36 topic prompts first
-(MRR@5 .833), leaves six empty and adds no wrong first answers or pricing hits.
-All 36 exact titles remain first. Japanese and Simplified Chinese reach 1/3 each,
-Traditional Chinese 2/3, Thai and Khmer 3/3 each. The other locales are unchanged.
-The overlap columns printed by pytest experiment on whatever misses remain.
+The first ordered retry ranked 30/36 prompts first. After adding connector
+variants and title evidence, both databases rank all 36 topics and 36 exact titles
+first. The same six pricing queries still return results. These examples informed
+the rules. They measure regressions, not accuracy on unfamiliar notes.
 
-After a plain text miss, both API routes can try an unspaced phrase of 8–32 units.
-A small list of common “how to” forms can be stripped at the edges. A candidate
-must contain the rest in order in the title or the first 4,000 characters of the
-indexed snippet. One insertion of up to 16 characters is allowed inside the phrase.
+A separate local check used the full lessons 01, 02 and 04 in ja, zh-CN, zh-TW
+and my at the same upstream revision. On 12 authored prompts (one per lesson
+and locale), first-place hits increased from 2 to 4 and top-five hits from 2 to 5.
+The two Chinese prompts for lesson 04 were identical. SQLite and PostgreSQL
+returned both translations in opposite order. Seven prompts still returned nothing.
+The full lessons are outside the CI fixture.
+
+After a plain text miss, both API routes can try a phrase of 8–32 units.
+The retry can remove common “how to” forms and match one short insertion or
+a supported Japanese or Chinese connector variation. A possessive query with
+at least four units on either side of 的 or の may also match a topic in the
+title and a detail in the body. This requires the full topic and detail unchanged.
+The retry reads titles and the first 4,000 characters of each indexed snippet.
 This is lexical matching. An insertion may change meaning, including negation.
 The top 20 candidates are a recall limit, especially for common terms. Strict hits
 anywhere in the index keep their normal ranking and bypass the retry.
@@ -78,3 +85,16 @@ anywhere in the index keep their normal ranking and bypass the retry.
 The separate examples exercise the three Japanese queries on synthetic notes,
 five additional queries with five negative controls, scoped paging and a long
 note competing with 24 short distractors. None uses private customer content.
+
+### Repeating the full-lesson check
+
+Index each unmodified translated README as a single entity using its first heading
+as title. Search all 12 in one project with FTS and entity rows only, taking the first
+five hits. The target is the lesson in the query locale.
+
+| Locale | 01 | 02 | 04 |
+| --- | --- | --- | --- |
+| ja | 生成AIの仕組み | 大規模言語モデルを選択する方法 | プロンプトエンジニアリングの基礎 |
+| zh-CN | 生成式人工智能的工作原理 | 如何选择大型语言模型 | 提示工程的基本概念 |
+| zh-TW | 生成式人工智慧的運作方式 | 如何選擇大型語言模型 | 提示工程的基本概念 |
+| my | Generative AI အကြောင်း | ဘာသာစကားမော်ဒယ်များ ရွေးချယ်နည်း | Prompt Engineering အခြေခံများ |

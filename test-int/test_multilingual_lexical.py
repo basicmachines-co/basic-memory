@@ -143,8 +143,7 @@ async def test_multilingual_lexical(
 
     # Allow the production path to improve without freezing today's misses.
     assert len(ranks[None]) == 36
-    assert ranks[None].count(1) >= 30
-    assert ranks[0.85].count(1) >= 27
+    assert ranks[None].count(1) == 36
     assert set(false_hits[None]) <= {"ko", "en", "ru", "es", "ar", "fr"}
     assert false_hits[0.85] == false_hits[None]
 
@@ -232,3 +231,36 @@ async def test_common_endpoints_do_not_fill_the_candidate_page(
     api = SearchClient(client, test_project.external_id)
     hits = await search(api, "都市計画の公開資料一覧", 5)
     assert [hit.file_path for hit in hits] == ["long.md"]
+
+
+@pytest.mark.asyncio
+async def test_grammatical_variants_keep_meaningful_terms(
+    client: AsyncClient, test_project: Project, search_service: SearchService
+) -> None:
+    examples = [
+        ("根据用户偏好来调整通知", "根据用户偏好调整通知", "根据用户偏好不调整通知"),
+        ("公開鍵で署名を確認", "公開鍵を使って署名を確認", "秘密鍵で署名を確認"),
+        ("顧客データを保護する方法", "顧客データの保護", "顧客データを削除する方法"),
+        ("ဝဘ်ဆိုဒ်များ ဖန်တီးနည်း", "ဝဘ်ဆိုဒ်များ ဖန်တီးခြင်း", "ဝဘ်ဆိုဒ်များ ဖန်တီးစျေးနှုန်း"),
+    ]
+    api = SearchClient(client, test_project.external_id)
+    for i, (_, body, _) in enumerate(examples):
+        await index_note(search_service, f"variants/{i}.md", f"Variant {i}", body)
+    for i, (query, _, negative) in enumerate(examples):
+        assert [hit.file_path for hit in await search(api, query, 5)] == [f"variants/{i}.md"]
+        assert await search(api, negative, 5) == []
+
+
+@pytest.mark.asyncio
+async def test_topic_must_be_in_title_when_terms_cross_sentences(
+    client: AsyncClient, test_project: Project, search_service: SearchService
+) -> None:
+    api = SearchClient(client, test_project.external_id)
+    for i, (topic, connector, detail) in enumerate(
+        [("公共交通", "的", "运营时间"), ("図書館資料", "の", "返却手続")]
+    ):
+        body = f"{topic}。{detail}"
+        await index_note(search_service, f"topic/{i}.md", topic, body)
+        await index_note(search_service, f"other/{i}.md", "Other", body)
+        hits = await search(api, topic + connector + detail, 5)
+        assert [hit.file_path for hit in hits] == [f"topic/{i}.md"]

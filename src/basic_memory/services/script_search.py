@@ -16,11 +16,11 @@ CANDIDATE_LIMIT = 20
 
 # Common "how to" forms. Arbitrarily dropping two units at an edge also removes
 # qualifiers such as 料金 (price), turning unanswered questions into false hits.
-_HOW_TO = re.compile(r"^(?:如何|怎么|怎麼|どうやって|วิธี|របៀប)|(?:方法|อย่างไร)$")
+_HOW_TO = re.compile(r"^(?:如何|怎么|怎麼|どうやって|วิธี|របៀប)|(?:方法|อย่างไร|နည်း)$")
 
 
 def phrase_units(query: SearchQuery) -> tuple[str, ...]:
-    """Preserve explicit syntax, identifiers, short names and whitespace-delimited searches."""
+    """Keep explicit syntax, numeric identifiers and short names on the strict path."""
     if (
         query.retrieval_mode != SearchRetrievalMode.FTS
         or not query.text
@@ -36,10 +36,17 @@ def phrase_units(query: SearchQuery) -> tuple[str, ...]:
     runs = script_runs(text)
     if len(runs) == 1 and "".join(runs[0]) == text:
         units = runs[0]
+        # Keep the previous phrase for short queries where trimming the verb
+        # would leave too little context to qualify for the retry.
+        if len(units) >= 10 and query.text.strip().endswith("する方法"):
+            units = units[:-2]
     elif len(runs) == 2 and min(map(len, runs)) >= 3:
         # An embedded word like AI stays literal. Only script text enters the FTS expression.
         word = text.removeprefix("".join(runs[0])).removesuffix("".join(runs[1]))
-        if not re.fullmatch("[A-Za-z]+", word):
+        # Burmese often separates the topic from the verb in a how-to question.
+        # Keep that space literal and leave ordinary multiword queries alone.
+        burmese_question = word == " " and query.text.strip().endswith("နည်း")
+        if not burmese_question and not re.fullmatch("[A-Za-z]+", word):
             return ()
         units = (*runs[0], word, *runs[1])
     else:
@@ -47,17 +54,54 @@ def phrase_units(query: SearchQuery) -> tuple[str, ...]:
     return units if 8 <= len(units) <= 32 else ()
 
 
-def matches_phrase(units: tuple[str, ...], value: str) -> bool:
-    """Require every unit in order, allowing one short insertion within a line."""
+def connector_variants(left: str, connector: str, right: str) -> tuple[str, ...]:
+    """Keep the content on both sides literal. Arbitrary deletion can drop 不 (not)."""
+    match connector:
+        case "で":
+            # Japanese instrumental particle and its explicit "using" forms.
+            return ("を使って", "を使用して", "を用いて")
+        case "を" if re.fullmatch(r"[一-龯]{2,4}", right):
+            # A short action noun can occur in a heading as XのY instead of XをY.
+            return ("の",)
+        case "来" | "來" if left.startswith(("根据", "根據", "通过", "通過", "利用", "使用")):
+            # A purpose marker can be omitted. Keep future and time expressions intact.
+            if not left.endswith(("未", "将", "將", "以")) and not right.startswith("年"):
+                return ("",)
+    return ()
+
+
+def matches_phrase(units: tuple[str, ...], value: str, *, title: str = "") -> bool:
+    """Allow one insertion or one connector change after a strict miss."""
     value = unicodedata.normalize("NFKC", value)
-    if "".join(units) in value:
+    title = unicodedata.normalize("NFKC", title)
+    phrase = "".join(units)
+    if phrase in value or phrase in title:
         return True
     for split in range(2, len(units) - 1):
         left = "".join(units[:split])
-        if left in value:
-            right = "".join(units[split:])
-            if re.search(re.escape(left) + r"[^。！？.!?\n]{1,16}" + re.escape(right), value):
+        connector = units[split]
+        tail = "".join(units[split + 1 :])
+        right = connector + tail
+        for field in (title, value):
+            if left not in field:
+                continue
+            if re.search(re.escape(left) + r"[^。！？.!?\n]{1,16}" + re.escape(right), field):
                 return True
+            if len(units) - split < 3:
+                continue
+            if any(
+                left + word + tail in field for word in connector_variants(left, connector, tail)
+            ):
+                return True
+        # A possessive query can name a note's topic and a detail in its body.
+        # Require two substantial phrases and title evidence before crossing sentences.
+        if (
+            connector in ("的", "の")
+            and 4 <= split <= len(units) - 5
+            and left in title
+            and tail in value
+        ):
+            return True
     return False
 
 
@@ -81,7 +125,7 @@ async def search_page(
     # The gap cannot split either two-unit anchor. Both backends can require
     # these phrases in the index before we check order in the capped previews.
     anchors = f"{''.join(units[:2])} AND {''.join(units[-2:])}"
-    # Common endpoints can fill the page with unrelated notes. A single insertion
+    # Common endpoints can fill the page with unrelated notes. A single change
     # leaves at least one half intact. Mixed words cannot enter a script expression.
     if not any(unit.isascii() for unit in units):
         middle = len(units) // 2
@@ -92,7 +136,6 @@ async def search_page(
     matches = [
         row
         for row in candidates
-        if matches_phrase(units, row.title or "")
-        or matches_phrase(units, row.content_snippet or "")
+        if matches_phrase(units, row.content_snippet or "", title=row.title or "")
     ]
     return matches[offset : offset + page_size + 1]
