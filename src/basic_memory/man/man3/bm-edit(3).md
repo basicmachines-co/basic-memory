@@ -91,7 +91,8 @@ bm_edit(identifier="plans/launch-plan.md", command="append", content="x",
 ## GOTCHAS
 
 - `section` belongs to the section commands only; `append` with a `section` is
-  refused. Use `insert_after_section` to add under a heading.
+  refused. Use `insert_after_section` to add content after a section's body, or
+  `insert_before_section` to add above its heading.
 - `set_metadata` refuses `title` and `permalink`: they are the note's identity.
   Rename with bm_move.
 

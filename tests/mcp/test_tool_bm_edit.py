@@ -385,7 +385,7 @@ async def test_replace_section_can_keep_its_subsections(client, test_project):
     ("command", "expected"),
     [
         ("insert_before_section", "INSERTED\n\n## Testing"),
-        ("insert_after_section", "## Testing\nINSERTED"),
+        ("insert_after_section", "Test info here.\n\nINSERTED"),
     ],
 )
 async def test_insert_around_a_section(client, test_project, command, expected):

@@ -5,7 +5,6 @@ from __future__ import annotations
 import errno
 import re
 from copy import deepcopy
-from itertools import dropwhile
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -732,25 +731,33 @@ def insert_relative_to_section(
         return _splice_lines(
             current_content, span.heading_start, span.heading_start, [*insert_lines, ""]
         )
-    after = lines[span.body_start :]
-    spacer = len(after) - len(list(dropwhile(lambda line: not line.strip(), after)))
-    first_content = after[spacer] if spacer < len(after) else None
-    # Trigger: a list item is inserted and the section opens with a list, either
-    #   right under the heading or after the conventional blank line.
-    # Why: a blank line between the inserted item and the list splits it in two.
-    # Outcome: the item joins the list tightly, below any heading spacer.
-    if (
-        first_content is not None
-        and _LIST_ITEM_LINE.match(insert_lines[-1])
-        and _LIST_ITEM_LINE.match(first_content)
-    ):
-        at = span.body_start + spacer
-        return _splice_lines(current_content, at, at, insert_lines)
-    # Anything else keeps a blank line, so an inserted paragraph never runs into
-    # the section's first paragraph.
-    if after and after[0].strip():
-        insert_lines.append("")
-    return _splice_lines(current_content, span.body_start, span.body_start, insert_lines)
+    # Trigger: insert_after_section addresses a section, not its heading.
+    # Why: splicing under the heading put the section's own body under whatever
+    #      heading the caller inserted (basic-memory-cloud#2883).
+    # Outcome: the content lands after the section's whole body, subsections
+    #      included, before the next heading of the same or higher level, or at
+    #      the end of the note.
+    block = _trim_blank_edges(insert_lines)
+    if not block:
+        return current_content
+    at = span.end
+    while at > span.body_start and not lines[at - 1].strip():
+        at -= 1
+    follows = span.end < len(lines)
+    # Trigger: both the section's last body line and the inserted last line are
+    #   list items.
+    # Why: a blank line between them splits one Markdown list into two (#1720).
+    # Outcome: the item joins that list tightly; every other insert is separated
+    #   from the body above it by one blank line.
+    tight = (
+        at > span.body_start
+        and _LIST_ITEM_LINE.match(lines[at - 1]) is not None
+        and _LIST_ITEM_LINE.match(block[-1]) is not None
+    )
+    inserted = [*block, ""] if follows else list(block)
+    if not tight:
+        inserted.insert(0, "")
+    return _splice_lines(current_content, at, span.end, inserted)
 
 
 def _joins_into_setext_heading(body_before: str, text_after: str) -> bool:

@@ -70,7 +70,7 @@ def test_setext_heading_is_a_section():
     assert replace_section_content(note, "Intro", "new") == "Intro\n=====\nnew\n# Next\n"
     assert (
         insert_relative_to_section(note, "Intro", "first", "after")
-        == "Intro\n=====\nfirst\n\nold\n# Next\n"
+        == "Intro\n=====\nold\n\nfirst\n\n# Next\n"
     )
 
 
@@ -96,6 +96,47 @@ def test_insert_before_uses_the_selector():
     )
 
 
+# --- insert after a section ---
+
+
+def test_insert_after_a_middle_section_keeps_its_body_under_it():
+    """#2883: the new content lands after the section body, not under its heading."""
+    note = "## Status\nStatus section replaced.\n\n## Relations\n"
+
+    assert insert_relative_to_section(
+        note, "Status", "## After Status\nInserted after Status.", "after"
+    ) == (
+        "## Status\nStatus section replaced.\n\n## After Status\n"
+        "Inserted after Status.\n\n## Relations\n"
+    )
+
+
+def test_insert_after_a_section_goes_after_its_subsections():
+    note = "## Plan\nbody\n\n### Sub\nsub body\n\n## Next\nnext body\n"
+
+    assert insert_relative_to_section(note, "Plan", "added", "after") == (
+        "## Plan\nbody\n\n### Sub\nsub body\n\nadded\n\n## Next\nnext body\n"
+    )
+
+
+def test_insert_after_the_last_section_appends_at_the_end_of_the_note():
+    assert insert_relative_to_section("## A\nold\n\n## B\nlast\n", "B", "added", "after") == (
+        "## A\nold\n\n## B\nlast\n\nadded\n"
+    )
+    assert insert_relative_to_section("## A\nold", "A", "added", "after") == ("## A\nold\n\nadded")
+
+
+def test_insert_after_section_with_no_content_changes_nothing():
+    assert insert_relative_to_section("## A\nold\n", "A", "", "after") == "## A\nold\n"
+
+
+def test_insert_after_a_section_ending_in_a_list_keeps_the_list_tight():
+    """A list item inserted after a list stays in that list, not below a blank line."""
+    assert insert_relative_to_section("## Obs\n- a\n\n## B\n", "Obs", "- b", "after") == (
+        "## Obs\n- a\n- b\n\n## B\n"
+    )
+
+
 def test_prepend_leaves_a_blank_line_before_a_heading():
     """#1815: prepended text no longer runs into the note's opening heading."""
     assert apply_edit_operation("# Title\nbody", "prepend", "Line.") == "Line.\n\n# Title\nbody"
@@ -117,7 +158,7 @@ def test_lone_carriage_returns_address_the_same_lines_as_the_scanner():
 
     assert replace_section_content(note, "A", "new") == "## A\rnew\r## B\rkeep"
     assert insert_relative_to_section(note, "B", "first", "after") == (
-        "## A\rold\r## B\rfirst\r\rkeep"
+        "## A\rold\r## B\rkeep\r\rfirst"
     )
 
 
@@ -130,7 +171,7 @@ def test_crlf_lines_outside_the_edit_keep_their_bytes():
 def test_an_edit_at_the_end_keeps_the_final_newline_state():
     assert replace_section_content("## A\nold", "A", "new") == "## A\nnew"
     assert replace_section_content("## A\nold\n", "A", "new") == "## A\nnew\n"
-    assert insert_relative_to_section("## A", "A", "first", "after") == "## A\nfirst"
+    assert insert_relative_to_section("## A", "A", "first", "after") == "## A\n\nfirst"
 
 
 def test_restated_heading_in_any_spelling_is_dropped():

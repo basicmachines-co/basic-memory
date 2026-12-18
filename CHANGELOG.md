@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### insert_after_section inserts after the section
+
+`bm_edit(command="insert_after_section")` used to splice the new content directly under the
+section's heading, so the section's own body fell under whatever heading the caller inserted
+(basic-memory-cloud#2883). The content now lands after the section's whole body, subsections
+included: before the next heading of the same or higher level, or at the end of the note.
+
+The blank-line separation is preserved, and a list item inserted after a section that ends in a
+list still joins that list tightly instead of starting a second one. `insert_before_section` and
+`replace_section` are unchanged.
+
 ### Concurrent embedding syncs for one note no longer deadlock
 
 Two embedding syncs of the same note used to take `search_vector_chunks` row locks in
