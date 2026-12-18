@@ -435,6 +435,31 @@ def test_fenced_hash_line_is_not_a_heading():
     assert [section.heading_path for section in sections] == ["Plan", "Plan/Real"]
 
 
+def test_oversized_wikilink_target_stays_prose():
+    """A multi-KB link target is prose, and it must not cost the note its edges.
+
+    Postgres caps a btree entry at 2704 bytes, so one such target in the relation
+    unique index would abort the whole note's relation write (basic-memory-cloud#2288).
+    """
+    huge = "a" * 4000
+    source = (
+        f"- links_to [[{huge}]]\n"
+        f"See [[{huge}]] too\n"
+        f"[file](./{huge}.md)\n"
+        "- links_to [[Valid Target]]\n"
+        "[[Also Valid]]\n"
+    )
+
+    parsed = parse(source)
+
+    assert [(relation.type, relation.target) for relation in parsed.relations] == [
+        ("links_to", "Valid Target"),
+        ("links_to", "Also Valid"),
+    ]
+    # The authored bytes are canonical: dropping the edge must not touch them.
+    assert parsed.content == source
+
+
 def test_links_to_directive_is_not_an_observation_tag():
     """The directive is syntax, not a note tag or indexed observation text."""
     md = MarkdownIt().use(observation_plugin).use(relation_plugin)
