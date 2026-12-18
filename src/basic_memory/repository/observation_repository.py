@@ -24,6 +24,7 @@ from basic_memory.models.knowledge import OBSERVATION_DEFAULT_CATEGORY, observat
 from basic_memory.repository.relation_repository import current_relation_generation_statement
 from basic_memory.repository.repository import Repository
 from basic_memory.temporal import TemporalAssertion
+from basic_memory.utils import strip_nul_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,9 +216,11 @@ class ObservationRepository(Repository[Observation]):
                 )
                 session.add(row)
             # SQLAlchemy flushes only the fields that differ from the loaded values.
-            row.content = obs.content
+            # The NUL strip is insurance for writers other than the parser, which
+            # already strips: Postgres text cannot store U+0000 (#2289).
+            row.content = strip_nul_bytes(obs.content)
             row.category = obs.stored_category
-            row.context = obs.context
+            row.context = strip_nul_bytes(obs.context) if obs.context is not None else None
             row.tags = obs.tags
             row.duplicate_index = duplicate_index
             rows.append(row)

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Protocol, TypedDict
 
 from basic_memory.schemas.search import SearchItemType
+from basic_memory.utils import strip_nul_bytes
 
 MAX_VECTOR_CHUNK_CHARS = 900
 VECTOR_CHUNK_OVERLAP_CHARS = 120
@@ -115,6 +116,13 @@ def build_vector_chunk_records(rows: Iterable[SemanticSourceRow]) -> VectorChunk
         source_text = compose_row_source_text(row)
         chunks = split_text_into_chunks(source_text)
         for chunk_index, chunk_text in enumerate(chunks):
+            # Trigger: the source row carried a NUL byte from a writer that predates
+            #   the sanitizing boundaries.
+            # Why: search_vector_chunks.chunk_text is a text column that cannot store
+            #   \x00, and _persist_embeddings re-verifies this exact hash against the
+            #   fetched text — hashing unsanitized text would fail that check forever.
+            # Outcome: the stored chunk text and its source_hash agree.
+            chunk_text = strip_nul_bytes(chunk_text)
             location = (row.type, row.id, chunk_index)
             # SQLite FTS5 can return duplicate logical rows because it does not
             # enforce relational uniqueness. Collapse them before assigning keys,

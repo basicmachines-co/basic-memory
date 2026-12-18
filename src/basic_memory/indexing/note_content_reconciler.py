@@ -48,6 +48,7 @@ from basic_memory.runtime.storage import (
     RuntimeFilePath,
     RuntimeNoteContentVersion,
 )
+from basic_memory.utils import strip_nul_bytes
 
 type NoteContentUpdatePlan = (
     NoteContentFileSynced
@@ -509,6 +510,14 @@ class NoteContentReconciler:
         anchor: NoteContentReconciliationAnchor | None = None,
     ) -> NoteContentReconciliationResult:
         """Apply the shared file-vs-DB rule for one markdown entity."""
+        # Trigger: a note file on disk carries a NUL byte (virtual-filesystem
+        #   preallocation, rclone/rclone#6801) that the hosted database cannot store.
+        # Why: the observed checksum has to describe the bytes that will be stored,
+        #   or every later observation compares raw file bytes against a sanitized
+        #   db_checksum, never matches, and defers forever.
+        # Outcome: bootstrap and promotion accept the sanitized text, and a rescan of
+        #   the same file compares equal instead of minting a new db_version.
+        markdown_content = strip_nul_bytes(markdown_content)
         observed_checksum = await file_utils.compute_checksum(markdown_content)
         observed_timestamp = observed_at or datetime.now(tz=UTC)
         observed = ObservedNoteContent(

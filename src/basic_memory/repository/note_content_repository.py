@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from basic_memory.models import AcceptedProjectNoteChange, Entity, NoteContent
 from basic_memory.repository.repository import Repository
+from basic_memory.utils import strip_nul_bytes
 
 
 class NoteContentVersionConflict(Exception):
@@ -242,9 +243,17 @@ class NoteContentRepository(Repository[NoteContent]):
         paying for the same two SELECTs again. Other callers omit them and get the
         load below.
         """
+        # Trigger: a caller hands in text that still holds a NUL byte.
+        # Why: note_content.markdown_content is a text column Postgres cannot store
+        #   (asyncpg raises CharacterNotInRepertoireError), and the DB-first write is
+        #   what every later materialization depends on — it must not roll the whole
+        #   accept back. The primary strip happens where the write is prepared, so
+        #   db_checksum already describes the bytes bound here.
+        # Outcome: the insert or compare-and-set UPDATE lands with the NUL removed.
+        markdown_content = strip_nul_bytes(write.markdown_content)
         note_content = NoteContent(
             entity_id=write.entity_id,
-            markdown_content=write.markdown_content,
+            markdown_content=markdown_content,
             db_version=write.db_version,
             db_checksum=write.db_checksum,
             file_write_status="pending",
@@ -309,7 +318,7 @@ class NoteContentRepository(Repository[NoteContent]):
                     project_id=note_content.project_id,
                     external_id=note_content.external_id,
                     file_path=note_content.file_path,
-                    markdown_content=write.markdown_content,
+                    markdown_content=markdown_content,
                     db_version=write.db_version,
                     db_checksum=write.db_checksum,
                     file_write_status="pending",
@@ -349,6 +358,13 @@ class NoteContentRepository(Repository[NoteContent]):
         if invalid_fields:
             invalid_list = ", ".join(sorted(invalid_fields))
             raise ValueError(f"Unsupported note_content update fields: {invalid_list}")
+
+        # Trigger: a caller updates markdown_content directly, including the raw Core
+        #   UPDATE below, which bypasses any model-level sanitizing.
+        # Why: Postgres text cannot store a NUL byte, and this row already landed.
+        # Outcome: the stored text and every caller that reads it back are NUL-free.
+        if (markdown_content := updates.get("markdown_content")) is not None:
+            updates["markdown_content"] = strip_nul_bytes(markdown_content)
 
         note_content = await self.select_by_id(session, entity_id)
         if note_content is None:

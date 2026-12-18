@@ -156,6 +156,91 @@ async def test_accept_write_updates_snapshot_without_forgetting_file_state(
 
 
 @pytest.mark.asyncio
+async def test_accept_write_strips_nul_bytes(
+    session_maker,
+    test_project: Project,
+    sample_entity,
+):
+    """Postgres text cannot store U+0000, so accept_write must never bind one.
+
+    Runs on both backends. On Postgres the raw value is exactly what asyncpg rejects
+    with ``CharacterNotInRepertoireError`` (basic-memory-cloud#2289), so the Postgres
+    pass is what proves the error path is gone. On SQLite the NUL would be stored
+    happily, so the assertions are on the stored text rather than on the absence of an
+    exception — that is what makes the test load-bearing on both.
+
+    Covers both the insert path and the compare-and-set update path.
+    """
+    repository = NoteContentRepository(project_id=test_project.id)
+
+    async with db.scoped_session(session_maker) as session:
+        created = await repository.accept_write(
+            session,
+            AcceptedNoteContentWrite(
+                entity_id=sample_entity.id,
+                markdown_content="# Note\x00body",
+                db_version=1,
+                db_checksum="db-checksum-1",
+                last_source="api",
+                updated_at=datetime.now(timezone.utc),
+            ),
+        )
+        assert created.markdown_content == "# Notebody"
+
+        updated = await repository.accept_write(
+            session,
+            AcceptedNoteContentWrite(
+                entity_id=sample_entity.id,
+                markdown_content="# Note\x00body v2\x00",
+                db_version=2,
+                db_checksum="db-checksum-2",
+                last_source="api",
+                updated_at=datetime.now(timezone.utc),
+            ),
+        )
+        assert updated.markdown_content == "# Notebody v2"
+
+    async with db.scoped_session(session_maker) as session:
+        stored = await repository.get_by_entity_id(session, sample_entity.id)
+
+    assert stored is not None
+    assert stored.markdown_content == "# Notebody v2"
+    assert stored.db_version == 2
+
+
+@pytest.mark.asyncio
+async def test_update_state_fields_strips_nul_bytes(
+    session_maker,
+    test_project: Project,
+    sample_entity,
+):
+    """The Core UPDATE paths of update_state_fields must not bind a NUL either."""
+    repository = NoteContentRepository(project_id=test_project.id)
+
+    async with db.scoped_session(session_maker) as session:
+        await repository.create(session, build_note_content_payload(sample_entity.id))
+
+        # Compare-and-set branch: a raw Core UPDATE that bypasses the ORM.
+        updated = await repository.update_state_fields(
+            session,
+            sample_entity.id,
+            expected_db_version=1,
+            markdown_content="# Set\x00branch",
+        )
+        assert updated is not None
+        assert updated.markdown_content == "# Setbranch"
+
+        # Plain setattr branch.
+        updated = await repository.update_state_fields(
+            session,
+            sample_entity.id,
+            markdown_content="# Attr\x00branch",
+        )
+        assert updated is not None
+        assert updated.markdown_content == "# Attrbranch"
+
+
+@pytest.mark.asyncio
 async def test_accept_write_rejects_stale_db_version(
     session_maker,
     test_project: Project,

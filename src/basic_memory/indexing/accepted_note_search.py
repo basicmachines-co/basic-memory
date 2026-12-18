@@ -10,13 +10,14 @@ from pathlib import Path
 from basic_memory.file_utils import ParseError, remove_frontmatter
 from basic_memory.repository.accepted_note_search_row import AcceptedNoteSearchRow
 from basic_memory.schemas.base import normalize_note_type
+from basic_memory.utils import strip_nul_bytes
 
 MAX_ACCEPTED_SEARCH_CONTENT_STEMS_SIZE = 6000
 
 
 def strip_search_text(value: str | None) -> str:
     """Strip NUL bytes that PostgreSQL text columns cannot store."""
-    return (value or "").replace("\x00", "")
+    return strip_nul_bytes(value or "")
 
 
 def first_markdown_h1(markdown_content: str) -> str | None:

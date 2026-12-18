@@ -1324,3 +1324,48 @@ async def test_version_bound_failure_marker_overwrites_settled_status_at_same_ve
     )
     assert await _journal_rows(session_maker, test_project) == []
     assert await _partition_head(session_maker, test_project) == 0
+
+
+@pytest.mark.asyncio
+async def test_reconcile_strips_nul_bytes_before_computing_the_checksum(
+    session_maker: Any, test_project: Project, sample_entity: Entity
+) -> None:
+    """A NUL-bearing file must promote cleanly and stay current on a rescan.
+
+    The observed checksum has to describe the sanitized bytes, not the raw file
+    bytes, or a second observation of the same file would disagree with
+    db_checksum and mint a new db_version on every scan.
+    """
+    raw_content = "# NUL Note\n\nA body\x00 with a NUL byte\n"
+    stripped_content = "# NUL Note\n\nA body with a NUL byte\n"
+    reconciler = _reconciler(session_maker, test_project)
+
+    first = await reconciler.reconcile(
+        entity=sample_entity,
+        markdown_content=raw_content,
+        observed_at=OBSERVED_AT,
+        source="index",
+    )
+
+    assert first.status == "current"
+    stored = await _stored_note_content(session_maker, test_project, sample_entity)
+    assert stored is not None
+    assert stored.markdown_content == stripped_content
+    assert "\x00" not in stored.markdown_content
+    assert stored.db_checksum == await file_utils.compute_checksum(stripped_content)
+    assert stored.db_version == 1
+
+    # The same NUL-bearing file again is the same accepted version: no churn.
+    second = await reconciler.reconcile(
+        entity=sample_entity,
+        markdown_content=raw_content,
+        observed_at=OBSERVED_AT,
+        source="index",
+    )
+
+    assert second.status == "current"
+    rescanned = await _stored_note_content(session_maker, test_project, sample_entity)
+    assert rescanned is not None
+    assert rescanned.db_version == 1
+    assert rescanned.db_checksum == stored.db_checksum
+    assert rescanned.markdown_content == stripped_content

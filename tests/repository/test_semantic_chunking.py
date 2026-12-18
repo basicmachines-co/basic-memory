@@ -1,5 +1,6 @@
 """Tests for pure semantic chunk planning."""
 
+import hashlib
 from types import SimpleNamespace
 
 from basic_memory.repository import semantic_chunking
@@ -370,3 +371,29 @@ class TestBuildEntityFingerprint:
         changed: VectorChunkRecord = {**original, "source_hash": "second-hash"}
 
         assert build_entity_fingerprint([original]) != build_entity_fingerprint([changed])
+
+
+def test_vector_chunk_records_strip_nul_bytes_before_hashing() -> None:
+    """search_vector_chunks.chunk_text is a text column Postgres cannot give a NUL.
+
+    ``_persist_embeddings`` re-verifies source_hash against the fetched text, so the
+    strip has to happen before the hash or that check would fail forever.
+    """
+    rows = [
+        _make_row(
+            row_type=SearchItemType.ENTITY,
+            title="Nul Note",
+            permalink="notes/nul-note",
+            content_snippet="First chunk\n\nSecond\x00chunk",
+        )
+    ]
+
+    records = build_vector_chunk_records(rows).records
+
+    assert records
+    for record in records:
+        assert "\x00" not in record["chunk_text"]
+        assert (
+            record["source_hash"]
+            == hashlib.sha256(record["chunk_text"].encode("utf-8")).hexdigest()
+        )

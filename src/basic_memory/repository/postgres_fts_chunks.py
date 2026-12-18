@@ -13,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from basic_memory.repository.script_ngrams import build_script_ngrams
+from basic_memory.utils import strip_nul_bytes
 
 POSTGRES_FTS_CHUNK_SIZE = 8_000
 # PostgreSQL ignores lexemes at 2 KiB and above. A 2,048-character overlap is
@@ -175,7 +176,7 @@ def _chunk_batches(
         parts = split_postgres_fts_chunks(doc.content)
         counts.append(len(parts))
         for index, content in parts:
-            content = content.replace("\x00", "")
+            content = strip_nul_bytes(content)
             grams = build_script_ngrams(content)
             previous = stored.get((doc.id, doc.type, index))
             if (

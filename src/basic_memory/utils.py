@@ -859,6 +859,24 @@ def normalize_newlines(multiline: str) -> str:
     return re.sub(r"\r\n?|\n", os.linesep, multiline)
 
 
+def strip_nul_bytes(value: str) -> str:
+    """Remove U+0000 from text bound for a Postgres text column.
+
+    Postgres text cannot store a NUL byte: asyncpg raises
+    ``CharacterNotInRepertoireError`` and the row never lands, leaving the note
+    permanently unindexed (basic-memory-cloud#2289). NUL bytes reach note files
+    in the wild because rclone preallocation on virtual filesystems pads files
+    with them (rclone/rclone#6801).
+
+    Only U+0000 is removed. Newlines, tabs, other control characters, markdown
+    structure, and every valid UTF-8 sequence are untouched, so the result is
+    byte-identical for text that never held a NUL. The call is idempotent,
+    which is what makes it safe to apply at both the text-creation boundary
+    (where ``db_checksum`` is computed) and the persistence boundary.
+    """
+    return value.replace("\x00", "")
+
+
 def file_path_alias(file_path: Union[Path, str]) -> str:
     """Return the forgiving filename alias used only after exact path lookup misses."""
     normalized_path = unicodedata.normalize("NFC", Path(file_path).as_posix())
