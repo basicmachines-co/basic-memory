@@ -872,14 +872,19 @@ class EntityRepository(Repository[Entity]):
 
         Args:
             directory_prefix: Directory path prefix (e.g., "docs", "docs/guides")
-                             Empty string returns all entities (root directory)
+                             Empty string or "/" lists the whole project without eager
+                             loading observations or relations (root directory)
 
         Returns:
             Sequence of entities in the specified directory and subdirectories
         """
+        # Trigger: the caller lists the project root, which selects every entity.
+        # Why: a directory listing reads only paths, titles and metadata, so eager-loading
+        #   every observation and relation would move the whole graph for one request.
+        # Outcome: one plain SELECT of entity rows, like the folder-prefix branch below.
         if directory_prefix == "" or directory_prefix == "/":
-            # Root directory - return all entities
-            return await self.find_all(session)
+            result = await self.execute_query(session, self.select(), use_query_options=False)
+            return list(result.scalars().all())
 
         # Remove leading/trailing slashes for consistency
         directory_prefix = directory_prefix.strip("/")
