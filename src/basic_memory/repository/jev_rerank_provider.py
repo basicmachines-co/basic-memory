@@ -67,7 +67,9 @@ class JevRerankProvider:
         """A zero means no promotion. Only challenge a clearly unsupported leader."""
         if len(documents) < 2:
             return [0.0] * len(documents)
-        async with httpx.AsyncClient(headers={"Authorization": f"Bearer {self.api_key}"}) as client:
+        async with httpx.AsyncClient(
+            timeout=self.timeout, headers={"Authorization": f"Bearer {self.api_key}"}
+        ) as client:
             try:
                 async with asyncio.timeout(self.timeout):
                     first = await self._judge(client, query, documents[0])
