@@ -23,6 +23,7 @@ from basic_memory.markdown.schemas import (
     FrontmatterState,
     Observation,
     Relation,
+    is_oversized_relation_target,
 )
 from basic_memory.markdown.sections import scan_sections
 from basic_memory.schemas.document import DocumentSourceV1
@@ -203,6 +204,31 @@ def parse(content: str, *, tokens: list[Token] | None = None) -> EntityContent:
                 if "relations" in token.meta:
                     rels = token.meta["relations"]
                     relations.extend([Relation.model_validate(r) for r in rels])
+
+    # Trigger: a wikilink body or Markdown-link path longer than the target bound,
+    #          which is authored prose (a pasted line, a malformed span) and not an
+    #          identity that names a note.
+    # Why: `to_name` sits in the relation unique btree index, and Postgres caps one
+    #      btree entry at 2704 bytes, so persisting such a target raises
+    #      ProgramLimitExceeded and aborts the note's whole relation write. Dropping
+    #      the target costs one edge; keeping it costs every edge the note declares.
+    # Outcome: the note keeps its other relations, and the oversized link stays as
+    #          literal bytes in the note body, which is canonical.
+    kept_relations: list[Relation] = []
+    oversized_count = 0
+    oversized_chars = 0
+    for relation in relations:
+        if is_oversized_relation_target(relation.target):
+            oversized_count += 1
+            oversized_chars = max(oversized_chars, len(relation.target))
+            continue
+        kept_relations.append(relation)
+    if oversized_count:
+        logger.warning(
+            f"Ignoring {oversized_count} oversized relation target(s); "
+            f"longest {oversized_chars} chars"
+        )
+    relations = kept_relations
 
     return EntityContent(
         content=content,

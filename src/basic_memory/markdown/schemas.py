@@ -53,6 +53,24 @@ class Relation(BaseModel):
         return rel_string
 
 
+# Postgres caps one btree index entry at 2704 bytes, and `Relation.__table_args__`
+# puts `to_name` in `uix_relation_from_id_to_name (from_id, to_name, relation_type)`
+# (models/knowledge.py). One multi-KB `[[...]]` span in a note body therefore raises
+# ProgramLimitExceeded and takes down the whole statement, costing the note every
+# relation it declares. 512 characters is at most 2048 UTF-8 bytes, leaving the
+# rest of the entry budget to `from_id` and `relation_type`.
+MAX_RELATION_TARGET_CHARS = 512
+
+
+def is_oversized_relation_target(target: str) -> bool:
+    """Whether a relation target is authored prose rather than a note identity.
+
+    A target this long names no note that any index pass could create, and
+    persisting it breaks the relation write for the whole note that declares it.
+    """
+    return len(target) > MAX_RELATION_TARGET_CHARS
+
+
 class EntityFrontmatter(BaseModel):
     """Required frontmatter fields for an entity."""
 

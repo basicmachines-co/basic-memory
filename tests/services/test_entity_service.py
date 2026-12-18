@@ -2424,3 +2424,28 @@ async def test_same_note_fragment_links_are_not_indexed_as_relations(
     written = (project_config.home / entity.file_path).read_text()
     for wikilink in ("[[#Heading]]", "[[#^block-id|the block]]", "[[Other Note#Section]]"):
         assert wikilink in written
+
+
+@pytest.mark.asyncio
+async def test_oversized_wikilink_target_does_not_drop_the_notes_relations(
+    entity_service: EntityService,
+    project_config: ProjectConfig,
+):
+    """One multi-KB wikilink target is prose, and every other edge survives (#2288)."""
+    oversized_wikilink = f"[[{'a' * 4000}]]"
+    content = f"See {oversized_wikilink} and [[Valid Target]]"
+    entity, created = await entity_service.create_or_update_entity(
+        EntitySchema(
+            title="Oversized",
+            directory="notes",
+            note_type="note",
+            content=content,
+        )
+    )
+
+    assert created is True
+    assert [relation.to_name for relation in entity.relations] == ["Valid Target"]
+
+    written = (project_config.home / entity.file_path).read_text()
+    for wikilink in (oversized_wikilink, "[[Valid Target]]"):
+        assert wikilink in written
