@@ -65,7 +65,7 @@ from basic_memory.schemas import Entity as EntitySchema
 from basic_memory.schemas.base import NoteType, Permalink
 from basic_memory.services.exceptions import EntityAlreadyExistsError
 from basic_memory.services.file_service import FileService
-from basic_memory.utils import build_file_path_permalink
+from basic_memory.utils import build_file_path_permalink, strip_nul_bytes
 from basic_memory.workspace_context import workspace_slug_for_canonical_permalinks
 from basic_memory.yaml_policy import SimpleSafeDumper, SimpleYamlHandler
 
@@ -391,6 +391,15 @@ async def _build_prepared_write(
     permalink: str,
     preserved_created_at: datetime | None = None,
 ) -> PreparedEntityWrite:
+    # Trigger: note bytes can arrive from storage or an API payload holding a NUL,
+    #   which Postgres text columns cannot store (basic-memory-cloud#2289).
+    # Why: every checksum downstream is computed over prepared.markdown_content, so
+    #   the strip has to happen before the parser and before any checksum — stripping
+    #   later would store sanitized bytes under a checksum of the raw ones, and every
+    #   later observation of that file would defer forever.
+    # Outcome: the prepared write, its search text, its entity fields, and its
+    #   db_checksum all describe the same sanitized bytes.
+    markdown_content = strip_nul_bytes(markdown_content)
     entity_markdown = await dependencies.entity_parser.parse_markdown_content(
         file_path=file_path,
         content=markdown_content,
@@ -1053,7 +1062,9 @@ async def prepare_move_entity_content(
     from basic_memory.indexing.accepted_note_search import accepted_search_content_from_markdown
 
     file_path = Path(normalize_note_move_destination_path(destination_path))
-    markdown_content = current_content
+    # A move re-encodes the note it read from storage, so the NUL strip belongs here
+    # too: the moved note's checksum must describe the bytes it will store.
+    markdown_content = strip_nul_bytes(current_content)
     permalink = entity.permalink
     # A move needs the YAML classification before resolving its permalink.
     # Parse the body only after the final frontmatter is known.

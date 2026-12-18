@@ -32,6 +32,7 @@ from basic_memory.utils import (
     ensure_timezone_aware,
     file_path_alias,
     file_path_conflict_keys,
+    strip_nul_bytes,
 )
 
 type EntityMetadata = dict[str, Any] | None
@@ -794,8 +795,11 @@ class EntityRepository(Repository[Entity]):
     ) -> bool:
         """Update columns with one UPDATE, keeping the file path conflict keys in step.
 
-        This is a Core statement, so the Entity file_path validator does not run here.
+        This is a Core statement, so the Entity validators do not run here; the title
+        strip for the NUL constraint is applied explicitly.
         """
+        if "title" in entity_data:
+            entity_data = {**entity_data, "title": strip_nul_bytes(entity_data["title"])}
         if "file_path" in entity_data:
             entity_data = {
                 **entity_data,

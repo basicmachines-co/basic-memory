@@ -39,6 +39,7 @@ from basic_memory.repository.postgres_fts_chunks import (
     prune_search_rows,
     reconcile_fts_chunks,
 )
+from basic_memory.utils import strip_nul_bytes
 
 
 def _strip_nul_from_row(row_data: dict[str, Any]) -> dict[str, Any]:
@@ -47,7 +48,10 @@ def _strip_nul_from_row(row_data: dict[str, Any]) -> dict[str, Any]:
     Secondary defense: PostgreSQL text columns cannot store \\x00.
     Primary sanitization happens in SearchService.index_entity_markdown().
     """
-    return {k: v.replace("\x00", "") if isinstance(v, str) else v for k, v in row_data.items()}
+    return {
+        key: strip_nul_bytes(value) if isinstance(value, str) else value
+        for key, value in row_data.items()
+    }
 
 
 def _documents(rows: Sequence[SearchIndexRow]) -> list[SearchDocument]:
@@ -179,11 +183,16 @@ class PostgresSearchRepository(SearchRepositoryBase):
             # Serialize JSON for raw SQL
             insert_data = search_index_row.to_insert(serialize_json=True)
             insert_data["project_id"] = self.project_id
-            insert_data["script_ngrams"] = build_script_ngrams(
-                search_index_row.title,
-                search_index_row.content_stems,
-            )
+            # Trigger: the row text may still hold a NUL byte from a writer that has
+            #   not gone through SearchService.
+            # Why: script ngrams are built from title and stems, so building them
+            #   before the strip would derive grams from text the row does not store.
+            # Outcome: stored text and stored grams describe the same characters.
             insert_data = _strip_nul_from_row(insert_data)
+            insert_data["script_ngrams"] = build_script_ngrams(
+                insert_data["title"],
+                insert_data["content_stems"],
+            )
 
             # Use upsert to handle race conditions during parallel indexing.
             # The conflict target matches uix_search_index_permalink_type_project, the
@@ -537,11 +546,13 @@ class PostgresSearchRepository(SearchRepositoryBase):
             for row in search_index_rows:
                 insert_data = row.to_insert(serialize_json=True)
                 insert_data["project_id"] = self.project_id
+                # Strip before deriving grams, for the same reason as index_item.
+                insert_data = _strip_nul_from_row(insert_data)
                 insert_data["script_ngrams"] = build_script_ngrams(
-                    row.title,
-                    row.content_stems,
+                    insert_data["title"],
+                    insert_data["content_stems"],
                 )
-                insert_data_list.append(_strip_nul_from_row(insert_data))
+                insert_data_list.append(insert_data)
 
             # Use upsert to handle race conditions during parallel indexing.
             # The conflict target matches uix_search_index_permalink_type_project, the

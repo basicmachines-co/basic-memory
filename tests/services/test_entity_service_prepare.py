@@ -8,7 +8,12 @@ from datetime import UTC, datetime
 import pytest
 from markdown_it import MarkdownIt
 
-from basic_memory.file_utils import ParseError, parse_frontmatter, remove_frontmatter
+from basic_memory.file_utils import (
+    ParseError,
+    compute_checksum,
+    parse_frontmatter,
+    remove_frontmatter,
+)
 from basic_memory.repository import AcceptedObservationWrite, AcceptedRelationWrite
 from basic_memory.schemas import Entity as EntitySchema
 from basic_memory.services.exceptions import EntityAlreadyExistsError
@@ -1165,3 +1170,34 @@ async def test_storage_changes_require_a_new_parse(entity_service, file_service,
     markdown, stored, search = await entity_service._read_persisted_write_snapshot(prepared)
     assert markdown.observations[0].content == "new"
     assert "[decision] new" in stored and "[decision] new" in search
+
+
+@pytest.mark.asyncio
+async def test_prepare_create_entity_content_strips_nul_bytes_before_the_checksum(
+    entity_service,
+) -> None:
+    """A NUL byte in the payload must not reach the prepared write or its checksum.
+
+    The strip has to happen where the markdown text is created: every downstream
+    checksum is computed over ``prepared.markdown_content``, so sanitizing later
+    would store clean text under a checksum of the raw bytes.
+    """
+    raw_content = "Body line\x00 with a NUL\n\n- [decision] keep the rest"
+    stripped_content = "Body line with a NUL\n\n- [decision] keep the rest"
+
+    prepared = await entity_service.prepare_create_entity_content(
+        EntitySchema(
+            title="Nul Payload",
+            directory="notes",
+            note_type="note",
+            content=raw_content,
+        )
+    )
+
+    assert "\x00" not in prepared.markdown_content
+    assert "\x00" not in prepared.search_content
+    assert stripped_content in prepared.markdown_content
+    assert prepared.markdown_content == prepared.markdown_content.replace("\x00", "")
+    assert await compute_checksum(prepared.markdown_content) == await compute_checksum(
+        prepared.markdown_content.replace("\x00", "")
+    )

@@ -26,7 +26,12 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from basic_memory.models.base import Base
 from basic_memory.runtime.storage import RUNTIME_MARKDOWN_CONTENT_TYPE
-from basic_memory.utils import file_path_alias, file_path_conflict_keys, generate_permalink
+from basic_memory.utils import (
+    file_path_alias,
+    file_path_conflict_keys,
+    generate_permalink,
+    strip_nul_bytes,
+)
 
 
 # A markdown entity whose semantic embeddings do not reflect its current content: never
@@ -219,6 +224,16 @@ class Entity(Base):
         for column, derived in file_path_conflict_columns(value).items():
             setattr(self, column, derived)
         return value
+
+    @validates("title")
+    def _strip_nul_from_title(self, attribute_name: str, value: str) -> str:
+        """Keep NUL bytes out of the title column when a row is set through the ORM.
+
+        Postgres text cannot store U+0000 (basic-memory-cloud#2289). ``update_fields``
+        is a Core UPDATE, so it strips separately.
+        """
+        del attribute_name
+        return strip_nul_bytes(value)
 
     @validates("created_at", "updated_at")
     def _normalize_semantic_timestamp(self, attribute_name: str, value: datetime) -> datetime:

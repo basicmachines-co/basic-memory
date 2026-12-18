@@ -49,6 +49,7 @@ from basic_memory.temporal import (
     TemporalFilter,
     parse_temporal_filter,
 )
+from basic_memory.utils import strip_nul_bytes
 
 # Maximum size for content_stems field to stay under Postgres's 8KB index row limit.
 # We use 6000 characters to leave headroom for other indexed columns and overhead.
@@ -170,7 +171,7 @@ def _strip_nul(value: str) -> str:
     rclone preallocation on virtual filesystems (e.g. Google Drive File Stream)
     can pad files with \\x00 bytes. See: rclone/rclone#6801
     """
-    return value.replace("\x00", "")
+    return strip_nul_bytes(value)
 
 
 def prepare_search_query(query: SearchQuery) -> PreparedSearchQuery | None:
