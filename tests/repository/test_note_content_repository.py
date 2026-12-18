@@ -163,9 +163,13 @@ async def test_accept_write_strips_nul_bytes(
 ):
     """Postgres text cannot store U+0000, so accept_write must never bind one.
 
-    Covers both the insert path and the compare-and-set update path, and asserts on
-    the stored row rather than on the absence of an exception: SQLite accepts a NUL,
-    so only the stored text proves the strip happened.
+    Runs on both backends. On Postgres the raw value is exactly what asyncpg rejects
+    with ``CharacterNotInRepertoireError`` (basic-memory-cloud#2289), so the Postgres
+    pass is what proves the error path is gone. On SQLite the NUL would be stored
+    happily, so the assertions are on the stored text rather than on the absence of an
+    exception — that is what makes the test load-bearing on both.
+
+    Covers both the insert path and the compare-and-set update path.
     """
     repository = NoteContentRepository(project_id=test_project.id)
 
