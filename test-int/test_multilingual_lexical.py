@@ -1,0 +1,173 @@
+"""Measure lexical recall through the search API. See fixtures/lexical/README.md."""
+
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from httpx import AsyncClient
+from pydantic import BaseModel, TypeAdapter
+
+from basic_memory import db
+from basic_memory.mcp.clients.search import SearchClient
+from basic_memory.models.project import Project
+from basic_memory.repository.script_ngrams import script_run_grams, script_runs
+from basic_memory.schemas.search import SearchResult
+from basic_memory.services.search_service import SearchService
+
+
+class Lesson(BaseModel):
+    title: str
+    body: str
+    query: str
+
+
+class Collection(BaseModel):
+    locale: str
+    lessons: list[Lesson]
+    negative: str
+
+
+@dataclass(frozen=True)
+class Case:
+    locale: str
+    kind: str
+    text: str
+    target: str | None
+
+
+async def index_note(service: SearchService, path: str, title: str, body: str) -> None:
+    async with db.scoped_session(service.session_maker) as session:
+        entity = await service.entity_repository.create(
+            session,
+            {
+                "title": title,
+                "note_type": "note",
+                "content_type": "text/markdown",
+                "permalink": path.removesuffix(".md"),
+                "file_path": path,
+            },
+        )
+    await service.index_entity_data(entity, content=body)
+
+
+async def seed(service: SearchService) -> list[Case]:
+    source = Path(__file__).parent / "fixtures/lexical/lessons.json"
+    collections = TypeAdapter(list[Collection]).validate_json(source.read_bytes())
+    cases: list[Case] = []
+    for group in collections:
+        for number, lesson in enumerate(group.lessons, start=7):
+            path = f"lessons/{group.locale.lower()}/{number}.md"
+            await index_note(service, path, lesson.title, lesson.body)
+            cases.append(Case(group.locale, "title", lesson.title, path))
+            cases.append(Case(group.locale, "query", lesson.query, path))
+        cases.append(Case(group.locale, "negative", group.negative, None))
+    return cases
+
+
+async def search(client: SearchClient, text: str, limit: int) -> list[SearchResult]:
+    response = await client.search(
+        {"text": text, "retrieval_mode": "fts", "entity_types": ["entity"]}, page_size=limit
+    )
+    return response.results
+
+
+def bigrams(text: str) -> set[str]:
+    return {gram for run in script_runs(text) if len(run) > 1 for gram in script_run_grams(run)}
+
+
+async def overlap(client: SearchClient, text: str) -> list[tuple[float, str]]:
+    """Benchmark-only retry. Score the route's returned text without consulting the fixture."""
+    grams = bigrams(text)
+    if not 6 <= len(grams) <= 32 or re.search(r'["*()0-9]|\b(?:AND|OR|NOT)\b', text):
+        return []
+    words = re.findall("[a-z]+", text.casefold())
+    candidates = await search(client, " OR ".join(sorted(grams)), 20)
+    scores: list[tuple[float, str]] = []
+    for hit in candidates:
+        body = f"{hit.title} {hit.content or ''}"
+        if all(word in body.casefold() for word in words):
+            scores.append((len(grams & bigrams(body)) / len(grams), hit.file_path))
+    return sorted(scores, key=lambda pair: pair[0], reverse=True)
+
+
+@pytest.mark.asyncio
+async def test_multilingual_lexical(
+    client: AsyncClient, test_project: Project, search_service: SearchService
+) -> None:
+    cases = await seed(search_service)
+    api = SearchClient(client, test_project.external_id)
+    # Freeze the candidate pool across thresholds. An existing result always wins.
+    floors = (None, 0.9, 0.85, 0.8, 0.7)
+    ranks: dict[float | None, list[int]] = {floor: [] for floor in floors}
+    empty = dict.fromkeys(floors, 0)
+    false_hits: dict[float | None, list[str]] = {floor: [] for floor in floors}
+    print("\nlocale target and rank at baseline / 90% / 85% / 80% / 70% (0 = absent)")
+    for case in cases:
+        paths = [hit.file_path for hit in await search(api, case.text, 5)]
+        if case.kind == "title":
+            assert paths[:1] == [case.target], (case, paths)
+            continue
+
+        scores = [] if paths else await overlap(api, case.text)
+        for floor in floors:
+            results = paths
+            if not paths and floor is not None:
+                results = [path for score, path in scores if score >= floor][:5]
+            if case.target is None:
+                if results:
+                    false_hits[floor].append(case.locale)
+                continue
+            if not results:
+                empty[floor] += 1
+            rank = results.index(case.target) + 1 if case.target in results else 0
+            ranks[floor].append(rank)
+        if case.target:
+            print(case.target, *(ranks[floor][-1] for floor in floors))
+
+    print("mode hit@1 hit@5 MRR@5 wrong-first empty negative hits by locale")
+    for floor in floors:
+        values = ranks[floor]
+        first = values.count(1)
+        found = sum(bool(rank) for rank in values)
+        mrr = sum(1 / rank for rank in values if rank) / len(values)
+        print(
+            "baseline" if floor is None else floor,
+            first,
+            found,
+            round(mrr, 3),
+            len(values) - empty[floor] - first,
+            empty[floor],
+            false_hits[floor],
+        )
+
+    # Allow the production path to improve without freezing today's misses.
+    assert len(ranks[None]) == 36
+    assert ranks[None].count(1) >= 20
+    assert ranks[0.85].count(1) >= 27
+    assert len(false_hits[None]) <= 6
+    assert false_hits[0.85] == false_hits[None]
+
+
+@pytest.mark.asyncio
+async def test_sentence_queries_with_insertions(
+    client: AsyncClient, test_project: Project, search_service: SearchService
+) -> None:
+    # Public queries from #2395 against synthetic notes. Keep these out of the course scores.
+    examples = [
+        ("福祉事業所の記録をAIで管理する仕組み", "福祉事業所の記録をAIで管理する新しい仕組み"),
+        ("大人が生きる力を身につける学び", "大人が生きる力を身につけるための学び"),
+        ("各事業の来年の優先順位", "各事業の来年の重点施策と優先順位"),
+    ]
+    api = SearchClient(client, test_project.external_id)
+    for index, (_, body) in enumerate(examples):
+        await index_note(search_service, f"notes/{index}.md", f"Note {index}", body)
+    await index_note(search_service, "notes/other.md", "Other", examples[0][1].replace("AI", "IT"))
+    for index, (query, _) in enumerate(examples):
+        paths = [hit.file_path for hit in await search(api, query, 5)]
+        print(query, "baseline", paths)
+        if not paths:
+            paths = [path for score, path in await overlap(api, query) if score >= 0.85]
+        assert paths[:1] == [f"notes/{index}.md"]
+        if index == 0:
+            assert "notes/other.md" not in paths
