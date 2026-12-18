@@ -831,13 +831,21 @@ async def prepare_entity_vector_jobs_window(
             # diffed against one shared read snapshot.
             # Why: opening and committing one transaction per entity adds a
             # Neon round-trip and repeated writer setup for the same window.
-            # Outcome: apply the planned mutations in input order and commit
-            # the whole window once; skip-only entities never enter the write.
+            # Outcome: apply the planned mutations in ascending entity order,
+            # lock each entity once in that same order, and commit the whole
+            # window once; skip-only entities never enter the write. A
+            # multi-entity transaction that locks A then B in one task and B
+            # then A in another is a deadlock shape of its own.
+            ordered_plans = sorted(mutation_plans, key=lambda item: item[1].entity_id)
             async with repository._prepare_entity_write_scope():
                 async with db.scoped_session(repository.session_maker) as session:
                     await repository._prepare_vector_session(session)
                     await repository._lock_external_vector_write(session)
-                    plans_to_apply = mutation_plans
+                    await repository._lock_vector_chunk_entities(
+                        session,
+                        [plan.entity_id for _index, plan in ordered_plans],
+                    )
+                    plans_to_apply = ordered_plans
                     if repository._replans_prepare_under_write_lock():
                         # Trigger: entity deletion, or a newer sync of the same entity,
                         # can finish after the shared read snapshot but before this
@@ -877,6 +885,7 @@ async def prepare_entity_vector_jobs_window(
                                 prepared_by_index[index] = replanned
                             else:
                                 plans_to_apply.append((index, replanned))
+                        plans_to_apply.sort(key=lambda item: item[1].entity_id)
 
                     for index, plan in plans_to_apply:
                         prepared_by_index[index] = await apply_entity_vector_prepare_plan(
@@ -1121,6 +1130,8 @@ async def apply_entity_vector_prepare_plan(
     plan: EntityVectorPreparePlan,
 ) -> PreparedEntityVectorSync:
     """Apply one planned entity mutation inside the caller-owned transaction."""
+    # One acquisition covers staging, metadata updates and upserts for this entity.
+    await repository._lock_vector_chunk_entities(session, [plan.entity_id])
     if isinstance(plan, DeleteEntityVectorPreparePlan):
         staged_deletions = await repository._delete_entity_chunks(
             session,

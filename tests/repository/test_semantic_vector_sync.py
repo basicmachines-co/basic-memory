@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from types import SimpleNamespace
-from typing import override, Any
+from typing import override, Any, cast
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -519,7 +519,12 @@ async def test_prepare_single_entity_propagates_window_failure(
 
 @pytest.mark.asyncio
 async def test_prefetched_prepare_handles_empty_chunks_and_stale_rows(monkeypatch) -> None:
-    session = SimpleNamespace(commit=AsyncMock())
+    session = SimpleNamespace(
+        commit=AsyncMock(),
+        connection=AsyncMock(
+            return_value=SimpleNamespace(dialect=SimpleNamespace(name="sqlite")),
+        ),
+    )
 
     @asynccontextmanager
     async def scoped_session(_session_maker):
@@ -719,3 +724,164 @@ def test_finalize_completed_entity_syncs_defers_incomplete_entities(
     )
 
     assert deferred_entity_ids == {1}
+
+
+@pytest.mark.asyncio
+async def test_apply_prepare_plan_locks_the_entity_before_chunk_writes(monkeypatch) -> None:
+    """The per-entity advisory lock is the transaction's first statement."""
+    events: list[str] = []
+
+    async def execute(statement, _params=None):
+        events.append("lock" if "pg_advisory_xact_lock" in str(statement) else "chunk_statement")
+        return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: []))
+
+    session = SimpleNamespace(
+        connection=AsyncMock(
+            return_value=SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),
+        ),
+        execute=execute,
+    )
+    repository = _TestRepository()
+
+    async def stage_stale(*_args, **_kwargs):
+        events.append("stale")
+        return []
+
+    async def upsert_records(*_args, **_kwargs):
+        events.append("upsert")
+        return []
+
+    monkeypatch.setattr(repository, "_delete_stale_chunks", stage_stale)
+    monkeypatch.setattr(repository, "_upsert_scheduled_chunk_records", upsert_records)
+    monkeypatch.setattr(repository, "_timestamp_now_expr", Mock(return_value="CURRENT_TIMESTAMP"))
+
+    plan = semantic_vector_sync.UpsertEntityVectorPreparePlan(
+        entity_id=5,
+        sync_start=0.0,
+        prepare_start=0.0,
+        source_rows_count=1,
+        existing_by_key={},
+        stale_ids=[7],
+        stale_deletions=[
+            semantic_vector_sync.StagedVectorDeletion(
+                row_id=7,
+                chunk_key="entity:old:0",
+                source_hash="old-hash",
+                vector_index="",
+            )
+        ],
+        metadata_updates=[
+            semantic_vector_sync.ChunkMetadataUpdate(row_id=8, source_row_id=1, chunk_index=1)
+        ],
+        scheduled_records=[
+            {
+                "chunk_key": "entity:new:0",
+                "chunk_text": "text",
+                "source_hash": "new-hash",
+                "source_type": "entity",
+                "source_row_id": 1,
+                "chunk_index": 0,
+            }
+        ],
+        entity_fingerprint="fingerprint",
+        embedding_model="model",
+        chunks_total=1,
+        chunks_skipped=0,
+        shard_plan=semantic_vector_sync.EntityVectorShardPlan(
+            scheduled_chunk_keys={"entity:new:0"},
+            pending_jobs_total=1,
+            shard_index=0,
+            shard_count=1,
+            remaining_jobs_after_shard=0,
+            oversized_entity=False,
+            entity_complete=True,
+        ),
+    )
+
+    await semantic_vector_sync.apply_entity_vector_prepare_plan(
+        repository, cast(AsyncSession, session), plan
+    )
+
+    assert events == ["lock", "stale", "chunk_statement", "upsert"]
+
+
+@pytest.mark.asyncio
+async def test_prepare_window_locks_and_applies_plans_in_ascending_entity_order(
+    monkeypatch,
+) -> None:
+    """A window takes entity locks ascending and applies its plans in that same order."""
+    from basic_memory.repository.vector_chunk_locks import entity_vector_chunk_lock_key
+
+    locked_keys: list[int] = []
+    applied_entity_ids: list[int] = []
+
+    async def execute(statement, params=None):
+        assert "pg_advisory_xact_lock" in str(statement)
+        locked_keys.append(int((params or {})["lock_key"]))
+        return SimpleNamespace()
+
+    session = SimpleNamespace(
+        commit=AsyncMock(),
+        connection=AsyncMock(
+            return_value=SimpleNamespace(dialect=SimpleNamespace(name="postgresql")),
+        ),
+        execute=execute,
+    )
+
+    @asynccontextmanager
+    async def scoped_session(_session_maker):
+        yield session
+
+    @asynccontextmanager
+    async def write_scope():
+        yield
+
+    repository = _TestRepository()
+    monkeypatch.setattr(semantic_vector_sync.db, "scoped_session", scoped_session)
+    monkeypatch.setattr(repository, "_prepare_vector_session", AsyncMock())
+    monkeypatch.setattr(repository, "_lock_external_vector_write", AsyncMock())
+    monkeypatch.setattr(repository, "_prepare_entity_write_scope", write_scope)
+    monkeypatch.setattr(repository, "_fetch_prepare_window_source_rows", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        repository, "_fetch_prepare_window_existing_rows", AsyncMock(return_value={})
+    )
+    monkeypatch.setattr(
+        repository,
+        "_fetch_prepare_window_projector_owned_entity_ids",
+        AsyncMock(return_value=set()),
+    )
+
+    def stub_plan(_repository, *, entity_id, **_kwargs):
+        return semantic_vector_sync.DeleteEntityVectorPreparePlan(
+            entity_id=entity_id,
+            sync_start=0.0,
+            prepare_start=0.0,
+            source_rows_count=0,
+            expected_deletions=[],
+        )
+
+    monkeypatch.setattr(semantic_vector_sync, "plan_entity_vector_jobs_prefetched", stub_plan)
+
+    async def apply_plan(_repository, _session, plan):
+        applied_entity_ids.append(plan.entity_id)
+        return _prepared_entity(plan.entity_id)
+
+    monkeypatch.setattr(semantic_vector_sync, "apply_entity_vector_prepare_plan", apply_plan)
+
+    prepared = await semantic_vector_sync.prepare_entity_vector_jobs_window(
+        repository,
+        [9, 3, 5],
+    )
+
+    assert all(isinstance(item, semantic_vector_sync.PreparedEntityVectorSync) for item in prepared)
+    assert [
+        item.entity_id
+        for item in prepared
+        if isinstance(item, semantic_vector_sync.PreparedEntityVectorSync)
+    ] == [9, 3, 5]
+    assert locked_keys == [
+        entity_vector_chunk_lock_key(1, 3),
+        entity_vector_chunk_lock_key(1, 5),
+        entity_vector_chunk_lock_key(1, 9),
+    ]
+    assert applied_entity_ids == [3, 5, 9]

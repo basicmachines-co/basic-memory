@@ -72,6 +72,7 @@ from basic_memory.repository.semantic_vector_sync import (
     StagedVectorDeletion as _StagedVectorDeletion,
     VectorChunkState,
 )
+from basic_memory.repository.vector_chunk_locks import lock_entity_vector_chunks
 from basic_memory.runtime.vector_sync import VectorSyncBatchResult
 from basic_memory.schemas.observations import ObservationQuery
 from basic_memory.schemas.search import (
@@ -681,6 +682,7 @@ class SearchRepositoryBase(ABC):
             lock_external_write = external_vector_index and dialect_name in {"postgresql", "sqlite"}
             if external_vector_index:
                 await self._lock_external_vector_write(session)
+            await self._lock_vector_chunk_entities(session, sorted({job.entity_id for job in jobs}))
             if external_vector_index and dialect_name == "sqlite":
                 # SQLite has no SELECT FOR UPDATE. A conditional no-op write takes
                 # the database write lock before extension I/O, serializing a newer
@@ -872,6 +874,7 @@ class SearchRepositoryBase(ABC):
             "project_id": self.project_id,
             "entity_id": entity_id,
         }
+        await self._lock_vector_chunk_entities(session, [entity_id])
         if expected_deletions is not None:
             if not expected_deletions:
                 return []
@@ -953,6 +956,7 @@ class SearchRepositoryBase(ABC):
         generation_filters = manifest_generation_filters(prepared.staged_deletions)
         async with db.scoped_session(self.session_maker) as session:
             connection = await session.connection()
+            await self._lock_vector_chunk_entities(session, [prepared.entity_id])
             if connection.dialect.name == "sqlite":
                 lock_prefix = "UPDATE search_vector_chunks SET source_hash = source_hash "
                 lock_suffix = " RETURNING id, chunk_key, source_hash, vector_index"
@@ -1285,6 +1289,7 @@ class SearchRepositoryBase(ABC):
         await self._lock_external_vector_write(session)
         if not deleted_entity_ids:
             return
+        await self._lock_vector_chunk_entities(session, deleted_entity_ids)
 
         params = {
             "project_id": self.project_id,
@@ -1350,6 +1355,10 @@ class SearchRepositoryBase(ABC):
         placeholders = ", ".join(f":entity_id_{index}" for index in range(len(deleted_entity_ids)))
         connection = await session.connection()
         if connection.dialect.name == "postgresql":
+            # Constraint: the caller already holds this entity's advisory chunk lock
+            # (`delete_external_entity_vectors`), and a transaction-scoped advisory
+            # lock is not re-entrant across sessions. Taking it here would block
+            # until the caller commits, self-deadlocking the delete.
             async with db.scoped_session(self.session_maker) as marker_session:
                 await marker_session.execute(
                     text(
@@ -1414,6 +1423,37 @@ class SearchRepositoryBase(ABC):
         await self._lock_external_vector_project(
             session,
             dialect_name=connection.dialect.name,
+        )
+
+    async def _lock_vector_chunk_entities(
+        self,
+        session: AsyncSession,
+        entity_ids: Iterable[int],
+    ) -> None:
+        """Serialize chunk-row mutations per entity until this transaction ends.
+
+        Trigger: a transaction is about to mutate `search_vector_chunks` rows for
+        one or more entities.
+        Why: two same-entity transactions otherwise take row locks in inconsistent
+        statement order, and Postgres resolves that cycle by killing one
+        (`deadlock detected`, #2454).
+        Outcome: same-entity chunk writes serialize, and the lock releases at
+        commit with no schema change.
+
+        Ordering rule: the project lock (`_lock_external_vector_write`) first, then
+        entity locks ascending, then chunk statements. Never take this lock in a
+        nested session: it is transaction-scoped and not re-entrant across
+        sessions, so a secondary session would wait for the caller's own commit.
+
+        Project-wide paths (`_delete_project_vector_rows_in_session`,
+        `reconcile_vector_index`, `delete_orphans`) stay unlocked on purpose: they
+        scan a whole project and cannot take thousands of advisory locks. Reindex
+        and project-delete already own the project lock for external adapters.
+        """
+        await lock_entity_vector_chunks(
+            session,
+            project_id=self.project_id,
+            entity_ids=entity_ids,
         )
 
     def _replans_prepare_under_write_lock(self) -> bool:

@@ -217,6 +217,56 @@ newer accepted write still wins the compare-and-swap and the older attempt no-op
 This section is local-SQLite only; PostgreSQL behavior and its lock protocol are
 unchanged.
 
+## Per-Entity Vector Chunk Lock (PostgreSQL)
+
+**Invariant:** at most one transaction mutates the `search_vector_chunks` rows of one
+`(project_id, entity_id)` at a time. The lock is the entity, never the project.
+
+A prepare transaction for one entity touches chunk rows in statement order: it stages stale rows
+`UPDATE ... SET embedding_status = 'pending'`, repairs moved source pointers with a
+`WITH moved ... UPDATE`, then upserts in `chunk_key` order with `INSERT ... ON CONFLICT DO UPDATE`.
+`_finalize_prepared_vector_deletions` locks rows with `SELECT ... FOR UPDATE` and then deletes.
+Two syncs of the same entity stage different chunk sets, so each ends up holding a row the other
+needs; PostgreSQL resolves that cycle by killing one with `deadlock detected` (#2454). A
+multi-entity prepare window that locks entity A then B in one task and B then A in another is the
+same shape at entity granularity.
+
+The fix is one transaction-scoped advisory lock per entity, taken by
+`lock_entity_vector_chunks` in `src/basic_memory/repository/vector_chunk_locks.py`:
+
+- The key is `int.from_bytes(sha256("basic-memory-vector-chunk-v1:<project_id>:<entity_id>")[:8],
+  "big") & 0x7FFF_FFFF_FFFF_FFFF`. A hash collision only serializes two unrelated entities, which
+  is safe; the hashed bigint avoids the `int4` range limits of the two-int
+  `pg_advisory_xact_lock(project_id, entity_id)` form.
+- One `SELECT pg_advisory_xact_lock(:lock_key)` per entity, never per row, so the acquisition
+  order is provably ascending and the statement count stays tiny.
+
+**Mandatory order:** project lock (`_lock_external_vector_write`) → entity advisory locks in
+ascending `entity_id` → chunk statements. Taking the project lock after an entity lock would form
+a new cycle with the canonical NoteContent-before-Entity protocol.
+
+The lock is never re-acquired in a nested session. A transaction-scoped advisory lock is not
+re-entrant across sessions, so a secondary session that takes it while the outer transaction holds
+it waits for that transaction's own commit — a self-deadlock.
+`_delete_external_entity_vectors_locked` writes its durable `pending` marker from a second session
+while the caller holds the entity lock, so the caller (`delete_external_entity_vectors`) takes the
+lock and the marker session must not.
+
+Deliberately unlocked:
+
+- Adapter delete and upsert transactions (`PgVectorIndex.upsert/delete/delete_entity`) take their
+  chunk-row locks in a single leading statement inside their own transaction, so they cannot form a
+  cycle with an entity-locked prepare or flush transaction.
+- Project-wide sweeps — `_delete_project_vector_rows_in_session`, `reconcile_vector_index`,
+  `delete_orphans` — scan a whole project and cannot take thousands of advisory locks. Reindex and
+  project deletion already own the project lock for external adapters, and those paths keep their
+  documented eventually-consistent repair.
+
+SQLite is untouched: one writer at a time already serializes these transactions
+(`_prepare_entity_write_scope`), so `lock_entity_vector_chunks` issues no statement there.
+`test-int/test_vector_chunk_concurrent_sync.py` proves the lock is held across a sync's chunk
+writes, that two syncs of one note finish without a deadlock, and that SQLite issues no lock.
+
 ## Review Checklist
 
 For a concurrency-sensitive persistence change:
@@ -224,6 +274,8 @@ For a concurrency-sensitive persistence change:
 - Name the canonical invariant and the exact row(s) that protect it.
 - Prefer a conditional write with row-count or `RETURNING` evidence.
 - If a lock is necessary, preserve NoteContent-before-Entity order and keep the locked set narrow.
+- Keep the vector chunk order project lock → entity advisory locks ascending → chunk statements, and
+  never take the entity lock in a secondary session while the outer transaction holds it.
 - Do not infer PostgreSQL safety from SQLite.
 - On SQLite, name whether a wait is a transient writer (busy handler) or a pinned read snapshot
   (immediate `SQLITE_BUSY`) before reaching for a retry.
