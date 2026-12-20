@@ -10,7 +10,6 @@ import re
 import unicodedata
 import secrets
 import stat
-import tempfile
 from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 
 import aiofiles
@@ -198,12 +197,21 @@ def _create_atomic_temp_path(target: Path) -> tuple[Path, int | None]:
                 target_mode = stat.S_IMODE(target.stat().st_mode)
             except FileNotFoundError:
                 # Preserve the ordinary creation mode without changing the
-                # process-wide umask. This empty probe lives in a private directory
-                # and never receives content; the content inode starts at 0600.
-                with tempfile.TemporaryDirectory(dir=target.parent) as mode_directory:
-                    mode_probe = Path(mode_directory) / "mode"
-                    mode_probe.touch()
+                # process-wide umask. Probe with an empty file (0o666 masked by
+                # the umask) instead of a TemporaryDirectory: mkdtemp's 0o700
+                # directory mode is rejected on SMB shares, and on Windows that
+                # PermissionError makes mkdtemp retry until TMP_MAX (#2410).
+                mode_probe = target.parent / f".{target.name}.{secrets.token_hex(8)}.mode"
+                descriptor = os.open(
+                    mode_probe,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                    0o666,
+                )
+                os.close(descriptor)
+                try:
                     target_mode = stat.S_IMODE(mode_probe.stat().st_mode)
+                finally:
+                    mode_probe.unlink(missing_ok=True)
         except Exception:
             staging_path.unlink(missing_ok=True)
             raise
