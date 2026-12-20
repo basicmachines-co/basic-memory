@@ -182,7 +182,9 @@ async def write_file_atomic_bytes(path: FilePath, content: bytes) -> None:
 def _create_atomic_temp_path(target: Path) -> tuple[Path, int | None]:
     """Reserve a collision-free staging file beside an atomic-write target."""
     for _attempt in range(10):
-        staging_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
+        # Fixed prefixes: a target-derived name can exceed the 255-byte
+        # component limit for long target names.
+        staging_path = target.parent / f".bm-stage.{secrets.token_hex(8)}.tmp"
         try:
             descriptor = os.open(
                 staging_path,
@@ -201,7 +203,7 @@ def _create_atomic_temp_path(target: Path) -> tuple[Path, int | None]:
                 # the umask) instead of a TemporaryDirectory: mkdtemp's 0o700
                 # directory mode is rejected on SMB shares, and on Windows that
                 # PermissionError makes mkdtemp retry until TMP_MAX (#2410).
-                mode_probe = target.parent / f".{target.name}.{secrets.token_hex(8)}.mode"
+                mode_probe = target.parent / f".bm-mode.{secrets.token_hex(8)}.mode"
                 descriptor = os.open(
                     mode_probe,
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL,

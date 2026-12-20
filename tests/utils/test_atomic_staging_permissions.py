@@ -41,7 +41,7 @@ def test_content_inode_is_private_at_creation(tmp_path: Path, monkeypatch: pytes
         descriptor = real_open(path, flags, mode)
         # Observe the real inode immediately after creation, before chmod can
         # hide an exposure window. No filesystem behavior is replaced.
-        if Path(path).name.startswith(".note.md."):
+        if Path(path).name.startswith(".bm-stage."):
             created_modes.append(stat.S_IMODE(os.fstat(descriptor).st_mode))
         return descriptor
 
@@ -73,5 +73,19 @@ def test_new_target_mode_uses_file_probe_not_mkdtemp(
     try:
         assert target_mode == 0o644
         assert sorted(path.name for path in tmp_path.iterdir()) == [staging.name]
+    finally:
+        staging.unlink()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+@pytest.mark.parametrize("name_length", [233, 252])
+def test_long_target_name_stages_and_probes(tmp_path: Path, name_length: int):
+    # A target-derived staging/probe name would exceed the 255-byte component
+    # limit at these lengths (probe at 233, staging at 235).
+    target = tmp_path / ("a" * name_length)
+    staging, _target_mode = _create_atomic_temp_path(target)
+    try:
+        assert staging.exists()
+        assert len(staging.name.encode()) <= 255
     finally:
         staging.unlink()
