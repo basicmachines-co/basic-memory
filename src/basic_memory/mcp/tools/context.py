@@ -264,6 +264,15 @@ async def bm_context(
             description="Most related results to return; 0 returns none.",
         ),
     ] = 10,
+    relation_types: Annotated[
+        list[str] | None,
+        Field(
+            description=(
+                "Limit traversal to edges whose relation_type is in this list "
+                "(e.g. ['blocked_by', 'depends_on']). Omit or pass null to follow all edges."
+            )
+        ),
+    ] = None,
     compact: Annotated[
         bool, Field(description="Omit note bodies and observations; keep the graph shape.")
     ] = False,
@@ -326,6 +335,7 @@ async def bm_context(
             page=page,
             page_size=page_size,
             max_related=max_related,
+            relation_types=relation_types,
             # Compact discovery never shows observations, so the server skips loading
             # them, which is the costly part of shaping the graph (#1571).
             include_observations=not compact,
@@ -347,6 +357,7 @@ async def bm_context(
                 "since": since if not all_time else None,
                 "all_time": all_time or None,
                 "max_related": max_related,
+                "relation_types": relation_types or None,
                 "compact": compact or None,
                 "include_summaries": include_summaries or None,
                 "output_format": output_format,

@@ -53,6 +53,7 @@ class MemoryClient:
         page: int = 1,
         page_size: int = DEFAULT_CONTEXT_PAGE_SIZE,
         max_related: int = DEFAULT_CONTEXT_RELATED_RESULTS,
+        relation_types: Optional[list[str]] = None,
         include_observations: bool = True,
         include_summaries: bool = False,
     ) -> GraphContext:
@@ -65,6 +66,8 @@ class MemoryClient:
             page: Page number (1-indexed)
             page_size: Primary results per page
             max_related: Maximum total related items across the page
+            relation_types: Limit traversal to edges whose relation_type is in this list.
+                None follows all relation types.
             include_observations: Ask the server to load entity observations;
                 False skips that query for graph-shape discovery
             include_summaries: Ask the server to add each note's author-written
@@ -89,6 +92,8 @@ class MemoryClient:
         }
         if timeframe:
             params["timeframe"] = timeframe
+        if relation_types:
+            params["relation_types"] = relation_types
 
         with debug_span(
             "mcp.client.memory.build_context",

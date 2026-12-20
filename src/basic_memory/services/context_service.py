@@ -235,6 +235,7 @@ class ContextService:
         limit=10,
         offset=0,
         max_related: int = 10,
+        relation_types: Optional[List[str]] = None,
         include_observations: bool = True,
         exclude_projector_owned: bool = False,
     ) -> ContextResult:
@@ -353,7 +354,11 @@ class ContextService:
                 phase="find_related",
             ):
                 traversal = await self.find_related_and_pending(
-                    type_id_pairs, max_depth=depth, since=since, max_results=max_related
+                    type_id_pairs,
+                    max_depth=depth,
+                    since=since,
+                    max_results=max_related,
+                    relation_types=relation_types,
                 )
             related = traversal.results
             logger.debug(f"Found {len(related)} related results")
@@ -454,6 +459,7 @@ class ContextService:
         max_depth: int = 1,
         since: Optional[datetime] = None,
         max_results: int = 10,
+        relation_types: Optional[List[str]] = None,
     ) -> RelatedTraversal:
         """Find items connected through relations, and whether an incoming link is unwired.
 
@@ -513,6 +519,20 @@ class ContextService:
             relation_date_filter = ""
             timeframe_condition = ""
 
+        # Trigger: caller supplied a relation_types allowlist.
+        # Why: returning all edge types when only one is needed inflates the response
+        #   and forces client-side filtering, increasing token usage for LLM callers.
+        # Outcome: the SQL JOIN on the relation table gains a WHERE IN clause so only
+        #   matching edges (and the entities they reach) are traversed.
+        if relation_types:
+            # Bind each type as a named parameter to avoid SQL injection.
+            type_placeholders = ", ".join(f":rt_{i}" for i in range(len(relation_types)))
+            for i, rt in enumerate(relation_types):
+                params[f"rt_{i}"] = rt
+            relation_type_filter = f"AND r.relation_type IN ({type_placeholders})"
+        else:
+            relation_type_filter = ""
+
         # Trigger: build_context starts from a project-scoped search result.
         # Why: the seed entity must belong to the requested project, but an
         # explicit relation edge may point at another project.
@@ -545,6 +565,7 @@ class ContextService:
                 relation_date_filter,
                 relation_project_filter,
                 timeframe_condition,
+                relation_type_filter,
             )
         else:
             # SQLite needs VALUES clause for exclusion (not needed for Postgres)
@@ -558,6 +579,7 @@ class ContextService:
                 relation_project_filter,
                 timeframe_condition,
                 values,
+                relation_type_filter,
             )
 
         result = await self.search_repository.execute_query(query, params=params)
@@ -613,6 +635,7 @@ class ContextService:
         relation_date_filter: str,
         relation_project_filter: str,
         timeframe_condition: str,
+        relation_type_filter: str = "",
     ):
         """Build Postgres-specific CTE query using LATERAL joins."""
         return text(f"""
@@ -711,6 +734,7 @@ class ContextService:
                 eg.type = 'entity' AND
                 (r.from_id = eg.id OR r.to_id = eg.id) AND
                 r.project_id = eg.project_id
+                {relation_type_filter}
             )
             JOIN entity e_from ON (
                 r.from_id = e_from.id
@@ -822,6 +846,7 @@ class ContextService:
         relation_project_filter: str,
         timeframe_condition: str,
         values: str,
+        relation_type_filter: str = "",
     ):
         """Build SQLite-specific CTE query using multiple UNION ALL branches."""
         return text(f"""
@@ -880,6 +905,7 @@ class ContextService:
                 eg.type = 'entity' AND
                 (r.from_id = eg.id OR r.to_id = eg.id) AND
                 r.project_id = eg.project_id
+                {relation_type_filter}
             )
             JOIN entity e_from ON (
                 r.from_id = e_from.id

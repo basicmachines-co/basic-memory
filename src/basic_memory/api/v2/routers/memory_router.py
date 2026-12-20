@@ -164,6 +164,7 @@ async def get_memory_context(
         ge=0,
         le=MAX_CONTEXT_RELATED_RESULTS,
     ),
+    relation_types: Annotated[list[str] | None, Query()] = None,
     include_observations: bool = Query(True),
     include_summaries: bool = Query(False),
 ) -> GraphContext:
@@ -183,6 +184,8 @@ async def get_memory_context(
         page: Page number for pagination
         page_size: Number of primary items per page
         max_related: Maximum total related entities to include
+        relation_types: Limit traversal to edges whose relation_type is in this list.
+            None follows all relation types.
         include_observations: Load each entity's observations. Graph-shape callers
             (compact discovery) pass False so the observation query never runs.
         include_summaries: Add each note's author-written frontmatter `summary` when it
@@ -217,6 +220,7 @@ async def get_memory_context(
                     limit=limit,
                     offset=offset,
                     max_related=max_related,
+                    relation_types=relation_types,
                     include_observations=include_observations,
                 )
             except AmbiguousIdentifierError as exc:
