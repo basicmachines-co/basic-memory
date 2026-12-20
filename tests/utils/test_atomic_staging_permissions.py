@@ -2,6 +2,7 @@
 
 import os
 import stat
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -52,3 +53,25 @@ def test_content_inode_is_private_at_creation(tmp_path: Path, monkeypatch: pytes
         os.umask(previous_umask)
     staging.unlink()
     assert created_modes == [0o600]
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
+def test_new_target_mode_uses_file_probe_not_mkdtemp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    target = tmp_path / "note.md"
+
+    def reject_mkdtemp(*args: object, **kwargs: object) -> None:
+        # SMB shares reject mkdtemp's 0o700 directory mode with WinError 5 (#2410).
+        raise PermissionError(5, "Access is denied")
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", reject_mkdtemp)
+    previous_umask = os.umask(0o022)
+    try:
+        staging, target_mode = _create_atomic_temp_path(target)
+    finally:
+        os.umask(previous_umask)
+    try:
+        assert target_mode == 0o644
+        assert sorted(path.name for path in tmp_path.iterdir()) == [staging.name]
+    finally:
+        staging.unlink()
