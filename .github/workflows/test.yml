@@ -165,6 +165,7 @@ jobs:
           tests/index/test_local_wiki_projection.py::test_local_wiki_keeps_user_reserved_name_note_identity_when_skipped
           tests/services/test_note_target_writability.py::test_read_only_file_is_refused_on_windows
           tests/test_update_versions.py::test_scope_core_dry_run_writes_nothing
+          tests/utils/test_atomic_staging_permissions.py::test_new_target_mode_uses_file_probe_not_mkdtemp
           -q --no-cov --junitxml=windows-platform.xml
       - name: Upload test results
         if: always()

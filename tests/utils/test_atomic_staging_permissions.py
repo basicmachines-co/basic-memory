@@ -54,10 +54,11 @@ def test_content_inode_is_private_at_creation(tmp_path: Path, monkeypatch: pytes
     staging.unlink()
     assert created_modes == [0o600]
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
 def test_new_target_mode_uses_file_probe_not_mkdtemp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    # Runs on Windows too: no TemporaryDirectory for a new target and no probe
+    # file may be left behind (#2410).
     target = tmp_path / "note.md"
 
     def reject_mkdtemp(*args: object, **kwargs: object) -> None:
@@ -71,8 +72,12 @@ def test_new_target_mode_uses_file_probe_not_mkdtemp(
     finally:
         os.umask(previous_umask)
     try:
-        assert target_mode == 0o644
         assert sorted(path.name for path in tmp_path.iterdir()) == [staging.name]
+        if os.name == "nt":
+            # Windows already creates new files as 0o666, so the probe is skipped.
+            assert target_mode is None
+        else:
+            assert target_mode == 0o644
     finally:
         staging.unlink()
 
