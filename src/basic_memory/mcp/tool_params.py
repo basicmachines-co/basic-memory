@@ -25,8 +25,8 @@ NoteIdentifier = Annotated[
     Field(
         min_length=1,
         # `file_path` is the spelling Claude Code's built-in Read/Write/Edit tools use;
-        # accepting it keeps a model's habit from turning into a validation error.
-        validation_alias=AliasChoices("identifier", "file_path"),
+        # `path` is what ChatGPT and other MCP clients frequently send to `bm_read`.
+        validation_alias=AliasChoices("identifier", "file_path", "path"),
         description=(
             "The note or file: a file path ('notes/plan.md'), permalink, memory:// URL, "
             "exact title, or external id."
@@ -37,8 +37,8 @@ NoteIdentifier = Annotated[
 DirectoryPath = Annotated[
     str,
     Field(
-        # `dir_name` from older callers, and the word models most often reach for.
-        validation_alias=AliasChoices("path", "dir_name", "folder"),
+        # `dir_name` from older callers, and `folder`/`directory` that models reach for.
+        validation_alias=AliasChoices("path", "dir_name", "folder", "directory"),
         description=(
             "A directory in the project, e.g. 'specs' or 'specs/active'. '/' is the "
             "project root. A leading folder is always a folder, even when it matches "
