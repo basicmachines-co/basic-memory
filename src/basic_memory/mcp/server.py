@@ -22,7 +22,6 @@ from basic_memory.mcp.container import McpContainer, installed_container as inst
 from basic_memory.mcp.empty_results import EmptyListResultMiddleware
 from basic_memory.mcp.error_results import ToolErrorResultMiddleware
 from basic_memory.mcp.missing_project import MissingProjectMiddleware
-from basic_memory.mcp.observation_categories import NON_ASSERTION_GUIDANCE
 from basic_memory.read_cache import ReadCacheUnavailable
 from basic_memory.read_cache.redis import RedisReadCache
 from basic_memory.read_cache.lifecycle import open_redis_read_cache
@@ -233,41 +232,35 @@ async def lifespan(app: FastMCP):
 
 
 # A newly-connected model only sees the server `instructions` for free; everything else
-# (the manual, tool descriptions) requires it to choose to fetch.
-# The framing is save-and-tell: connecting a memory service already says the user wants
-# notes saved, so the model saves what is worth keeping and says in one line what it saved
-# and how to undo it. A user who says "ask me first" gets an approval step on every save.
-# Cloud appends its own link rule to this constant, so it is the one source of
-# instructions for every client.
+# (the manual, tool descriptions) requires it to choose to fetch. Keep these concise and
+# tool-scoped: how to route between tools, project/path rules, and output formats.
 BASIC_MEMORY_INSTRUCTIONS = (
     "Basic Memory is the user's memory across chats: Markdown notes that the user and "
     "their AI assistants both read and write.\n\n"
-    "When the user starts on a topic, look for related notes with bm_search or "
-    'bm_recent(project="...") before answering from memory. '
-    "No recent activity does not prove a project is empty. When something worth keeping "
-    "comes up, such as a decision, a plan, or a fact about the user's work, save it with "
-    "bm_write and tell the user in one line what you saved and how to undo it. Leave out "
-    "sensitive details. If the user asks you to ask first, ask before every save.\n\n"
+    "When the user asks about their notes, projects, or prior work, search with bm_search "
+    'or check bm_recent(project="...") before answering from memory. '
+    "No recent activity does not prove a project is empty. Save or edit notes with "
+    "bm_write and bm_edit when the user asks or confirms, and state in one line what was "
+    "saved.\n\n"
     "Use bm_list for one folder, bm_find for recursive names or frontmatter inventories, "
-    "bm_search for ranked retrieval or matching lines, and bm_read for note and file content. "
+    "bm_search for ranked retrieval or matching lines, bm_observations for structured "
+    'facts and decisions filtered by category (e.g. categories=["decision"]), tag, or '
+    "time range, and bm_read for note and file content. "
     "bm_read supports bounded lines, sections, and token budgets. Follow relations with "
     "bm_context. Read before editing with bm_edit; use the returned checksum to guard changes. "
     "bm_write creates notes and explicitly overwrites them; bm_edit never creates missing notes. "
     "Use returned paths for subsequent reads and writes.\n\n"
-    f"{NON_ASSERTION_GUIDANCE}\n\n"
     "bm_project_list() discovers projects, grouped by workspace. Pass a project name, "
     "workspace/project, or external UUID through the required project parameter on note, "
-    "folder, context and schema calls. When you supply project, give the path within that "
-    "project; do not prepend the project name or ID — a leading folder is always a folder. "
-    "Without project, a leading segment that names a project you can address selects it. "
-    "Search requires project, projects, or all_projects=true. "
+    "folder, context, observation, and schema calls. When you supply project, give the "
+    "path within that project; do not prepend the project name or ID — a leading folder "
+    "is always a folder. Without project, a leading segment that names a project you can "
+    "address selects it. Search requires project, projects, or all_projects=true. "
     "Calls do not remember a previous project selection.\n\n"
     "The installed tool schemas are authoritative. Most tools default to text; bm_context "
     'defaults to JSON. Use output_format="json" when consuming structured fields. Failures '
     "are tool errors, not empty successful results. Follow pagination and continuation fields. "
-    'Call bm_man(page="bm-search(3)") for details, or read memory://man for the manual index. '
-    "With a web or fetch tool, fetch "
-    "https://docs.basicmemory.com/llms.txt first, then only the relevant linked /raw/...md page."
+    'Call bm_man(page="bm-search(3)") for details, or read memory://man for the manual index.'
 )
 
 

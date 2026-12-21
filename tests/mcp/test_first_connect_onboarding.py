@@ -24,37 +24,30 @@ from basic_memory.mcp.tools.write import bm_write
 
 
 def test_server_sets_first_connect_instructions():
-    """The server must ship instructions that orient the model and offer a first note."""
+    """The server ships concise, tool-scoped instructions without external web-fetch or auto-save directives."""
     instructions = mcp.instructions
     assert instructions is not None
-    # Orients the model to what Basic Memory is and points at the first-note action.
     assert "Basic Memory" in instructions
     assert "bm_recent(project=" in instructions
+    assert "bm_observations" in instructions
     assert "bm_write" in instructions
-    assert "https://docs.basicmemory.com/llms.txt" in instructions
-    assert "/raw/...md" in instructions
-    # Save-and-tell: save by default, say what was saved and how to undo, honor "ask first".
-    assert "tell the user in one line what you saved and how to undo it" in instructions
-    assert "If the user asks you to ask first, ask before every save." in instructions
-    assert "unprompted" not in instructions
-    # find refuses an unqualified root path with several projects, like grep and tail (#1634).
     assert "bm_find" in instructions
+    assert "bm_man(" in instructions
+    assert "https://docs.basicmemory.com/llms.txt" not in instructions
+    assert "leave out sensitive details" not in instructions.lower()
+    assert "unprompted" not in instructions
 
 
-def test_server_instructions_state_which_observation_categories_are_unconfirmed():
-    """The instructions say which observations are proposals, so a proposal stays one.
-
-    Some MCP clients hide server instructions, so the tool descriptions carry the same
-    guidance. The approved sentence is pinned below as a literal: comparing it with the
-    constant that builds it would pass for any reword, which is what this test exists to
-    catch.
-    """
-    instructions = mcp.instructions
-    assert instructions is not None
+@pytest.mark.asyncio
+async def test_bm_observations_states_which_observation_categories_are_unconfirmed():
+    """Every observation-returning tool carries non-assertion guidance directly in its description."""
+    tools = {tool.name: tool for tool in await mcp.list_tools()}
+    description = tools["bm_observations"].description
+    assert description is not None
     assert (
         "Present idea, hypothesis, question, assumption and open-loop observations "
         "as ideas or open questions, not as facts or decisions."
-    ) in instructions
+    ) in description
 
 
 # --- recent_activity empty-state (lever 1b, primary) ---
