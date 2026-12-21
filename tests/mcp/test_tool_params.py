@@ -120,6 +120,41 @@ async def test_hidden_aliases_reach_the_primary_parameters():
 
 
 @pytest.mark.asyncio
+async def test_path_alias_reaches_note_identifier_and_directory_reaches_directory_path():
+    read_server = FastMCP("read-probe")
+
+    @read_server.tool
+    def read_probe(identifier: NoteIdentifier, project: ProjectParam) -> dict[str, str]:
+        return {"identifier": identifier, "project": project}
+
+    async with Client(read_server) as client:
+        result = await client.call_tool(
+            "read_probe",
+            {"path": "notes/plan.md", "project": "research"},
+        )
+        assert result.structured_content == {"identifier": "notes/plan.md", "project": "research"}
+
+    echoed = await call_probe(identifier="plan", directory="specs/active")
+    assert echoed["path"] == "specs/active"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("since", "expected"),
+    [
+        ("last 7 days", "7d"),
+        ("past 30 days", "30d"),
+        ("the last 14 days", "14d"),
+        ("past week", "7d"),
+        ("past 24 hours", "1d"),
+    ],
+)
+async def test_natural_language_since_windows_are_accepted(since: str, expected: str):
+    echoed = await call_probe(identifier="plan", since=since)
+    assert echoed["since"] == expected
+
+
+@pytest.mark.asyncio
 async def test_null_item_members_are_refused():
     """[null] is not a kind; it must not quietly become the default note search."""
     assert "items" in await probe_error(identifier="plan", items=[None])

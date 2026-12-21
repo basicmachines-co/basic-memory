@@ -85,6 +85,24 @@ def normalize_note_type(note_type: str) -> str:
     return to_snake_case(note_type)
 
 
+# Normalize natural-language windows like "last 7 days" or "past week" that
+# models commonly send but dateparser rejects without "ago".
+_RELATIVE_WINDOW_RE = re.compile(
+    r"^(?:the\s+)?(?:last|past)\s+(\d+)\s+(hours?|days?|weeks?|months?|years?)$",
+    re.IGNORECASE,
+)
+_PAST_UNIT_RE = re.compile(r"^(?:the\s+)?past\s+(day|week|month|year)$", re.IGNORECASE)
+
+
+def _normalize_timeframe_phrase(timeframe: str) -> str:
+    stripped = timeframe.strip()
+    if match := _RELATIVE_WINDOW_RE.match(stripped):
+        return f"{match.group(1)} {match.group(2)} ago"
+    if match := _PAST_UNIT_RE.match(stripped):
+        return f"last {match.group(1)}"
+    return stripped
+
+
 def parse_timeframe(timeframe: str) -> datetime:
     """Parse timeframe with special handling for 'today' and other natural language expressions.
 
@@ -107,7 +125,8 @@ def parse_timeframe(timeframe: str) -> datetime:
     # start, but timeframe parsing only happens per request (#886).
     from dateparser import parse
 
-    if timeframe.lower() == "today":
+    normalized = _normalize_timeframe_phrase(timeframe)
+    if normalized.lower() == "today":
         # For "today", return 1 day ago to ensure we capture recent activity across timezones
         # This handles the case where client and server are in different timezones
         now = datetime.now()
@@ -115,7 +134,7 @@ def parse_timeframe(timeframe: str) -> datetime:
         return one_day_ago.astimezone()
     else:
         # Use dateparser for other formats
-        parsed = parse(timeframe)
+        parsed = parse(normalized)
         if not parsed:
             raise ValueError(f"Could not parse timeframe: {timeframe}")
 
