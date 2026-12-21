@@ -7,6 +7,7 @@ from pydantic import Field, ValidationError
 
 from basic_memory.mcp.clients.search import SearchClient
 from basic_memory.mcp.note_targets import open_project_target, resolve_note
+from basic_memory.mcp.observation_categories import NON_ASSERTION_GUIDANCE
 from basic_memory.mcp.refusals import refusal
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.tool_params import OutputFormat, ProjectParam
@@ -24,7 +25,8 @@ from basic_memory.schemas.observations import ObservationMode, ObservationPage, 
         "for when a decision applies. Authored time and recorded time filter independently. "
         "Undated observations do not match authored time filters. Inferred dates use the note creation time. "
         "For context, pass entity_external_id from text or JSON as identifier to bm_read in the same project. "
-        "Pass next_cursor as cursor with the same filters for more."
+        "Pass next_cursor as cursor with the same filters for more. "
+        f"{NON_ASSERTION_GUIDANCE}"
     ),
     annotations={
         "title": "List observations",
