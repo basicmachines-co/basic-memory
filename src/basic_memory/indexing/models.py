@@ -195,6 +195,8 @@ class IndexedEntity:
     resolve_relations: bool = True
     # False when a guarded writer intentionally skipped publication for this file.
     refresh_search: bool = True
+    # Only new rows inserted without observations need seeding if publication defers.
+    needs_observation_seed: bool = False
 
 
 @dataclass(frozen=True, slots=True)

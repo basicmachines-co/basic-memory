@@ -734,18 +734,26 @@ class EntityService(BaseService[EntityModel]):
     ) -> EntityModel:
         """Update markdown entity fields and mark its derived state incomplete.
 
-        A caller that passes ``existing_entity`` owns the row and transaction: the
-        entity is updated in place without a second locking read.
+        Batch indexing already loaded the row in this transaction. File-first
+        edits can pass a detached snapshot, whose changes would never flush.
         """
         logger.debug(f"Updating markdown entity fields: {file_path}")
 
         async with db.scoped_session(self.session_maker, session) as active_session:
-            if existing_entity is not None:
-                db_entity = existing_entity
-            else:
+            if existing_entity is None:
                 db_entity = await self.repository.get_by_file_path(
                     active_session,
                     file_path.as_posix(),
+                    load_relations=False,
+                    lock_for_update=True,
+                )
+            elif existing_entity in active_session:
+                db_entity = existing_entity
+            else:
+                # A rename can change the destination path before the row is updated.
+                db_entity = await self.repository.get_by_id(
+                    active_session,
+                    existing_entity.id,
                     load_relations=False,
                     lock_for_update=True,
                 )

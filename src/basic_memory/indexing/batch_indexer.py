@@ -141,12 +141,14 @@ class _PreparedEntity:
     relations: tuple[IndexedRelation, ...] = ()
     resolve_relations: bool = True
     refresh_search: bool = True
+    needs_observation_seed: bool = False
 
 
 @dataclass(slots=True)
 class _PersistedMarkdownFile:
     prepared: _PreparedMarkdownFile
     entity: Entity
+    needs_observation_seed: bool
 
 
 class BatchIndexer:
@@ -242,7 +244,9 @@ class BatchIndexer:
         markdown_upserts, markdown_errors = await self._run_bounded(
             [path for path in markdown_paths if path not in error_by_path],
             limit=max_concurrent,
-            worker=lambda path: self._upsert_markdown_file(prepared_markdown[path]),
+            worker=lambda path: self._upsert_markdown_file(
+                prepared_markdown[path], defer_observations=not index_search
+            ),
         )
         error_by_path.update(markdown_errors)
         prepared_entities.update(markdown_upserts)
@@ -602,9 +606,15 @@ class BatchIndexer:
 
     # --- Persistence ---
 
-    async def _upsert_markdown_file(self, prepared: _PreparedMarkdownFile) -> _PreparedEntity:
-        persisted = await self._persist_markdown_file(prepared)
-        return await self._build_prepared_entity(persisted.prepared, persisted.entity)
+    async def _upsert_markdown_file(
+        self, prepared: _PreparedMarkdownFile, *, defer_observations: bool
+    ) -> _PreparedEntity:
+        persisted = await self._persist_markdown_file(
+            prepared, defer_observations=defer_observations
+        )
+        result = await self._build_prepared_entity(persisted.prepared, persisted.entity)
+        result.needs_observation_seed = persisted.needs_observation_seed
+        return result
 
     async def _upsert_regular_file(self, file: IndexInputFile) -> _PreparedEntity:
         checksum = await self._resolve_checksum(file)
@@ -1045,7 +1055,7 @@ class BatchIndexer:
         deferred_by_path = {
             indexed.path: indexed
             for indexed in indexed_entities
-            if indexed.markdown_content is not None
+            if indexed.needs_observation_seed
             and indexed.observations
             and indexed.entity_id not in claimed_entity_ids
         }
@@ -1159,6 +1169,7 @@ class BatchIndexer:
             relations=prepared.relations,
             resolve_relations=prepared.resolve_relations,
             refresh_search=prepared.refresh_search,
+            needs_observation_seed=prepared.needs_observation_seed,
         )
 
     # --- Search refresh ---
@@ -1202,12 +1213,14 @@ class BatchIndexer:
         prepared: _PreparedMarkdownFile,
         *,
         is_new: bool | None = None,
+        defer_observations: bool = False,
     ) -> _PersistedMarkdownFile:
         async with db.scoped_session(self.session_maker) as session:
             existing = await self.entity_repository.get_by_file_path(
                 session,
                 prepared.file.path,
                 load_relations=False,
+                lock_for_update=True,
             )
             if is_new is None:
                 is_new = existing is None
@@ -1233,7 +1246,7 @@ class BatchIndexer:
                     session=session,
                     reload=False,
                     metadata_updates=metadata_updates,
-                    include_observations=False,
+                    include_observations=not defer_observations,
                 )
             else:
                 entity = await self.entity_service.update_markdown_entity_fields(
@@ -1254,7 +1267,11 @@ class BatchIndexer:
                 )
                 self._apply_entity_metadata_updates(entity, reconciled_metadata)
                 await session.flush()
-            return _PersistedMarkdownFile(prepared=reconciled, entity=entity)
+            return _PersistedMarkdownFile(
+                prepared=reconciled,
+                entity=entity,
+                needs_observation_seed=is_new and defer_observations,
+            )
 
     async def _reconcile_persisted_permalink(
         self,

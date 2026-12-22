@@ -1,6 +1,6 @@
 """Regression coverage for bounded relation-search refresh cleanup."""
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from sqlalchemy.dialects import postgresql
@@ -54,7 +54,9 @@ async def test_generation_refresh_completion_batches_delete_parameters(monkeypat
         2,
     )
     session = AsyncMock(spec=AsyncSession)
-    session.scalar.return_value = 1
+    result = Mock()
+    result.scalars.return_value.all.side_effect = [[10, 11], [12, 13], [14]]
+    session.execute.return_value = result
     repository = RelationRepository(project_id=7)
 
     is_current = await repository.complete_search_refresh_for_generation(
@@ -66,4 +68,5 @@ async def test_generation_refresh_completion_batches_delete_parameters(monkeypat
 
     assert is_current is True
     assert _expanded_refresh_id_batches(session) == [(10, 11), (12, 13), (14,)]
+    session.scalar.assert_not_awaited()
     session.add.assert_not_called()

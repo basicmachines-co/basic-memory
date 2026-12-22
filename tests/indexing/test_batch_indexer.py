@@ -2291,3 +2291,53 @@ async def test_forgotten_index_checksum_makes_scans_read_the_file_again(
     # A row without a checksum is incomplete, so the planner reads the file again.
     assert scan.unchanged_files == []
     assert scan.new_files == [path]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer", [False, True])
+async def test_index_seeds_observations_only_on_creation(
+    defer: bool,
+    app_config,
+    entity_service,
+    entity_repository,
+    relation_repository,
+    search_service,
+    file_service,
+    project_config,
+):
+    """Both standalone and deferred batches seed new notes exactly once."""
+    path = "notes/standalone.md"
+    await _create_file(project_config.home / path, "# Standalone\n\n- [fact] Keep this fact\n")
+    indexer = _make_batch_indexer(
+        app_config,
+        entity_service,
+        entity_repository,
+        relation_repository,
+        search_service,
+        file_service,
+    )
+    result = await indexer.index_files(
+        {path: await _load_input(file_service, path)}, max_concurrent=1, index_search=not defer
+    )
+    assert not result.errors
+    if defer:
+        assert not await indexer.store_deferred_observations(
+            result.indexed, claimed_entity_ids=set(), max_concurrent=1
+        )
+    async with db.scoped_session(search_service.session_maker) as session:
+        entity = await entity_repository.get_by_file_path(session, path)
+        assert entity is not None
+        assert [item.content for item in entity.observations] == ["Keep this fact"]
+
+    # A second pass without a generation claim must not append the same facts.
+    retry = await indexer.index_files(
+        {path: await _load_input(file_service, path)}, max_concurrent=1, index_search=False
+    )
+    assert not retry.errors
+    assert not await indexer.store_deferred_observations(
+        retry.indexed, claimed_entity_ids=set(), max_concurrent=1
+    )
+    async with db.scoped_session(search_service.session_maker) as session:
+        entity = await entity_repository.get_by_file_path(session, path)
+        assert entity is not None
+        assert [item.content for item in entity.observations] == ["Keep this fact"]
