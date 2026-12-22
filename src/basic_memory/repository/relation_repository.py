@@ -670,7 +670,32 @@ class RelationRepository(Repository[Relation]):
         # Outcome: delete stale and unpublished rows in one guarded statement. Two
         #          publishers of one generation parse the same bytes, so they agree.
         stale_predicates = [Relation.generation < generation]
-        if published_identities:
+        # Each identity binds two parameters. For large publications compare
+        # identities in Python and delete only bounded batches of stale IDs.
+        if len(published_identities) > RELATION_GENERATION_WRITE_STATEMENT_SIZE:
+            rows = await session.execute(
+                select(Relation.id, Relation.relation_type, Relation.to_name).where(
+                    Relation.project_id == self.project_id,
+                    Relation.from_id == entity_id,
+                    Relation.generation == generation,
+                )
+            )
+            unpublished_ids = (
+                row.id
+                for row in rows
+                if (row.relation_type, row.to_name) not in published_identities
+            )
+            for ids in batched(unpublished_ids, RELATION_GENERATION_WRITE_STATEMENT_SIZE):
+                await session.execute(
+                    delete(Relation).where(
+                        Relation.id.in_(ids),
+                        Relation.generation == generation,
+                        current_relation_generation_predicate(
+                            project_id=self.project_id, entity_id=entity_id, generation=generation
+                        ),
+                    )
+                )
+        elif published_identities:
             stale_predicates.append(
                 and_(
                     Relation.generation == generation,
