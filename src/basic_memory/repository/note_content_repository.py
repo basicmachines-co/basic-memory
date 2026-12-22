@@ -118,6 +118,14 @@ class NoteContentRepository(Repository[NoteContent]):
         note_content.external_id = entity.external_id
         note_content.file_path = Path(entity.file_path).as_posix()
 
+    @staticmethod
+    def _identity_matches(note_content: NoteContent, entity: Entity) -> bool:
+        return (
+            note_content.project_id == entity.project_id
+            and note_content.external_id == entity.external_id
+            and note_content.file_path == Path(entity.file_path).as_posix()
+        )
+
     async def _align_identity_fields(
         self, session: AsyncSession, note_content: NoteContent
     ) -> None:
@@ -387,6 +395,17 @@ class NoteContentRepository(Repository[NoteContent]):
             # and every subsequent write refreshes the copy. Serializing here
             # would trade a self-healing drift for a deadlock class.
             entity = await self._load_entity_identity(session, entity_id)
+            # An unchanged replay already holds the exact version and values the
+            # conditional UPDATE would write; skip both the write and its refresh.
+            if (
+                note_content.db_version == expected_db_version
+                and self._identity_matches(note_content, entity)
+                and all(
+                    getattr(note_content, field_name) == value
+                    for field_name, value in updates.items()
+                )
+            ):
+                return note_content
             result = cast(
                 CursorResult[Any],
                 await session.execute(
@@ -409,7 +428,14 @@ class NoteContentRepository(Repository[NoteContent]):
             await session.refresh(note_content)
             return note_content
 
-        await self._align_identity_fields(session, note_content)
+        entity = await self._load_entity_identity(session, note_content.entity_id)
+        identity_changed = not self._identity_matches(note_content, entity)
+        fields_changed = any(
+            getattr(note_content, field_name) != value for field_name, value in updates.items()
+        )
+        if not identity_changed and not fields_changed:
+            return note_content
+        self._apply_identity(note_content, entity)
         for field_name, value in updates.items():
             setattr(note_content, field_name, value)
 

@@ -350,6 +350,7 @@ class _UnreachableTemporalStore:
         entity_id: int,
         generation: int,
         assertions: Sequence[AcceptedTemporalAssertion],
+        generation_checked: bool = False,
     ) -> TemporalGenerationWriteResult:  # pragma: no cover - reaching this is the failure
         raise AssertionError("misaligned observation ids must be caught before publication")
 

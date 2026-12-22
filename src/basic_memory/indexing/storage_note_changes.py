@@ -23,13 +23,14 @@ from __future__ import annotations
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import Protocol, runtime_checkable
 
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
-from basic_memory.models import AcceptedProjectNoteChange, Entity, NoteContent, Project
+from basic_memory.models import AcceptedProjectNoteChange, Entity, NoteContent
 from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.runtime.project_partition import (
     ACCEPTED_STORAGE_CHANGE_SOURCE,
@@ -62,6 +63,39 @@ class StorageNoteIdentity:
     # The note's accepted revision, or None for a file with no note_content row.
     db_version: RuntimeNoteContentVersion | None
     db_checksum: RuntimeNoteContentChecksum | None
+
+
+@runtime_checkable
+class StorageNoteEntityIdentity(Protocol):
+    """Entity columns a reconciler can hand over instead of re-reading them."""
+
+    id: int
+    external_id: object
+    permalink: object
+    title: str
+    note_type: object
+    file_path: str
+    content_type: object
+
+
+def storage_note_identity_for_entity(
+    entity: StorageNoteEntityIdentity,
+    *,
+    db_version: int | None,
+    db_checksum: str | None,
+) -> StorageNoteIdentity:
+    """Build the journal identity from an entity row the reconciler already holds."""
+    return StorageNoteIdentity(
+        entity_id=int(entity.id),
+        note_external_id=str(entity.external_id),
+        permalink=str(entity.permalink) if entity.permalink is not None else None,
+        title=str(entity.title),
+        note_type=str(entity.note_type),
+        file_path=str(entity.file_path),
+        content_type=str(entity.content_type),
+        db_version=db_version,
+        db_checksum=db_checksum,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,10 +214,11 @@ async def record_storage_note_changes(
         return ()
 
     repository = project_repository or ProjectRepository()
-    project_external_id = (
-        await session.execute(select(Project.external_id).where(Project.id == project_id))
-    ).scalar_one()
-    head = await repository.advance_partition_position_by(session, project_id, len(journaled))
+    project_external_id, head = await repository.claim_partition_positions(
+        session,
+        project_id,
+        len(journaled),
+    )
     first_position = head - len(journaled) + 1
     accepted_at = datetime.now(tz=UTC)
     rows = tuple(
@@ -292,6 +327,7 @@ class StorageNoteChangeJournal:
         project_id: ProjectId,
         entity_id: RuntimeEntityId,
         first_version: bool,
+        note: StorageNoteIdentity | None = None,
     ) -> RuntimeAcceptedProjectNoteChange | None:
         """Write the journal row for the note_content version this transaction just accepted.
 
@@ -300,17 +336,19 @@ class StorageNoteChangeJournal:
         the note: a note_content row that was lost and rebuilt records ``updated``, so
         one note never has two live ``created`` rows. Every later version records
         ``updated``. The row carries the db_version and db_checksum now in note_content.
+        ``note`` carries values the reconciler already read, skipping the identity query.
         """
-        notes = await load_storage_note_identities(
-            session,
-            project_id=project_id,
-            entity_ids=(entity_id,),
-        )
-        note = notes.get(entity_id)
         if note is None:
-            raise RuntimeError(
-                f"Storage-accepted note_content has no entity row for entity_id={entity_id}"
+            notes = await load_storage_note_identities(
+                session,
+                project_id=project_id,
+                entity_ids=(entity_id,),
             )
+            note = notes.get(entity_id)
+            if note is None:
+                raise RuntimeError(
+                    f"Storage-accepted note_content has no entity row for entity_id={entity_id}"
+                )
         operation = RuntimeProjectNoteOperation.updated
         if first_version and not await _note_is_in_journal(
             session,

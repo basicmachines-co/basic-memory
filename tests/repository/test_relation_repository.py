@@ -866,7 +866,9 @@ async def test_empty_relation_generation_cleanup_removes_the_older_set(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("extra_targets", [0, 16_384])
 async def test_same_generation_republish_removes_relations_it_no_longer_writes(
+    extra_targets: int,
     relation_repository: RelationRepository,
     source_entity: Entity,
     test_project: Project,
@@ -908,7 +910,9 @@ async def test_same_generation_republish_removes_relations_it_no_longer_writes(
             session,
             entity_id=source_entity.id,
             generation=3,
-            published_identities=frozenset({("links_to", "Kept Target")}),
+            # Two binds per identity would exceed asyncpg's 32,767 argument limit.
+            published_identities=frozenset({("links_to", "Kept Target")})
+            | frozenset(("links_to", f"Other {i}") for i in range(extra_targets)),
         )
 
     assert cleanup.generation_is_current

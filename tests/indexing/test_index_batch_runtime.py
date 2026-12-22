@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -94,6 +94,9 @@ class RecordingBatchIndexer:
     metadata_update_max_concurrent: int | None = None
     published_generation_by_entity_id: dict[int, int] | None = None
     publish_max_concurrent: int | None = None
+    index_search: bool | None = None
+    refreshed_unpublished_paths: list[str] | None = None
+    deferred_observation_paths: list[str] | None = None
 
     async def index_files(
         self,
@@ -102,12 +105,37 @@ class RecordingBatchIndexer:
         max_concurrent: int,
         parse_max_concurrent: int | None = None,
         metadata_update_max_concurrent: int | None = None,
+        index_search: bool = True,
     ) -> IndexingBatchResult:
         self.calls.append(dict(files))
         self.max_concurrent = max_concurrent
         self.parse_max_concurrent = parse_max_concurrent
         self.metadata_update_max_concurrent = metadata_update_max_concurrent
+        self.index_search = index_search
         return self.result
+
+    async def refresh_unpublished_search(
+        self,
+        indexed_entities: list[IndexedEntity],
+        *,
+        max_concurrent: int,
+    ) -> tuple[dict[str, IndexedEntity], dict[str, str]]:
+        self.refreshed_unpublished_paths = [indexed.path for indexed in indexed_entities]
+        return {}, {}
+
+    async def store_deferred_observations(
+        self,
+        indexed_entities: list[IndexedEntity],
+        *,
+        claimed_entity_ids: Collection[int],
+        max_concurrent: int,
+    ) -> dict[str, str]:
+        self.deferred_observation_paths = [
+            indexed.path
+            for indexed in indexed_entities
+            if indexed.entity_id not in claimed_entity_ids
+        ]
+        return {}
 
     async def publish_relation_generations(
         self,

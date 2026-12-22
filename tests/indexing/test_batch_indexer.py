@@ -11,7 +11,7 @@ import os
 import re
 from pathlib import Path
 from textwrap import dedent
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from sqlalchemy import event, text
@@ -664,6 +664,117 @@ async def test_batch_indexer_resolves_relations_and_refreshes_search(
             "WHERE entity_id = :entity_id AND type = 'relation' AND to_id IS NOT NULL"
         ),
         {"entity_id": source.id},
+    )
+    assert relation_rows.scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_index_files_can_defer_search_to_the_batch_runtime(
+    app_config,
+    entity_service,
+    entity_repository,
+    relation_repository,
+    search_service,
+    file_service,
+    project_config,
+):
+    source_path = "notes/source.md"
+    await _create_file(project_config.home / source_path, "# Source\n\nBody.\n")
+    files = {source_path: await _load_input(file_service, source_path)}
+    batch_indexer = _make_batch_indexer(
+        app_config,
+        entity_service,
+        entity_repository,
+        relation_repository,
+        search_service,
+        file_service,
+    )
+    search_refresh = AsyncMock(wraps=search_service.index_entity_data)
+
+    with patch.object(search_service, "index_entity_data", new=search_refresh):
+        result = await batch_indexer.index_files(
+            files,
+            max_concurrent=1,
+            index_search=False,
+        )
+
+    search_refresh.assert_not_awaited()
+    assert [indexed.path for indexed in result.indexed] == [source_path]
+    assert result.indexed[0].refresh_search is True
+    assert result.search_indexed == 1
+
+
+@pytest.mark.asyncio
+async def test_relation_publication_projects_search_once_and_retires_pending_markers(
+    app_config,
+    entity_service,
+    entity_repository,
+    relation_repository,
+    search_service,
+    search_repository,
+    file_service,
+    project_config,
+):
+    source_path = "notes/source.md"
+    target_path = "notes/target.md"
+    await _create_file(
+        project_config.home / source_path,
+        "---\ntitle: Source\n---\n# Source\n\n- depends_on [[Target]]\n",
+    )
+    await _create_file(
+        project_config.home / target_path,
+        "---\ntitle: Target\n---\n# Target\n",
+    )
+    files = {
+        source_path: await _load_input(file_service, source_path),
+        target_path: await _load_input(file_service, target_path),
+    }
+    batch_indexer = _make_batch_indexer(
+        app_config,
+        entity_service,
+        entity_repository,
+        relation_repository,
+        search_service,
+        file_service,
+    )
+    result = await batch_indexer.index_files(
+        files,
+        max_concurrent=2,
+        index_search=False,
+    )
+    search_refresh = AsyncMock(wraps=search_service.index_entity_data)
+    with patch.object(search_service, "index_entity_data", new=search_refresh):
+        publication = await _claim_and_publish_relations(
+            batch_indexer,
+            result,
+            entity_repository=entity_repository,
+            relation_repository=relation_repository,
+            session_maker=search_service.session_maker,
+            max_concurrent=2,
+        )
+
+    # One projection per published markdown note; resolution's pending marker is
+    # retired by the generation-guarded refresh instead of a second refresh pass.
+    assert search_refresh.await_count == 2
+    assert publication.refreshed_entity_ids == frozenset(
+        indexed.entity_id for indexed in result.indexed
+    )
+    async with db.scoped_session(search_service.session_maker) as session:
+        source = await entity_repository.get_by_file_path(session, source_path)
+        target = await entity_repository.get_by_file_path(session, target_path)
+        assert source is not None and target is not None
+        source_id, target_id = source.id, target.id
+        pending_markers = await relation_repository.list_pending_search_refreshes(
+            session,
+            entity_ids=[source_id],
+        )
+    assert len(pending_markers) == 0
+    relation_rows = await search_repository.execute_query(
+        text(
+            "SELECT COUNT(*) FROM search_index "
+            "WHERE entity_id = :entity_id AND type = 'relation' AND to_id = :to_id"
+        ),
+        {"entity_id": source_id, "to_id": target_id},
     )
     assert relation_rows.scalar_one() == 1
 
@@ -2180,3 +2291,53 @@ async def test_forgotten_index_checksum_makes_scans_read_the_file_again(
     # A row without a checksum is incomplete, so the planner reads the file again.
     assert scan.unchanged_files == []
     assert scan.new_files == [path]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defer", [False, True])
+async def test_index_seeds_observations_only_on_creation(
+    defer: bool,
+    app_config,
+    entity_service,
+    entity_repository,
+    relation_repository,
+    search_service,
+    file_service,
+    project_config,
+):
+    """Both standalone and deferred batches seed new notes exactly once."""
+    path = "notes/standalone.md"
+    await _create_file(project_config.home / path, "# Standalone\n\n- [fact] Keep this fact\n")
+    indexer = _make_batch_indexer(
+        app_config,
+        entity_service,
+        entity_repository,
+        relation_repository,
+        search_service,
+        file_service,
+    )
+    result = await indexer.index_files(
+        {path: await _load_input(file_service, path)}, max_concurrent=1, index_search=not defer
+    )
+    assert not result.errors
+    if defer:
+        assert not await indexer.store_deferred_observations(
+            result.indexed, claimed_entity_ids=set(), max_concurrent=1
+        )
+    async with db.scoped_session(search_service.session_maker) as session:
+        entity = await entity_repository.get_by_file_path(session, path)
+        assert entity is not None
+        assert [item.content for item in entity.observations] == ["Keep this fact"]
+
+    # A second pass without a generation claim must not append the same facts.
+    retry = await indexer.index_files(
+        {path: await _load_input(file_service, path)}, max_concurrent=1, index_search=False
+    )
+    assert not retry.errors
+    assert not await indexer.store_deferred_observations(
+        retry.indexed, claimed_entity_ids=set(), max_concurrent=1
+    )
+    async with db.scoped_session(search_service.session_maker) as session:
+        entity = await entity_repository.get_by_file_path(session, path)
+        assert entity is not None
+        assert [item.content for item in entity.observations] == ["Keep this fact"]

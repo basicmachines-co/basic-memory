@@ -117,6 +117,7 @@ class TemporalGenerationStore(Protocol):
         entity_id: int,
         generation: int,
         assertions: Sequence[AcceptedTemporalAssertion],
+        generation_checked: bool = False,
     ) -> TemporalGenerationWriteResult: ...
 
 
@@ -164,8 +165,13 @@ class RelationGenerationPublisher:
         relations: Sequence[IndexedRelation],
         observations: Sequence[IndexedObservation] = (),
         sections: Sequence[IndexedSection] = (),
+        include_detached_note_ids: bool = True,
     ) -> RelationPublishOutcome:
-        """Publish one generation and report the other notes it detached links from."""
+        """Publish one generation and report the other notes it detached links from.
+
+        Batch publication discards the detached-note report, so it skips reading
+        the pre-write target notes.
+        """
         relations_by_identity: dict[tuple[str, str], IndexedRelation] = {}
         for relation in relations:
             if relation.target_id is not None and relation.target_id != entity_id:
@@ -195,11 +201,13 @@ class RelationGenerationPublisher:
 
         # Read before writing: the upsert below clears every target this source's
         # links resolve to, so afterwards there is no record of which notes they were.
-        async with db.scoped_session(self.session_maker) as session:
-            detached_note_ids = await self.relation_repository.resolved_target_note_ids(
-                session,
-                entity_id=entity_id,
-            )
+        detached_note_ids = frozenset()
+        if include_detached_note_ids:
+            async with db.scoped_session(self.session_maker) as session:
+                detached_note_ids = await self.relation_repository.resolved_target_note_ids(
+                    session,
+                    entity_id=entity_id,
+                )
         generation_is_current = await self._publish_relations(
             entity_id=entity_id,
             generation=generation,
@@ -336,6 +344,8 @@ class RelationGenerationPublisher:
                     observations,
                     observation_result.observation_ids,
                 ),
+                # The observations replacement just fenced this transaction on the generation.
+                generation_checked=True,
             )
         return temporal_result.generation_is_current
 

@@ -168,6 +168,7 @@ class RecordingTemporalGenerationStore:
         entity_id: int,
         generation: int,
         assertions: Sequence[AcceptedTemporalAssertion],
+        generation_checked: bool = False,
     ) -> TemporalGenerationWriteResult:
         assert session is not None
         self.events.append("temporal")

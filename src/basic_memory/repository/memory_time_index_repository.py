@@ -122,21 +122,27 @@ class MemoryTimeIndexRepository(Repository[MemoryTimeIndex]):
         entity_id: int,
         generation: int,
         assertions: Sequence[AcceptedTemporalAssertion],
+        generation_checked: bool = False,
     ) -> TemporalGenerationWriteResult:
-        """Replace temporal rows only while the accepted content generation is current."""
-        # This helper is a shared note_content fence despite its historical relation name.
-        current_generation = await session.scalar(
-            current_relation_generation_statement(
-                project_id=self.project_id,
-                entity_id=entity_id,
-                generation=generation,
+        """Replace temporal rows only while the accepted content generation is current.
+
+        ``generation_checked`` lets a caller that already fenced this transaction on
+        the same note_content generation skip the repeated read.
+        """
+        if not generation_checked:
+            # This helper is a shared note_content fence despite its historical relation name.
+            current_generation = await session.scalar(
+                current_relation_generation_statement(
+                    project_id=self.project_id,
+                    entity_id=entity_id,
+                    generation=generation,
+                )
             )
-        )
-        # Trigger: a newer accepted note generation won before this transaction acquired the row.
-        # Why: replacing here would publish valid time the current markdown no longer asserts.
-        # Outcome: leave every existing row untouched and let the current writer publish.
-        if current_generation is None:
-            return TemporalGenerationWriteResult(generation_is_current=False)
+            # Trigger: a newer accepted note generation won before this transaction acquired the row.
+            # Why: replacing here would publish valid time the current markdown no longer asserts.
+            # Outcome: leave every existing row untouched and let the current writer publish.
+            if current_generation is None:
+                return TemporalGenerationWriteResult(generation_is_current=False)
 
         await self.delete_by_fields(session, entity_id=entity_id)
         rows = [

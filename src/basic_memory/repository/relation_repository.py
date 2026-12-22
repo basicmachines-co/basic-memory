@@ -2,6 +2,7 @@
 
 from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import datetime
 from itertools import batched
 from typing import override, Sequence, List, Optional
 
@@ -13,6 +14,7 @@ from sqlalchemy import (
     case,
     delete,
     exists,
+    insert,
     literal,
     or_,
     select,
@@ -503,19 +505,24 @@ class RelationRepository(Repository[Relation]):
         if current_generation is None:
             return RelationGenerationWriteResult(generation_is_current=False)
 
-        marker_pending = await session.scalar(
-            select(
-                exists().where(
-                    RelationSearchRefresh.project_id == self.project_id,
-                    RelationSearchRefresh.entity_id == entity_id,
-                    RelationSearchRefresh.publication_generation == generation,
-                )
+        # Add the marker only when this generation has none pending yet, in one statement.
+        await session.execute(
+            insert(RelationSearchRefresh).from_select(
+                ["project_id", "entity_id", "publication_generation", "created_at"],
+                select(
+                    literal(self.project_id),
+                    literal(entity_id),
+                    literal(generation),
+                    literal(datetime.now().astimezone()),
+                ).where(
+                    ~exists().where(
+                        RelationSearchRefresh.project_id == self.project_id,
+                        RelationSearchRefresh.entity_id == entity_id,
+                        RelationSearchRefresh.publication_generation == generation,
+                    )
+                ),
             )
         )
-        if not marker_pending:
-            self.record_pending_relation_publication(
-                session, entity_id=entity_id, generation=generation
-            )
         return RelationGenerationWriteResult(generation_is_current=True)
 
     def record_pending_relation_publication(
@@ -654,11 +661,56 @@ class RelationRepository(Repository[Relation]):
         if current_generation is None:
             return RelationGenerationWriteResult(generation_is_current=False)
 
+        # Trigger: a row is older than this generation, or carries this generation but
+        # this publication did not write it.
+        # Why: a full reindex of unchanged bytes republishes under the same generation.
+        #      When the parser changed in between (an inline-code `[[link]]` is no longer
+        #      a link), the dropped relation keeps the current generation, so a
+        #      generation-only delete never matches it and no later pass would (#1741).
+        # Outcome: delete stale and unpublished rows in one guarded statement. Two
+        #          publishers of one generation parse the same bytes, so they agree.
+        stale_predicates = [Relation.generation < generation]
+        # Each identity binds two parameters. For large publications compare
+        # identities in Python and delete only bounded batches of stale IDs.
+        if len(published_identities) > RELATION_GENERATION_WRITE_STATEMENT_SIZE:
+            rows = await session.execute(
+                select(Relation.id, Relation.relation_type, Relation.to_name).where(
+                    Relation.project_id == self.project_id,
+                    Relation.from_id == entity_id,
+                    Relation.generation == generation,
+                )
+            )
+            unpublished_ids = (
+                row.id
+                for row in rows
+                if (row.relation_type, row.to_name) not in published_identities
+            )
+            for ids in batched(unpublished_ids, RELATION_GENERATION_WRITE_STATEMENT_SIZE):
+                await session.execute(
+                    delete(Relation).where(
+                        Relation.id.in_(ids),
+                        Relation.generation == generation,
+                        current_relation_generation_predicate(
+                            project_id=self.project_id, entity_id=entity_id, generation=generation
+                        ),
+                    )
+                )
+        elif published_identities:
+            stale_predicates.append(
+                and_(
+                    Relation.generation == generation,
+                    tuple_(Relation.relation_type, Relation.to_name).not_in(
+                        sorted(published_identities)
+                    ),
+                )
+            )
+        else:
+            stale_predicates.append(Relation.generation == generation)
         await session.execute(
             delete(Relation).where(
                 Relation.project_id == self.project_id,
                 Relation.from_id == entity_id,
-                Relation.generation < generation,
+                or_(*stale_predicates),
                 current_relation_generation_predicate(
                     project_id=self.project_id,
                     entity_id=entity_id,
@@ -666,37 +718,6 @@ class RelationRepository(Repository[Relation]):
                 ),
             )
         )
-
-        # Trigger: a row carries this generation but this publication did not write it.
-        # Why: a full reindex of unchanged bytes republishes under the same generation.
-        #      When the parser changed in between (an inline-code `[[link]]` is no longer
-        #      a link), the dropped relation keeps the current generation, so the delete
-        #      above never matches it and no later pass at this generation would (#1741).
-        # Outcome: delete same-generation rows the publication no longer produces. Two
-        #          publishers of one generation parse the same bytes, so they agree.
-        same_generation_rows = await session.execute(
-            select(Relation.id, Relation.relation_type, Relation.to_name).where(
-                Relation.project_id == self.project_id,
-                Relation.from_id == entity_id,
-                Relation.generation == generation,
-            )
-        )
-        unpublished_ids = [
-            row.id
-            for row in same_generation_rows
-            if (row.relation_type, row.to_name) not in published_identities
-        ]
-        for id_chunk in batched(unpublished_ids, RELATION_GENERATION_WRITE_STATEMENT_SIZE):
-            await session.execute(
-                delete(Relation).where(
-                    Relation.id.in_(id_chunk),
-                    current_relation_generation_predicate(
-                        project_id=self.project_id,
-                        entity_id=entity_id,
-                        generation=generation,
-                    ),
-                )
-            )
 
         # Successful cleanup converts every retry for this or an older generation
         # into search-refresh work in the same transaction. A newer generation's
@@ -897,18 +918,32 @@ class RelationRepository(Repository[Relation]):
             entity_id=entity_id,
             generation=generation,
         )
+        retired_markers = 0
         for refresh_id_batch in batched(
             refresh_ids,
             RELATION_SEARCH_REFRESH_DELETE_STATEMENT_SIZE,
         ):
-            await session.execute(
-                delete(RelationSearchRefresh).where(
-                    RelationSearchRefresh.project_id == self.project_id,
-                    RelationSearchRefresh.id.in_(refresh_id_batch),
-                    generation_is_current,
+            retired_ids = (
+                (
+                    await session.execute(
+                        delete(RelationSearchRefresh)
+                        .where(
+                            RelationSearchRefresh.project_id == self.project_id,
+                            RelationSearchRefresh.id.in_(refresh_id_batch),
+                            generation_is_current,
+                        )
+                        .returning(RelationSearchRefresh.id)
+                    )
                 )
+                .scalars()
+                .all()
             )
+            retired_markers += len(retired_ids)
 
+        # Retiring an observed marker proves the generation was current when the
+        # guarded delete ran; a stale generation retires nothing.
+        if retired_markers:
+            return True
         is_current = bool(await session.scalar(select(generation_is_current)))
         if not is_current:
             session.add(
