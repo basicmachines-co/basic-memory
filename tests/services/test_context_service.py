@@ -1031,6 +1031,71 @@ async def test_build_context_ignores_links_no_pass_could_drain(
     assert foreign.metadata.relations_pending is False
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("link_text", "names_plan"),
+    [
+        pytest.param("{permalink}|Fixture Plan", True, id="permalink"),
+        pytest.param("{file_path}|the plan", True, id="file-path"),
+        pytest.param("Fixture Plan | the plan", True, id="title-with-spaces"),
+        # Only the part before the bar names a note.
+        pytest.param("No Such Note|Fixture Plan", False, id="alias-is-not-a-target"),
+        # Two notes share this title, so no pass can resolve the link.
+        pytest.param("Shared Title|{permalink}", False, id="ambiguous-title"),
+    ],
+)
+async def test_build_context_reports_aliased_incoming_links_as_pending(
+    context_service,
+    entity_service,
+    relation_repository,
+    search_service,
+    session_maker,
+    link_text: str,
+    names_plan: bool,
+):
+    """A link's display text does not hide that the link is still unresolved.
+
+    ``[[target|text]]`` is stored whole, and generated Wiki index pages write every
+    link that way, so notes listed by an index read as settled while the index's
+    links were unresolved.
+    """
+    from basic_memory.repository.relation_repository import AcceptedRelationWrite
+    from basic_memory.schemas.base import Entity as EntitySchema
+
+    async def write(title: str, directory: str) -> Entity:
+        entity, _ = await entity_service.create_or_update_entity(
+            EntitySchema(title=title, note_type="note", directory=directory, content=f"# {title}\n")
+        )
+        await search_service.index_entity(entity)
+        return entity
+
+    plan = await write("Fixture Plan", "plans")
+    shared = await write("Shared Title", "coffee")
+    await write("Shared Title", "archive")
+    index = await write("Index", "wiki")
+    await _set_note_content_generation(session_maker, source_entity=index, generation=1)
+    async with db.scoped_session(session_maker) as session:
+        await relation_repository.upsert_relation_generation(
+            session,
+            entity_id=index.id,
+            generation=1,
+            relations=[
+                AcceptedRelationWrite(
+                    "links_to",
+                    link_text.format(permalink=plan.permalink, file_path=plan.file_path),
+                    None,
+                )
+            ],
+        )
+
+    for note, pending in ((plan, names_plan), (shared, False)):
+        context = await context_service.build_context(
+            memory_url.validate_strings(f"memory://{note.permalink}"), depth=1
+        )
+        assert context.metadata.primary_count == 1
+        assert context.metadata.relations_pending is pending
+
+
 async def _set_note_content_generation(
     session_maker,
     *,

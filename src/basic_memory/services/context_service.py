@@ -75,7 +75,7 @@ class RelatedTraversal:
 # Outcome: one predicate, spelled out from RelationRepository's
 #   current_relation_generation_predicate plus LEGACY_RELATION_GENERATION, that
 #   both backends and both query builders share. `s` is a seed note and `r` an
-#   unresolved relation row.
+#   unresolved relation row whose `to_name` has its display text removed.
 PENDING_INCOMING_LINK_PREDICATE = """
     (
         r.to_name = s.permalink
@@ -778,7 +778,9 @@ class ContextService:
             -- Why: probing by project alone walks every relation in the project on
             --   every context read (#4614); the target index is the narrow set.
             -- Outcome: the probe visits unresolved rows, not the project's graph.
-            SELECT r.to_name, r.from_id, r.generation
+            -- `[[target|text]]` is stored whole; as in normalize_link_text, only the
+            -- part before the first bar names a note.
+            SELECT TRIM(SPLIT_PART(r.to_name, '|', 1)) AS to_name, r.from_id, r.generation
             FROM relation r
             WHERE r.project_id = :project_id AND r.to_id IS NULL
         ),
@@ -966,7 +968,13 @@ class ContextService:
             -- Why: probing by project alone walks every relation in the project on
             --   every context read (#4614); ix_relation_to_id is the narrow set.
             -- Outcome: the probe visits unresolved rows, not the project's graph.
-            SELECT r.to_name, r.from_id, r.generation
+            -- `[[target|text]]` is stored whole; as in normalize_link_text, only the
+            -- part before the first bar names a note. The appended bar covers links
+            -- without display text.
+            SELECT
+                TRIM(SUBSTR(r.to_name, 1, INSTR(r.to_name || '|', '|') - 1)) AS to_name,
+                r.from_id,
+                r.generation
             FROM relation r INDEXED BY ix_relation_to_id
             WHERE r.project_id = :project_id AND r.to_id IS NULL
         ),
