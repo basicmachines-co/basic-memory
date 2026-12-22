@@ -93,6 +93,34 @@ class ObservationRepository(Repository[Observation]):
         result = await self.execute_query(session, query)
         return result.scalars().all()
 
+    async def insert_deferred_observations(
+        self,
+        session: AsyncSession,
+        entity_id: int,
+        observations: Sequence[AcceptedObservationWrite],
+    ) -> None:
+        """Seed observations for a note whose generation publication did not run.
+
+        Mirrors the rows ``create_entity_from_markdown`` used to insert before
+        publication: no source hash, no temporal projection yet.
+        """
+        if not observations:
+            return
+        session.add_all(
+            [
+                Observation(
+                    project_id=self.project_id,
+                    entity_id=entity_id,
+                    content=strip_nul_bytes(observation.content),
+                    category=observation.stored_category,
+                    context=observation.context,
+                    tags=observation.tags,
+                )
+                for observation in observations
+            ]
+        )
+        await session.flush()
+
     async def find_by_context(self, session: AsyncSession, context: str) -> Sequence[Observation]:
         """Find observations with a specific context."""
         query = self.select().filter(Observation.context == context)

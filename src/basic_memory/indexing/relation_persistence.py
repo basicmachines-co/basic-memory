@@ -117,6 +117,7 @@ class TemporalGenerationStore(Protocol):
         entity_id: int,
         generation: int,
         assertions: Sequence[AcceptedTemporalAssertion],
+        generation_checked: bool = False,
     ) -> TemporalGenerationWriteResult: ...
 
 
@@ -343,6 +344,8 @@ class RelationGenerationPublisher:
                     observations,
                     observation_result.observation_ids,
                 ),
+                # The observations replacement just fenced this transaction on the generation.
+                generation_checked=True,
             )
         return temporal_result.generation_is_current
 

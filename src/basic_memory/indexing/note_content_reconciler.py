@@ -33,7 +33,12 @@ from basic_memory.indexing.note_content_reconciliation import (
     bootstrap_note_content_plan,
     plan_existing_note_content_reconciliation,
 )
-from basic_memory.indexing.storage_note_changes import StorageNoteChangeJournal
+from basic_memory.indexing.storage_note_changes import (
+    StorageNoteChangeJournal,
+    StorageNoteEntityIdentity,
+    StorageNoteIdentity,
+    storage_note_identity_for_entity,
+)
 from basic_memory.models import Entity, NoteContent
 from basic_memory.repository import NoteContentRepository
 from basic_memory.repository.note_content_repository import AcceptedNoteContentVersions
@@ -110,6 +115,7 @@ class NoteContentChangeJournal(Protocol):
         project_id: ProjectId,
         entity_id: RuntimeEntityId,
         first_version: bool,
+        note: StorageNoteIdentity | None = None,
     ) -> RuntimeAcceptedProjectNoteChange | None:
         """Write the journal row for the version this transaction just accepted."""
 
@@ -593,12 +599,30 @@ class NoteContentReconciler:
                 else:
                     # Journal only once the insert has succeeded, so the
                     # IntegrityError rollback above never leaves a claimed position.
-                    await self._change_journal.record_storage_note_version(
-                        session,
-                        project_id=locked_entity.project_id,
-                        entity_id=entity.id,
-                        first_version=True,
+                    note = (
+                        storage_note_identity_for_entity(
+                            entity,
+                            db_version=bootstrap.db_version,
+                            db_checksum=bootstrap.db_checksum,
+                        )
+                        if isinstance(entity, StorageNoteEntityIdentity)
+                        else None
                     )
+                    if note is None:
+                        await self._change_journal.record_storage_note_version(
+                            session,
+                            project_id=locked_entity.project_id,
+                            entity_id=entity.id,
+                            first_version=True,
+                        )
+                    else:
+                        await self._change_journal.record_storage_note_version(
+                            session,
+                            project_id=locked_entity.project_id,
+                            entity_id=entity.id,
+                            first_version=True,
+                            note=note,
+                        )
                     return NoteContentReconciliationResult.current(bootstrap.db_version)
 
             # The plan is computed from the row read above; guard the write on
@@ -717,12 +741,30 @@ class NoteContentReconciler:
                 # Journal last: the version-guarded write above already holds this
                 # note's note_content row, which every journal writer locks before
                 # the project row.
-                await self._change_journal.record_storage_note_version(
-                    session,
-                    project_id=note_content.project_id,
-                    entity_id=entity.id,
-                    first_version=False,
+                note = (
+                    storage_note_identity_for_entity(
+                        entity,
+                        db_version=applied_promotion_record.new_db_version,
+                        db_checksum=observed.checksum,
+                    )
+                    if isinstance(entity, StorageNoteEntityIdentity)
+                    else None
                 )
+                if note is None:
+                    await self._change_journal.record_storage_note_version(
+                        session,
+                        project_id=note_content.project_id,
+                        entity_id=entity.id,
+                        first_version=False,
+                    )
+                else:
+                    await self._change_journal.record_storage_note_version(
+                        session,
+                        project_id=note_content.project_id,
+                        entity_id=entity.id,
+                        first_version=False,
+                        note=note,
+                    )
 
             if isinstance(plan, NoteContentFileObserved):
                 # The observed bytes describe an older materialized file while DB content is

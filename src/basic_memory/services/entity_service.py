@@ -1,6 +1,6 @@
 """Service for managing entities in the database."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Optional, Sequence, Tuple, Union
@@ -683,6 +683,8 @@ class EntityService(BaseService[EntityModel]):
         session: AsyncSession | None = None,
         *,
         reload: bool = True,
+        metadata_updates: Mapping[str, Any] | None = None,
+        include_observations: bool = True,
     ) -> EntityModel:
         """Create entity and observations only.
 
@@ -697,6 +699,8 @@ class EntityService(BaseService[EntityModel]):
         model = entity_model_from_markdown(
             file_path, markdown, project_id=self.repository.project_id
         )
+        if not include_observations:
+            model.observations = []
 
         # Mark as incomplete because we still need to add relations
         model.checksum = None
@@ -706,6 +710,10 @@ class EntityService(BaseService[EntityModel]):
         if user_id is not None:
             model.created_by = user_id
             model.last_updated_by = user_id
+
+        if metadata_updates is not None:
+            for field_name, value in metadata_updates.items():
+                setattr(model, field_name, value)
 
         async with db.scoped_session(self.session_maker, session) as active_session:
             # Use UPSERT to handle conflicts cleanly
@@ -722,18 +730,18 @@ class EntityService(BaseService[EntityModel]):
         *,
         existing_entity: EntityModel | None = None,
         session: AsyncSession | None = None,
+        flush: bool = True,
     ) -> EntityModel:
-        """Update markdown entity fields and mark its derived state incomplete."""
+        """Update markdown entity fields and mark its derived state incomplete.
+
+        A caller that passes ``existing_entity`` owns the row and transaction: the
+        entity is updated in place without a second locking read.
+        """
         logger.debug(f"Updating markdown entity fields: {file_path}")
 
         async with db.scoped_session(self.session_maker, session) as active_session:
             if existing_entity is not None:
-                db_entity = await self.repository.get_by_id(
-                    active_session,
-                    existing_entity.id,
-                    load_relations=False,
-                    lock_for_update=True,
-                )
+                db_entity = existing_entity
             else:
                 db_entity = await self.repository.get_by_file_path(
                     active_session,
@@ -756,7 +764,8 @@ class EntityService(BaseService[EntityModel]):
             if user_id is not None:
                 db_entity.last_updated_by = user_id
 
-            await active_session.flush()
+            if flush:
+                await active_session.flush()
             return db_entity
 
     def _apply_markdown_entity_fields(

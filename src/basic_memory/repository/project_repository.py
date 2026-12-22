@@ -266,6 +266,27 @@ class ProjectRepository(Repository[Project]):
             raise RuntimeError(f"Project partition is missing for project_id={project_id}")
         return int(position)
 
+    async def claim_partition_positions(
+        self,
+        session: AsyncSession,
+        project_id: int,
+        count: int,
+    ) -> tuple[str, int]:
+        """Atomically claim positions and return the project external id with the head."""
+        if count < 1:
+            raise ValueError(f"Partition position claim count must be positive, got {count}")
+        statement = (
+            update(Project)
+            .where(Project.id == project_id)
+            .values(partition_position=Project.partition_position + count)
+            .returning(Project.external_id, Project.partition_position)
+            .execution_options(synchronize_session=False)
+        )
+        row = (await session.execute(statement)).one_or_none()
+        if row is None:
+            raise RuntimeError(f"Project partition is missing for project_id={project_id}")
+        return str(row.external_id), int(row.partition_position)
+
     async def record_accepted_note_change(
         self,
         session: AsyncSession,

@@ -75,15 +75,17 @@ class RecordingChangeJournal:
         project_id: int,
         entity_id: int,
         first_version: bool,
+        note: object | None = None,
     ) -> None:
-        self.recorded.append(
-            {
-                "session": session,
-                "project_id": project_id,
-                "entity_id": entity_id,
-                "first_version": first_version,
-            }
-        )
+        entry: dict[str, object] = {
+            "session": session,
+            "project_id": project_id,
+            "entity_id": entity_id,
+            "first_version": first_version,
+        }
+        if note is not None:
+            entry["note"] = note
+        self.recorded.append(entry)
 
 
 class FakeRepositorySession(FakeSession):

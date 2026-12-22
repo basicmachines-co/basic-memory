@@ -661,11 +661,31 @@ class RelationRepository(Repository[Relation]):
         if current_generation is None:
             return RelationGenerationWriteResult(generation_is_current=False)
 
+        # Trigger: a row is older than this generation, or carries this generation but
+        # this publication did not write it.
+        # Why: a full reindex of unchanged bytes republishes under the same generation.
+        #      When the parser changed in between (an inline-code `[[link]]` is no longer
+        #      a link), the dropped relation keeps the current generation, so a
+        #      generation-only delete never matches it and no later pass would (#1741).
+        # Outcome: delete stale and unpublished rows in one guarded statement. Two
+        #          publishers of one generation parse the same bytes, so they agree.
+        stale_predicates = [Relation.generation < generation]
+        if published_identities:
+            stale_predicates.append(
+                and_(
+                    Relation.generation == generation,
+                    tuple_(Relation.relation_type, Relation.to_name).not_in(
+                        sorted(published_identities)
+                    ),
+                )
+            )
+        else:
+            stale_predicates.append(Relation.generation == generation)
         await session.execute(
             delete(Relation).where(
                 Relation.project_id == self.project_id,
                 Relation.from_id == entity_id,
-                Relation.generation < generation,
+                or_(*stale_predicates),
                 current_relation_generation_predicate(
                     project_id=self.project_id,
                     entity_id=entity_id,
@@ -673,31 +693,6 @@ class RelationRepository(Repository[Relation]):
                 ),
             )
         )
-
-        # Trigger: a row carries this generation but this publication did not write it.
-        # Why: a full reindex of unchanged bytes republishes under the same generation.
-        #      When the parser changed in between (an inline-code `[[link]]` is no longer
-        #      a link), the dropped relation keeps the current generation, so the delete
-        #      above never matches it and no later pass at this generation would (#1741).
-        # Outcome: delete same-generation rows the publication no longer produces. Two
-        #          publishers of one generation parse the same bytes, so they agree.
-        unpublished_predicate = [
-            Relation.project_id == self.project_id,
-            Relation.from_id == entity_id,
-            Relation.generation == generation,
-            current_relation_generation_predicate(
-                project_id=self.project_id,
-                entity_id=entity_id,
-                generation=generation,
-            ),
-        ]
-        if published_identities:
-            unpublished_predicate.append(
-                tuple_(Relation.relation_type, Relation.to_name).not_in(
-                    sorted(published_identities)
-                )
-            )
-        await session.execute(delete(Relation).where(*unpublished_predicate))
 
         # Successful cleanup converts every retry for this or an older generation
         # into search-refresh work in the same transaction. A newer generation's

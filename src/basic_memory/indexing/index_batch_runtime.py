@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -81,6 +81,16 @@ class IndexInputBatchExecutor(Protocol):
         """Search-refresh indexed files that publication did not refresh."""
         ...
 
+    async def store_deferred_observations(
+        self,
+        indexed_entities: list[IndexedEntity],
+        *,
+        claimed_entity_ids: Collection[int],
+        max_concurrent: int,
+    ) -> dict[str, str]:
+        """Store observations for markdown notes without a claimed generation."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class IndexBatchRuntime[EntityT: IndexedNoteContentEntity, FileInfoT: LoadedIndexFile]:
@@ -131,11 +141,17 @@ class IndexBatchRuntime[EntityT: IndexedNoteContentEntity, FileInfoT: LoadedInde
             source=self.note_content_source,
             file_reader=self.file_reader,
         )
+        generation_by_entity_id = {
+            claim.entity_id: claim.generation for claim in reconciliation.generations
+        }
         relation_result = await self.batch_indexer.publish_relation_generations(
             result.indexed,
-            generation_by_entity_id={
-                claim.entity_id: claim.generation for claim in reconciliation.generations
-            },
+            generation_by_entity_id=generation_by_entity_id,
+            max_concurrent=metadata_update_max_concurrent or max_concurrent,
+        )
+        deferred_observation_errors = await self.batch_indexer.store_deferred_observations(
+            result.indexed,
+            claimed_entity_ids=generation_by_entity_id.keys(),
             max_concurrent=metadata_update_max_concurrent or max_concurrent,
         )
         # Every file left unsearched by publication (regular files and markdown
@@ -152,6 +168,7 @@ class IndexBatchRuntime[EntityT: IndexedNoteContentEntity, FileInfoT: LoadedInde
         result.errors.extend(error.as_tuple() for error in reconciliation.errors)
         result.errors.extend(relation_result.errors)
         result.errors.extend(sorted(unrefreshed_errors.items()))
+        result.errors.extend(sorted(deferred_observation_errors.items()))
         result.relations_resolved = relation_result.relations_resolved
         result.relations_unresolved = relation_result.relations_unresolved
         result.search_indexed = count_search_indexed_entities(result.indexed)

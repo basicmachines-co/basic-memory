@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -41,6 +42,7 @@ from basic_memory.indexing.relation_resolution import (
     RelationSearchRefreshResult,
     RepositoryRelationResolutionRuntime,
 )
+from basic_memory.repository.observation_repository import AcceptedObservationWrite
 from basic_memory.indexing.relation_persistence import RelationPublishOutcome
 from basic_memory.indexing.relation_persistence import RelationGenerationPublisher
 from basic_memory.models import Entity, NoteContent, Relation, RelationSearchRefresh
@@ -342,6 +344,11 @@ class BatchIndexer:
                 prepared,
                 reserved_permalinks,
                 existing_permalink=existing_permalink_by_path.get(file.path),
+                permalink_owner={
+                    permalink: path
+                    for path, permalink in existing_permalink_by_path.items()
+                    if permalink
+                },
             )
             existing_permalink_by_path[file.path] = prepared.markdown.frontmatter.permalink
 
@@ -440,6 +447,12 @@ class BatchIndexer:
             if path not in batch_paths and permalink
         }
 
+        # Invert the project's file-path -> permalink map so per-file resolution checks
+        # conflicts in memory instead of querying the permalink owner for every file.
+        permalink_owner = {
+            permalink: path for path, permalink in existing_permalink_by_path.items() if permalink
+        }
+
         normalized: dict[str, _PreparedMarkdownFile] = {}
         errors: dict[str, str] = {}
 
@@ -449,8 +462,15 @@ class BatchIndexer:
                     prepared_markdown[path],
                     reserved_permalinks,
                     existing_permalink=existing_permalink_by_path.get(path),
+                    permalink_owner=permalink_owner,
                 )
-                existing_permalink_by_path[path] = normalized[path].markdown.frontmatter.permalink
+                previous_permalink = existing_permalink_by_path.get(path)
+                new_permalink = normalized[path].markdown.frontmatter.permalink
+                if previous_permalink and permalink_owner.get(previous_permalink) == path:
+                    del permalink_owner[previous_permalink]
+                if new_permalink is not None:
+                    permalink_owner[new_permalink] = path
+                existing_permalink_by_path[path] = new_permalink
             except Exception as exc:
                 errors[path] = str(exc)
                 logger.warning("Batch markdown normalization failed", path=path, error=str(exc))
@@ -463,6 +483,7 @@ class BatchIndexer:
         reserved_permalinks: set[str],
         *,
         existing_permalink: str | None = None,
+        permalink_owner: Mapping[str, str],
     ) -> _PreparedMarkdownFile:
         final_checksum = prepared.final_checksum
         final_content = prepared.content
@@ -471,6 +492,7 @@ class BatchIndexer:
             prepared,
             reserved_permalinks,
             existing_permalink=existing_permalink,
+            permalink_owner=permalink_owner,
         )
 
         # Trigger: markdown file has no frontmatter and sync enforcement is enabled.
@@ -530,19 +552,40 @@ class BatchIndexer:
         reserved_permalinks: set[str],
         *,
         existing_permalink: str | None,
+        permalink_owner: Mapping[str, str],
     ) -> str:
+        file_path = Path(prepared.file.path).as_posix()
         # Malformed frontmatter cannot carry canonical identity on disk. Preserve the
         # indexed permalink across moves unless the source becomes safely rewriteable.
-        desired_permalink = (
-            existing_permalink
-            if prepared.frontmatter_state == "malformed" and existing_permalink is not None
-            else await self.entity_service.resolve_permalink(
+        if prepared.frontmatter_state == "malformed" and existing_permalink is not None:
+            return self._reserve_batch_permalink(existing_permalink, reserved_permalinks)
+
+        desired_permalink = prepared.markdown.frontmatter.permalink
+        if desired_permalink:
+            owner = permalink_owner.get(desired_permalink)
+            if owner is None or owner == file_path:
+                return self._reserve_batch_permalink(desired_permalink, reserved_permalinks)
+            if existing_permalink:
+                return self._reserve_batch_permalink(existing_permalink, reserved_permalinks)
+        elif existing_permalink:
+            return self._reserve_batch_permalink(existing_permalink, reserved_permalinks)
+
+        if not desired_permalink:
+            # Without frontmatter or an indexed permalink the canonical slug depends on
+            # project configuration, so ask the shared resolver once for this rare case.
+            resolved = await self.entity_service.resolve_permalink(
                 prepared.file.path,
-                markdown=prepared.markdown,
+                markdown=None,
                 skip_conflict_check=True,
             )
-        )
-        return self._reserve_batch_permalink(desired_permalink, reserved_permalinks)
+            return self._reserve_batch_permalink(resolved, reserved_permalinks)
+
+        permalink = desired_permalink
+        suffix = 1
+        while permalink_owner.get(permalink) is not None:
+            permalink = f"{desired_permalink}-{suffix}"
+            suffix += 1
+        return self._reserve_batch_permalink(permalink, reserved_permalinks)
 
     def _reserve_batch_permalink(
         self,
@@ -986,6 +1029,54 @@ class BatchIndexer:
             )
         return refreshed
 
+    async def store_deferred_observations(
+        self,
+        indexed_entities: Sequence[IndexedEntity],
+        *,
+        claimed_entity_ids: Collection[int],
+        max_concurrent: int,
+    ) -> dict[str, str]:
+        """Store observations for markdown notes whose generation was never claimed.
+
+        The batch persist skips the initial observation insert because publication
+        replaces it. A deferred or superseded reconciliation publishes nothing, so its
+        observations are seeded here with the same unprojected rows the old insert made.
+        """
+        deferred_by_path = {
+            indexed.path: indexed
+            for indexed in indexed_entities
+            if indexed.markdown_content is not None
+            and indexed.observations
+            and indexed.entity_id not in claimed_entity_ids
+        }
+        if not deferred_by_path:
+            return {}
+
+        async def store(path: str) -> None:
+            indexed = deferred_by_path[path]
+            async with db.scoped_session(self.session_maker) as session:
+                await self.observation_repository.insert_deferred_observations(
+                    session,
+                    indexed.entity_id,
+                    [
+                        AcceptedObservationWrite(
+                            content=observation.content,
+                            category=observation.category,
+                            context=observation.context,
+                            tags=list(observation.tags) if observation.tags else None,
+                            temporal=observation.temporal,
+                        )
+                        for observation in indexed.observations
+                    ],
+                )
+
+        _, errors = await self._run_bounded(
+            sorted(deferred_by_path),
+            limit=max_concurrent,
+            worker=store,
+        )
+        return errors
+
     async def refresh_unpublished_search(
         self,
         indexed_entities: Sequence[IndexedEntity],
@@ -1131,11 +1222,18 @@ class BatchIndexer:
             ):
                 prepared.sync_checksum = existing.sync_checksum
             if is_new:
+                metadata_updates = self._file_bookkeeping_updates(
+                    prepared.file,
+                    prepared.final_checksum,
+                    sync_checksum=prepared.sync_checksum,
+                )
                 entity = await self.entity_service.create_entity_from_markdown(
                     Path(prepared.file.path),
                     prepared.markdown,
                     session=session,
                     reload=False,
+                    metadata_updates=metadata_updates,
+                    include_observations=False,
                 )
             else:
                 entity = await self.entity_service.update_markdown_entity_fields(
@@ -1143,24 +1241,20 @@ class BatchIndexer:
                     prepared.markdown,
                     existing_entity=existing,
                     session=session,
+                    flush=False,
                 )
-            prepared = await self._reconcile_persisted_permalink(prepared, entity)
-            metadata_updates = self._file_bookkeeping_updates(
-                prepared.file,
-                prepared.final_checksum,
-                sync_checksum=prepared.sync_checksum,
-            )
-            updated = await self.entity_repository.update_fields(
-                session,
-                entity.id,
-                metadata_updates,
-            )
-            if not updated:
-                raise ValueError(
-                    f"Failed to update markdown entity metadata for {prepared.file.path}"
+            reconciled = await self._reconcile_persisted_permalink(prepared, entity)
+            # A new note whose permalink survived unchanged already carries its bookkeeping
+            # fields from the insert; everything else updates in the single flush below.
+            if not is_new or reconciled is not prepared:
+                reconciled_metadata = self._file_bookkeeping_updates(
+                    reconciled.file,
+                    reconciled.final_checksum,
+                    sync_checksum=reconciled.sync_checksum,
                 )
-            self._apply_entity_metadata_updates(entity, metadata_updates)
-            return _PersistedMarkdownFile(prepared=prepared, entity=entity)
+                self._apply_entity_metadata_updates(entity, reconciled_metadata)
+                await session.flush()
+            return _PersistedMarkdownFile(prepared=reconciled, entity=entity)
 
     async def _reconcile_persisted_permalink(
         self,
