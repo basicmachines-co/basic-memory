@@ -204,6 +204,29 @@ def clean_api_container(monkeypatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def isolate_user_config(tmp_path_factory, monkeypatch) -> None:
+    """Give every test an empty home, so none can open the developer's own database.
+
+    Why: a test that starts the real MCP server or opens an engine without the config
+    fixtures loads ``~/.basic-memory/config.json``. When that names a Postgres server,
+    startup runs migrations against it. The developer's GitHub token is cleared too:
+    ``bm ci`` tests sent it to the live API.
+    """
+    from basic_memory import config as config_module
+
+    home = str(tmp_path_factory.mktemp("home"))
+    monkeypatch.setenv("HOME", home)
+    monkeypatch.setenv("USERPROFILE", home)
+    monkeypatch.delenv("BASIC_MEMORY_DATABASE_URL", raising=False)
+    monkeypatch.delenv("BASIC_MEMORY_DATABASE_BACKEND", raising=False)
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    monkeypatch.delenv("GH_TOKEN", raising=False)
+    monkeypatch.setattr(config_module, "_CONFIG_CACHE", None)
+    monkeypatch.setattr(config_module, "_CONFIG_MTIME", None)
+    monkeypatch.setattr(config_module, "_CONFIG_SIZE", None)
+
+
+@pytest.fixture(autouse=True)
 def isolate_data_dir_env(monkeypatch) -> None:
     """Keep host data-dir env vars from leaking into integration tests.
 
