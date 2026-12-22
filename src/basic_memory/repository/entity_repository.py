@@ -658,7 +658,13 @@ class EntityRepository(Repository[Entity]):
         result = await self.execute_query(session, query)
         return list(result.scalars().all())
 
-    async def upsert_entity(self, session: AsyncSession, entity: Entity) -> Entity:
+    async def upsert_entity(
+        self,
+        session: AsyncSession,
+        entity: Entity,
+        *,
+        reload: bool = True,
+    ) -> Entity:
         """Insert or update entity using simple try/catch with database-level conflict resolution.
 
         Handles file_path race conditions by checking for existing entity on IntegrityError.
@@ -666,6 +672,8 @@ class EntityRepository(Repository[Entity]):
 
         Args:
             entity: The entity to insert or update
+            reload: Reload the flushed row with its eager relationships. Callers that
+                only need scalar entity fields skip the five relationship queries.
 
         Returns:
             The inserted or updated entity
@@ -723,6 +731,8 @@ class EntityRepository(Repository[Entity]):
 
                 merged_entity = await session.merge(entity)
                 await session.flush()
+                if not reload:
+                    return merged_entity
 
                 # Re-query to get proper relationships loaded.
                 final_result = await session.execute(
@@ -734,6 +744,9 @@ class EntityRepository(Repository[Entity]):
 
             # No file_path conflict - must be permalink conflict.
             return await self._handle_permalink_conflict(entity, session)
+
+        if not reload:
+            return entity
 
         # Return with relationships loaded.
         query = (

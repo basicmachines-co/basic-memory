@@ -58,6 +58,7 @@ class IndexInputBatchExecutor(Protocol):
         max_concurrent: int,
         parse_max_concurrent: int | None = None,
         metadata_update_max_concurrent: int | None = None,
+        index_search: bool = True,
     ) -> IndexingBatchResult:
         """Index one batch of storage-neutral input files."""
 
@@ -69,6 +70,15 @@ class IndexInputBatchExecutor(Protocol):
         max_concurrent: int,
     ) -> RelationGenerationBatchResult:
         """Publish relation projections only for claimed note generations."""
+        ...
+
+    async def refresh_unpublished_search(
+        self,
+        indexed_entities: list[IndexedEntity],
+        *,
+        max_concurrent: int,
+    ) -> tuple[dict[str, IndexedEntity], dict[str, str]]:
+        """Search-refresh indexed files that publication did not refresh."""
         ...
 
 
@@ -108,6 +118,7 @@ class IndexBatchRuntime[EntityT: IndexedNoteContentEntity, FileInfoT: LoadedInde
             max_concurrent=max_concurrent,
             parse_max_concurrent=parse_max_concurrent,
             metadata_update_max_concurrent=metadata_update_max_concurrent,
+            index_search=False,
         )
         reconciliation = await reconcile_indexed_note_content_batch(
             result.indexed,
@@ -127,8 +138,20 @@ class IndexBatchRuntime[EntityT: IndexedNoteContentEntity, FileInfoT: LoadedInde
             },
             max_concurrent=metadata_update_max_concurrent or max_concurrent,
         )
+        # Every file left unsearched by publication (regular files and markdown
+        # notes whose generation was deferred or superseded) is projected once here.
+        _, unrefreshed_errors = await self.batch_indexer.refresh_unpublished_search(
+            [
+                indexed
+                for indexed in result.indexed
+                if indexed.refresh_search
+                and indexed.entity_id not in relation_result.refreshed_entity_ids
+            ],
+            max_concurrent=metadata_update_max_concurrent or max_concurrent,
+        )
         result.errors.extend(error.as_tuple() for error in reconciliation.errors)
         result.errors.extend(relation_result.errors)
+        result.errors.extend(sorted(unrefreshed_errors.items()))
         result.relations_resolved = relation_result.relations_resolved
         result.relations_unresolved = relation_result.relations_unresolved
         result.search_indexed = count_search_indexed_entities(result.indexed)

@@ -193,6 +193,8 @@ class IndexedEntity:
     sections: tuple[IndexedSection, ...] = ()
     relations: tuple[IndexedRelation, ...] = ()
     resolve_relations: bool = True
+    # False when a guarded writer intentionally skipped publication for this file.
+    refresh_search: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +204,7 @@ class RelationGenerationBatchResult:
     errors: tuple[tuple[str, str], ...] = ()
     relations_resolved: int = 0
     relations_unresolved: int = 0
+    refreshed_entity_ids: frozenset[int] = frozenset()
 
 
 class FileIndexOperation(StrEnum):

@@ -308,12 +308,16 @@ class RepositoryRelationResolutionRuntime:
     async def resolve_relations(
         self,
         entity_ids: Collection[EntityId] | None = None,
+        *,
+        refresh_pending_sources: bool = True,
     ) -> AffectedEntityIds:
         """Resolve visible forward references and refresh affected entities.
 
         ``entity_ids`` limits the pass to links those notes carry. A batch passes all
         of its notes at once so the whole batch resolves against one identity
         snapshot; one call per note reloaded the project once per note (#2256).
+        ``refresh_pending_sources=False`` leaves the pending marker rows for the
+        caller, which publishes them with its own generation guard.
         """
         async with db.scoped_session(self.session_maker) as session:
             if entity_ids is None:
@@ -342,6 +346,8 @@ class RepositoryRelationResolutionRuntime:
         await self._write_resolved_targets(
             unresolved_relations, source_paths, resolved_targets_by_request
         )
+        if not refresh_pending_sources:
+            return {entity_id for entity_id in (entity_ids or ())}
         return await self._refresh_pending_sources(entity_ids)
 
     async def changed_note_versions(self, since: datetime) -> frozenset[NoteVersion]:

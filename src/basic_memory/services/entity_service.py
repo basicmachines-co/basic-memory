@@ -681,6 +681,8 @@ class EntityService(BaseService[EntityModel]):
         file_path: Path,
         markdown: EntityMarkdown,
         session: AsyncSession | None = None,
+        *,
+        reload: bool = True,
     ) -> EntityModel:
         """Create entity and observations only.
 
@@ -708,7 +710,7 @@ class EntityService(BaseService[EntityModel]):
         async with db.scoped_session(self.session_maker, session) as active_session:
             # Use UPSERT to handle conflicts cleanly
             try:
-                return await self.repository.upsert_entity(active_session, model)
+                return await self.repository.upsert_entity(active_session, model, reload=reload)
             except Exception as e:
                 logger.error(f"Failed to upsert entity for {file_path}: {e}")
                 raise EntityCreationError(f"Failed to create entity: {str(e)}") from e

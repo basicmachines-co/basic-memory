@@ -201,6 +201,7 @@ class BatchIndexer:
         parse_max_concurrent: int | None = None,
         metadata_update_max_concurrent: int | None = None,
         existing_permalink_by_path: dict[str, str | None] | None = None,
+        index_search: bool = True,
     ) -> IndexingBatchResult:
         """Index one batch of loaded files with bounded concurrency."""
         if max_concurrent <= 0:
@@ -254,6 +255,29 @@ class BatchIndexer:
         )
         error_by_path.update(regular_errors)
         prepared_entities.update(regular_upserts)
+
+        if not index_search:
+            # The caller searches each file once after relation publication, so
+            # refreshing here would write a projection that publication replaces.
+            indexed_entities = [
+                self._indexed_entity_from_prepared(
+                    prepared_entities[path],
+                    indexed_bytes=(
+                        _input_content_bytes(files[path])
+                        if prepared_entities[path].refresh_search
+                        else 0
+                    ),
+                )
+                for path in ordered_paths
+                if path in prepared_entities
+            ]
+            return IndexingBatchResult(
+                indexed=indexed_entities,
+                errors=[
+                    (path, error_by_path[path]) for path in ordered_paths if path in error_by_path
+                ],
+                search_indexed=len(indexed_entities),
+            )
 
         async with db.scoped_session(self.session_maker) as session:
             refreshed_entities = await self.entity_repository.find_by_ids(
@@ -358,6 +382,7 @@ class BatchIndexer:
             sections=prepared_entity.sections,
             relations=prepared_entity.relations,
             resolve_relations=prepared_entity.resolve_relations,
+            refresh_search=prepared_entity.refresh_search,
         )
 
     async def _get_file_path_to_permalink_map(self) -> dict[str, str | None]:
@@ -830,6 +855,7 @@ class BatchIndexer:
         indexed: IndexedEntity,
         *,
         generation: int,
+        include_detached_note_ids: bool = True,
     ) -> RelationPublishOutcome:
         """Publish one indexed entity's parsed graph after generation claim."""
         return await self.relation_generation_publisher.publish(
@@ -838,6 +864,7 @@ class BatchIndexer:
             relations=indexed.relations,
             observations=indexed.observations,
             sections=indexed.sections,
+            include_detached_note_ids=include_detached_note_ids,
         )
 
     async def publish_relation_generations(
@@ -859,6 +886,7 @@ class BatchIndexer:
             worker=lambda path: self.publish_relation_generation(
                 indexed_by_path[path],
                 generation=generation_by_entity_id[indexed_by_path[path].entity_id],
+                include_detached_note_ids=False,
             ),
         )
         resolvable_entity_ids = [
@@ -873,7 +901,7 @@ class BatchIndexer:
                 resolvable_entity_ids
             )
 
-        _, refresh_errors = await self._run_bounded(
+        refreshed, refresh_errors = await self._run_bounded(
             [path for path in sorted(published) if published[path].generation_is_current],
             limit=max_concurrent,
             worker=lambda path: self.refresh_indexed_entity_search(
@@ -887,6 +915,7 @@ class BatchIndexer:
             errors=tuple((path, errors[path]) for path in sorted(errors)),
             relations_resolved=resolved_count,
             relations_unresolved=unresolved_count,
+            refreshed_entity_ids=frozenset(indexed_by_path[path].entity_id for path in refreshed),
         )
 
     async def resolve_relation_targets(self, entity_ids: list[int]) -> tuple[int, int]:
@@ -898,7 +927,10 @@ class BatchIndexer:
         """
         ordered_entity_ids = sorted(set(entity_ids))
         unresolved_before = await self._count_unresolved_relations(ordered_entity_ids)
-        await self.relation_resolution.resolve_relations(entity_ids=ordered_entity_ids)
+        await self.relation_resolution.resolve_relations(
+            entity_ids=ordered_entity_ids,
+            refresh_pending_sources=False,
+        )
         remaining_unresolved = await self._count_unresolved_relations(ordered_entity_ids)
         return max(0, unresolved_before - remaining_unresolved), remaining_unresolved
 
@@ -931,28 +963,7 @@ class BatchIndexer:
         if refresh is None:
             return indexed
 
-        try:
-            search_content = (
-                remove_frontmatter(indexed.markdown_content)
-                if indexed.markdown_content is not None
-                else None
-            )
-        except ParseError:
-            search_content = indexed.markdown_content
-
-        prepared = _PreparedEntity(
-            path=indexed.path,
-            entity_id=indexed.entity_id,
-            permalink=indexed.permalink,
-            checksum=indexed.checksum,
-            content_type=indexed.content_type,
-            search_content=search_content,
-            markdown_content=indexed.markdown_content,
-            observations=indexed.observations,
-            sections=indexed.sections,
-            relations=indexed.relations,
-            resolve_relations=indexed.resolve_relations,
-        )
+        prepared = self._prepared_entity_for_search(indexed)
         # Re-rendering search for an already indexed snapshot reads no new
         # content, so the snapshot keeps the byte count of its original read.
         refreshed = await self._refresh_search_index(
@@ -974,6 +985,90 @@ class BatchIndexer:
                 refresh_ids=refresh.refresh_ids,
             )
         return refreshed
+
+    async def refresh_unpublished_search(
+        self,
+        indexed_entities: Sequence[IndexedEntity],
+        *,
+        max_concurrent: int,
+    ) -> tuple[dict[str, IndexedEntity], dict[str, str]]:
+        """Search-refresh indexed files that generation publication did not refresh.
+
+        A batch projects each markdown note once, after its relations and
+        observations are published. Regular files and markdown notes whose
+        generation publication was deferred or superseded reach search here.
+        """
+        if not indexed_entities:
+            return {}, {}
+        indexed_by_path = {indexed.path: indexed for indexed in indexed_entities}
+
+        async with db.scoped_session(self.session_maker) as session:
+            entities = await self.entity_repository.find_by_ids(
+                session, sorted({indexed.entity_id for indexed in indexed_entities})
+            )
+        entities_by_id = {entity.id: entity for entity in entities}
+
+        async def refresh(path: str) -> IndexedEntity:
+            indexed = indexed_by_path[path]
+            entity = entities_by_id.get(indexed.entity_id)
+            if entity is None:
+                raise ValueError(f"Failed to reload indexed entity for {path}")
+            return await self._refresh_search_index(
+                self._prepared_entity_for_search(indexed),
+                entity,
+                indexed_bytes=indexed.indexed_bytes,
+            )
+
+        return await self._run_bounded(
+            sorted(indexed_by_path), limit=max_concurrent, worker=refresh
+        )
+
+    def _prepared_entity_for_search(self, indexed: IndexedEntity) -> _PreparedEntity:
+        try:
+            search_content = (
+                remove_frontmatter(indexed.markdown_content)
+                if indexed.markdown_content is not None
+                else None
+            )
+        except ParseError:
+            search_content = indexed.markdown_content
+        return _PreparedEntity(
+            path=indexed.path,
+            entity_id=indexed.entity_id,
+            permalink=indexed.permalink,
+            checksum=indexed.checksum,
+            content_type=indexed.content_type,
+            search_content=search_content,
+            markdown_content=indexed.markdown_content,
+            observations=indexed.observations,
+            sections=indexed.sections,
+            relations=indexed.relations,
+            resolve_relations=indexed.resolve_relations,
+            refresh_search=indexed.refresh_search,
+        )
+
+    def _indexed_entity_from_prepared(
+        self,
+        prepared: _PreparedEntity,
+        *,
+        indexed_bytes: int,
+    ) -> IndexedEntity:
+        return IndexedEntity(
+            path=prepared.path,
+            entity_id=prepared.entity_id,
+            permalink=prepared.permalink,
+            checksum=prepared.checksum,
+            # A guarded no-op (a writer that lost a note/resource race) indexed nothing,
+            # so it bills nothing, whatever it read.
+            indexed_bytes=indexed_bytes if prepared.refresh_search else 0,
+            content_type=prepared.content_type,
+            markdown_content=prepared.markdown_content,
+            observations=prepared.observations,
+            sections=prepared.sections,
+            relations=prepared.relations,
+            resolve_relations=prepared.resolve_relations,
+            refresh_search=prepared.refresh_search,
+        )
 
     # --- Search refresh ---
 
@@ -1006,6 +1101,7 @@ class BatchIndexer:
             sections=prepared.sections,
             relations=prepared.relations,
             resolve_relations=prepared.resolve_relations,
+            refresh_search=prepared.refresh_search,
         )
 
     # --- Helpers ---
@@ -1039,6 +1135,7 @@ class BatchIndexer:
                     Path(prepared.file.path),
                     prepared.markdown,
                     session=session,
+                    reload=False,
                 )
             else:
                 entity = await self.entity_service.update_markdown_entity_fields(
