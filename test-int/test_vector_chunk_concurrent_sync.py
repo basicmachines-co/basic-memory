@@ -22,6 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from basic_memory import db
 from basic_memory.models import Entity, Project
 from basic_memory.repository.entity_repository import EntityRepository
+from basic_memory.repository.search_repository import create_search_repository
+from basic_memory.repository.sqlite_search_repository import SQLiteSearchRepository
 from basic_memory.repository.vector_chunk_locks import entity_vector_chunk_lock_key
 
 
@@ -230,3 +232,50 @@ async def test_sqlite_sync_issues_no_advisory_lock(
 
     assert result.entities_synced == 1
     assert not any("pg_advisory_xact_lock" in statement for statement in statements)
+
+
+@pytest.mark.semantic
+@pytest.mark.asyncio
+async def test_independent_sqlite_repositories_sync_the_same_note(
+    engine_factory, search_service, test_project, app_config
+) -> None:
+    """Concurrent requests must not leave a ready note flagged for another pass."""
+    engine, session_maker = engine_factory
+    if engine.dialect.name != "sqlite":
+        pytest.skip("SQLite writer contention")
+
+    first = search_service.repository
+    second = create_search_repository(
+        session_maker, project_id=test_project.id, app_config=app_config
+    )
+    # Finish one-time setup before the two requests race on the first chunk.
+    await second.init_search_index()
+    for repository in (first, second):
+        assert isinstance(repository, SQLiteSearchRepository)
+        assert await repository.semantic_effectively_enabled()
+        await repository._ensure_vector_tables()
+
+    assert __doc__
+    entity = await create_indexed_note(
+        search_service,
+        session_maker,
+        test_project,
+        title="Vector sync concurrency",
+        body=__doc__,
+    )
+    with recorded_statements(engine) as statements:
+        results = await asyncio.gather(
+            first.sync_entity_vectors(entity.id),
+            second.sync_entity_vectors(entity.id),
+        )
+    # The race may serialize by chance. Both writers must reserve SQLite's writer
+    # slot before the second read, even when the scheduler happens to be kind.
+    assert statements.count("BEGIN IMMEDIATE") >= 2
+    assert all(result.entities_synced == 1 for result in results)
+    manifest = await first.get_entity_chunk_manifest(entity.id)
+    assert {row.embedding_status for row in manifest} == {"ready"}
+    async with db.scoped_session(session_maker) as session:
+        saved = await session.get(Entity, entity.id)
+        assert saved is not None
+        assert saved.vector_sync_deferred_at is None
+        assert saved.embedded_checksum == entity.checksum

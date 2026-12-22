@@ -449,7 +449,20 @@ class SQLiteSearchRepository(SearchRepositoryBase):
     @override
     async def _prepare_vector_session(self, session: AsyncSession) -> None:
         """Load sqlite-vec extension for the session."""
-        await self._ensure_sqlite_vec_loaded(session)
+        # The read and write passes can reuse a pooled connection. sqlite-vec
+        # stays loaded for that connection's lifetime, even across transactions.
+        connection = await session.connection()
+        if not connection.info.get("basic_memory.sqlite_vec_loaded"):
+            await self._ensure_sqlite_vec_loaded(session)
+            connection.info["basic_memory.sqlite_vec_loaded"] = True
+
+    @override
+    async def _prepare_vector_write_session(self, session: AsyncSession) -> None:
+        """Reserve SQLite's writer slot before reading the manifest again."""
+        await self._prepare_vector_session(session)
+        # Repository locks are local to a request. Start the transaction on the
+        # fresh session so a second repository re-plans against our committed rows.
+        await session.execute(text("BEGIN IMMEDIATE"))
 
     @override
     async def _delete_entity_chunks(
