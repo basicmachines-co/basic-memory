@@ -84,9 +84,15 @@ async def bm_man(
             return {**_entry(found), "content": found.body()}
         return found.body()
 
+    # Discovery follows the server's visible tools. Explicit references above
+    # still work for readers following links from another installation.
+    tools = frozenset(tool.name for tool in await mcp.list_tools(run_middleware=False))
+
     # --- apropos ---
     if query is not None:
-        matches = search_pages(query)
+        matches = tuple(
+            entry for entry in search_pages(query) if entry.tool is None or entry.tool in tools
+        )
         if output_format == "json":
             return {"query": query, "results": [_entry(match) for match in matches]}
         if not matches:
@@ -95,17 +101,10 @@ async def bm_man(
         return "\n".join([f"Manual pages for '{query}':", "", *lines])
 
     # --- Index ---
-    # The bundle serves the local and the hosted server, whose tools differ, so the
-    # index marks pages for tools this server does not register.
-    tools = frozenset(tool.name for tool in await mcp.list_tools(run_middleware=False))
+    pages = tuple(page for page in bundled_pages() if page.tool is None or page.tool in tools)
     if output_format == "json":
-        return {
-            "pages": [
-                {**_entry(entry), "registered": entry.tool is None or entry.tool in tools}
-                for entry in bundled_pages()
-            ]
-        }
-    return render_index(bundled_pages(), tools)
+        return {"pages": [{**_entry(entry), "registered": True} for entry in pages]}
+    return render_index(pages, None)
 
 
 def _find(page: str) -> ManPage | None:

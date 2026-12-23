@@ -22,11 +22,14 @@ async def test_no_arguments_is_the_index():
 
 
 @pytest.mark.asyncio
-async def test_index_json_lists_every_page():
+async def test_index_json_lists_available_pages():
     payload = await bm_man(output_format="json")
 
     assert isinstance(payload, dict)
-    assert [row["page"] for row in payload["pages"]] == [page.title for page in bundled_pages()]
+    tools = {tool.name for tool in await mcp.list_tools(run_middleware=False)}
+    assert [row["page"] for row in payload["pages"]] == [
+        page.title for page in bundled_pages() if page.tool is None or page.tool in tools
+    ]
     assert all(row["registered"] for row in payload["pages"] if row["tool"] == "bm_search")
 
 
@@ -52,12 +55,15 @@ async def test_page_json_carries_content():
 
 @pytest.mark.asyncio
 async def test_query_lists_name_matches_first():
-    text = await bm_man(query="manual")
+    text = await bm_man(query="search")
 
     assert isinstance(text, str)
     lines = [line for line in text.splitlines() if line.startswith("- ")]
-    # bm-man(3)'s summary names the manual; a page that mentions it only in its body follows.
-    assert lines.index("- bm-man(3) — read the Basic Memory manual") < len(lines) - 1
+    # A title match precedes pages that mention search only in their body.
+    assert (
+        next(i for i, line in enumerate(lines) if line.startswith("- bm-search(3) "))
+        < len(lines) - 1
+    )
 
 
 @pytest.mark.asyncio
@@ -93,3 +99,16 @@ async def call(arguments: dict[str, Any]) -> str:
 async def test_page_aliases_models_reach_for(alias: str):
     """Production man calls failed on each of these names (2026-10)."""
     assert (await call({alias: "grep(1)"})).startswith("# grep(1)\n")
+
+
+@pytest.mark.asyncio
+async def test_manual_discovery_omits_unregistered_tools(monkeypatch: pytest.MonkeyPatch):
+    async def no_tools(*, run_middleware: bool) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(mcp, "list_tools", no_tools)
+    assert "bm-search(3)" not in await bm_man()
+    matches = await bm_man(query="search", output_format="json")
+    assert isinstance(matches, dict)
+    assert all(entry["tool"] is None for entry in matches["results"])
+    assert "# bm-search(3)" in await bm_man(page="bm_search")
