@@ -1079,11 +1079,18 @@ def _normalize_note_path(path: str) -> str:
     return normalized
 
 
-def _validate_canonical_permalink(permalink: str, *, label: str) -> None:
+def wiki_source_permalink_problem(permalink: str) -> str | None:
+    """Let snapshot readers report a bad link without rejecting the entire project."""
     if not permalink.strip() or permalink != permalink.strip():
-        raise ValueError(f"{label} requires a canonical permalink")
+        return "requires a canonical permalink"
     if "::" in permalink or any(character in permalink for character in "\r\n[]|`<>"):
-        raise ValueError(f"{label} has an unsafe canonical permalink")
+        return "has an unsafe canonical permalink"
+    return None
+
+
+def _validate_canonical_permalink(permalink: str, *, label: str) -> None:
+    if problem := wiki_source_permalink_problem(permalink):
+        raise ValueError(f"{label} {problem}")
 
 
 def _normalize_scope(scope: str) -> str:

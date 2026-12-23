@@ -31,6 +31,7 @@ from basic_memory.indexing.wiki_projector import (
     is_projector_document,
     plan_wiki_projection,
     wiki_source_path_problem,
+    wiki_source_permalink_problem,
 )
 from basic_memory.markdown import EntityParser
 from basic_memory.models import AcceptedProjectNoteChange, Project
@@ -378,6 +379,7 @@ async def _load_local_wiki_snapshot(
             relative_path,
             include_project=include_project_permalinks,
         )
+        problem = problem or wiki_source_permalink_problem(permalink)
         if problem is not None:
             skipped_sources.append(
                 WikiSkippedSource(path=relative_path, reason=problem, permalink=permalink)
@@ -423,7 +425,9 @@ async def _load_local_wiki_snapshot(
     for change in source_rows:
         # An unportable path in old history (a note once kept in `Claude Ideas `)
         # leaves that entry out of the logs; it still counts toward the watermark.
-        problem = wiki_source_path_problem(change.file_path, change.previous_file_path)
+        problem = wiki_source_path_problem(
+            change.file_path, change.previous_file_path
+        ) or wiki_source_permalink_problem(change.permalink)
         if problem is not None:
             skipped_sources.append(
                 WikiSkippedSource(

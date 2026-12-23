@@ -732,3 +732,40 @@ async def test_local_wiki_never_deletes_a_page_edited_while_indexes_are_written(
     await apply_local_wiki_projection(inspection, session_maker=session_maker)
 
     assert (folder / "log.md").read_text(encoding="utf-8") == "# Typed during the rebuild\n"
+
+
+@pytest.mark.asyncio
+async def test_local_wiki_skips_unsafe_link_targets_but_advances_history(
+    config_home, session_maker, test_project
+):
+    unsafe = "---\npermalink: 'bad|link'\n---\n# Unsafe\n"
+    (config_home / "bad.md").write_text(unsafe, encoding="utf-8")
+    (config_home / "safe.md").write_text("# Safe\n", encoding="utf-8")
+    async with db.scoped_session(session_maker) as session:
+        project = await session.get(Project, test_project.id)
+        assert project is not None
+        project.partition_position = 1
+        session.add(
+            AcceptedProjectNoteChange(
+                project_id=project.id,
+                project_external_id=project.external_id,
+                partition_position=1,
+                entity_id=1,
+                note_external_id="note-1",
+                permalink="old::unsafe",
+                title="Old",
+                operation="created",
+                file_path="old.md",
+                accepted_at=datetime.now(UTC),
+                materialized_at=datetime.now(UTC),
+                source="write_note",
+            )
+        )
+
+    inspection = await inspect_local_wiki_projection(test_project, session_maker=session_maker)
+    assert inspection.plan.result.source_watermark == 1
+    assert len(inspection.plan.result.warnings) == 2
+    await apply_local_wiki_projection(inspection, session_maker=session_maker)
+    index = (config_home / "index.md").read_text(encoding="utf-8")
+    assert f"[[{test_project.permalink}/safe|safe]]" in index and "bad|link" not in index
+    assert (config_home / "bad.md").read_text(encoding="utf-8") == unsafe
