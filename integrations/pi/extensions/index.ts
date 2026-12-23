@@ -366,7 +366,6 @@ export default function basicMemoryPi(pi: ExtensionAPI): void {
         : await captureSession(cfg, ctx, undefined, ctx.signal);
       if (!message) return;
       pi.appendEntry(ENTRY_TYPE, { kind: "capture", message, at: new Date().toISOString() });
-      notify(ctx, message, "info");
     } catch (error) {
       notify(ctx, `Basic Memory capture failed: ${formatError(error)}`, "warning");
     }
