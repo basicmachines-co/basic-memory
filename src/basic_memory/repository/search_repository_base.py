@@ -2057,6 +2057,10 @@ class SearchRepositoryBase(ABC):
         """
         pass
 
+    async def _prepare_vector_write_session(self, session: AsyncSession) -> None:
+        """Prepare a fresh session for a manifest re-read followed by a write."""
+        await self._prepare_vector_session(session)
+
     def _timestamp_now_expr(self) -> str:
         """SQL expression for 'now' in the backend.
 

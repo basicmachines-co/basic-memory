@@ -839,7 +839,7 @@ async def prepare_entity_vector_jobs_window(
             ordered_plans = sorted(mutation_plans, key=lambda item: item[1].entity_id)
             async with repository._prepare_entity_write_scope():
                 async with db.scoped_session(repository.session_maker) as session:
-                    await repository._prepare_vector_session(session)
+                    await repository._prepare_vector_write_session(session)
                     await repository._lock_external_vector_write(session)
                     await repository._lock_vector_chunk_entities(
                         session,
@@ -942,7 +942,7 @@ async def prepare_entity_vector_jobs_prefetched(
 
     async with repository._prepare_entity_write_scope():
         async with db.scoped_session(repository.session_maker) as session:
-            await repository._prepare_vector_session(session)
+            await repository._prepare_vector_write_session(session)
             await repository._lock_external_vector_write(session)
             locked_plan = planned
             if repository._replans_prepare_under_write_lock():
