@@ -23,14 +23,16 @@ if TYPE_CHECKING:
 console = Console()
 
 
-async def get_importer_dependencies() -> Tuple[MarkdownProcessor, FileService]:
+async def get_importer_dependencies(
+    project: str | None = None,
+) -> Tuple[MarkdownProcessor, FileService]:
     """Get MarkdownProcessor and FileService instances for importers."""
     # Deferred: the markdown/file-service stack pulls SQLAlchemy and must load
     # only when an import actually runs, not on every CLI start (#886).
     from basic_memory.markdown import EntityParser, MarkdownProcessor
     from basic_memory.services.file_service import FileService
 
-    config = get_project_config()
+    config = get_project_config(project)
     app_config = ConfigManager().config
     entity_parser = EntityParser(config.home)
     markdown_processor = MarkdownProcessor(entity_parser, app_config=app_config)
