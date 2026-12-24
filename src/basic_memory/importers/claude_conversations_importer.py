@@ -69,7 +69,7 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
                 date_prefix = datetime.fromisoformat(
                     chat["created_at"].replace("Z", "+00:00")
                 ).strftime("%Y%m%d")
-                clean_title = clean_filename(chat_name)
+                clean_title = clean_filename(self.path_name(chat, chat_name))
                 relative_path = (
                     f"{destination_folder}/{date_prefix}-{clean_title}"
                     if destination_folder
@@ -105,6 +105,10 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
         except Exception as e:  # pragma: no cover
             logger.exception("Failed to import Claude conversations")
             return self.handle_error("Failed to import Claude conversations", e)
+
+    def path_name(self, chat: Dict[str, Any], chat_name: str) -> str:
+        """Return the part of the note's path that follows the date."""
+        return chat_name
 
     def _format_chat_content(
         self,
