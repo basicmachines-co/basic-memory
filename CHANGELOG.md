@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Import Claude Code sessions
+
+Claude Code deletes old sessions after 30 days by default. `bm import claude-code
+<file-or-directory> --project <name>` saves them as notes, one per session (#1527). Only what
+the person and the assistant wrote is saved. Importing a session again updates its note.
+Messages shared by resumed or forked sessions are saved once when those sessions are imported
+together.
+
 ### insert_after_section inserts after the section
 
 `bm_edit(command="insert_after_section")` used to splice the new content directly under the

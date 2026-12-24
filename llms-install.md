@@ -105,6 +105,15 @@ basic-memory import claude conversations path/to/conversations.json
 basic-memory import claude projects path/to/projects.json
 ```
 
+### From Claude Code
+
+```bash
+basic-memory import claude-code ~/.claude/projects --project work
+basic-memory reindex --search --project work
+```
+
+Messages are copied as written, including any password pasted in a session.
+
 ### From ChatGPT
 
 ```bash

@@ -47,15 +47,7 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
             # Ensure the destination folder exists
             await self.ensure_folder_exists(destination_folder)
 
-            # Claim paths in creation order so the earliest conversation keeps the
-            # plain date-and-title path whatever order the export lists them in.
-            conversations = sorted(
-                source_data,
-                key=lambda chat: (
-                    datetime.fromisoformat(chat["created_at"].replace("Z", "+00:00")),
-                    chat["uuid"],
-                ),
-            )
+            conversations = self.write_order(source_data)
 
             # Process each conversation
             messages_imported = 0
@@ -69,7 +61,7 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
                 date_prefix = datetime.fromisoformat(
                     chat["created_at"].replace("Z", "+00:00")
                 ).strftime("%Y%m%d")
-                clean_title = clean_filename(chat_name)
+                clean_title = clean_filename(self.path_name(chat, chat_name))
                 relative_path = (
                     f"{destination_folder}/{date_prefix}-{clean_title}"
                     if destination_folder
@@ -105,6 +97,22 @@ class ClaudeConversationsImporter(Importer[ChatImportResult]):
         except Exception as e:  # pragma: no cover
             logger.exception("Failed to import Claude conversations")
             return self.handle_error("Failed to import Claude conversations", e)
+
+    def write_order(self, chats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Return the conversations in the order their notes are written."""
+        # Claim paths in creation order so the earliest conversation keeps the
+        # plain date-and-title path whatever order the export lists them in.
+        return sorted(
+            chats,
+            key=lambda chat: (
+                datetime.fromisoformat(chat["created_at"].replace("Z", "+00:00")),
+                chat["uuid"],
+            ),
+        )
+
+    def path_name(self, chat: Dict[str, Any], chat_name: str) -> str:
+        """Return the part of the note's path that follows the date."""
+        return chat_name
 
     def _format_chat_content(
         self,
