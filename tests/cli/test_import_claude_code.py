@@ -433,6 +433,25 @@ def test_marked_copies_yield_to_the_source_session(source, notes):
     assert ")\nShared\n" not in notes()["20261120-aaa.md"]
 
 
+def test_a_copy_keeps_its_turns_when_the_note_of_the_source_cannot_be_written(
+    source, notes, isolated_home
+):
+    copied = record("user", "Shared", 0, sessionId="zzz")
+    write_session(source, "aaa", copied, record("user", "New", 9, sessionId="aaa"))
+    run_import(source)
+    write_session(source, "zzz", copied)
+    blocked = isolated_home / "sessions" / "20261120-zzz.md"
+    blocked.mkdir()
+
+    result = runner.invoke(
+        app, ["import", "claude-code", str(source), "--project", "main", "--folder", "sessions"]
+    )
+
+    assert result.exit_code == 1
+    blocked.rmdir()
+    assert ")\nShared\n" in notes()["20261120-aaa.md"]
+
+
 def test_a_chain_of_forks_leaves_each_turn_in_the_session_that_wrote_it(source, notes):
     def fork(turn: dict[str, Any], session_id: str, minute: int) -> dict[str, Any]:
         """A copy with its own uuid and time, which only names the line it came from."""
