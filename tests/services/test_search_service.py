@@ -1,6 +1,6 @@
 """Tests for search service."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import text
@@ -270,6 +270,45 @@ async def test_after_date_uses_updated_at(search_service):
         )
         updated_ats.append(ua.replace(tzinfo=timezone.utc) if ua.tzinfo is None else ua)
     assert updated_ats == sorted(updated_ats, reverse=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("after_date", "expected"),
+    [
+        ("today", {"now", "90 minutes", "20 hours"}),
+        ("1 hour ago", {"now"}),
+        ("last 7 days", {"now", "90 minutes", "20 hours", "26 hours"}),
+    ],
+)
+async def test_after_date_phrases_compare_as_instants(search_service, after_date, expected):
+    """A phrase selects the same notes whatever the host's UTC offset (#2425)."""
+    ages = {
+        "now": timedelta(0),
+        "90 minutes": timedelta(minutes=90),
+        "20 hours": timedelta(hours=20),
+        "26 hours": timedelta(hours=26),
+        "8 days": timedelta(days=8),
+    }
+    now = datetime.now(timezone.utc)
+    for row_id, (title, age) in enumerate(ages.items(), start=99101):
+        await search_service.repository.index_item(
+            SearchIndexRow(
+                project_id=search_service.repository.project_id,
+                id=row_id,
+                type="entity",
+                file_path=f"test/{row_id}.md",
+                title=title,
+                content_snippet="cutoff content",
+                permalink=f"test/{row_id}",
+                created_at=now - age,
+                updated_at=now - age,
+            )
+        )
+
+    results = await search_service.search(SearchQuery(after_date=after_date))
+
+    assert {row.title for row in results} == expected
 
 
 @pytest.mark.asyncio
