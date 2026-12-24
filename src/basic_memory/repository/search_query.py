@@ -368,6 +368,14 @@ def relaxed_query_words(search_text: str | None) -> list[str] | None:
     return _emit_relaxation_terms(pruned_words or tokens) or None
 
 
+def relaxed_word_spellings(search_text: str | None) -> list[list[str]]:
+    """Group relaxed_query_words by word, so coverage counts each word once."""
+    spellings: dict[str, list[str]] = {}
+    for word in relaxed_query_words(search_text) or ():
+        spellings.setdefault(_relaxation_term_variants(word)[0], []).append(word)
+    return list(spellings.values())
+
+
 def relaxed_script_token_groups(search_text: str | None) -> tuple[ScriptTokenGroup, ...] | None:
     """Return the script token groups a failed strict query may OR together, or None.
 

@@ -55,6 +55,13 @@ async def rank_by_coverage(search_repository, search_text: str) -> list[SearchIn
             {"laptop laptop laptop": 1 / 3, "backup and restore": 2 / 3},
             id="repeated-word",
         ),
+        # Pasted text can hide a soft hyphen in a word. The retry looks for the word with
+        # and without it, and both spellings are still one word of the query.
+        pytest.param(
+            "foo\u00adbar backup restore",
+            {"foobar backup": 2 / 3, "foo\u00adbar": 1 / 3},
+            id="soft-hyphen",
+        ),
         # Script text counts by character pairs: 適者, 生存, 不存, 存在.
         pytest.param("適者 生存 不存在", {"適者 生存": 0.5, "生存": 0.25}, id="chinese"),
         # 哈哈 appears twice in the first word and still counts once.

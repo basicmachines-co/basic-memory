@@ -42,6 +42,7 @@ from basic_memory.repository.search_query import (
     relaxed_query_words,
     relaxed_script_grams,
     relaxed_script_token_groups,
+    relaxed_word_spellings,
 )
 from basic_memory.repository.search_scope import ProjectScope
 from basic_memory.repository.search_trace import SearchTraceCollector, build_fts_page_stage
@@ -271,7 +272,10 @@ def _relaxed_fts_term(word: str) -> str:
 
 def relaxed_fts_terms(search_text: str | None) -> list[str]:
     """FTS5 prefix expressions, one per word a failed strict query may relax to."""
-    return [_relaxed_fts_term(word) for word in relaxed_query_words(search_text) or ()]
+    return [
+        " OR ".join(_relaxed_fts_term(spelling) for spelling in spellings)
+        for spellings in relaxed_word_spellings(search_text)
+    ]
 
 
 def relaxed_fts_text(search_text: str | None) -> str | None:
