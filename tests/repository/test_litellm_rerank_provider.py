@@ -1,5 +1,6 @@
 """Tests for LiteLLMRerankProvider."""
 
+import threading
 import types
 
 import pytest
@@ -239,6 +240,27 @@ async def test_unknown_provider_error_surfaces(monkeypatch):
 
     with pytest.raises(RuntimeError, match="invalid credentials or model"):
         await provider.rerank("q", ["a"])
+
+
+@pytest.mark.asyncio
+async def test_rerank_imports_sdk_off_the_event_loop_thread(monkeypatch):
+    """A slow LiteLLM import must not stall other work on the event loop."""
+    import_threads: list[int] = []
+    response = _Response([{"index": 0, "relevance_score": 0.7}])
+
+    def _recording_import():
+        import_threads.append(threading.get_ident())
+        return _fake_litellm(response, {})
+
+    monkeypatch.setattr(
+        "basic_memory.repository.litellm_rerank_provider._import_litellm", _recording_import
+    )
+    provider = LiteLLMRerankProvider()
+
+    assert await provider.rerank("q", ["a"]) == [0.7]
+
+    assert len(import_threads) == 1
+    assert import_threads[0] != threading.get_ident()
 
 
 @pytest.mark.asyncio

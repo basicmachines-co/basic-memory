@@ -175,7 +175,7 @@ class LiteLLMEmbeddingProvider:
         if not texts:
             return []
 
-        litellm = _import_litellm()
+        litellm = await asyncio.to_thread(_import_litellm)
 
         batches = [
             texts[start : start + self.batch_size]
