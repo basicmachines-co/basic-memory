@@ -5,6 +5,7 @@ a ``PreparedSearchQuery``. ``SQLiteFts`` runs the compiled statement and owns FT
 failure semantics. Nothing here initializes or mutates an index.
 """
 
+import json
 import re
 import time
 from collections.abc import Collection, Sequence
@@ -39,7 +40,9 @@ from basic_memory.repository.search_index_row import (
 from basic_memory.repository.search_query import (
     PreparedSearchQuery,
     relaxed_query_words,
+    relaxed_script_grams,
     relaxed_script_token_groups,
+    relaxed_word_spellings,
 )
 from basic_memory.repository.search_scope import ProjectScope
 from basic_memory.repository.search_trace import SearchTraceCollector, build_fts_page_stage
@@ -267,12 +270,17 @@ def _relaxed_fts_term(word: str) -> str:
     return f"{word}*"
 
 
+def relaxed_fts_terms(search_text: str | None) -> list[str]:
+    """FTS5 prefix expressions, one per word a failed strict query may relax to."""
+    return [
+        " OR ".join(_relaxed_fts_term(spelling) for spelling in spellings)
+        for spellings in relaxed_word_spellings(search_text)
+    ]
+
+
 def relaxed_fts_text(search_text: str | None) -> str | None:
     """OR-relaxed FTS5 expression for a failed strict query, or None."""
-    words = relaxed_query_words(search_text)
-    if not words:
-        return None
-    return " OR ".join(_relaxed_fts_term(word) for word in words)
+    return " OR ".join(relaxed_fts_terms(search_text)) or None
 
 
 def relaxed_script_fts_text(search_text: str) -> str | None:
@@ -294,6 +302,24 @@ def relaxed_script_fts_text(search_text: str) -> str | None:
     # The statement matches ``:text || :script_text``; after word text the clause needs AND.
     word_text = analyze_script_query(search_text.strip()).word_text
     return f" AND ({script_clause})" if word_text else script_clause
+
+
+# Counts, per row, how many of the JSON list of FTS5 expressions in ``:relaxed_terms``
+# match it. One bind keeps the statement the same size for a pasted page of text, where
+# one expression per word would pass SQLite's nesting limit. MATERIALIZED runs each
+# MATCH once instead of once per result row. It counts every project's rows: project_id
+# is not indexed in FTS5, so filtering here reads each row and is slower.
+RELAXED_MATCHES_CTE = """
+            WITH relaxed_matches AS MATERIALIZED (
+                SELECT matched_row.rowid AS row_id, count(*) AS matched
+                FROM json_each(:relaxed_terms) AS term
+                CROSS JOIN search_index AS matched_row
+                WHERE matched_row.search_index MATCH term.value
+                GROUP BY matched_row.rowid
+            )"""
+RELAXED_COVERAGE_COLUMN = """
+                (SELECT matched FROM relaxed_matches WHERE row_id = search_index.rowid)
+                    * 1.0 / json_array_length(:relaxed_terms) AS relaxed_coverage,"""
 
 
 def is_fts5_syntax_error(exc: Exception) -> bool:
@@ -627,6 +653,7 @@ class SQLiteFts:
         candidate_keys: Sequence[SearchIndexKey] | None = None,
         trace: SearchTraceCollector | None = None,
         with_text: bool = True,
+        rank_relaxed_by_coverage: bool = False,
     ) -> list[SearchIndexRow]:
         """Run one FTS5 page.
 
@@ -658,17 +685,20 @@ class SQLiteFts:
         # The id tie-break makes equal-score rows keep one order at every LIMIT, as
         # Postgres does: a page, or a fixed rerank prefix read from a larger window,
         # is then the same rows a smaller query returns.
-        sql = f"""
-            SELECT{_result_columns(text_columns)},
+        def page_statement(*, by_coverage: bool) -> str:
+            order = "score * relaxed_coverage" if by_coverage else "score"
+            return f"""{RELAXED_MATCHES_CTE if by_coverage else ""}
+            SELECT{RELAXED_COVERAGE_COLUMN if by_coverage else ""}{_result_columns(text_columns)},
                 {compiled.score_expression} as score
             FROM {compiled.from_clause}
             WHERE {compiled.where_clause}
-            ORDER BY {compiled.leading_order_by}score ASC {compiled.order_by_clause},
+            ORDER BY {compiled.leading_order_by}{order} ASC {compiled.order_by_clause},
                 search_index.id ASC
             LIMIT :limit
             OFFSET :offset
         """
 
+        sql = page_statement(by_coverage=False)
         logger.trace(f"Search {sql} params: {params}")
         fts_started_at = time.perf_counter() if trace is not None else None
 
@@ -699,6 +729,13 @@ class SQLiteFts:
                     )
                 if relaxed_script:
                     params["script_text"] = relaxed_script
+                if rank_relaxed_by_coverage:
+                    word_terms = relaxed_fts_terms(relaxed_search_text) if relaxed else []
+                    script_grams = relaxed_script_grams(search_text) if relaxed_script else []
+                    params["relaxed_terms"] = json.dumps(
+                        [f"{SQLITE_WORD_COLUMNS}: ({term})" for term in word_terms]
+                        + [f'script_ngrams: "{gram}"' for gram in script_grams]
+                    )
                 logger.debug(
                     "Strict SQLite FTS returned 0 results; retrying relaxed FTS query "
                     f"strict='{search_text}' relaxed='{relaxed}' relaxed_script='{relaxed_script}'"
@@ -710,7 +747,9 @@ class SQLiteFts:
                     limit=limit,
                     offset=offset,
                 ):
-                    result = await active_session.execute(text(sql), params)
+                    result = await active_session.execute(
+                        text(page_statement(by_coverage=rank_relaxed_by_coverage)), params
+                    )
                     rows = result.fetchall()
             return rows, relaxed_fallback_used
 

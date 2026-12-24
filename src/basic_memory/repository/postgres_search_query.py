@@ -42,7 +42,9 @@ from basic_memory.repository.search_query import (
     PreparedSearchQuery,
     relaxation_word_tokens,
     relaxed_query_words,
+    relaxed_script_grams,
     relaxed_script_token_groups,
+    relaxed_word_spellings,
 )
 from basic_memory.repository.search_scope import ProjectScope
 from basic_memory.repository.search_trace import SearchTraceCollector, build_fts_page_stage
@@ -359,12 +361,17 @@ def _relaxed_tsquery_term(word: str) -> str:
     return f"{word}:*"
 
 
+def relaxed_tsquery_terms(search_text: str | None) -> list[str]:
+    """Tsquery prefix expressions, one per word a failed strict query may relax to."""
+    return [
+        " | ".join(_relaxed_tsquery_term(spelling) for spelling in spellings)
+        for spellings in relaxed_word_spellings(search_text)
+    ]
+
+
 def relaxed_tsquery_text(search_text: str | None) -> str | None:
     """OR-relaxed tsquery expression for a failed strict query, or None."""
-    words = relaxed_query_words(search_text)
-    if not words:
-        return None
-    return " | ".join(_relaxed_tsquery_term(word) for word in words)
+    return " | ".join(relaxed_tsquery_terms(search_text)) or None
 
 
 def is_tsquery_syntax_error(exc: Exception) -> bool:
@@ -607,6 +614,8 @@ def compile_fts_filter(
     document_vector: str | None = None
     indexed_document_vector: str | None = None
     script_tsqueries: list[str] = []
+    # Subqueries that together yield one boolean per relaxed term.
+    relaxed_matches: list[str] = []
     search_text = query.search_text
 
     # Wildcard-only and blank text add no text condition: every row matches.
@@ -652,6 +661,19 @@ def compile_fts_filter(
                 document_vector = "search_index.document_fts_vector"
             else:
                 document_vector = document_fts_vector_sql(probe_texts, params)
+            relaxed_terms = relaxed_tsquery_terms(script_query.word_text) if allow_relaxed else []
+            if relaxed_terms:
+                params["relaxed_terms"] = relaxed_terms
+                # A word the English dictionary drops can match no row, so it is not a
+                # term. OFFSET 0 builds the document vector once instead of per word, and
+                # the array parses the words once instead of per row.
+                relaxed_matches.append(
+                    "SELECT document.vector @@ term.query "
+                    f"FROM (SELECT {document_vector} AS vector OFFSET 0) AS document, "
+                    "unnest((SELECT array_agg(to_tsquery('english', word)) "
+                    "FROM unnest(CAST(:relaxed_terms AS text[])) AS word)) AS term(query) "
+                    "WHERE numnode(term.query) > 0"
+                )
             word_condition = f"{document_vector} @@ to_tsquery('english', :text)"
             if script_query.gram_phrases:
                 # Trigger: PostgreSQL's English dictionary removes every word term.
@@ -698,6 +720,20 @@ def compile_fts_filter(
                 ]
                 conditions.append(
                     f"({' OR '.join(f'({condition})' for condition in group_conditions)})"
+                )
+                # A gram counts when the row or any chunk of its long text holds it. The
+                # caller binds the grams, as it does the rest of the retry's text.
+                relaxed_matches.append(
+                    "SELECT COALESCE(bool_or(document.vector @@ gram.query), false) "
+                    "FROM (SELECT search_index.script_ngrams_index_col AS vector UNION ALL "
+                    "SELECT script_chunk.script_ngrams_index_col "
+                    "FROM search_index_fts_chunks AS script_chunk "
+                    "WHERE script_chunk.project_id = search_index.project_id "
+                    "AND script_chunk.search_index_id = search_index.id "
+                    "AND script_chunk.search_index_type = search_index.type) AS document, "
+                    "unnest((SELECT array_agg(to_tsquery('simple', quoted)) "
+                    "FROM unnest(CAST(:relaxed_grams AS text[])) AS quoted)) AS gram(query) "
+                    "GROUP BY gram.query"
                 )
             elif script_query.expression is not None:
                 # Trigger: the whole query parsed as script operands joined by operators.
@@ -920,6 +956,12 @@ def compile_fts_filter(
         score_expression=score_expression,
         leading_order_by=leading_order_by,
         prefer_index_scans=candidate_join,
+        relaxed_coverage_expression=(
+            "(SELECT COALESCE(avg(CAST(matched AS integer)), 1) "
+            f"FROM ({' UNION ALL '.join(relaxed_matches)}) AS relaxed_term(matched))"
+            if relaxed_matches
+            else ""
+        ),
     )
 
 
@@ -994,6 +1036,7 @@ class PostgresFts:
         candidate_keys: Sequence[SearchIndexKey] | None = None,
         trace: SearchTraceCollector | None = None,
         with_text: bool = True,
+        rank_relaxed_by_coverage: bool = False,
     ) -> list[SearchIndexRow]:
         """Run one tsquery page, retrying a malformed or empty strict query relaxed."""
         search_text = query.search_text
@@ -1009,7 +1052,7 @@ class PostgresFts:
             else snippet_length_columns("search_index")
         )
 
-        def page_statement(fts_filter: CompiledFilter) -> str:
+        def page_statement(fts_filter: CompiledFilter, *, by_coverage: bool = False) -> str:
             # Trigger: rows tie on score, for example every row of a negated query.
             # Why: an entity, an observation and a relation can share one numeric id, and
             #   rows from two projects can share an id and type, so id alone left their
@@ -1017,12 +1060,21 @@ class PostgresFts:
             #   could repeat or skip a row.
             # Outcome: the full search_index key (id, type, project_id) ends the sort,
             #   so tied rows always come back in one order.
-            return f"""
-            SELECT{_result_columns(text_columns)},
+            coverage_column, order = "", "score"
+            if by_coverage:
+                coverage_column = f"{fts_filter.relaxed_coverage_expression} AS relaxed_coverage,"
+                order = "score * relaxed_coverage"
+            matches = f"""
+            SELECT {coverage_column}{_result_columns(text_columns)},
                 {fts_filter.score_expression} as score
             FROM {fts_filter.from_clause}
-            WHERE {fts_filter.where_clause}
-            ORDER BY {fts_filter.leading_order_by}score DESC {fts_filter.order_by_clause},
+            WHERE {fts_filter.where_clause}"""
+            if by_coverage:
+                # OFFSET 0 keeps the subquery separate, so the sort reuses the score and
+                # the coverage instead of computing both again for every row.
+                matches = f"SELECT * FROM ({matches} OFFSET 0) AS search_index"
+            return f"""{matches}
+            ORDER BY {fts_filter.leading_order_by}{order} DESC {fts_filter.order_by_clause},
                 search_index.id ASC, search_index.type ASC, search_index.project_id ASC
             LIMIT :limit
             OFFSET :offset
@@ -1035,14 +1087,18 @@ class PostgresFts:
         use_savepoint = session is not None or allow_relaxed
 
         async def execute_rows(
-            active_session: AsyncSession, fts_filter: CompiledFilter, query_params: dict[str, Any]
+            active_session: AsyncSession,
+            fts_filter: CompiledFilter,
+            query_params: dict[str, Any],
+            *,
+            by_coverage: bool = False,
         ) -> Sequence[Row[Any]]:
             # PostgreSQL leaves a transaction unusable after invalid tsquery syntax.
             # Scope retryable or caller-owned attempts to a savepoint so a relaxed
             # retry, and any caller continuing to use its session, starts healthy.
             return await execute_fts_statement(
                 active_session,
-                page_statement(fts_filter),
+                page_statement(fts_filter, by_coverage=by_coverage),
                 query_params,
                 prefer_index_scans=fts_filter.prefer_index_scans,
                 use_savepoint=use_savepoint,
@@ -1113,7 +1169,16 @@ class PostgresFts:
                     if relaxed:
                         retry_params["text"] = relaxed
                         retry_params["text_exact"] = exact_tsquery_text(relaxed)
-                    rows = await execute_rows(active_session, retry_filter, retry_params)
+                    if relaxed_script:
+                        retry_params["relaxed_grams"] = [
+                            f"'{gram}'" for gram in relaxed_script_grams(search_text)
+                        ]
+                    rows = await execute_rows(
+                        active_session,
+                        retry_filter,
+                        retry_params,
+                        by_coverage=rank_relaxed_by_coverage,
+                    )
             return rows, relaxed_fallback_used
 
         try:

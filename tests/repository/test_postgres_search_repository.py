@@ -21,6 +21,7 @@ from basic_memory.repository.litellm_provider import LiteLLMEmbeddingProvider
 import basic_memory.repository.postgres_search_query as postgres_search_query_module
 import basic_memory.repository.pgvector_index as pgvector_index_module
 from basic_memory.repository.postgres_search_query import (
+    PostgresFts,
     compile_fts_filter,
     prepare_search_term,
     prepare_single_term,
@@ -1757,6 +1758,39 @@ async def test_postgres_relaxed_retry_quotes_apostrophe_operands(
     results = await repo.search(search_text=query, allow_relaxed=True)
 
     assert any(row.id == 81 for row in results)
+
+
+@pytest.mark.asyncio
+async def test_postgres_relaxed_words_the_dictionary_drops_leave_full_coverage(
+    session_maker,
+    test_project,
+):
+    """With no searchable relaxed word, only the required script text decides the match."""
+    repo = PostgresSearchRepository(session_maker, project_id=test_project.id)
+    now = datetime.now(timezone.utc)
+    await repo.index_item(
+        SearchIndexRow(
+            project_id=test_project.id,
+            id=82,
+            title="Script reference",
+            content_stems="生存",
+            content_snippet="生存",
+            permalink="docs/script-reference",
+            file_path="docs/script-reference.md",
+            type="entity",
+            metadata={"note_type": "note"},
+            created_at=now,
+            updated_at=now,
+        )
+    )
+
+    # "whose" fails the strict query; the words left to relax are English stopwords.
+    query = PreparedSearchQuery(search_text="whose once further having 生存")
+    results = await PostgresFts(session_maker).search(
+        repo.scope, query, limit=10, offset=0, allow_relaxed=True, rank_relaxed_by_coverage=True
+    )
+
+    assert [(row.id, row.relaxed_coverage) for row in results] == [(82, 1.0)]
 
 
 @pytest.mark.asyncio

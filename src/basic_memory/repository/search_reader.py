@@ -86,7 +86,7 @@ VECTOR_HYDRATION_BATCH_SIZE = 250
 # to keep enough unique documents in the rerank window.
 RERANK_POOL_CHUNK_FANOUT = 4
 FUSION_BONUS = 0.3
-FUSION_FORMULA_VERSION = "max+0.3*min/v1"
+FUSION_FORMULA_VERSION = "max+0.3*min/v2"
 FTS_GATE_THRESHOLD = 0.0
 TOP_CHUNKS_PER_RESULT = 5
 SMALL_NOTE_CONTENT_LIMIT = 2000
@@ -365,15 +365,23 @@ def fuse(fts_rows: Sequence[SearchIndexRow], vector_rows: Sequence[SearchIndexRo
 
     # FTS scores are normalized to [0, 1] (BM25 is unbounded). Absolute values handle
     # both SQLite (negative bm25) and Postgres (positive ts_rank).
-    fts_abs = [abs(row.score or 0.0) for row in fts_rows]
-    fts_max = max(fts_abs) if fts_abs else 1.0
+    # Trigger: the rows came from the relaxed retry and match part of the query.
+    # Why: dividing by the best score alone makes the top row 1.0 even when it shares
+    #   one common word with a question, so it outranked every vector match.
+    # Outcome: rows rank by score times coverage, and the strongest row scores exactly
+    #   its coverage. It leads the leg, so a deeper page keeps the same scale.
+    def strength(row: SearchIndexRow) -> float:
+        return abs(row.score or 0.0) * row.relaxed_coverage
+
+    strongest = max(fts_rows, key=strength, default=None)
+    fts_max = abs(strongest.score or 0.0) if strongest else 0.0
     fts_scores: dict[SearchIndexKey, float] = {}
     fts_ranks: dict[SearchIndexKey, int] = {}
     for rank, row in enumerate(fts_rows):
         if row.id is None:
             continue
         key = row_key(row)
-        norm = abs(row.score or 0.0) / fts_max if fts_max > 0 else 0.0
+        norm = strength(row) / fts_max if fts_max > 0 else 0.0
         # Gate: FTS scores below threshold contribute zero
         if norm < FTS_GATE_THRESHOLD:
             norm = 0.0
@@ -1645,8 +1653,8 @@ class SemanticSearch:
         async def fts_leg() -> tuple[list[SearchIndexRow], float]:
             started = time.perf_counter()
             # allow_relaxed: question-form queries rarely AND-match, and a dead FTS
-            # branch silently degrades hybrid to vector-only ranking. Fusion plus
-            # bm25 keep relaxed lexical candidates from dominating precision.
+            # branch silently degrades hybrid to vector-only ranking. Coverage
+            # keeps relaxed candidates from dominating precision.
             with logfire.span("search.fts", candidate_limit=candidate_limit) as fts_span:
                 rows = await self.fts.search(
                     self.scope,
@@ -1657,6 +1665,9 @@ class SemanticSearch:
                     trace=trace,
                     # Fusion reads scores; the returned rows' text is fetched afterwards.
                     with_text=False,
+                    # The leg is cut at candidate_limit, so it has to be cut in the order
+                    # fusion uses, or a deeper page would admit rows that belong before it.
+                    rank_relaxed_by_coverage=True,
                 )
                 fts_span.set_attribute("result_count", len(rows))
             return rows, (time.perf_counter() - started) * 1000

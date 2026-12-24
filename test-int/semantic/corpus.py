@@ -507,6 +507,15 @@ GOLDEN_RANKING_QUERIES = (
         text="My checked suitcase has not arrived. What report and purchase receipts should I keep?",
         expected_permalink="ranking/travel-delayed-baggage",
     ),
+    # Fusion alone ranks these second, so they show what reranking adds.
+    RankingQuery(
+        text="Will changing my password log out my other devices?",
+        expected_permalink="ranking/auth-forgotten-password",
+    ),
+    RankingQuery(
+        text="Will I be charged if I leave during the first two weeks?",
+        expected_permalink="ranking/billing-free-trial",
+    ),
 )
 
 
