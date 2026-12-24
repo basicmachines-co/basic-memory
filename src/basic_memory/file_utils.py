@@ -10,7 +10,6 @@ import re
 import unicodedata
 import secrets
 import stat
-import tempfile
 from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 
 import aiofiles
@@ -183,7 +182,9 @@ async def write_file_atomic_bytes(path: FilePath, content: bytes) -> None:
 def _create_atomic_temp_path(target: Path) -> tuple[Path, int | None]:
     """Reserve a collision-free staging file beside an atomic-write target."""
     for _attempt in range(10):
-        staging_path = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
+        # Fixed prefixes: a target-derived name can exceed the 255-byte
+        # component limit for long target names.
+        staging_path = target.parent / f".bm-stage.{secrets.token_hex(8)}.tmp"
         try:
             descriptor = os.open(
                 staging_path,
@@ -197,13 +198,31 @@ def _create_atomic_temp_path(target: Path) -> tuple[Path, int | None]:
             try:
                 target_mode = stat.S_IMODE(target.stat().st_mode)
             except FileNotFoundError:
-                # Preserve the ordinary creation mode without changing the
-                # process-wide umask. This empty probe lives in a private directory
-                # and never receives content; the content inode starts at 0600.
-                with tempfile.TemporaryDirectory(dir=target.parent) as mode_directory:
-                    mode_probe = Path(mode_directory) / "mode"
-                    mode_probe.touch()
-                    target_mode = stat.S_IMODE(mode_probe.stat().st_mode)
+                # Windows already creates a new file as 0o666 and chmod only
+                # toggles the read-only attribute, so a probe would only cost an
+                # extra SMB round-trip; callers skip chmod when the mode is None.
+                if os.name == "nt":
+                    target_mode = None
+                else:
+                    # Preserve the ordinary creation mode without changing the
+                    # process-wide umask. Probe with an empty file (0o666 masked
+                    # by the umask) instead of a TemporaryDirectory: mkdtemp's
+                    # 0o700 directory mode is rejected on SMB shares, and on
+                    # Windows that PermissionError makes mkdtemp retry until
+                    # TMP_MAX (#2410).
+                    mode_probe = target.parent / f".bm-mode.{secrets.token_hex(8)}.mode"
+                    descriptor = os.open(
+                        mode_probe,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o666,
+                    )
+                    try:
+                        target_mode = stat.S_IMODE(os.fstat(descriptor).st_mode)
+                    finally:
+                        try:
+                            os.close(descriptor)
+                        finally:
+                            mode_probe.unlink(missing_ok=True)
         except Exception:
             staging_path.unlink(missing_ok=True)
             raise
