@@ -698,6 +698,7 @@ basic-memory update              # check for and install updates
 
 # Imports
 basic-memory import claude conversations
+basic-memory import claude-code <file-or-directory> --project <name>
 basic-memory import chatgpt
 basic-memory import memory-json
 ```

@@ -8,6 +8,7 @@ from . import (
     doctor,
     import_memory_json,
     mcp,
+    import_claude_code,
     import_claude_conversations,
     orphans,
 )
@@ -35,6 +36,7 @@ __all__ = [
     "doctor",
     "import_memory_json",
     "mcp",
+    "import_claude_code",
     "import_claude_conversations",
     "orphans",
     "import_claude_projects",
