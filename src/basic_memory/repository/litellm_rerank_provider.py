@@ -10,6 +10,7 @@ See https://docs.litellm.ai/docs/rerank for supported rerank models.
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from pydantic import ValidationError
@@ -45,7 +46,7 @@ class LiteLLMRerankProvider:
         if not documents:
             return []
 
-        litellm = _import_litellm()
+        litellm = await asyncio.to_thread(_import_litellm)
         params: dict[str, Any] = {
             "model": self.model_name,
             "query": query,
