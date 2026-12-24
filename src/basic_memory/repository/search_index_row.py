@@ -65,6 +65,9 @@ class SearchIndexRow:
 
     # assigned in result
     score: Optional[float] = None
+    # Share of the query's relaxed terms this row matched. Below 1 only for a partial
+    # match, when the search asked to rank those by coverage.
+    relaxed_coverage: float = 1.0
 
     # Type-specific fields
     title: Optional[str] = None  # entity
@@ -101,6 +104,7 @@ class SearchIndexRow:
             file_path=row["file_path"],
             type=row["type"],
             score=float(raw_score) if raw_score is not None else None,
+            relaxed_coverage=float(row.get("relaxed_coverage", 1.0)),
             metadata=metadata,
             from_id=row.get("from_id"),
             to_id=row.get("to_id"),

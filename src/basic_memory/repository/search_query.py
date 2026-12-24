@@ -326,10 +326,9 @@ def relaxed_query_words(search_text: str | None) -> list[str] | None:
     - empty / quoted / explicit-boolean queries (user intent is not
       second-guessed);
     - fewer than three word tokens (short queries like "New Feature"
-      over-broaden under OR — and in hybrid the relaxed FTS-only rows normalize
-      to 1.0 and can outrank the vector result the user wanted). Tokens are
-      counted with relaxation_word_tokens, so scripts other than Latin reach the
-      same guard instead of being read as zero tokens;
+      over-broaden under OR). Tokens are counted with relaxation_word_tokens, so
+      scripts other than Latin reach the same guard instead of being read as zero
+      tokens;
     - CJK terms separated by whitespace can relax with two or more terms because
       they are not whitespace-delimited the way the token guard assumes;
     - any numeric token ("root note 1", "SPEC 16", "SPEC Ⅻ") — identifier-like
@@ -384,3 +383,13 @@ def relaxed_script_token_groups(search_text: str | None) -> tuple[ScriptTokenGro
         return None
     token_groups = script_query_token_groups(search_text.strip())
     return token_groups if len(token_groups) >= 2 else None
+
+
+def relaxed_script_grams(search_text: str | None) -> list[str]:
+    """Return the distinct character pairs of the script tokens a retry may relax to.
+
+    Coverage counts pairs instead of tokens. A whole question can be one token, so by
+    token a note sharing one common character with it would cover half of the query.
+    """
+    groups = relaxed_script_token_groups(search_text) or ()
+    return list(dict.fromkeys(gram for group in groups for phrase in group for gram in phrase))

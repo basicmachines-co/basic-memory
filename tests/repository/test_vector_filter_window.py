@@ -59,6 +59,7 @@ class AdmittingFts(FakeFts):
         candidate_keys: Sequence[SearchIndexKey] | None = None,
         trace: SearchTraceCollector | None = None,
         with_text: bool = True,
+        rank_relaxed_by_coverage: bool = False,
     ) -> list[SearchIndexRow]:
         self.calls.append({"candidate_keys": list(candidate_keys or [])})
         return cast(

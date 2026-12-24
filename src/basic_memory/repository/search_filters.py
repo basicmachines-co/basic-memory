@@ -89,6 +89,9 @@ class CompiledFilter:
     # Postgres only: the statement joins GIN text candidates, and every table it reads
     # has an index that serves it better than a sequential scan.
     prefer_index_scans: bool = False
+    # Postgres only: the share of the relaxed terms a row matched. Empty when the query
+    # has no terms to relax.
+    relaxed_coverage_expression: str = ""
 
 
 class FtsBackend(Protocol):
@@ -112,12 +115,16 @@ class FtsBackend(Protocol):
         candidate_keys: Sequence[SearchIndexKey] | None = None,
         trace: SearchTraceCollector | None = None,
         with_text: bool = True,
+        rank_relaxed_by_coverage: bool = False,
     ) -> list[SearchIndexRow]:
         """Run one full-text page.
 
         ``with_text=False`` returns rows without note text (``content_snippet`` is None,
         ``content_snippet_length`` set), for callers that rank first and fetch the text
         of the rows they keep.
+
+        ``rank_relaxed_by_coverage=True`` makes a relaxed retry report
+        ``relaxed_coverage`` and order its rows by score times coverage.
         """
         ...
 

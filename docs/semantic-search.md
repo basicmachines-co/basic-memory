@@ -695,7 +695,10 @@ Each chunk has a `source_hash` (SHA-256 of the chunk text). On re-sync, unchange
 
 Hybrid search uses score-based fusion to merge FTS and vector results:
 
-1. Run FTS search to get keyword-ranked results; normalize scores to [0, 1]
+1. Run FTS search to get keyword-ranked results; normalize scores to [0, 1]. When no
+   result has every word and the search falls back to partial matches, rank and score
+   each one by its keyword score times the share of the fallback's words it contains.
+   Chinese, Japanese, and Korean text counts by character pairs instead of words
 2. Run vector search to get similarity-ranked results (already [0, 1])
 3. For each result, compute: `fused = max(vec_score, fts_score) + 0.3 * min(vec_score, fts_score)`
 4. Sort by fused score

@@ -53,6 +53,7 @@ class FakeRow:
     project_id: int = 1
     matched_chunk_text: str | None = None
     content_snippet_length: int | None = None
+    relaxed_coverage: float = 1.0
 
     @property
     def content_length(self) -> int | None:
@@ -89,6 +90,7 @@ class FakeFts:
         candidate_keys: Sequence[SearchIndexKey] | None = None,
         trace: SearchTraceCollector | None = None,
         with_text: bool = True,
+        rank_relaxed_by_coverage: bool = False,
     ) -> list[SearchIndexRow]:
         self.queries.append(query)
         self.calls.append(
@@ -282,6 +284,39 @@ async def test_dual_source_ranks_higher_than_single():
 
 
 @pytest.mark.asyncio
+async def test_best_partial_match_does_not_outrank_a_strong_vector_match():
+    """The top relaxed hit scores by the words it matched, not a full 1.0."""
+    fts_results = [
+        FakeRow(id=1, score=5.0, title="shares one word of four", relaxed_coverage=0.25),
+    ]
+    vector_results = [FakeRow(id=2, score=0.6, title="answers the question")]
+
+    results = await fuse(fts_results, vector_results)
+
+    assert [(r.id, r.score) for r in results] == [
+        (2, pytest.approx(0.6)),
+        (1, pytest.approx(0.25)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_partial_match_covering_most_of_the_query_still_leads():
+    """Coverage lowers weak partial matches without silencing the lexical leg."""
+    fts_results = [
+        FakeRow(id=1, score=5.0, relaxed_coverage=0.75),
+        FakeRow(id=2, score=4.0, relaxed_coverage=0.25),
+    ]
+    vector_results = [FakeRow(id=2, score=0.6), FakeRow(id=1, score=0.5)]
+
+    results = await fuse(fts_results, vector_results)
+
+    assert [(r.id, r.score) for r in results] == [
+        (1, pytest.approx(0.75 + FUSION_BONUS * 0.5)),
+        (2, pytest.approx(0.6 + FUSION_BONUS * 0.8 * 0.25)),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_zero_score_produces_zero_fused():
     """A zero-score FTS result with no vector match produces a zero fused score."""
     results = await fuse([FakeRow(id=1, score=0.0, title="zero-score")], [])
@@ -372,3 +407,13 @@ async def test_hybrid_fts_leg_runs_in_fts_mode_with_relaxation():
     assert [query.retrieval_mode for query in fts.queries] == [SearchRetrievalMode.FTS]
     assert fts.queries[0].search_text == "test"
     assert fts.calls[0]["allow_relaxed"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_deeper_page_does_not_rescale_partial_matches():
+    """The extra row has a better raw score, but the leg ranks it below by coverage."""
+    page = [FakeRow(id=1, score=2.0, relaxed_coverage=0.75)]
+    deeper = [*page, FakeRow(id=2, score=3.0, relaxed_coverage=0.25)]
+
+    assert [(row.id, row.score) for row in await fuse(page, [])] == [(1, 0.75)]
+    assert [(row.id, row.score) for row in await fuse(deeper, [])] == [(1, 0.75), (2, 0.375)]
