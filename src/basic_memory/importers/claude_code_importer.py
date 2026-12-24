@@ -261,6 +261,12 @@ class ClaudeCodeImporter(ClaudeConversationsImporter):
     """Service for importing Claude Code session transcripts."""
 
     @override
+    def write_order(self, chats: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        # Sources come first. If one cannot be written, the import stops before it
+        # removes the shared turns from the older note of a copy.
+        return chats
+
+    @override
     def path_name(self, chat: dict[str, Any], chat_name: str) -> str:
         # A session's title changes while it is in use; its id does not.
         return chat["uuid"]
