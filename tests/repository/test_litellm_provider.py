@@ -3,6 +3,7 @@
 import math
 import os
 import sys
+import threading
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -315,6 +316,29 @@ async def test_litellm_provider_preserves_explicit_litellm_mode(monkeypatch):
     await provider.embed_query("test")
 
     assert os.environ["LITELLM_MODE"] == "CUSTOM"
+
+
+@pytest.mark.asyncio
+async def test_litellm_provider_imports_sdk_off_the_event_loop_thread(monkeypatch):
+    """A slow LiteLLM import must not stall other work on the event loop."""
+    import_threads: list[int] = []
+
+    async def _aembedding(**kwargs):
+        return _make_embedding_response(kwargs["input"])
+
+    def _recording_import(name: str) -> ModuleType:
+        import_threads.append(threading.get_ident())
+        module = ModuleType(name)
+        setattr(module, "aembedding", _aembedding)
+        return module
+
+    monkeypatch.setattr("basic_memory.repository.litellm_provider.import_module", _recording_import)
+
+    provider = LiteLLMEmbeddingProvider(dimensions=3)
+    await provider.embed_query("test")
+
+    assert len(import_threads) == 1
+    assert import_threads[0] != threading.get_ident()
 
 
 @pytest.mark.asyncio
