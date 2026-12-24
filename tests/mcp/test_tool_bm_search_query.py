@@ -255,6 +255,23 @@ async def test_since_filters_by_update_time(client, test_project):
 
 
 @pytest.mark.asyncio
+async def test_since_today_finds_a_note_written_now(client, test_project):
+    """'today' is a window, so it must not become a cutoff at the current instant (#2425)."""
+    await bm_write(
+        project=test_project.name,
+        title="Recent Note",
+        directory="test",
+        content="# Test\nRecent content",
+    )
+
+    payload = await search_json(
+        query="recent", mode="text", since="today", project=test_project.name
+    )
+
+    assert [row["title"] for row in payload["results"]] == ["Recent Note"]
+
+
+@pytest.mark.asyncio
 async def test_metadata_filter_note_type_key_reads_as_type(client, test_project):
     """`note_type` is the model column; the frontmatter key it means is `type` (#642)."""
     await bm_write(

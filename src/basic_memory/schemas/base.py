@@ -13,7 +13,7 @@ Key Concepts:
 
 import mimetypes
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import List, Optional, Annotated, Dict
 
@@ -154,6 +154,29 @@ def parse_timeframe(timeframe: str) -> datetime:
             return one_day_ago
         else:
             return parsed
+
+
+def parse_after_date(value: str) -> datetime | None:
+    """Parse a search cutoff: a date, a timestamp, or a phrase that parse_timeframe accepts.
+
+    A cutoff names an instant, so unlike a timeframe it may be an hour ago or in the future.
+    Returns None when the text does not parse.
+    """
+    # Deferred for the same startup cost as in parse_timeframe (#886).
+    from dateparser import parse
+
+    phrase = _normalize_timeframe_phrase(value)
+    # Trigger: "today" names a window, but dateparser reads it as the current instant.
+    # Why: no stored note is newer than now, so the filter would match nothing.
+    # Outcome: the same one-day lookback that recent activity uses.
+    if phrase.lower() == "today":
+        return parse_timeframe(phrase)
+
+    # By default dateparser returns naive local time, which SQLite would read as UTC.
+    # It has to add the offset itself: naive astimezone() raises on Windows before 1970.
+    # UTC, because SQLite's datetime() is NULL for offsets with seconds (Paris before 1911).
+    cutoff = parse(phrase, settings={"RETURN_AS_TIMEZONE_AWARE": True})
+    return cutoff.astimezone(timezone.utc) if cutoff else None
 
 
 def validate_timeframe(timeframe: str) -> str:

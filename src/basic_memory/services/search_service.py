@@ -10,7 +10,6 @@ from itertools import batched
 from datetime import datetime, timezone
 from typing import Any, List, Optional, Set, Dict
 
-from dateparser import parse
 from fastapi import BackgroundTasks
 from loguru import logger
 from sqlalchemy import select
@@ -33,7 +32,7 @@ from basic_memory.repository.search_refresh_race import lost_search_refresh_race
 from basic_memory.repository.search_repository_base import find_entity_ids_missing_search_rows
 from basic_memory.repository.search_scope import ProjectScope
 from basic_memory.repository.search_trace import SearchTraceCollector
-from basic_memory.schemas.base import normalize_note_type
+from basic_memory.schemas.base import normalize_note_type, parse_after_date
 from basic_memory.schemas.search import (
     SearchItemType,
     SearchQuery,
@@ -194,7 +193,11 @@ def prepare_search_query(query: SearchQuery) -> PreparedSearchQuery | None:
                 search_text = None
 
     after_date = (
-        (query.after_date if isinstance(query.after_date, datetime) else parse(query.after_date))
+        (
+            query.after_date
+            if isinstance(query.after_date, datetime)
+            else parse_after_date(query.after_date)
+        )
         if query.after_date
         else None
     )
