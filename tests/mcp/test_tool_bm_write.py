@@ -15,7 +15,7 @@ from fastmcp.exceptions import ToolError
 from basic_memory.mcp.clients import KnowledgeClient
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.similar_notes import SimilarNote, similar_notes_query
-from basic_memory.mcp.tools import bm_edit, bm_read, bm_write
+from basic_memory.mcp.tools import bm_edit, bm_read, bm_search, bm_write
 from basic_memory.mcp.tools import write as write_module
 from basic_memory.schemas.search import SimilarityFloor
 from basic_memory.schemas.v2.note_write import NoteLocked, NoteTargetMoved
@@ -177,6 +177,88 @@ async def test_docs_and_project_docs_note_do_not_collide(client, test_project):
 
     assert "The docs folder" in str(top)
     assert "The nested folder" in str(nested)
+
+
+@pytest.mark.asyncio
+async def test_write_with_multi_project_search_prefix_warns_about_existing_note(
+    client, test_project, app_config
+):
+    """Creating `<project>/<path>` when `<path>` exists succeeds and names it (#2435)."""
+    app_config.require_note_checksum = True
+    await write_json(
+        identifier="cards/b.md",
+        content="# b\n\nprojector notes\n",
+        project=test_project.name,
+    )
+
+    search_result = await bm_search(
+        query="projector",
+        mode="text",
+        projects=[test_project.name],
+        output_format="json",
+    )
+    assert isinstance(search_result, dict)
+    prefixed = search_result["results"][0]["file_path"]
+    assert prefixed == f"{test_project.permalink}/cards/b.md"
+
+    json_result = await write_json(
+        identifier=prefixed,
+        content="# b\n\nedited\n",
+        project=test_project.name,
+    )
+    assert json_result["action"] == "created"
+    assert json_result["file_path"] == prefixed
+    assert json_result["existing_unprefixed_path"] == "cards/b.md"
+
+    await write_json(
+        identifier="cards/c.md",
+        content="# c\n\noriginal\n",
+        project=test_project.name,
+    )
+    text_result = await write_text(
+        identifier=f"{test_project.permalink}/cards/c.md",
+        content="# c\n\nedited\n",
+        project=test_project.name,
+    )
+    assert "Warning: 'cards/c.md' already exists without the leading project prefix." in text_result
+
+
+@pytest.mark.asyncio
+async def test_write_under_project_named_folder_without_unprefixed_note_has_no_warning(
+    client, test_project
+):
+    prefix = test_project.permalink
+    json_result = await write_json(
+        identifier=f"{prefix}/cards/only-nested.md",
+        content="Body",
+        project=test_project.name,
+    )
+    text_result = await write_text(
+        identifier=f"{prefix}/cards/only-nested-2.md",
+        content="Body",
+        project=test_project.name,
+    )
+
+    assert "existing_unprefixed_path" not in json_result
+    assert "Warning:" not in text_result
+
+
+@pytest.mark.asyncio
+async def test_unprefixed_note_check_failure_does_not_fail_the_write(
+    client, test_project, monkeypatch
+):
+    async def lookup_fails(*_args: Any, **_kwargs: Any) -> Any:
+        raise ToolError("temporary resolution failure")
+
+    monkeypatch.setattr(KnowledgeClient, "resolve_entity_response", lookup_fails)
+    result = await write_json(
+        identifier=f"{test_project.permalink}/cards/d.md",
+        content="Body",
+        project=test_project.name,
+    )
+
+    assert result["action"] == "created"
+    assert "existing_unprefixed_path" not in result
 
 
 @pytest.mark.asyncio
