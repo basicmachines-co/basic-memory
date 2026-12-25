@@ -28,6 +28,7 @@ from basic_memory.markdown.schemas import (
 from basic_memory.markdown.sections import scan_sections
 from basic_memory.schemas.document import DocumentSourceV1
 from basic_memory.utils import parse_tags
+from basic_memory.yaml_policy import SimpleYamlHandler
 
 
 md = MarkdownIt().use(observation_plugin).use(relation_plugin)
@@ -370,7 +371,10 @@ class EntityParser:
         # See issue #452
         content, frontmatter_state = classify_frontmatter(file_path, content)
         if frontmatter_state == "present":
-            fm_metadata, fm_content = frontmatter.parse(content)
+            # Read the block with the loader that just accepted it. The library's
+            # default is libyaml, which rejects some input the classifier allows
+            # (a surrogate-pair escape for an emoji) and crashed the index job.
+            fm_metadata, fm_content = frontmatter.parse(content, handler=SimpleYamlHandler())
             post = build_post(fm_content, fm_metadata)
         else:
             # Use Post(content) not Post(content, metadata={})
