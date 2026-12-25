@@ -553,3 +553,10 @@ async def test_an_indexed_miss_is_an_ordinary_empty_result(client, test_project,
     assert miss == f"No results for 'nothing-matches-this-xyzzy' in project '{test_project.name}'."
     assert hit["results"]
     assert "guidance" not in hit
+
+
+def test_quoted_boolean_keyword_does_not_force_text_mode(monkeypatch):
+    """Quoted phrases containing AND/OR/NOT must not trigger Boolean text-only routing (#2437)."""
+    monkeypatch.setattr(search_module, "_default_search_type", lambda _projects: "hybrid")
+    assert _search_type_for(None, '"do NOT forget"', ["main"]) == "hybrid"
+    assert _search_type_for(None, '"do NOT forget" AND milk', ["main"]) == "text"
