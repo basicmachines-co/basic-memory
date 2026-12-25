@@ -191,7 +191,8 @@ def _compact_search_response(response: SearchResponse) -> SearchResponse:
     )
 
 
-# Uppercase AND/OR/NOT standing alone (or beside parentheses) is full-text query syntax.
+# Uppercase AND/OR/NOT standing alone (or beside parentheses) outside quotes is full-text query syntax.
+_QUOTED_PHRASE = re.compile(r'"[^"]*"')
 _BOOLEAN_OPERATOR = re.compile(r"(?<![^\s()])(?:AND|OR|NOT)(?![^\s()])")
 
 
@@ -208,7 +209,7 @@ def _search_type_for(
     """
     if search_type:
         return search_type
-    if query and _BOOLEAN_OPERATOR.search(query):
+    if query and _BOOLEAN_OPERATOR.search(_QUOTED_PHRASE.sub(" ", query)):
         return "text"
     return _default_search_type(project_names)
 
