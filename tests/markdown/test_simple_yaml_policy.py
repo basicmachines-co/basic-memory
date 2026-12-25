@@ -95,6 +95,7 @@ async def test_entity_parser_indexes_a_note_with_a_surrogate_pair_escape(tmp_pat
 
     assert entity.frontmatter.title == "Launch \U0001f680"
     assert entity.frontmatter_state == "present"
+    assert entity.content is not None
     assert entity.content.strip() == "# Body"
     # The title must be storable: lone surrogates cannot be encoded.
     entity.frontmatter.title.encode("utf-8")
