@@ -31,6 +31,7 @@ writable.
 from __future__ import annotations
 
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -51,11 +52,19 @@ def note_target_unwritable_reason(base_path: Path, file_path: str) -> str | None
     directory = target.parent
     while True:
         try:
-            os.stat(directory)
+            st = os.stat(directory)
+            if not stat.S_ISDIR(st.st_mode):
+                return NOTE_TARGET_READ_ONLY_MESSAGE.format(
+                    path=directory, reason="it is a file, not a directory"
+                )
             break
         except PermissionError as error:
             return _read_only(directory, error.strerror)
-        except (NotADirectoryError, FileNotFoundError):
+        except NotADirectoryError:
+            return NOTE_TARGET_READ_ONLY_MESSAGE.format(
+                path=directory, reason="a parent path component is a file, not a directory"
+            )
+        except FileNotFoundError:
             # Trigger: the note is new and its directory does not exist yet.
             # Why: the write creates the missing directories, so the nearest
             #   existing ancestor has to accept the new entry; walking past the
@@ -73,6 +82,16 @@ def note_target_unwritable_reason(base_path: Path, file_path: str) -> str | None
     # and write (create the temp file, then rename over the target).
     if not os.access(directory, os.W_OK | os.X_OK):
         return _read_only(directory, None)
+
+    # --- Existing target directory ---
+    try:
+        target_st = os.stat(target)
+    except OSError:
+        target_st = None
+    if target_st is not None and stat.S_ISDIR(target_st.st_mode):
+        return NOTE_TARGET_READ_ONLY_MESSAGE.format(
+            path=target, reason="it is a directory, not a file"
+        )
 
     # --- Existing target file on Windows ---
     # On POSIX a read-only file in a writable directory is replaced happily, so
