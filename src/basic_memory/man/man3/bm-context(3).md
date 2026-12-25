@@ -19,8 +19,9 @@ verified: 0.24.1 mcp
 
 ```
 bm_context(identifier, project, depth=1, since="7d", all_time=False,
-           max_related=10, compact=False, include_summaries=False, page=1,
-           page_size=10, output_format="json")
+           max_related=10, relation_types=None, compact=False,
+           include_summaries=False, page=1, page_size=10,
+           output_format="json")
 ```
 
 ## DESCRIPTION
@@ -60,6 +61,7 @@ than concluding "no backlinks": do not sleep, and do not reindex.
 - **since** (string, optional, default: "7d") — How far back to look: '7d', '24h', '2 days ago', 'last week', or a date. Windows shorter than one day are widened to one day.
 - **all_time** (boolean, optional, default: False) — Ignore since and include older connections.
 - **max_related** (integer, optional, default: 10) — Most related results to return; 0 returns none.
+- **relation_types** (list[string], optional, default: null) — Limit traversal to edges whose relation_type is in this list (e.g. ['blocked_by', 'depends_on']). Omit or pass null to follow all edges.
 - **compact** (boolean, optional, default: False) — Omit note bodies and observations; keep the graph shape.
 - **include_summaries** (boolean, optional, default: False) — Add each note's author-written frontmatter `summary` when it is a nonblank string. A summary may be stale; read the note before relying on it.
 - **page** (integer, optional, default: 1) — Page number, counted from 1. A result that has more names the call that fetches the next page.
