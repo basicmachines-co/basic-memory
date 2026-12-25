@@ -66,3 +66,45 @@ def test_frontmatter_writer_does_not_emit_aliases_for_shared_values():
         isinstance(token, yaml.AliasToken) for token in yaml.scan(rendered.split("---")[1])
     )
     assert parse_frontmatter(rendered) == {"tags": shared, "other": shared}
+
+
+# A JSON-style escape for an emoji: two \u escapes, one for each half of a surrogate pair.
+ROCKET_ESCAPE = "\\ud83d\\ude80"
+
+
+def test_core_frontmatter_reads_a_surrogate_pair_escape_as_its_character():
+    content = f'---\ntitle: "Launch {ROCKET_ESCAPE}"\n---\nBody\n'
+
+    assert parse_frontmatter(content) == {"title": "Launch \U0001f680"}
+
+
+def test_core_frontmatter_refuses_half_a_surrogate_pair():
+    content = '---\ntitle: "Launch \\ud83d"\n---\nBody\n'
+
+    with pytest.raises(ParseError, match="surrogate"):
+        parse_frontmatter(content)
+
+
+@pytest.mark.asyncio
+async def test_entity_parser_indexes_a_note_with_a_surrogate_pair_escape(tmp_path: Path):
+    # The classifier accepted this block while libyaml, the library default,
+    # refused it, so the parse raised instead of indexing the note.
+    content = f'---\ntitle: "Launch {ROCKET_ESCAPE}"\ntype: note\n---\n\n# Body\n'
+
+    entity = await EntityParser(tmp_path).parse_markdown_content(tmp_path / "launch.md", content)
+
+    assert entity.frontmatter.title == "Launch \U0001f680"
+    assert entity.frontmatter_state == "present"
+    assert entity.content.strip() == "# Body"
+    # The title must be storable: lone surrogates cannot be encoded.
+    entity.frontmatter.title.encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_entity_parser_treats_half_a_surrogate_pair_as_malformed(tmp_path: Path):
+    content = '---\ntitle: "Launch \\ud83d"\n---\n\n# Body\n'
+
+    entity = await EntityParser(tmp_path).parse_markdown_content(tmp_path / "launch.md", content)
+
+    assert entity.frontmatter_state == "malformed"
+    assert entity.frontmatter.title == "launch"
