@@ -37,6 +37,7 @@ from basic_memory.mcp.similar_notes import (
     probe_declined_by_server,
 )
 from basic_memory.mcp.tool_params import OutputFormat, ProjectParam
+from basic_memory.mcp.workspace_project_index import get_cached_active_workspace
 from basic_memory.runtime.storage import RUNTIME_MARKDOWN_FILE_SUFFIXES
 from basic_memory.schemas.base import Entity, NoteType
 from basic_memory.schemas.memory import memory_url_path
@@ -57,6 +58,7 @@ from basic_memory.utils import (
     parse_tags,
     validate_project_path,
 )
+from basic_memory.workspace_context import current_workspace_permalink_context
 
 MARKDOWN_SUFFIX = ".md"
 
@@ -344,7 +346,7 @@ async def bm_write(
             )
         ]
         existing_unprefixed_path = (
-            await _existing_unprefixed_path(target, knowledge_client, written)
+            await _existing_unprefixed_path(target, knowledge_client, written, context)
             if action == "created"
             else None
         )
@@ -502,15 +504,26 @@ async def _existing_unprefixed_path(
     target: ProjectTarget,
     knowledge_client: KnowledgeClient,
     written: EntityResponseV2,
+    context: Context | None = None,
 ) -> str | None:
     """Name an existing note without the leading project prefix, if one exists.
 
-    Multi-project bm_search results prefix `file_path` with the project permalink. Passing
-    that path back to bm_write with `project` creates `<project>/<rest>` beside `<rest>`
-    (#2435); surfacing the existing note flags the duplicate without refusing intentional
-    folders named like the project.
+    Multi-project bm_search results prefix `file_path` with the project permalink (or
+    `<workspace>/<project>` for Cloud projects). Passing that path back to bm_write
+    with `project` creates `<project>/<rest>` (or `<workspace>/<project>/<rest>`)
+    beside `<rest>` (#2435); surfacing the existing note flags the duplicate without
+    refusing intentional folders named like the project.
     """
-    remainder = own_project_remainder(written.file_path, target.project.permalink)
+    cached_workspace = await get_cached_active_workspace(context)
+    workspace_slug = cached_workspace.slug if cached_workspace is not None else None
+    if workspace_slug is None:
+        workspace_context = current_workspace_permalink_context()
+        workspace_slug = workspace_context.workspace_slug if workspace_context else None
+    remainder = own_project_remainder(
+        written.file_path,
+        target.project.permalink,
+        workspace_permalink=workspace_slug,
+    )
     if remainder is None:
         return None
     try:

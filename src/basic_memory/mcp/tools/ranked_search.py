@@ -102,8 +102,8 @@ DEFAULT_MAX_MATCHES = 10
         "many lines of context, like grep. `path` limits the search to a folder; "
         "`identifier` searches one note's lines and ignores mode and paging. Scope every search with `project` (one project), "
         "`projects` (a list), or `all_projects=true`. Multi-project hits prefix `file_path` "
-        "with the project permalink; remove that prefix when passing `project` to bm_read, "
-        "bm_write or bm_edit. Read full notes with bm_read. "
+        "with the project permalink (or workspace/project for Cloud projects); remove that "
+        "prefix when passing `project` to bm_read, bm_write or bm_edit. Read full notes with bm_read. "
         "`output_format='json'` returns results with current_page, page_size, total and "
         "has_more, each hit carrying its score, permalink and file_path; `lines` puts "
         "each hit's matching lines in its row. " + NON_ASSERTION_SEARCH_CLAUSE

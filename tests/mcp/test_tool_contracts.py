@@ -375,6 +375,7 @@ async def test_bm_search_description_explains_multi_project_prefix():
     tools_by_name = {tool.name: tool for tool in await mcp.list_tools()}
     description = tools_by_name["bm_search"].description or ""
     assert "Multi-project hits prefix `file_path`" in description
+    assert "(or workspace/project for Cloud projects)" in description
     assert "remove that prefix when passing `project`" in description
 
 
