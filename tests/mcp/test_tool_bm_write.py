@@ -4,7 +4,8 @@ These run the real ASGI stack through the shared `client` fixture.
 """
 
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import frontmatter
 import httpx
@@ -12,13 +13,20 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
+from basic_memory import db
+from basic_memory.config_models import ProjectEntry
 from basic_memory.mcp.clients import KnowledgeClient
+from basic_memory.mcp.note_targets import PathQualifier
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.similar_notes import SimilarNote, similar_notes_query
-from basic_memory.mcp.tools import bm_edit, bm_read, bm_write
+from basic_memory.mcp.tools import bm_edit, bm_read, bm_search, bm_write
 from basic_memory.mcp.tools import write as write_module
+from basic_memory.repository.project_repository import ProjectRepository
+from basic_memory.schemas.cloud import WorkspaceInfo
 from basic_memory.schemas.search import SimilarityFloor
 from basic_memory.schemas.v2.note_write import NoteLocked, NoteTargetMoved
+from basic_memory.workspace_context import workspace_permalink_context
+from tests.mcp.conftest import ContextState, ctx
 
 
 async def write_json(**arguments: Any) -> dict[str, Any]:
@@ -177,6 +185,181 @@ async def test_docs_and_project_docs_note_do_not_collide(client, test_project):
 
     assert "The docs folder" in str(top)
     assert "The nested folder" in str(nested)
+
+
+@pytest.mark.asyncio
+async def test_write_with_multi_project_search_prefix_warns_about_existing_note(
+    client, test_project, app_config
+):
+    """Creating `<project>/<path>` when `<path>` exists succeeds and names it (#2435)."""
+    app_config.require_note_checksum = True
+    await write_json(
+        identifier="cards/b.md",
+        content="# b\n\nprojector notes\n",
+        project=test_project.name,
+    )
+
+    search_result = await bm_search(
+        query="projector",
+        mode="text",
+        projects=[test_project.name],
+        output_format="json",
+    )
+    assert isinstance(search_result, dict)
+    prefixed = search_result["results"][0]["file_path"]
+    assert prefixed == f"{test_project.permalink}/cards/b.md"
+
+    json_result = await write_json(
+        identifier=prefixed,
+        content="# b\n\nedited\n",
+        project=test_project.name,
+    )
+    assert json_result["action"] == "created"
+    assert json_result["file_path"] == prefixed
+    assert json_result["existing_unprefixed_path"] == "cards/b.md"
+
+    await write_json(
+        identifier="cards/c.md",
+        content="# c\n\noriginal\n",
+        project=test_project.name,
+    )
+    text_result = await write_text(
+        identifier=f"{test_project.permalink}/cards/c.md",
+        content="# c\n\nedited\n",
+        project=test_project.name,
+    )
+    assert "Warning: 'cards/c.md' already exists without the leading project prefix." in text_result
+
+
+@pytest.mark.asyncio
+async def test_write_with_workspace_qualified_cloud_prefix_warns_about_existing_note(
+    client, app_config, config_manager, engine_factory, tmp_path_factory
+):
+    """Creating `<workspace>/<project>/<path>` when `<path>` exists flags it (#2435)."""
+    app_config.require_note_checksum = True
+    main_path = tmp_path_factory.mktemp("cloud-main-project-home")
+    _, session_maker = engine_factory
+    async with db.scoped_session(session_maker) as session:
+        main_project = await ProjectRepository().create(
+            session,
+            {
+                "name": "main",
+                "description": "Cloud-style bare project name",
+                "path": str(main_path),
+                "is_active": True,
+                "is_default": False,
+            },
+        )
+    config = config_manager.load_config()
+    config.projects["main"] = ProjectEntry(path=str(main_path))
+    config_manager.save_config(config)
+
+    with workspace_permalink_context(workspace_slug="team-paul", workspace_type="organization"):
+        await write_json(
+            identifier="tests/Exact Note.md",
+            content="# Exact Note\n\noriginal\n",
+            project=main_project.name,
+        )
+        json_result = await write_json(
+            identifier="team-paul/main/tests/Exact Note.md",
+            content="# Exact Note\n\nedited\n",
+            project=main_project.name,
+        )
+        await write_json(
+            identifier="tests/Exact Text Note.md",
+            content="# Exact Text Note\n\noriginal\n",
+            project=main_project.name,
+        )
+        text_result = await write_text(
+            identifier="team-paul/main/tests/Exact Text Note.md",
+            content="# Exact Text Note\n\nedited\n",
+            project=main_project.name,
+        )
+
+    assert json_result["action"] == "created"
+    assert json_result["file_path"] == "team-paul/main/tests/Exact Note.md"
+    assert json_result["existing_unprefixed_path"] == "tests/Exact Note.md"
+    assert (
+        "Warning: 'tests/Exact Text Note.md' already exists without the leading project prefix."
+        in text_result
+    )
+
+
+@pytest.mark.asyncio
+async def test_existing_unprefixed_path_uses_cached_active_workspace(monkeypatch):
+    """Cached active workspace supplies the Cloud prefix when no context var is active."""
+    context_state = ContextState()
+    await context_state.set_state(
+        "active_workspace",
+        WorkspaceInfo(
+            tenant_id="tenant-team",
+            workspace_type="organization",
+            slug="team-paul",
+            name="Team Paul",
+            role="member",
+            is_default=False,
+        ).model_dump(),
+    )
+    resolved_identifiers: list[str] = []
+
+    async def fake_resolve(self, identifier: str, **_kwargs: Any) -> Any:
+        resolved_identifiers.append(identifier)
+        return SimpleNamespace(file_path="tests/Exact Note.md")
+
+    monkeypatch.setattr(KnowledgeClient, "resolve_entity_response", fake_resolve)
+    target = SimpleNamespace(
+        project=SimpleNamespace(permalink="main"),
+        paths=PathQualifier(prefix=None),
+    )
+    written = SimpleNamespace(file_path="team-paul/main/tests/Exact Note.md")
+
+    existing = await write_module._existing_unprefixed_path(
+        cast(Any, target),
+        KnowledgeClient(cast(Any, None), "ext-id"),
+        cast(Any, written),
+        ctx(context_state),
+    )
+
+    assert resolved_identifiers == ["tests/Exact Note.md"]
+    assert existing == "tests/Exact Note.md"
+
+
+@pytest.mark.asyncio
+async def test_write_under_project_named_folder_without_unprefixed_note_has_no_warning(
+    client, test_project
+):
+    prefix = test_project.permalink
+    json_result = await write_json(
+        identifier=f"{prefix}/cards/only-nested.md",
+        content="Body",
+        project=test_project.name,
+    )
+    text_result = await write_text(
+        identifier=f"{prefix}/cards/only-nested-2.md",
+        content="Body",
+        project=test_project.name,
+    )
+
+    assert "existing_unprefixed_path" not in json_result
+    assert "Warning:" not in text_result
+
+
+@pytest.mark.asyncio
+async def test_unprefixed_note_check_failure_does_not_fail_the_write(
+    client, test_project, monkeypatch
+):
+    async def lookup_fails(*_args: Any, **_kwargs: Any) -> Any:
+        raise ToolError("temporary resolution failure")
+
+    monkeypatch.setattr(KnowledgeClient, "resolve_entity_response", lookup_fails)
+    result = await write_json(
+        identifier=f"{test_project.permalink}/cards/d.md",
+        content="Body",
+        project=test_project.name,
+    )
+
+    assert result["action"] == "created"
+    assert "existing_unprefixed_path" not in result
 
 
 @pytest.mark.asyncio
