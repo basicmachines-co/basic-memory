@@ -55,7 +55,34 @@ _PROBLEMATIC_CHARS = frozenset("\"'()[]{}+!@#$%^&=|\\~`")
 _SPACE_OR_SPECIAL_CHARS = frozenset(" .:;,<>?/-")
 # A word of a multi-word query holding any of these is quoted as its own phrase.
 _WORD_QUOTING_CHARS = _PROBLEMATIC_CHARS | _SPACE_OR_SPECIAL_CHARS
-_BOOLEAN_OPERATOR_PATTERN = r"(\bAND\b|\bOR\b|\bNOT\b)"
+_BOOLEAN_OPERATOR_RE = re.compile(r"(?<![^\s()])(?:AND|OR|NOT)(?![^\s()])")
+_QUOTED_PHRASE_RE = re.compile(r'"[^"]*"')
+_QUOTED_OR_BOOLEAN_RE = re.compile(r'("[^"]*"|(?<![^\s()])(?:AND|OR|NOT)(?![^\s()]))')
+
+
+def _has_unquoted_boolean_operator(term: str) -> bool:
+    """Return True when AND/OR/NOT appears outside double-quoted phrases."""
+    unquoted = _QUOTED_PHRASE_RE.sub(" ", term)
+    return bool(_BOOLEAN_OPERATOR_RE.search(unquoted))
+
+
+def _split_boolean_parts(query: str) -> list[str]:
+    """Split a Boolean query on unquoted AND/OR/NOT, keeping quoted phrases intact."""
+    parts: list[str] = []
+    buf: list[str] = []
+    for token in _QUOTED_OR_BOOLEAN_RE.split(query):
+        if token in ("AND", "OR", "NOT"):
+            chunk = "".join(buf).strip()
+            if chunk:
+                parts.append(chunk)
+            buf = []
+            parts.append(token)
+        else:
+            buf.append(token)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
 
 
 def _result_columns(text_columns: str) -> str:
@@ -184,11 +211,18 @@ def prepare_parenthetical_term(term: str) -> str:
             continue
         start = index
         while index < len(term) and term[index] not in "()":
+            if term[index] == '"':
+                close = term.find('"', index + 1)
+                if close != -1:
+                    index = close + 1
+                    continue
             index += 1
         content = term[start:index].strip()
         if content:
-            # Quote only when the content needs it; simple words stay bare.
-            if needs_quoting(content):
+            # Quote only when the content needs it; preserve caller-quoted phrases intact.
+            if _is_caller_quoted(content):
+                result += content
+            elif needs_quoting(content):
                 escaped_content = content.replace('"', '""')
                 result += f'"{escaped_content}"'
             else:
@@ -199,10 +233,7 @@ def prepare_parenthetical_term(term: str) -> str:
 def prepare_boolean_query(query: str) -> str:
     """Quote the terms of a Boolean query while preserving its operators and grouping."""
     processed_parts: list[str] = []
-    for part in re.split(_BOOLEAN_OPERATOR_PATTERN, query):
-        part = part.strip()
-        if not part:
-            continue
+    for part in _split_boolean_parts(query):
         if part in ("AND", "OR", "NOT"):
             # FTS5's NOT is binary ("a NOT b" already means a and not b), so
             # "a AND NOT b" is a syntax error, which the search answers with no rows.
@@ -223,7 +254,7 @@ def prepare_search_term(term: str, is_prefix: bool = True) -> str:
     Boolean operators (AND, OR, NOT) are preserved. Terms with FTS5 special
     characters are quoted. Simple terms get prefix wildcards.
     """
-    if any(op in f" {term} " for op in (" AND ", " OR ", " NOT ")):
+    if _has_unquoted_boolean_operator(term):
         return prepare_boolean_query(term)
     return prepare_single_term(term, is_prefix)
 

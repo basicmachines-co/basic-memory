@@ -1136,6 +1136,41 @@ class TestSearchTermPreparation:
         )  # Trailing operator
         assert "test" in result3
 
+    def test_quoted_boolean_keywords_stay_intact(self, search_repository):
+        """Uppercase AND/OR/NOT inside double quotes must not be split as Boolean operators (#2437)."""
+        if is_postgres_backend(search_repository):
+            pytest.skip("This test is for SQLite FTS5-specific behavior")
+
+        query_mod = fts_query(search_repository)
+        assert query_mod.prepare_search_term('"do NOT forget"') == '"do NOT forget"*'
+        assert query_mod.prepare_search_term('"bread AND butter"') == '"bread AND butter"*'
+        assert (
+            query_mod.prepare_search_term('"do NOT forget" AND milk') == '"do NOT forget" AND milk'
+        )
+        assert (
+            query_mod.prepare_search_term('("do NOT forget" OR "bread AND butter") AND milk')
+            == '("do NOT forget" OR "bread AND butter") AND milk'
+        )
+        assert (
+            query_mod.prepare_search_term('"bread AND butter" OR(milk)')
+            == '"bread AND butter" OR (milk)'
+        )
+        assert (
+            query_mod.prepare_search_term('"bread AND butter"\tOR\nmilk')
+            == '"bread AND butter" OR milk'
+        )
+        assert (
+            query_mod.prepare_search_term('"foo (AND) bar" AND milk') == '"foo (AND) bar" AND milk'
+        )
+        assert (
+            query_mod.prepare_search_term('("foo (AND) bar" OR "bread AND butter") AND milk')
+            == '("foo (AND) bar" OR "bread AND butter") AND milk'
+        )
+        assert (
+            query_mod.prepare_search_term('"do NOT forget" AND "foo (1)"')
+            == '"do NOT forget" AND "foo (1)"'
+        )
+
     def test_parenthetical_term_quote_escaping(self, search_repository):
         """Test quote escaping in parenthetical terms (lines 190-191 coverage)."""
         if is_postgres_backend(search_repository):
@@ -1786,3 +1821,68 @@ async def test_and_not_excludes_the_negated_term(search_repository, session_make
     for query in ("espresso AND NOT french", "espresso NOT french"):
         results = await search_repository.search(search_text=query)
         assert [result.title for result in results] == ["Espresso Notes"], query
+
+
+@pytest.mark.asyncio
+async def test_quoted_boolean_and_parenthetical_queries_execute_in_fts5(
+    search_repository, session_maker, test_project
+):
+    """Quoted phrases with Boolean keywords or parentheses execute cleanly in FTS5 (#2437)."""
+    if is_postgres_backend(search_repository):
+        pytest.skip("This test is for SQLite FTS5-specific behavior")
+
+    notes = [
+        ("Milk Note", "fresh milk from the farm"),
+        ("Foo Bar Milk", "foo (AND) bar goes with milk"),
+        ("Do Not Forget", "do NOT forget to check foo (1)"),
+    ]
+    async with db.scoped_session(session_maker) as session:
+        entities = [
+            Entity(
+                project_id=test_project.id,
+                title=title,
+                note_type="note",
+                permalink=f"quoted/{title.lower().replace(' ', '-')}",
+                file_path=f"quoted/{title}.md",
+                content_type="text/markdown",
+                created_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(timezone.utc),
+            )
+            for title, _ in notes
+        ]
+        session.add_all(entities)
+        await session.flush()
+
+    for entity, (title, body) in zip(entities, notes, strict=True):
+        await search_repository.index_item(
+            SearchIndexRow(
+                project_id=search_repository.project_id,
+                id=entity.id,
+                type=SearchItemType.ENTITY.value,
+                title=title,
+                content_snippet=body,
+                content_stems=body.lower(),
+                permalink=entity.permalink,
+                file_path=entity.file_path,
+                entity_id=entity.id,
+                metadata={"note_type": entity.note_type},
+                created_at=entity.created_at,
+                updated_at=entity.updated_at,
+            )
+        )
+
+    assert sorted(
+        r.title for r in await search_repository.search(search_text='"bread AND butter" OR(milk)')
+    ) == ["Foo Bar Milk", "Milk Note"]
+    assert [
+        r.title for r in await search_repository.search(search_text='"foo (AND) bar" AND milk')
+    ] == ["Foo Bar Milk"]
+    assert [
+        r.title
+        for r in await search_repository.search(
+            search_text='("foo (AND) bar" OR "bread AND butter") AND milk'
+        )
+    ] == ["Foo Bar Milk"]
+    assert [
+        r.title for r in await search_repository.search(search_text='"do NOT forget" AND "foo (1)"')
+    ] == ["Do Not Forget"]
