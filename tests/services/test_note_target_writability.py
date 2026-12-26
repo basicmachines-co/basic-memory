@@ -138,3 +138,26 @@ def test_unreadable_ancestor_reports_the_permission_error(
 def test_path_outside_the_project_is_not_probed(tmp_path: Path) -> None:
     """A traversal path must not make the probe inspect the machine's filesystem."""
     assert note_target_unwritable_reason(tmp_path, "../outside/note.md") is None
+
+
+def test_regular_file_as_parent_directory_is_refused(tmp_path: Path) -> None:
+    """An existing regular file blocking a parent component cannot host child notes (#2438)."""
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory\n")
+    blocker.chmod(0o755)
+
+    direct = note_target_unwritable_reason(tmp_path, "blocker/note.md")
+    assert direct is not None
+    assert "not a directory" in direct
+
+    nested = note_target_unwritable_reason(tmp_path, "blocker/sub/note.md")
+    assert nested is not None
+    assert "not a directory" in nested
+
+
+def test_existing_directory_at_target_path_is_refused(tmp_path: Path) -> None:
+    """A note cannot replace an existing directory at the exact target path (#2438)."""
+    (tmp_path / "notes" / "note.md").mkdir(parents=True)
+    reason = note_target_unwritable_reason(tmp_path, "notes/note.md")
+    assert reason is not None
+    assert "not a file" in reason
