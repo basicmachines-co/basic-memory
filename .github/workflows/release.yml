@@ -17,7 +17,6 @@ jobs:
   release:
     runs-on: ubuntu-latest
     permissions:
-      id-token: write
       contents: write
 
     # Pin every uv call, including `uv run` inside just recipes. See top of file.
@@ -60,14 +59,37 @@ jobs:
           tag_name: ${{ github.ref_name }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Save distributions for the isolated publisher
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: python-distributions
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: release
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/basic-memory/
+    permissions:
+      id-token: write
+    # Keep repository code and build dependencies out of the OIDC job.
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: python-distributions
+          path: dist
+
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          password: ${{ secrets.PYPI_TOKEN }}
 
   openclaw:
     name: Publish OpenClaw npm Package
-    needs: release
+    needs: publish
     # npm publishes only for stable product tags. Pre-release Python tags use
     # versions like 0.21.3b1, which are not valid npm pre-release semver.
     if: ${{ !contains(github.ref_name, 'dev') && !contains(github.ref_name, 'b') && !contains(github.ref_name, 'rc') }}
@@ -107,7 +129,7 @@ jobs:
 
   homebrew:
     name: Update Homebrew Formula
-    needs: release
+    needs: publish
     runs-on: ubuntu-latest
     # Only run for stable releases (not dev, beta, or rc versions)
     if: ${{ !contains(github.ref_name, 'dev') && !contains(github.ref_name, 'b') && !contains(github.ref_name, 'rc') }}
