@@ -15,6 +15,7 @@ permissions:
   contents: read
 
 env:
+  UV_LOCKED: 'true'
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
   # CI always runs the full suite, partitioned across parallel jobs.
   BASIC_MEMORY_ENV: test
@@ -22,7 +23,7 @@ env:
 # Every job that builds a uv environment sets UV_PYTHON. Without it, `uv run`
 # — which every `just` recipe shells out to — resolves its interpreter from
 # .python-version (3.14) rather than the matrix version, and DELETES a .venv
-# that disagrees, taking the pip-installed extras with it. That is why the
+# that disagrees, taking the installed extras with it. That is why the
 # 3.12/3.13 matrix rows silently tested 3.14 and why typecheck lost pymilvus.
 jobs:
   changes:
@@ -88,7 +89,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          uv pip install -e ".[dev,milvus,pdf]"
+          uv sync --locked --group dev --extra milvus --extra pdf
 
       - name: Run type checks
         run: |
@@ -148,7 +149,7 @@ jobs:
         run: |
           python -m pip install --require-hashes --no-deps -r .github/uv-requirements.txt
           uv venv
-          uv pip install -e ".[dev,pdf]"
+          uv sync --locked --group dev --extra pdf
       - name: Run platform regressions
         run: >-
           uv run pytest
@@ -243,7 +244,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          uv pip install -e ".[dev,pdf]"
+          uv sync --locked --group dev --extra pdf
 
       - name: Run tests
         run: |
@@ -332,7 +333,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          uv pip install -e ".[dev,pdf]"
+          uv sync --locked --group dev --extra pdf
 
       - name: Run tests
         run: |
@@ -423,7 +424,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          uv pip install -e ".[dev,pdf]"
+          uv sync --locked --group dev --extra pdf
 
       - name: Run tests
         run: |
@@ -509,7 +510,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          uv pip install -e ".[dev,pdf]"
+          uv sync --locked --group dev --extra pdf
 
       - name: Run tests
         run: |
@@ -566,7 +567,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          uv pip install -e ".[dev,pdf]"
+          uv sync --locked --group dev --extra pdf
 
       - name: Download coverage data
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -622,7 +623,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          uv pip install -e ".[dev,pdf]"
+          uv sync --locked --group dev --extra pdf
 
       # Trigger: two xdist workers start concurrently against a cold cache dir.
       # Why: concurrent FastEmbed downloads into the same cache dir can race and
@@ -683,7 +684,7 @@ jobs:
 
       - name: Install Milvus extra
         run: |
-          uv pip install -e ".[dev,milvus,pdf]"
+          uv sync --locked --group dev --extra milvus --extra pdf
 
       - name: Run Milvus tests
         run: |
