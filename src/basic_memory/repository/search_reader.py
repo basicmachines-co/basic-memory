@@ -1437,12 +1437,26 @@ class SemanticSearch:
             search_item_types=None,
             retrieval_mode=SearchRetrievalMode.FTS,
         )
-        if row_query.has_filters:
-            row_sql, row_params = await self.fts.row_filter(self.scope, row_query)
-            row_sql, row_params = prefixed_binds(row_sql, row_params, "admit_")
-            params.update(row_params)
-            predicates.append(f"(c.project_id, c.source_type, c.source_row_id) IN ({row_sql})")
-        return VectorAdmission(predicate=" AND ".join(predicates), params=params)
+        if not row_query.has_filters:
+            return VectorAdmission(predicate=" AND ".join(predicates), params=params)
+
+        row_sql, row_params = await self.fts.row_filter(self.scope, row_query)
+        row_sql, row_params = prefixed_binds(row_sql, row_params, "admit_")
+        params.update(row_params)
+        # Use the same scoped filter and type restrictions in both plans. OFFSET 0
+        # prevents Postgres from flattening the correlated lookup into a join that
+        # can rescan every admitted search row for each HNSW candidate.
+        membership = f"(c.project_id, c.source_type, c.source_row_id) IN ({row_sql})"
+        keyed = (
+            f"EXISTS (SELECT 1 FROM ({row_sql}) AS admitted(project_id, type, id) "
+            "WHERE admitted.project_id = c.project_id AND admitted.type = c.source_type "
+            "AND admitted.id = c.source_row_id OFFSET 0)"
+        )
+        return VectorAdmission(
+            predicate=" AND ".join([*predicates, membership]),
+            params=params,
+            keyed_predicate=" AND ".join([*predicates, keyed]),
+        )
 
     async def _candidate_window(
         self,

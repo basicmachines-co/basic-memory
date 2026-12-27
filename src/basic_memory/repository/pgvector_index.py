@@ -500,7 +500,8 @@ class PgVectorIndex:
                 admission,
                 chunk_scan=min(chunk_scan, HNSW_MAX_CHUNK_SCAN),
             )
-            result = await session.execute(text(collapse_to_rows_sql(scan.cte)), params)
+            sql = collapse_to_rows_sql(scan.cte, single_chunk=chunks_per_row == 1)
+            result = await session.execute(text(sql), params)
         return read_row_search(
             result.mappings().all(),
             similarity=lambda distance: max(0.0, min(1.0, 1.0 - distance)),
@@ -543,16 +544,12 @@ class PgVectorIndex:
             "AND c.embedding_model = :embedding_identity "
             "AND e.source_hash = c.source_hash"
         )
-        admitted = ""
-        if admission is not None:
-            params.update(admission.params)
-            admitted = f" AND {admission.predicate}"
         columns = (
             "c.entity_id, c.chunk_key, c.project_id, c.source_type, c.source_row_id, "
             "e.embedding <=> CAST(:query AS vector) AS distance "
             "FROM search_vector_embeddings e "
             "JOIN search_vector_chunks c ON c.id = e.chunk_id "
-            f"WHERE {manifest}{admitted}"
+            f"WHERE {manifest}"
         )
 
         # --- Choosing the scan for a filtered search (#1746) ---
@@ -572,6 +569,7 @@ class PgVectorIndex:
         # took (#3365). Attributes, not a record of their own: Logfire bills per record.
         search_span = trace.get_current_span()
         if admission is not None:
+            params.update(admission.params)
             counted = await session.execute(
                 text(admission_count_sql(chunks_in_scope, admission)),
                 {**params, "exact_cap": EXACT_ADMISSION_CHUNK_LIMIT + 1},
@@ -585,8 +583,12 @@ class PgVectorIndex:
                 # scan: Postgres computes every admitted chunk's distance, and the
                 # caller ranks them.
                 return CandidateScan(
-                    cte=f"candidates AS MATERIALIZED (SELECT {columns})", chunk_limit=None
+                    cte=f"candidates AS MATERIALIZED (SELECT {columns} AND {admission.predicate})",
+                    chunk_limit=None,
                 )
+            # Only the ordered HNSW scan needs a per-candidate lookup. The count
+            # and exact ranking can still join the admitted set once.
+            columns += f" AND {admission.keyed_predicate or admission.predicate}"
 
         search_span.set_attribute("scan", "hnsw")
         # Both settings are transaction-local, so they last exactly as long as the
