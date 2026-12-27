@@ -25,14 +25,16 @@ const SOURCE_SKILLS_DIR = resolve(__dirname, "..", "..", "..", "skills")
 
 /**
  * Skills that are packaged for every host but that OpenClaw does not ship:
- * memory-agents needs the Cloud agent tools, and memory-doctor needs a `bm`
- * shell. They are dropped here, where the package is built, so the copied
- * skills, the manifest and the slash commands stay one inventory; the shared
- * ../../../skills source every other host reads is left untouched.
+ * memory-agents needs the Cloud agent tools, memory-doctor needs a `bm` shell,
+ * and memory-save-doc needs the Claude Docs connector. They are dropped here,
+ * where the package is built, so the copied skills, the manifest and the slash
+ * commands stay one inventory; the shared ../../../skills source every other
+ * host reads is left untouched.
  */
 export const OPENCLAW_OMITTED_SKILLS = new Set([
   "memory-agents",
   "memory-doctor",
+  "memory-save-doc",
 ])
 
 interface SkillManifestEntry {

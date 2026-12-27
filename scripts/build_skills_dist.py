@@ -74,7 +74,8 @@ COMBINED_EXCLUDED = {
 # Left out of the ChatGPT/Codex combined skill only. Those hosts reach Basic Memory
 # Cloud, whose `bm_setup` tool runs a new user's setup. memory-start's "save one note,
 # don't offer a full setup" plan sent the model down a different path than the tool.
-CHATGPT_COMBINED_EXCLUDED = {"memory-start"}
+# memory-save-doc needs the Claude Docs connector, which only Claude has.
+CHATGPT_COMBINED_EXCLUDED = {"memory-start", "memory-save-doc"}
 
 # Hand-written routing intents. A skill without one routes by its description,
 # so a new skill joins the combined skill with no code change.

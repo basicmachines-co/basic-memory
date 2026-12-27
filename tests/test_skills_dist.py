@@ -46,7 +46,7 @@ COMBINED_EXCLUDED = {
     "memory-reflect",
     "memory-literary-analysis",
 }
-CHATGPT_COMBINED_EXCLUDED = {"memory-start"}
+CHATGPT_COMBINED_EXCLUDED = {"memory-start", "memory-save-doc"}
 INTERNAL = "memory-ci-capture"
 
 
@@ -469,6 +469,14 @@ def test_chatgpt_combined_skill_leaves_first_sessions_to_bm_setup(
     assert not (skill_root / "references/memory-start.md").exists()
     # The individual skill still ships for hosts that install skills one by one.
     assert (repo_dist / "skills-openai/memory-start-chatgpt.zip").is_file()
+
+
+def test_save_doc_routes_only_where_claude_docs_exists(repo_dist: Path, tmp_path: Path) -> None:
+    """Claude Docs is a Claude connector, so ChatGPT's router must not offer to save its docs."""
+    claude = _extract(repo_dist / "skills/basic-memory.zip", tmp_path / "claude")
+    chatgpt = _extract(repo_dist / "skills-openai/basic-memory-chatgpt.zip", tmp_path / "chatgpt")
+    assert "references/memory-save-doc.md" in (claude / "SKILL.md").read_text(encoding="utf-8")
+    assert "memory-save-doc" not in (chatgpt / "SKILL.md").read_text(encoding="utf-8")
 
 
 def test_combined_openai_yaml(repo_dist: Path) -> None:
