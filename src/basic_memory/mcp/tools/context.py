@@ -267,10 +267,12 @@ async def bm_context(
     relation_types: Annotated[
         list[str] | None,
         Field(
+            min_length=1,
+            max_length=100,
             description=(
                 "Limit traversal to edges whose relation_type is in this list "
                 "(e.g. ['blocked_by', 'depends_on']). Omit or pass null to follow all edges."
-            )
+            ),
         ),
     ] = None,
     compact: Annotated[

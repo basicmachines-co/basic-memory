@@ -619,10 +619,15 @@ class ContextService:
         max_depth: int = 1,
         since: Optional[datetime] = None,
         max_results: int = 10,
+        relation_types: list[str] | None = None,
     ) -> List[ContextResultRow]:
         """Find items connected through relations."""
         traversal = await self.find_related_and_pending(
-            type_id_pairs, max_depth=max_depth, since=since, max_results=max_results
+            type_id_pairs,
+            max_depth=max_depth,
+            since=since,
+            max_results=max_results,
+            relation_types=relation_types,
         )
         return traversal.results
 
@@ -807,6 +812,7 @@ class ContextService:
             SELECT TRIM(SPLIT_PART(r.to_name, '|', 1)) AS to_name, r.from_id, r.generation
             FROM relation r
             WHERE r.project_id = :project_id AND r.to_id IS NULL
+            {relation_type_filter}
         ),
         pending AS (
             SELECT DISTINCT s.root_id
@@ -1003,6 +1009,7 @@ class ContextService:
                 r.generation
             FROM relation r INDEXED BY ix_relation_to_id
             WHERE r.project_id = :project_id AND r.to_id IS NULL
+            {relation_type_filter}
         ),
         pending AS (
             SELECT DISTINCT s.root_id

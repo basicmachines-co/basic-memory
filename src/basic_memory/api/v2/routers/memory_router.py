@@ -164,7 +164,7 @@ async def get_memory_context(
         ge=0,
         le=MAX_CONTEXT_RELATED_RESULTS,
     ),
-    relation_types: Annotated[list[str] | None, Query()] = None,
+    relation_types: Annotated[list[str] | None, Query(min_length=1, max_length=100)] = None,
     include_observations: bool = Query(True),
     include_summaries: bool = Query(False),
 ) -> GraphContext:
