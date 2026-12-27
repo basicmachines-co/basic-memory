@@ -54,6 +54,7 @@ def test_content_inode_is_private_at_creation(tmp_path: Path, monkeypatch: pytes
     staging.unlink()
     assert created_modes == [0o600]
 
+
 def test_new_target_mode_uses_file_probe_not_mkdtemp(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
