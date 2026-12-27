@@ -1,0 +1,14 @@
+[
+  {"id":"zh-frost","category":"zh","query":"五儿怎樣向平儿解釋茯苓霜是誰送的？","ground_truth":["pg-24264-0575"]},
+  {"id":"zh-parrot","category":"zh","query":"黛玉聽到鸚哥念了哪句葬花詩？","ground_truth":["pg-24264-0308"]},
+  {"id":"ja-doubt","category":"ja","query":"杉子が落ち着くと、野島は大宮への疑いをどう考え直したのか？","ground_truth":["pg-33307-0047"]},
+  {"id":"ja-letter","category":"ja","query":"手紙を受け取らなければよかったと思った人は、野島について何を頼みましたか？","ground_truth":["pg-33307-0073"]},
+  {"id":"ru-cross","category":"ru","query":"Чем был украшен золотой крест в правой руке, которым благословляли народ?","ground_truth":["pg-30774-0030"]},
+  {"id":"ru-unions","category":"ru","query":"Что сказано о росте числа членов социалистических партий и союзов?","ground_truth":["pg-37196-0019"]},
+  {"id":"en-frost","category":"en-to-zh","query":"Who gave the girl the medicinal powder she was accused of stealing?","ground_truth":["pg-24264-0575"]},
+  {"id":"en-parrot","category":"en-to-zh","query":"Where does a parrot imitate Daiyu and recite her poem about burying flowers?","ground_truth":["pg-24264-0308"]},
+  {"id":"en-doubt","category":"en-to-ja","query":"When Sugiko regains her composure, why does Nojima dismiss his suspicions about Omiya?","ground_truth":["pg-33307-0047"]},
+  {"id":"en-letter","category":"en-to-ja","query":"Which reply regrets receiving a letter and asks the recipient to reconsider Nojima?","ground_truth":["pg-33307-0073"]},
+  {"id":"en-cross","category":"en-to-ru","query":"What decorated the golden cross held in the right hand to bless the crowd?","ground_truth":["pg-30774-0030"]},
+  {"id":"en-unions","category":"en-to-ru","query":"Which passage mentions rising membership in socialist parties and unions?","ground_truth":["pg-37196-0019"]}
+]
