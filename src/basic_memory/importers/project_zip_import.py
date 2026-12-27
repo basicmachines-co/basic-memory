@@ -60,12 +60,18 @@ def build_project_zip_import_plan(
     """Validate and flatten a project ZIP into upload-ready entries."""
     try:
         with ZipFile(BytesIO(archive_bytes)) as archive:
-            file_infos = [info for info in archive.infolist() if not info.is_dir()]
+            # Older Windows tools write "\\" as the separator, so a folder entry ends
+            # in "\\" and ZipInfo.is_dir() does not see it.
+            file_infos = [
+                info
+                for info in archive.infolist()
+                if not info.filename.replace("\\", "/").endswith("/")
+            ]
             ensure_file_count_within_limit(file_infos)
             ensure_expanded_size_within_limit(file_infos)
-            stripped_paths = strip_common_root(
-                [validated_archive_path(info.filename) for info in file_infos]
-            )
+            archive_paths = [validated_archive_path(info.filename) for info in file_infos]
+            ensure_paths_are_distinct(archive_paths)
+            stripped_paths = strip_common_root(archive_paths)
             destination = normalize_destination_folder(destination_folder)
             archive_entries = list(zip(file_infos, stripped_paths, strict=True))
             ignore_patterns = load_archive_root_ignore_patterns(archive, archive_entries)
@@ -122,14 +128,24 @@ def ensure_expanded_size_within_limit(file_infos: list[ZipInfo]) -> None:
             raise ProjectZipImportError(f"ZIP archive expands beyond the {max_mb}MB import limit")
 
 
+def ensure_paths_are_distinct(paths: list[str]) -> None:
+    """Fail when two entries would land on one file, so neither silently replaces the other."""
+    seen: set[str] = set()
+    for path in paths:
+        if path in seen:
+            raise ProjectZipImportError(f"ZIP archive contains the same path twice: {path}")
+        seen.add(path)
+
+
 def validated_archive_path(raw_path: str) -> str:
     """Return a normalized archive path or fail on unsafe input."""
-    if "\\" in raw_path:
-        raise ProjectZipImportError(f"ZIP archive contains unsafe path: {raw_path}")
-    if raw_path.startswith("/") or _DRIVE_LETTER_PATH.match(raw_path):
+    # Windows archives separate folders with "\\". Read it as a separator first, so
+    # the checks below see "..\\escape.md" and "\\\\server\\share" for what they are.
+    normalized_path = raw_path.replace("\\", "/")
+    if normalized_path.startswith("/") or _DRIVE_LETTER_PATH.match(normalized_path):
         raise ProjectZipImportError(f"ZIP archive contains unsafe path: {raw_path}")
 
-    path = PurePosixPath(raw_path)
+    path = PurePosixPath(normalized_path)
     if not path.parts or any(part in {"", ".", ".."} for part in path.parts):
         raise ProjectZipImportError(f"ZIP archive contains unsafe path: {raw_path}")
 

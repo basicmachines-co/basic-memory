@@ -84,20 +84,44 @@ def test_project_zip_import_plan_handles_empty_archives() -> None:
 @pytest.mark.parametrize(
     "path",
     [
-        r"folder\bad.md",
         "/absolute.md",
         "C:/drive.md",
         "../escape.md",
+        r"..\escape.md",
+        r"notes\..\..\escape.md",
+        r"C:\drive.md",
+        r"\absolute.md",
+        r"\\server\share\note.md",
     ],
 )
 def test_project_zip_import_plan_rejects_unsafe_archive_paths(path: str) -> None:
-    if "\\" in path:
-        with pytest.raises(ProjectZipImportError, match="unsafe path"):
-            project_zip_import.validated_archive_path(path)
-        return
-
     with pytest.raises(ProjectZipImportError, match="unsafe path"):
         build_project_zip_import_plan(zip_bytes({path: b"bad"}))
+
+
+def test_project_zip_import_plan_reads_windows_separators_as_folders() -> None:
+    plan = build_project_zip_import_plan(
+        zip_bytes(
+            {
+                # A folder entry, as older Windows tools write it.
+                "vault\\notes\\": b"",
+                "vault\\notes\\a.md": b"# A",
+                "vault\\top.md": b"# Top",
+            }
+        )
+    )
+
+    assert plan.entries == (
+        ProjectZipEntry(path="notes/a.md", content=b"# A"),
+        ProjectZipEntry(path="top.md", content=b"# Top"),
+    )
+
+
+def test_project_zip_import_plan_rejects_two_entries_for_one_path() -> None:
+    with pytest.raises(ProjectZipImportError, match="same path twice: notes/a.md"):
+        build_project_zip_import_plan(
+            zip_bytes({"notes\\a.md": b"# Windows", "notes/a.md": b"# Posix"})
+        )
 
 
 def test_project_zip_import_plan_rejects_unsafe_destination_folder() -> None:
