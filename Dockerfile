@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 
 # FastMCP 4 uses system trust. Require Debian's October 2026 CA fix before
 # downloading Python or dependencies; an older cached base image is insufficient.
@@ -12,10 +12,11 @@ ARG UID=1000
 ARG GID=1000
 
 # Copy uv from official image
-COPY --from=ghcr.io/astral-sh/uv:0.13.5 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff /uv /uvx /bin/
 
 # The base image's pip has its own CA bundle, independent of system trust.
-RUN uv pip install --system --python /usr/local/bin/python --upgrade 'pip>=26.2.2'
+RUN echo 'pip==26.2.2 --hash=sha256:fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70' | \
+    uv pip install --system --python /usr/local/bin/python --upgrade --require-hashes -r -
 
 # Set environment variables
 # UV_PYTHON_INSTALL_DIR ensures Python is installed to a persistent location

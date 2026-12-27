@@ -34,7 +34,7 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
-      - run: pip install uv
+      - run: python -m pip install --require-hashes --no-deps -r .github/uv-requirements.txt
       - run: uv venv
         if: runner.os != 'macOS'
       # setup-python's macOS build lacks SQLite extension loading. Use the
