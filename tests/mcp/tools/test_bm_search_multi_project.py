@@ -9,6 +9,7 @@ The merge, paging, attribution and failure handling between them run for real.
 """
 
 import importlib
+import json
 from contextlib import asynccontextmanager
 from typing import Any, Literal
 from unittest.mock import AsyncMock
@@ -18,6 +19,7 @@ from fastmcp.exceptions import ToolError
 from httpx import HTTPStatusError, Request, Response
 from loguru import logger
 
+from basic_memory.mcp.refusals import Refusal
 from basic_memory.mcp.tools import bm_search, bm_write
 from basic_memory.mcp.tools.search import SearchProjectRef
 from basic_memory.schemas.search import SearchItemType, SearchResponse, SearchResult
@@ -483,15 +485,36 @@ async def test_projects_selects_a_subset_across_databases(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_an_unknown_project_name_is_refused_before_any_query(monkeypatch):
+@pytest.mark.parametrize("unknown", ["gamma", "personal/missing", "missing/main"])
+@pytest.mark.parametrize("output_format", ["text", "json"])
+async def test_an_unknown_project_name_is_refused_before_any_query(
+    monkeypatch, unknown, output_format
+):
     _workspaces, calls = _install_scoped_search(
-        monkeypatch, [ALPHA, BETA], lambda *args: pytest.fail("must not query")
+        monkeypatch, [TEAM, PERSONAL], lambda *args: pytest.fail("must not query")
     )
 
-    with pytest.raises(ValueError, match="Unknown project\\(s\\): gamma"):
-        await bm_search(query="notes", projects=["gamma"])
+    with pytest.raises(Refusal) as caught:
+        await bm_search(
+            query="notes", projects=["personal/main", unknown], output_format=output_format
+        )
 
     assert calls == []
+    error = caught.value
+    assert error.code == "INVALID_ARGUMENTS"
+    assert (
+        error.message
+        == f"Unknown project(s): {unknown}. Available projects: personal/main, team-paul/main"
+    )
+    assert error.try_instead == "bm_project_list() to list accessible projects"
+    if output_format == "json":
+        assert json.loads(str(error)) == {
+            "error": error.code,
+            "message": error.message,
+            "try_instead": error.try_instead,
+        }
+    else:
+        assert str(error) == f"INVALID_ARGUMENTS: {error.message}\nTry instead: {error.try_instead}"
 
 
 @pytest.mark.asyncio
@@ -565,7 +588,7 @@ def test_project_names_match_by_permalink_like_routing():
 
     assert [ref.name for ref in refs] == ["alpha"]
     assert search_module._select_project_refs([ALPHA, BETA], ["BETA"]) == [BETA]
-    with pytest.raises(ValueError, match="Unknown project\\(s\\): gamma"):
+    with pytest.raises(Refusal, match="Unknown project\\(s\\): gamma"):
         search_module._select_project_refs([ALPHA, BETA], ["gamma"])
 
 
