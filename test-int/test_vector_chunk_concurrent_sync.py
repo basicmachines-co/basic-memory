@@ -234,7 +234,6 @@ async def test_sqlite_sync_issues_no_advisory_lock(
     assert not any("pg_advisory_xact_lock" in statement for statement in statements)
 
 
-@pytest.mark.semantic
 @pytest.mark.asyncio
 async def test_independent_sqlite_repositories_sync_the_same_note(
     engine_factory, search_service, test_project, app_config
