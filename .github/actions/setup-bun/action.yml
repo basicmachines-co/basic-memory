@@ -1,0 +1,16 @@
+name: Install Bun
+description: Verify the pinned Linux x64 archive before extracting Bun
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        work="$(mktemp -d)"
+        curl -fsSL --retry 5 --retry-all-errors -o "$work/bun.zip" \
+          https://github.com/oven-sh/bun/releases/download/bun-v1.3.8/bun-linux-x64.zip
+        echo "0322b17f0722da76a64298aad498225aedcbf6df1008a1dee45e16ecb226a3f1  $work/bun.zip" | sha256sum --check -
+        unzip -p "$work/bun.zip" bun-linux-x64/bun > "$work/bun"
+        chmod +x "$work/bun"
+        ln -s bun "$work/bunx"
+        echo "$work" >> "$GITHUB_PATH"
+        "$work/bun" --version
