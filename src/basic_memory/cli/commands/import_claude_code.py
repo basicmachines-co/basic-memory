@@ -43,6 +43,9 @@ def import_claude_code(
 
     Importing a session again replaces its note. Changes made to the note are lost.
 
+    A session with unreadable lines is skipped to protect existing notes.
+    A fork with no unique turns gets a note naming the source sessions.
+
     Import the whole directory at once. Messages shared by a resumed or forked
     session are saved once only when both sessions are imported together.
 
@@ -76,6 +79,10 @@ def import_claude_code(
             f"{literal(config.home / folder)}"
         )
         sessions = read_sessions(source)
+        if lines := sum(session.unreadable_lines for session in sessions):
+            console.print(
+                f"[yellow]Skipped incomplete sessions with {lines} unreadable lines[/yellow]"
+            )
         if not any(session.is_complete for session in sessions):
             raise ValueError(f"No readable Claude Code conversations in {source}")
         result = run_with_cleanup(importer.import_data(to_conversations(sessions), folder))
@@ -98,7 +105,5 @@ def import_claude_code(
     )
     if files := sum(session.unreadable_files for session in sessions):
         console.print(f"[yellow]Skipped {files} unreadable files[/yellow]")
-    if lines := sum(session.unreadable_lines for session in sessions):
-        console.print(f"[yellow]Skipped {lines} unreadable lines[/yellow]")
 
     console.print(f"\nRun 'bm reindex --search --project {literal(config.name)}' to index them.")

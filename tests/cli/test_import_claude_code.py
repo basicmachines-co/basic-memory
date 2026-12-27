@@ -536,7 +536,24 @@ def test_one_session_stored_in_two_folders_becomes_one_note(source, notes):
     assert "\nmodified: '2026-11-20T10:02:00.000Z'\n" in note
 
 
-def test_unreadable_lines_are_skipped_and_reported(source, notes):
+def test_reimport_of_a_fully_shared_fork_names_the_source(source, notes):
+    shared = record("user", "Shared prompt", 0, sessionId="zzz")
+    write_session(source, "zzz", shared)
+    copy = write_session(source, "aaa", shared)
+    run_import(copy)
+    assert "Shared prompt" in notes()["20261120-aaa.md"]
+
+    run_import(source)
+    assert "Shared prompt" in notes()["20261120-zzz.md"]
+    assert "Shared prompt" not in notes()["20261120-aaa.md"]
+    assert "Messages archived in zzz" in notes()["20261120-aaa.md"]
+
+
+def test_unreadable_lines_preserve_the_previously_imported_session(source, notes):
+    write_session(source, "aaa", record("user", "Good", 0), record("assistant", "Answer", 1))
+    run_import(source)
+    complete = notes()["20261120-aaa.md"]
+    write_session(source, "bbb", record("user", "Other", 2))
     path = write_session(
         source,
         "aaa",
@@ -553,9 +570,9 @@ def test_unreadable_lines_are_skipped_and_reported(source, notes):
 
     output = run_import(source)
 
-    assert "Skipped 6 unreadable lines" in output
-    [note] = notes().values()
-    assert "Good" in note
+    assert "6 unreadable lines" in output
+    assert notes()["20261120-aaa.md"] == complete
+    assert "Other" in notes()["20261120-bbb.md"]
 
 
 def test_an_unexpected_session_id_does_not_stop_the_import(source, notes):

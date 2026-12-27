@@ -95,11 +95,11 @@ class Session:
 
     @property
     def is_complete(self) -> bool:
-        """Whether there is a conversation, and no file of it is missing.
+        """Whether all files and lines of the conversation could be read.
 
         Part of a session must not replace the complete note of an earlier import.
         """
-        return bool(self.turns) and not self.unreadable_files
+        return bool(self.turns) and not self.unreadable_files and not self.unreadable_lines
 
     def read(self, path: Path) -> None:
         """Add the conversation stored in one transcript file."""
@@ -107,8 +107,8 @@ class Session:
             if not line.strip():
                 continue
             # Trigger: a session still being written can end in half a line.
-            # Why: one bad line must not lose the rest, nor be lost silently.
-            # Outcome: skip it and count it, so the command can report it.
+            # Why: even one missing answer would truncate a previously archived note.
+            # Outcome: count bad lines and exclude the entire session from deduplication.
             try:
                 self._add_record(json.loads(line))
             except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
@@ -224,14 +224,20 @@ def to_conversations(sessions: list[Session]) -> list[dict[str, Any]]:
     read first, when the copy names it, and keeps those turns.
     """
     conversations: list[dict[str, Any]] = []
-    seen: set[Hashable] = set()
+    owners: dict[Hashable, str] = {}
     for session in _sources_first(sessions):
         messages: list[dict[str, Any]] = []
+        shared_with: set[str] = set()
         previous_id: str | None = None
         for turn in session.turns:
-            is_copy = not seen.isdisjoint(turn.identities)
-            seen |= turn.identities
-            if is_copy:
+            # A fork of a fork can name an intermediate UUID. Carry the original
+            # owner forward so even a copy with no new turns points to its source.
+            sources = {owners[key] for key in turn.identities if key in owners}
+            owner = min(sources) if sources else session.session_id
+            for key in turn.identities:
+                owners.setdefault(key, owner)
+            if sources:
+                shared_with.update(sources)
                 continue
             # One assistant message is stored as several lines sharing a message id.
             if turn.message_id and turn.message_id == previous_id:
@@ -242,18 +248,22 @@ def to_conversations(sessions: list[Session]) -> list[dict[str, Any]]:
                 )
             previous_id = turn.message_id
 
-        if messages:
-            conversations.append(
-                {
-                    "uuid": session.session_id,
-                    "name": session.title,
-                    # The first line of the file, copied or not: this date is part of
-                    # the note's path, which must not depend on what else is imported.
-                    "created_at": session.turns[0].created_at,
-                    "updated_at": session.turns[-1].created_at,
-                    "chat_messages": messages,
-                }
-            )
+        # A copy imported alone may already have a note. Rewrite it in place
+        # after its sources succeed, even when no unique messages remain.
+        title = (
+            session.title if messages else "Messages archived in " + ", ".join(sorted(shared_with))
+        )
+        conversations.append(
+            {
+                "uuid": session.session_id,
+                "name": title,
+                # The first line of the file, copied or not: this date is part of
+                # the note's path, which must not depend on what else is imported.
+                "created_at": session.turns[0].created_at,
+                "updated_at": session.turns[-1].created_at,
+                "chat_messages": messages,
+            }
+        )
     return conversations
 
 
