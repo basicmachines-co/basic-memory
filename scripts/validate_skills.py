@@ -270,6 +270,8 @@ SKILL_LISTS = (
             "memory-agents": "needs the Cloud agent tools",
             # Doctor is a CLI command; OpenClaw agents have no `bm` shell.
             "memory-doctor": "needs the bm CLI",
+            # Claude Docs is a Claude connector; OpenClaw agents cannot reach it.
+            "memory-save-doc": "needs the Claude Docs connector",
         },
     ),
     SkillList(
@@ -280,6 +282,7 @@ SKILL_LISTS = (
             # when the manifest gains it.
             "memory-agents": "not shipped for OpenClaw yet",
             "memory-doctor": "not shipped for OpenClaw yet",
+            "memory-save-doc": "needs the Claude Docs connector",
         },
     ),
 )

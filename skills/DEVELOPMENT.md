@@ -13,6 +13,7 @@ basic-memory/skills/
 ├── memory-metadata-search/SKILL.md # Metadata search skill
 ├── memory-lifecycle/SKILL.md       # Entity lifecycle skill
 ├── memory-ingest/SKILL.md          # External input processing skill
+├── memory-save-doc/SKILL.md        # Claude Docs to note skill
 ├── memory-research/SKILL.md        # Web research skill
 ├── memory-literary-analysis/SKILL.md # Literary analysis skill
 ├── memory-start/SKILL.md           # First-session skill

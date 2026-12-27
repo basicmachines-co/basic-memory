@@ -20,8 +20,9 @@ const MANIFEST_FILE = resolve(SKILLS_DIR, "manifest.json")
 
 /**
  * Skills packaged for every host but not listed for OpenClaw: memory-agents
- * needs the Cloud agent tools, memory-doctor needs a `bm` shell. The fetch step
- * drops them, so the copied skills, the manifest and the slash commands agree.
+ * needs the Cloud agent tools, memory-doctor needs a `bm` shell, memory-save-doc
+ * needs the Claude Docs connector. The fetch step drops them, so the copied
+ * skills, the manifest and the slash commands agree.
  */
 const OMITTED_SKILLS = OPENCLAW_OMITTED_SKILLS
 

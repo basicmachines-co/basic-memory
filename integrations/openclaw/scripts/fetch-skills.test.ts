@@ -83,8 +83,8 @@ describe("fetchSkills", () => {
   })
 
   test("omits the skills OpenClaw cannot run", () => {
-    // Both are packaged for other hosts; here they would advertise Cloud agent
-    // tools and a `bm` shell the plugin does not serve.
+    // All are packaged for other hosts; here they would advertise Cloud agent
+    // tools, a `bm` shell and a Claude Docs connector the plugin does not serve.
     writeSkill(
       source,
       "memory-agents",
@@ -95,12 +95,18 @@ describe("fetchSkills", () => {
       "memory-doctor",
       'name: memory-doctor\ndescription: "Local CLI health."',
     )
+    writeSkill(
+      source,
+      "memory-save-doc",
+      'name: memory-save-doc\ndescription: "Save a Claude doc."',
+    )
 
     const dirs = fetchSkills(source, out).map((entry) => entry.dir)
 
     expect(dirs).toEqual(["memory-notes"])
     expect(existsSync(join(out, "memory-agents"))).toBe(false)
     expect(existsSync(join(out, "memory-doctor"))).toBe(false)
+    expect(existsSync(join(out, "memory-save-doc"))).toBe(false)
   })
 
   test("leaves existing output alone when the source directory is missing", () => {
