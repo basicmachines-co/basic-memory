@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import yaml
@@ -8,7 +9,9 @@ def _semantic_pr_action_inputs() -> dict[str, Any]:
     workflow = yaml.safe_load(Path(".github/workflows/pr-title.yml").read_text(encoding="utf-8"))
     steps = workflow["jobs"]["main"]["steps"]
     action_step = next(
-        step for step in steps if step.get("uses") == "amannn/action-semantic-pull-request@v6"
+        step
+        for step in steps
+        if re.fullmatch(r"amannn/action-semantic-pull-request@[0-9a-f]{40}", step.get("uses", ""))
     )
     return action_step["with"]
 
