@@ -16,6 +16,9 @@ on:
 permissions:
   contents: read
 
+env:
+  UV_LOCKED: 'true'
+
 jobs:
   lifecycle:
     name: SQLite lifecycle (${{ matrix.os }}, Python 3.12, run ${{ matrix.repetition }})
@@ -41,7 +44,7 @@ jobs:
       # supported uv-managed build so sqlite-vec actually runs, without mocks.
       - run: uv venv --managed-python
         if: runner.os == 'macOS'
-      - run: uv pip install -e ".[dev,pdf]"
+      - run: uv sync --locked --group dev --extra pdf
       - name: Verify actual interpreter and SQLite
         run: uv run python -c "import sys, sqlite3; print(sys.version); print(sqlite3.sqlite_version); assert sys.version_info[:2] == (3, 12)"
       - name: Download real embedding model before the timed shutdown probe
