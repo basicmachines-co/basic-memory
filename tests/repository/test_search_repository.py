@@ -1170,6 +1170,44 @@ class TestSearchTermPreparation:
             query_mod.prepare_search_term('"do NOT forget" AND "foo (1)"')
             == '"do NOT forget" AND "foo (1)"'
         )
+        assert (
+            query_mod.prepare_search_term('"bread AND butter"OR milk')
+            == '"bread AND butter" OR milk'
+        )
+        assert (
+            query_mod.prepare_search_term('milk OR"bread AND butter"')
+            == 'milk OR "bread AND butter"'
+        )
+        assert (
+            query_mod.prepare_search_term('"bread AND butter"OR(milk)')
+            == '"bread AND butter" OR (milk)'
+        )
+        assert (
+            query_mod.prepare_search_term('"bread AND butter" OR"milk"')
+            == '"bread AND butter" OR "milk"'
+        )
+        assert (
+            query_mod.prepare_search_term('"bread AND butter"AND milk')
+            == '"bread AND butter" AND milk'
+        )
+        assert (
+            query_mod.prepare_search_term('milk NOT"bread AND butter"')
+            == 'milk NOT "bread AND butter"'
+        )
+        assert (
+            query_mod.prepare_search_term('("bread AND butter"OR milk) AND fresh')
+            == '("bread AND butter" OR milk) AND fresh'
+        )
+        assert (
+            query_mod.prepare_search_term('(milk)OR"bread AND butter"')
+            == '(milk) OR "bread AND butter"'
+        )
+        assert (
+            query_mod.prepare_search_term('"bread AND butter"AND(milk)')
+            == '"bread AND butter" AND (milk)'
+        )
+        assert query_mod.prepare_search_term('"AND milk') == '"""AND"* AND milk*'
+        assert query_mod.prepare_search_term('"unclosed AND milk') == '"""unclosed" AND milk'
 
     def test_parenthetical_term_quote_escaping(self, search_repository):
         """Test quote escaping in parenthetical terms (lines 190-191 coverage)."""
@@ -1886,3 +1924,67 @@ async def test_quoted_boolean_and_parenthetical_queries_execute_in_fts5(
     assert [
         r.title for r in await search_repository.search(search_text='"do NOT forget" AND "foo (1)"')
     ] == ["Do Not Forget"]
+
+
+@pytest.mark.asyncio
+async def test_quote_adjacent_boolean_operators_execute_in_fts5(
+    search_repository, session_maker, test_project
+):
+    """Unquoted operators touching a double quote split cleanly in FTS5 (#2451)."""
+    if is_postgres_backend(search_repository):
+        pytest.skip("This test is for SQLite FTS5-specific behavior")
+
+    notes = [
+        ("Milk Note", "fresh milk from the farm"),
+        ("Bread Milk Note", "fresh bread AND butter with milk"),
+        ("Only Bread", "fresh bread AND butter only"),
+        ("Plain Note", "fresh apples"),
+    ]
+    async with db.scoped_session(session_maker) as session:
+        entities = [
+            Entity(
+                project_id=test_project.id,
+                title=title,
+                note_type="note",
+                permalink=f"adjacent/{title.lower().replace(' ', '-')}",
+                file_path=f"adjacent/{title}.md",
+                content_type="text/markdown",
+                created_at=datetime.now(timezone.utc),
+                updated_at=datetime.now(timezone.utc),
+            )
+            for title, _ in notes
+        ]
+        session.add_all(entities)
+        await session.flush()
+
+    for entity, (title, body) in zip(entities, notes, strict=True):
+        await search_repository.index_item(
+            SearchIndexRow(
+                project_id=search_repository.project_id,
+                id=entity.id,
+                type=SearchItemType.ENTITY.value,
+                title=title,
+                content_snippet=body,
+                content_stems=body.lower(),
+                permalink=entity.permalink,
+                file_path=entity.file_path,
+                entity_id=entity.id,
+                metadata={"note_type": entity.note_type},
+                created_at=entity.created_at,
+                updated_at=entity.updated_at,
+            )
+        )
+
+    for query, expected in [
+        ('"bread AND butter"OR milk', ["Bread Milk Note", "Milk Note", "Only Bread"]),
+        ('milk OR"bread AND butter"', ["Bread Milk Note", "Milk Note", "Only Bread"]),
+        ('"bread AND butter"OR(milk)', ["Bread Milk Note", "Milk Note", "Only Bread"]),
+        ('"bread AND butter" OR"milk"', ["Bread Milk Note", "Milk Note", "Only Bread"]),
+        ('"bread AND butter"AND milk', ["Bread Milk Note"]),
+        ('milk NOT"bread AND butter"', ["Milk Note"]),
+        ('("bread AND butter"OR milk) AND fresh', ["Bread Milk Note", "Milk Note", "Only Bread"]),
+        ('(milk)OR"bread AND butter"', ["Bread Milk Note", "Milk Note", "Only Bread"]),
+        ('"bread AND butter"AND(milk)', ["Bread Milk Note"]),
+    ]:
+        actual = sorted(r.title for r in await search_repository.search(search_text=query))
+        assert actual == expected, query
