@@ -175,6 +175,47 @@ def _index_request(project: Project) -> RuntimeProjectIndexJobRequest:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("embedded_checksum", [None, "previous-checksum"], ids=["new", "edited"])
+async def test_unchanged_note_recovers_after_interrupted_write(
+    embedded_checksum: str | None,
+    session_maker: async_sessionmaker[AsyncSession],
+    test_project: Project,
+    app_config: BasicMemoryConfig,
+    entity_repository: EntityRepository,
+    file_service: FileService,
+) -> None:
+    """The server exited after indexing the note but before its vector job ran."""
+    repository = await _semantic_repository(session_maker, test_project, app_config)
+    entity = await _oversized_entity(session_maker, entity_repository, repository)
+    await repository.record_entity_embedded_checksums({entity.id: embedded_checksum})
+    service = SearchService(repository, entity_repository, file_service, session_maker)
+    source = LocalDeferredEmbeddingTargetSource(
+        targets=RepositoryVectorSyncEntitySource(session_maker, test_project.id),
+        semantic_runtime=service,
+    )
+    assert await _deferred_at(session_maker, entity.id) is None
+    assert await _chunk_count(session_maker, entity.id) == 0
+
+    await sync_project_index_vector_targets(
+        request=_index_request(test_project),
+        batch_results=(),
+        embedding_vector_sync=service,
+        deferred_embedding_targets=source,
+    )
+
+    async with db.scoped_session(session_maker) as session:
+        ready = await session.scalar(
+            text("""
+                SELECT COUNT(*) FROM search_vector_chunks
+                WHERE entity_id = :id AND embedding_status = 'ready'
+            """),
+            {"id": entity.id},
+        )
+    assert ready == OVERSIZED_CHUNK_COUNT
+    assert await source.list_deferred_embedding_targets() == ()
+
+
+@pytest.mark.asyncio
 async def test_unchanged_oversized_entity_finishes_across_index_passes(
     session_maker: async_sessionmaker[AsyncSession],
     test_project: Project,
