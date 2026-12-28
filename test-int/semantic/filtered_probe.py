@@ -3,7 +3,6 @@
 import asyncio
 import json
 import ssl
-from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
@@ -20,10 +19,8 @@ from basic_memory.repository import pgvector_index
 from basic_memory.repository.fastembed_rerank_provider import FastEmbedRerankProvider
 from basic_memory.repository.postgres_search_repository import PostgresSearchRepository
 from basic_memory.repository.search_index_row import SearchIndexRow
-from basic_memory.repository.search_query import PreparedSearchQuery
-from basic_memory.repository.search_reader import SemanticSearch
-from basic_memory.repository.semantic_vector_index import VectorAdmission
 from basic_memory.schemas.search import SearchRetrievalMode
+from basic_memory.search_plan import SearchPlan, use_search_plan
 from semantic.filtered_fixture import SCHEMA, TABLES, database, provider, seed
 
 
@@ -64,18 +61,7 @@ async def run(
     miracl: bool = False,
 ) -> tuple[list[SearchIndexRow], dict[str, float]]:
     original = AsyncSession.execute
-    admission = SemanticSearch._vector_admission
-    collapse = pgvector_index.collapse_to_rows_sql
     times: dict[str, float] = {}
-
-    async def choose(self: SemanticSearch, query: PreparedSearchQuery) -> VectorAdmission | None:
-        value = await admission(self, query)
-        if policy == "baseline" and value:
-            return replace(value, keyed_predicate=None)
-        return value
-
-    def rank(candidate_ctes: str, *, single_chunk: bool = False) -> str:
-        return collapse(candidate_ctes, single_chunk=single_chunk and policy != "baseline")
 
     async def measure(
         session: AsyncSession, statement: TextClause, params: dict[str, Any] | None = None
@@ -105,8 +91,7 @@ async def run(
     cap = 100000 if policy == "reference" else pgvector_index.EXACT_ADMISSION_CHUNK_LIMIT
     with (
         patch.object(AsyncSession, "execute", measure),
-        patch.object(SemanticSearch, "_vector_admission", choose),
-        patch.object(pgvector_index, "collapse_to_rows_sql", rank),
+        use_search_plan(SearchPlan.LEGACY if policy == "baseline" else SearchPlan.OPTIMIZED),
         patch.object(pgvector_index, "EXACT_ADMISSION_CHUNK_LIMIT", cap),
     ):
         start = perf_counter()

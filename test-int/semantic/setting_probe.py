@@ -31,14 +31,15 @@ async def benchmark(root: Path) -> None:
     combined = text("SELECT " + ", ".join(s.removeprefix("SELECT ") for s in settings))
     observed: list[str] = []
 
-    async def batch(
+    async def split(
         session: AsyncSession, statement: TextClause, params: dict[str, Any] | None = None
-    ) -> Result[tuple[object, ...]] | None:
-        if isinstance(statement, TextClause) and statement.text in settings:
+    ) -> Result[tuple[object, ...]]:
+        if isinstance(statement, TextClause) and statement.text == combined.text:
             observed.append(statement.text)
-            if statement.text != settings[0]:
-                return None
-            return await execute(session, combined, params)
+            first = await execute(session, text(settings[0]), params)
+            for setting in settings[1:]:
+                await execute(session, text(setting))
+            return first
         return await execute(session, statement, params)
 
     try:
@@ -55,7 +56,7 @@ async def benchmark(root: Path) -> None:
                 expected = None
                 for combine in [i % 2 == 1, i % 2 == 0]:
                     observed.clear()
-                    with patch.object(AsyncSession, "execute", batch if combine else execute):
+                    with patch.object(AsyncSession, "execute", execute if combine else split):
                         hits, times = await run(
                             repo,
                             topic.question,
@@ -64,8 +65,8 @@ async def benchmark(root: Path) -> None:
                             False,
                             miracl=True,
                         )
-                    if combine:
-                        assert observed == settings, observed
+                    if not combine:
+                        assert observed == [combined.text], observed
                     if expected is not None:
                         assert hits == expected
                     expected = hits
