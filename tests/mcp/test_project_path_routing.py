@@ -2147,6 +2147,93 @@ async def test_failed_discovery_miss_keeps_base_lookup_miss():
         assert type(exc.value) is WorkspaceProjectLookupMiss
 
 
+def _organization(slug: str, name: str, *, is_default: bool = False) -> WorkspaceInfo:
+    return WorkspaceInfo(
+        tenant_id=f"{slug}-tenant",
+        workspace_type="organization",
+        slug=slug,
+        name=name,
+        role="editor",
+        is_default=is_default,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_display_name_shared_by_two_workspaces_is_a_plain_project_miss():
+    """An ambiguous workspace name is no hint; the miss must still allow an index refresh."""
+    first = _organization("team-one", "Team", is_default=True)
+    second = _organization("team-two", "Team")
+    index = _index_with(
+        (first, "docs", "11111111-1111-1111-1111-111111111111"),
+        (second, "notes", "22222222-2222-2222-2222-222222222222"),
+    )
+
+    with pytest.raises(ProjectNotFound) as exc:
+        await resolve_workspace_project_from_index(index, "Team")
+
+    message = str(exc.value)
+    assert "Project 'Team' was not found in indexed cloud workspaces" in message
+    assert "is a workspace" not in message
+
+
+@pytest.mark.asyncio
+async def test_bare_workspace_whose_listing_failed_reports_the_failure():
+    """A workspace named bare whose projects could not be listed says why, not 'none'."""
+    acme = _organization("acme", "Acme", is_default=True)
+    beta = _organization("beta", "Beta")
+    docs = WorkspaceProjectEntry(
+        workspace=acme,
+        project=ProjectItem(
+            id=1,
+            external_id="11111111-1111-1111-1111-111111111111",
+            name="docs",
+            path="/app/data/docs",
+        ),
+    )
+    index = build_workspace_project_index(
+        (acme, beta),
+        (docs,),
+        failed_workspaces=(FailedWorkspace(workspace=beta, reason="spending limit reached"),),
+    )
+
+    with pytest.raises(WorkspaceProjectLookupMiss) as exc:
+        await resolve_workspace_project_from_index(index, "beta")
+
+    assert type(exc.value) is WorkspaceProjectLookupMiss
+    message = str(exc.value)
+    assert "could not be loaded: spending limit reached" in message
+    assert "none" not in message
+
+
+@pytest.mark.asyncio
+async def test_bare_workspace_hint_names_the_slug_and_other_failed_workspaces():
+    """The hint uses the canonical slug and keeps the note about workspaces that failed."""
+    acme = _organization("acme", "Acme Corp", is_default=True)
+    beta = _organization("beta", "Beta")
+    docs = WorkspaceProjectEntry(
+        workspace=acme,
+        project=ProjectItem(
+            id=1,
+            external_id="11111111-1111-1111-1111-111111111111",
+            name="docs",
+            path="/app/data/docs",
+        ),
+    )
+    index = build_workspace_project_index(
+        (acme, beta),
+        (docs,),
+        failed_workspaces=(FailedWorkspace(workspace=beta, reason="projects unavailable"),),
+    )
+
+    with pytest.raises(WorkspaceProjectLookupMiss) as exc:
+        await resolve_workspace_project_from_index(index, "Acme Corp")
+
+    message = str(exc.value)
+    assert "'Acme Corp' is a workspace; use acme/<project>" in message
+    assert "acme/docs" in message
+    assert "Project discovery failed for" in message
+
+
 @pytest.mark.asyncio
 async def test_a_scoped_index_does_not_decide_a_whole_permalink_reading():
     """A one-workspace snapshot cannot answer a workspace-agnostic reading.
