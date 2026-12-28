@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from basic_memory.search_plan import SearchPlan, current_search_plan, use_search_plan
 from basic_memory.config import BasicMemoryConfig, DatabaseBackend
 from basic_memory.models import Entity, Project
 from basic_memory.repository import pgvector_index
@@ -120,15 +121,18 @@ async def test_filtered_cutoff(
             """),
                 {"project": test_project.id, "lo": start, "hi": end},
             )
-        plans.clear()
-        hits = await repo.search(
-            "auth",
-            file_path_prefix="notes",
-            exclude_projector_owned=True,
-            search_item_types=[SearchItemType.ENTITY],
-            retrieval_mode=SearchRetrievalMode.VECTOR,
-            limit=2,
-        )
-        assert [h.id for h in hits] == [401, 402]
-        assert ("OFFSET 0" in plans[0]) == (end == 49997)
-        assert (":chunk_scan" in plans[0]) == (end == 49997)
+        for plan in SearchPlan:
+            with use_search_plan(plan):
+                plans.clear()
+                hits = await repo.search(
+                    "auth",
+                    file_path_prefix="notes",
+                    exclude_projector_owned=True,
+                    search_item_types=[SearchItemType.ENTITY],
+                    retrieval_mode=SearchRetrievalMode.VECTOR,
+                    limit=2,
+                )
+                assert [h.id for h in hits] == [401, 402]
+                assert ("OFFSET 0" in plans[0]) == (end == 49997 and plan is SearchPlan.OPTIMIZED)
+                assert (":chunk_scan" in plans[0]) == (end == 49997)
+            assert current_search_plan() is SearchPlan.LEGACY
