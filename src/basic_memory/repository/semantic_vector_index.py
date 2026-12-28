@@ -67,6 +67,8 @@ class VectorAdmission:
 
     predicate: str
     params: Mapping[str, object]
+    # Equivalent membership test for an ordered scan that visits one chunk at a time.
+    keyed_predicate: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,23 +212,35 @@ def read_row_search(
     )
 
 
-def collapse_to_rows_sql(candidate_ctes: str) -> str:
+def collapse_to_rows_sql(candidate_ctes: str, *, single_chunk: bool = False) -> str:
     """Rank candidate chunks per search row and keep the nearest rows' best chunks.
 
     ``candidate_ctes`` defines a CTE named ``candidates`` with the columns
     ``entity_id, chunk_key, project_id, source_type, source_row_id, distance``.
-    Binds ``:row_limit`` and ``:chunks_per_row``. Every result row also carries
+    Binds ``:row_limit`` and, for multiple chunks, ``:chunks_per_row``. Every result row carries
     ``chunks_scanned``, the number of candidates, so the caller can tell whether the
     scan stopped at its limit. Ties order by row location and chunk
     key, so the ranking is the same on every page of a query. Both engines run it.
     """
-    return (
+    ranked = (
         f"WITH {candidate_ctes}, "
         "ranked AS ("
         "SELECT candidates.*, ROW_NUMBER() OVER ("
         "PARTITION BY project_id, source_type, source_row_id "
         "ORDER BY distance, entity_id, chunk_key) AS chunk_rank "
-        "FROM candidates), "
+        "FROM candidates)"
+    )
+    # With one excerpt the winner already contains everything we need. Joining
+    # ranked again can scan the entire materialized set for every winning row.
+    if single_chunk:
+        return (
+            f"{ranked} SELECT entity_id, chunk_key, project_id, source_type, source_row_id, "
+            "distance, (SELECT count(*) FROM candidates) AS chunks_scanned "
+            "FROM ranked WHERE chunk_rank = 1 "
+            "ORDER BY distance, project_id, source_type, source_row_id LIMIT :row_limit"
+        )
+    return (
+        f"{ranked}, "
         "nearest_rows AS ("
         "SELECT project_id, source_type, source_row_id, distance AS row_distance "
         "FROM ranked WHERE chunk_rank = 1 "
