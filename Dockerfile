@@ -21,10 +21,13 @@ RUN uv pip install --system --python /usr/local/bin/python --upgrade 'pip>=26.2.
 # UV_PYTHON_INSTALL_DIR ensures Python is installed to a persistent location
 # that survives in the final image (not in /root/.local which gets lost)
 # UV_PYTHON_PREFERENCE=only-managed tells uv to use its managed Python version
+# UV_COMPILE_BYTECODE ships .pyc files: PYTHONDONTWRITEBYTECODE would otherwise make
+# every process compile all dependencies from source again
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     UV_PYTHON_INSTALL_DIR=/python \
-    UV_PYTHON_PREFERENCE=only-managed
+    UV_PYTHON_PREFERENCE=only-managed \
+    UV_COMPILE_BYTECODE=1
 
 # Create a group and user with the provided UID/GID
 # Check if the GID already exists, if not create appgroup
