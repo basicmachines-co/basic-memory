@@ -24,6 +24,23 @@ class WorkspaceProjectLookupMiss(ValueError):
     """
 
 
+class ProjectNotFound(WorkspaceProjectLookupMiss):
+    """A caller named a project absent from a complete workspace index.
+
+    The caller can correct the request, so hosted MCP records this as a
+    not-found answer. A miss whose index has failed workspaces keeps the base
+    type because discovery never checked every workspace.
+    """
+
+
+class WorkspaceNotFound(ValueError):
+    """A caller named a workspace absent from their workspace list.
+
+    The caller can correct the request, so hosted MCP records this as a
+    not-found answer.
+    """
+
+
 @dataclass(frozen=True)
 class WorkspaceProjectEntry:
     """A cloud project resolved together with the workspace that owns it."""
@@ -312,7 +329,7 @@ def match_workspace_identifier(
         return workspace
 
     available = ", ".join(item.slug for item in workspaces)
-    raise ValueError(
+    raise WorkspaceNotFound(
         f"Workspace '{workspace_identifier}' was not found by slug, tenant_id, or name. "
         f"Available workspace slugs: {available}"
     )
@@ -389,10 +406,13 @@ async def resolve_workspace_project_from_index(
                 for entry in index.entries
                 if entry.workspace.tenant_id == workspace.tenant_id
             )
-            raise WorkspaceProjectLookupMiss(
+            message = (
                 f"Project '{project_identifier}' was not found in workspace "
                 f"'{workspace.name}' ({workspace.slug}). Available projects: {available}."
             )
+            if index.failed_workspaces:
+                raise WorkspaceProjectLookupMiss(message)
+            raise ProjectNotFound(message)
         if len(matches) > 1:
             details = ", ".join(
                 f"{entry.qualified_name} ({entry.project.external_id})" for entry in matches
@@ -412,11 +432,27 @@ async def resolve_workspace_project_from_index(
                 f" Project discovery failed for {index.failure_summary}. "
                 "Use a qualified project from an indexed workspace."
             )
-        available = ", ".join(entry.qualified_name for entry in index.entries)
-        raise WorkspaceProjectLookupMiss(
-            f"Project '{project}' was not found in indexed cloud workspaces. "
-            f"Available projects: {available}.{failed_note}"
-        )
+        matched_workspace = find_workspace_identifier(index.workspaces, project)
+        if matched_workspace is not None:
+            workspace_projects = ", ".join(
+                entry.qualified_name
+                for entry in index.entries
+                if entry.workspace.tenant_id == matched_workspace.tenant_id
+            )
+            message = (
+                f"'{project}' is a workspace; use {project}/<project>. "
+                f"Available projects in workspace '{matched_workspace.name}' "
+                f"({matched_workspace.slug}): {workspace_projects or 'none'}."
+            )
+        else:
+            available = ", ".join(entry.qualified_name for entry in index.entries)
+            message = (
+                f"Project '{project}' was not found in indexed cloud workspaces. "
+                f"Available projects: {available}.{failed_note}"
+            )
+        if index.failed_workspaces:
+            raise WorkspaceProjectLookupMiss(message)
+        raise ProjectNotFound(message)
 
     cached_workspace = await get_cached_active_workspace(context)
     if cached_workspace:
