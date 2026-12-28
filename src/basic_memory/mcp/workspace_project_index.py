@@ -24,6 +24,23 @@ class WorkspaceProjectLookupMiss(ValueError):
     """
 
 
+class ProjectNotFound(WorkspaceProjectLookupMiss):
+    """A caller named a project absent from a complete workspace index.
+
+    The caller can correct the request, so hosted MCP records this as a
+    not-found answer. A miss whose index has failed workspaces keeps the base
+    type because discovery never checked every workspace.
+    """
+
+
+class WorkspaceNotFound(ValueError):
+    """A caller named a workspace absent from their workspace list.
+
+    The caller can correct the request, so hosted MCP records this as a
+    not-found answer.
+    """
+
+
 @dataclass(frozen=True)
 class WorkspaceProjectEntry:
     """A cloud project resolved together with the workspace that owns it."""
@@ -257,6 +274,42 @@ def format_qualified_choices(entries: Sequence[WorkspaceProjectEntry]) -> str:
     return " or ".join(entry.qualified_name for entry in entries)
 
 
+def workspaces_matching_identifier(
+    workspaces: tuple[WorkspaceInfo, ...],
+    workspace_identifier: str,
+) -> tuple[WorkspaceInfo, ...]:
+    """The workspaces a route segment names, by slug, tenant_id, then display name.
+
+    The precedence lives here only: slugs win globally over tenant ids, which win
+    over display names, so one workspace's display name never shadows another's
+    slug. A second matcher that walked the list once and took the first field to
+    hit would decide by iteration order instead, and did — it sent a route naming a
+    slug-owned workspace to a whole-permalink project in a third workspace entirely.
+
+    Slugs and tenant ids are unique, so only a display name can answer more than
+    one workspace. The caller decides what an ambiguous name means for it.
+    """
+    slug_matches = tuple(
+        workspace
+        for workspace in workspaces
+        if workspace.slug.casefold() == workspace_identifier.casefold()
+    )
+    if slug_matches:
+        return slug_matches[:1]
+
+    tenant_matches = tuple(
+        workspace for workspace in workspaces if workspace.tenant_id == workspace_identifier
+    )
+    if tenant_matches:
+        return tenant_matches[:1]
+
+    return tuple(
+        workspace
+        for workspace in workspaces
+        if workspace.name.casefold() == workspace_identifier.casefold()
+    )
+
+
 def find_workspace_identifier(
     workspaces: tuple[WorkspaceInfo, ...],
     workspace_identifier: str,
@@ -264,42 +317,17 @@ def find_workspace_identifier(
     """Resolve a qualified route segment by slug, tenant_id, then display name.
 
     Returns None when nothing matches, so a caller probing whether a segment
-    *is* a workspace can ask without catching. The precedence lives here only:
-    slugs win globally over tenant ids, which win over display names, so one
-    workspace's display name never shadows another's slug. A second matcher
-    that walked the list once and took the first field to hit would decide by
-    iteration order instead, and did — it sent a route naming a slug-owned
-    workspace to a whole-permalink project in a third workspace entirely.
+    *is* a workspace can ask without catching. A display name shared by several
+    workspaces cannot select one, so it is an error here.
     """
-    slug_matches = [
-        workspace
-        for workspace in workspaces
-        if workspace.slug.casefold() == workspace_identifier.casefold()
-    ]
-    if slug_matches:
-        return slug_matches[0]
-
-    tenant_matches = [
-        workspace for workspace in workspaces if workspace.tenant_id == workspace_identifier
-    ]
-    if tenant_matches:
-        return tenant_matches[0]
-
-    name_matches = [
-        workspace
-        for workspace in workspaces
-        if workspace.name.casefold() == workspace_identifier.casefold()
-    ]
-    if len(name_matches) > 1:
-        candidates = ", ".join(workspace.slug for workspace in name_matches)
+    matches = workspaces_matching_identifier(workspaces, workspace_identifier)
+    if len(matches) > 1:
+        candidates = ", ".join(workspace.slug for workspace in matches)
         raise ValueError(
             f"Workspace name '{workspace_identifier}' matched multiple workspaces "
             f"(slugs: {candidates}). Use the workspace slug or tenant_id to disambiguate."
         )
-    if name_matches:
-        return name_matches[0]
-
-    return None
+    return matches[0] if matches else None
 
 
 def match_workspace_identifier(
@@ -312,7 +340,7 @@ def match_workspace_identifier(
         return workspace
 
     available = ", ".join(item.slug for item in workspaces)
-    raise ValueError(
+    raise WorkspaceNotFound(
         f"Workspace '{workspace_identifier}' was not found by slug, tenant_id, or name. "
         f"Available workspace slugs: {available}"
     )
@@ -389,10 +417,13 @@ async def resolve_workspace_project_from_index(
                 for entry in index.entries
                 if entry.workspace.tenant_id == workspace.tenant_id
             )
-            raise WorkspaceProjectLookupMiss(
+            message = (
                 f"Project '{project_identifier}' was not found in workspace "
                 f"'{workspace.name}' ({workspace.slug}). Available projects: {available}."
             )
+            if index.failed_workspaces:
+                raise WorkspaceProjectLookupMiss(message)
+            raise ProjectNotFound(message)
         if len(matches) > 1:
             details = ", ".join(
                 f"{entry.qualified_name} ({entry.project.external_id})" for entry in matches
@@ -412,11 +443,34 @@ async def resolve_workspace_project_from_index(
                 f" Project discovery failed for {index.failure_summary}. "
                 "Use a qualified project from an indexed workspace."
             )
-        available = ", ".join(entry.qualified_name for entry in index.entries)
-        raise WorkspaceProjectLookupMiss(
-            f"Project '{project}' was not found in indexed cloud workspaces. "
-            f"Available projects: {available}.{failed_note}"
-        )
+        # A bare name that is one workspace's own name gets a hint toward it. A display
+        # name several workspaces share selects none of them, so it is no hint: the
+        # miss below still lets the caller refresh the index and find a new project.
+        named_workspaces = workspaces_matching_identifier(index.workspaces, project)
+        matched_workspace = named_workspaces[0] if len(named_workspaces) == 1 else None
+        if matched_workspace is not None:
+            # Its listing failed, so "no projects" would be a guess: say why instead.
+            if (failed := index.failure_for(matched_workspace)) is not None:
+                raise WorkspaceProjectLookupMiss(workspace_not_loaded_message(failed))
+            workspace_projects = ", ".join(
+                entry.qualified_name
+                for entry in index.entries
+                if entry.workspace.tenant_id == matched_workspace.tenant_id
+            )
+            message = (
+                f"'{project}' is a workspace; use {matched_workspace.slug}/<project>. "
+                f"Available projects in workspace '{matched_workspace.name}' "
+                f"({matched_workspace.slug}): {workspace_projects or 'none'}.{failed_note}"
+            )
+        else:
+            available = ", ".join(entry.qualified_name for entry in index.entries)
+            message = (
+                f"Project '{project}' was not found in indexed cloud workspaces. "
+                f"Available projects: {available}.{failed_note}"
+            )
+        if index.failed_workspaces:
+            raise WorkspaceProjectLookupMiss(message)
+        raise ProjectNotFound(message)
 
     cached_workspace = await get_cached_active_workspace(context)
     if cached_workspace:
