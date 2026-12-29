@@ -12,6 +12,10 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
+from basic_memory.index.local_project import (
+    LocalProjectIndexRuntimeFactory,
+    run_local_project_index_for_project,
+)
 from basic_memory.mcp.clients import KnowledgeClient
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.similar_notes import SimilarNote, similar_notes_query
@@ -314,6 +318,35 @@ async def test_overwrite_of_a_titled_note_keeps_its_type(client, test_project):
 
     note = frontmatter.loads((Path(test_project.path) / "notes/Launch.md").read_text())
     assert (note["title"], note["type"]) == ("Launch", "spec")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored, title, note_type",
+    [
+        # YAML reads these as an integer and a boolean, both falsy.
+        ("title: 0\ntype: false", "0", "False"),
+        # Blank values name nothing, so the defaults apply as for a new note.
+        ("title: ''\ntype:", "plan", "note"),
+    ],
+)
+async def test_overwrite_of_an_indexed_file_with_unusual_title_and_type(
+    client, test_project, stored, title, note_type
+):
+    path = Path(test_project.path) / "notes/plan.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(f"---\n{stored}\n---\n\nOld body")
+    await run_local_project_index_for_project(
+        test_project, runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10)
+    )
+
+    await write_json(
+        identifier="notes/plan.md", content="New body", overwrite=True, project=test_project.name
+    )
+
+    note = frontmatter.loads(path.read_text())
+    assert note.content == "New body"
+    assert (str(note["title"]), str(note["type"])) == (title, note_type)
 
 
 @pytest.mark.asyncio

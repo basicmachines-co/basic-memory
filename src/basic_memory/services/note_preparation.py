@@ -338,10 +338,16 @@ def _keep_stored_identity(schema: EntitySchema, existing_metadata: dict[str, obj
     would replace a value nobody asked to change. A `type:` in the submitted content is
     applied after this and still wins.
     """
-    if "title" in schema.defaulted_fields and existing_metadata.get("title"):
-        schema.title = _coerce_to_string(existing_metadata["title"])
-    if "note_type" in schema.defaulted_fields and existing_metadata.get("type"):
-        schema.note_type = _coerce_to_string(existing_metadata["type"])
+    # Compared as text: YAML reads `title: 0` and `type: false` as falsy values that the
+    # index still stores as '0' and 'False'.
+    title, note_type = (
+        "" if existing_metadata.get(key) is None else _coerce_to_string(existing_metadata[key])
+        for key in ("title", "type")
+    )
+    if "title" in schema.defaulted_fields and title.strip():
+        schema.title = title
+    if "note_type" in schema.defaulted_fields and note_type.strip():
+        schema.note_type = note_type
 
 
 async def _resolve_schema_permalink(
