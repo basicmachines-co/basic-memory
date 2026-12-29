@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
+import asyncio
 import os
 import pathlib
 from typing import Annotated
@@ -26,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import logfire
 from basic_memory import db
 from basic_memory.file_utils import has_frontmatter
+from basic_memory.index.local_project import scan_local_project_index_files
 from basic_memory.indexing.accepted_note_mutation_runner import AcceptedNoteChecksumRequired
 from basic_memory.models import Project
 from basic_memory.repository.project_repository import ProjectRepository
@@ -1620,6 +1622,22 @@ async def move_entity(
 ## Move directory endpoint
 
 
+def _local_directory_scan(
+    project_root: pathlib.Path | None,
+) -> directory_moves.DirectoryFileScan | None:
+    """A scan of one project folder for a directory move; None for object storage."""
+    if project_root is None:
+        return None
+
+    async def scan_files(directory: str) -> tuple[str, ...]:
+        scan = await asyncio.to_thread(
+            scan_local_project_index_files, project_root, directory=directory
+        )
+        return scan.file_paths
+
+    return scan_files
+
+
 @router.post("/move-directory", response_model=DirectoryMoveResult)
 async def move_directory(
     data: MoveDirectoryRequestV2,
@@ -1707,6 +1725,7 @@ async def move_directory(
             read_cache=read_cache,
             schedule_followups=schedule_followups,
             schedule_regular_file_vector_sync=schedule_regular_file_vector_sync,
+            scan_files=_local_directory_scan(entity_service.file_service.local_project_path),
         )
         logger.info(
             f"API v2 response: move_directory "

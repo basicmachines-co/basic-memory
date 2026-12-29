@@ -11,7 +11,7 @@ from httpx import AsyncClient
 from sqlalchemy import delete, event, select, update
 
 from basic_memory import db
-from basic_memory.api.v2.routers.knowledge_router import _canonical_file_path
+from basic_memory.api.v2.routers.knowledge_router import _canonical_file_path, _local_directory_scan
 from basic_memory.file_utils import parse_frontmatter
 from basic_memory.ignore_utils import get_bmignore_path
 from basic_memory.indexing import accepted_note_mutation_runner
@@ -2425,6 +2425,11 @@ async def test_move_directory_v2_empty_directory(client: AsyncClient, v2_project
     assert result.total_files == 0
     assert result.successful_moves == 0
     assert result.failed_moves == 0
+
+
+def test_directory_move_scans_no_folder_for_object_storage():
+    """Object storage has no local folder, so its move reports only what the index knows."""
+    assert _local_directory_scan(None) is None
 
 
 @pytest.mark.asyncio

@@ -217,3 +217,72 @@ async def test_directory_move_treats_sql_wildcards_as_literal_path_characters(
         )
         assert sibling_note is not None
         assert (sibling_note.file_path, sibling_note.db_version) == (f"{sibling}/Untouched.md", 1)
+
+
+async def test_directory_move_reports_files_the_index_does_not_know(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    """An unindexed file stays behind, so the move must not be reported as complete."""
+    base = f"/v2/projects/{test_project.external_id}/knowledge"
+    created = await client.post(
+        f"{base}/write",
+        json={"note": {"title": "Plan", "directory": "drafts", "content": "Plan"}},
+    )
+    assert created.json()["kind"] == "created", created.text
+    home = Path(test_project.path)
+    (home / "drafts/sub").mkdir()
+    for file_path in ("drafts/new.md", "drafts/sub/notes.txt", "drafts/.DS_Store", "other.md"):
+        (home / file_path).write_text("unindexed")
+
+    # The destination is inside the source: a moved note must not look left behind.
+    response = await client.post(
+        f"{base}/move-directory",
+        json={"source_directory": "drafts", "destination_directory": "drafts/2025"},
+    )
+
+    result = response.json()
+    assert result["moved_files"] == ["drafts/2025/Plan.md"], result
+    assert [error["path"] for error in result["errors"]] == [
+        "drafts/new.md",
+        "drafts/sub/notes.txt",
+    ]
+    assert all("not indexed yet" in error["error"] for error in result["errors"])
+    counts = (result["total_files"], result["successful_moves"], result["failed_moves"])
+    assert counts == (3, 1, 2)
+    assert (home / "drafts/new.md").read_text() == "unindexed"
+
+
+async def test_directory_move_reports_a_folder_with_only_unindexed_files(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    home = Path(test_project.path)
+    (home / "drafts").mkdir()
+    (home / "drafts/new.md").write_text("unindexed")
+
+    response = await client.post(
+        f"/v2/projects/{test_project.external_id}/knowledge/move-directory",
+        json={"source_directory": "drafts", "destination_directory": "archive"},
+    )
+
+    result = response.json()
+    assert (result["total_files"], result["failed_moves"]) == (1, 1), result
+    assert not (home / "archive").exists()
+
+
+async def test_directory_move_does_not_scan_outside_the_project(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    outside = Path(test_project.path).parent / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("not in the project")
+    (Path(test_project.path) / "link").symlink_to(outside, target_is_directory=True)
+
+    for source in ("../outside", "link"):
+        response = await client.post(
+            f"/v2/projects/{test_project.external_id}/knowledge/move-directory",
+            json={"source_directory": source, "destination_directory": "archive"},
+        )
+        assert "secret.md" not in response.text

@@ -10,7 +10,7 @@ content, so their stored bytes are the only copy and move directly.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import nullcontext
 from typing import Protocol
 
@@ -31,6 +31,12 @@ from basic_memory.services.search_service import SearchService
 from basic_memory.utils import resolve_directory_casing
 
 type MovedEntityFollowups = Callable[[int], None]
+# The project-relative files in a directory that the index would pick up.
+type DirectoryFileScan = Callable[[str], Awaitable[Sequence[str]]]
+
+NOT_INDEXED_ERROR = (
+    "not indexed yet, so it was left in place; move the directory again once it is indexed"
+)
 
 
 class AcceptedNoteMaterializer(Protocol):
@@ -53,11 +59,14 @@ async def move_directory(
     read_cache: ReadCacheInvalidator | None,
     schedule_followups: MovedEntityFollowups,
     schedule_regular_file_vector_sync: MovedEntityFollowups,
+    scan_files: DirectoryFileScan | None = None,
 ) -> DirectoryMoveResult:
     """Move every entity under ``source_directory`` to ``destination_directory``.
 
     Each entity moves on its own, so one refused move (a destination conflict, say) is
     reported and the rest proceed, as the endpoint has always reported partial moves.
+    A file that ``scan_files`` finds in the source but the index does not know yet is
+    reported the same way: it has no entity to move, and it stays behind.
     """
     source = source_directory.strip("/")
     async with db.scoped_session(entity_service.session_maker) as session:
@@ -68,6 +77,12 @@ async def move_directory(
             destination_directory.strip("/"),
             await entity_service.repository.get_distinct_directories(session),
         )
+
+    # Scanned before anything moves: the destination can be inside the source, where a
+    # moved file would look like one that was left behind.
+    unindexed = (
+        _unindexed_files(await scan_files(source), entities) if scan_files is not None else []
+    )
 
     moved_files: list[str] = []
     errors: list[DirectoryMoveError] = []
@@ -115,14 +130,25 @@ async def move_directory(
         schedule_followups(entity.id)
         moved_files.append(moved_path)
 
+    errors.extend(DirectoryMoveError(path=path, error=NOT_INDEXED_ERROR) for path in unindexed)
     return DirectoryMoveResult(
-        total_files=len(entities),
+        total_files=len(entities) + len(unindexed),
         successful_moves=len(moved_files),
         failed_moves=len(errors),
         moved_files=moved_files,
         errors=errors,
         destination=destination,
     )
+
+
+def _unindexed_files(file_paths: Sequence[str], entities: Sequence[Entity]) -> list[str]:
+    """The files among ``file_paths`` that no entity has.
+
+    Case is ignored: the source can be spelled in another casing than the entities' paths,
+    and on a case-insensitive filesystem the scan then returns the caller's spelling.
+    """
+    indexed = {entity.file_path.casefold() for entity in entities}
+    return [path for path in file_paths if path.casefold() not in indexed]
 
 
 async def move_regular_file(

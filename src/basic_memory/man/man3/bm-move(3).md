@@ -35,6 +35,10 @@ A note keeps its file extension (`.markdown` may become `.md`). A folder that
 differs from an existing one only in case or Unicode form lands in the existing
 folder, and the result names it.
 
+A directory move covers the files the index knows. A file that was just added
+outside Basic Memory and is not indexed yet stays where it is, and the call fails
+with `PARTIAL_FAILURE`, naming it. Move the directory again once it is indexed.
+
 Pass `expected_checksum` (from bm_read) to move a note only if it is still the
 revision you read.
 

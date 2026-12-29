@@ -10,6 +10,13 @@ the person and the assistant wrote is saved. Importing a session again updates i
 Messages shared by resumed or forked sessions are saved once when those sessions are imported
 together.
 
+### A directory move reports the files it leaves behind
+
+`bm_move(path=..., destination=...)` moves the files the index knows, and used to report a complete
+move while a file that was not indexed yet stayed in the old folder (#2445). It now fails with
+`PARTIAL_FAILURE` and names each such file, after moving the rest. Files that Basic Memory ignores
+are not counted.
+
 ### insert_after_section inserts after the section
 
 `bm_edit(command="insert_after_section")` used to splice the new content directly under the
