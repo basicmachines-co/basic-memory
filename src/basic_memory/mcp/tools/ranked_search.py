@@ -413,6 +413,7 @@ async def bm_search(
             context=context,
             compact=compact,
             projects=projects,
+            output_format=output_format,
         )
         match searched:
             case MultiProjectRan(payload=rows):

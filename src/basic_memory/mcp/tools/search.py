@@ -23,6 +23,8 @@ from basic_memory.utils import (
 from basic_memory.mcp.async_client import get_client, routes_off_host
 from basic_memory.mcp.container import get_container
 from basic_memory.mcp.index_readiness import project_index_required
+from basic_memory.mcp.refusals import refusal
+from basic_memory.mcp.tool_params import OutputFormat
 from basic_memory.schemas.project_info import ProjectItem
 from basic_memory.schemas.search import (
     normalize_file_path_prefix,
@@ -353,7 +355,7 @@ def _search_project_refs(projects_payload: object) -> list[SearchProjectRef]:
 
 
 def _select_project_refs(
-    refs: list[SearchProjectRef], projects: list[str]
+    refs: list[SearchProjectRef], projects: list[str], *, output_format: OutputFormat = "text"
 ) -> list[SearchProjectRef]:
     """Keep the projects a caller named, by name, workspace-qualified name, or external id."""
     selected: list[SearchProjectRef] = []
@@ -371,8 +373,11 @@ def _select_project_refs(
                 selected.append(ref)
     if unknown:
         available = ", ".join(sorted(ref.name for ref in refs)) or "none"
-        raise ValueError(
-            f"Unknown project(s): {', '.join(unknown)}. Available projects: {available}"
+        raise refusal(
+            "INVALID_ARGUMENTS",
+            f"Unknown project(s): {', '.join(unknown)}. Available projects: {available}",
+            try_instead="bm_project_list() to list accessible projects",
+            output_format=output_format,
         )
     return selected
 
@@ -524,6 +529,7 @@ async def _search_all_projects(
     context: Context | None,
     compact: bool = False,
     projects: list[str] | None = None,
+    output_format: OutputFormat,
 ) -> MultiProjectSearch:
     """Search every accessible project, one query per database.
 
@@ -539,7 +545,7 @@ async def _search_all_projects(
     temporal_requested = valid_at is not None or valid_overlaps is not None or time_kind is not None
     project_refs = await _load_search_project_refs(context=context)
     if projects:
-        project_refs = _select_project_refs(project_refs, projects)
+        project_refs = _select_project_refs(project_refs, projects, output_format=output_format)
     if not project_refs:
         response = SearchResponse(
             results=[],
