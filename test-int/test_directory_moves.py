@@ -1,5 +1,6 @@
 """Directory moves accept each note's move and move regular files' stored bytes."""
 
+import os
 from hashlib import sha256
 from pathlib import Path
 
@@ -286,3 +287,82 @@ async def test_directory_move_does_not_scan_outside_the_project(
             json={"source_directory": source, "destination_directory": "archive"},
         )
         assert "secret.md" not in response.text
+
+
+async def test_directory_move_scans_the_source_as_the_index_spells_it(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    """The caller's casing can name no folder at all, or a second one, or the same one."""
+    base = f"/v2/projects/{test_project.external_id}/knowledge"
+    created = await client.post(
+        f"{base}/write",
+        json={"note": {"title": "Plan", "directory": "Drafts", "content": "Plan"}},
+    )
+    assert created.json()["kind"] == "created", created.text
+    home = Path(test_project.path)
+    (home / "Drafts/new.md").write_text("unindexed")
+
+    response = await client.post(
+        f"{base}/move-directory",
+        json={"source_directory": "drafts", "destination_directory": "archive"},
+    )
+
+    result = response.json()
+    # Postgres matches the source only in its own casing, so there nothing moves.
+    if result["moved_files"]:
+        assert [error["path"] for error in result["errors"]] == ["Drafts/new.md"], result
+
+
+async def test_directory_move_reports_a_file_that_differs_only_in_case(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    base = f"/v2/projects/{test_project.external_id}/knowledge"
+    created = await client.post(
+        f"{base}/write",
+        json={"note": {"title": "Plan", "directory": "drafts", "content": "Plan"}},
+    )
+    assert created.json()["kind"] == "created", created.text
+    home = Path(test_project.path)
+    if (home / "drafts/plan.md").exists():
+        # One file with a stale casing in the index: it moves, so nothing is left behind.
+        (home / "drafts/Plan.md").rename(home / "drafts/plan.md")
+        left_behind = []
+    else:
+        (home / "drafts/plan.md").write_text("unindexed")
+        left_behind = ["drafts/plan.md"]
+
+    response = await client.post(
+        f"{base}/move-directory",
+        json={"source_directory": "drafts", "destination_directory": "archive"},
+    )
+
+    result = response.json()
+    assert result["successful_moves"] == 1, result
+    assert [error["path"] for error in result["errors"]] == left_behind, result
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs a folder the test user can't read"
+)
+async def test_directory_move_reports_a_folder_it_cannot_read(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    locked = Path(test_project.path) / "drafts/locked"
+    locked.mkdir(parents=True)
+    (locked / "new.md").write_text("unindexed")
+    locked.chmod(0)
+    try:
+        response = await client.post(
+            f"/v2/projects/{test_project.external_id}/knowledge/move-directory",
+            json={"source_directory": "drafts", "destination_directory": "archive"},
+        )
+    finally:
+        locked.chmod(0o700)
+
+    result = response.json()
+    assert (result["total_files"], result["failed_moves"]) == (1, 1), result
+    assert result["errors"][0]["path"] == "drafts/locked"
+    assert "could not be read" in result["errors"][0]["error"]

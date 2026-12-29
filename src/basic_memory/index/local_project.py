@@ -324,6 +324,25 @@ def scan_local_project_index_files(
     )
 
 
+def scan_local_project_folders(project_root: Path, folders: Sequence[str]) -> LocalProjectIndexScan:
+    """Scan several folders of a project, counting two spellings of one folder once."""
+    scanned: list[Path] = []
+    file_paths: list[str] = []
+    unreadable_directories: list[str] = []
+    for folder in folders:
+        path = project_root / folder
+        if not path.is_dir() or any(path.samefile(other) for other in scanned):
+            continue
+        scanned.append(path)
+        scan = scan_local_project_index_files(project_root, directory=folder)
+        file_paths.extend(scan.file_paths)
+        unreadable_directories.extend(scan.unreadable_directories)
+    return LocalProjectIndexScan(
+        file_paths=tuple(file_paths),
+        unreadable_directories=tuple(unreadable_directories),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class LocalProjectIndexObservedFileSource(ProjectIndexObservedFileSource):
     """Observe local project files as project-index fanout targets."""

@@ -15,6 +15,7 @@ from contextlib import nullcontext
 from typing import Protocol
 
 from basic_memory import db
+from basic_memory.index.local_project import LocalProjectIndexScan
 from basic_memory.models import Entity
 from basic_memory.read_cache import ReadCacheInvalidator, invalidate_cache
 from basic_memory.runtime.note_content_responses import runtime_note_content_payload_as_dict
@@ -31,12 +32,13 @@ from basic_memory.services.search_service import SearchService
 from basic_memory.utils import resolve_directory_casing
 
 type MovedEntityFollowups = Callable[[int], None]
-# The project-relative files in a directory that the index would pick up.
-type DirectoryFileScan = Callable[[str], Awaitable[Sequence[str]]]
+# Scans project folders for the files that the index would pick up.
+type DirectoryFileScan = Callable[[Sequence[str]], Awaitable[LocalProjectIndexScan]]
 
 NOT_INDEXED_ERROR = (
     "not indexed yet, so it was left in place; move the directory again once it is indexed"
 )
+UNREADABLE_ERROR = "could not be read, so files in it that are not indexed were left in place"
 
 
 class AcceptedNoteMaterializer(Protocol):
@@ -80,9 +82,14 @@ async def move_directory(
 
     # Scanned before anything moves: the destination can be inside the source, where a
     # moved file would look like one that was left behind.
-    unindexed = (
-        _unindexed_files(await scan_files(source), entities) if scan_files is not None else []
-    )
+    scan_folders = _source_spellings(source, entities)
+    unindexed: list[str] = []
+    unreadable: tuple[str, ...] = ()
+    if scan_files is not None:
+        scan = await scan_files(scan_folders)
+        indexed = {entity.file_path for entity in entities}
+        unindexed = [path for path in scan.file_paths if path not in indexed]
+        unreadable = scan.unreadable_directories
 
     moved_files: list[str] = []
     errors: list[DirectoryMoveError] = []
@@ -130,9 +137,18 @@ async def move_directory(
         schedule_followups(entity.id)
         moved_files.append(moved_path)
 
+    # Trigger: a scanned path is not in the index as spelled.
+    # Why: on a case-insensitive filesystem it can still be an entity's file, whose casing on
+    #     disk changed since it was indexed, and which has just moved.
+    # Outcome: only a file that is still in the source is reported.
+    if scan_files is not None and unindexed:
+        remaining = set((await scan_files(scan_folders)).file_paths)
+        unindexed = [path for path in unindexed if path in remaining]
+
     errors.extend(DirectoryMoveError(path=path, error=NOT_INDEXED_ERROR) for path in unindexed)
+    errors.extend(DirectoryMoveError(path=path, error=UNREADABLE_ERROR) for path in unreadable)
     return DirectoryMoveResult(
-        total_files=len(entities) + len(unindexed),
+        total_files=len(entities) + len(unindexed) + len(unreadable),
         successful_moves=len(moved_files),
         failed_moves=len(errors),
         moved_files=moved_files,
@@ -141,14 +157,13 @@ async def move_directory(
     )
 
 
-def _unindexed_files(file_paths: Sequence[str], entities: Sequence[Entity]) -> list[str]:
-    """The files among ``file_paths`` that no entity has.
+def _source_spellings(source: str, entities: Sequence[Entity]) -> list[str]:
+    """The source folder as the entities' paths spell it, then as the caller did.
 
-    Case is ignored: the source can be spelled in another casing than the entities' paths,
-    and on a case-insensitive filesystem the scan then returns the caller's spelling.
+    The prefix lookup can match the source in another casing. On a case-sensitive filesystem
+    each spelling is a folder of its own, and the caller's may not exist.
     """
-    indexed = {entity.file_path.casefold() for entity in entities}
-    return [path for path in file_paths if path.casefold() not in indexed]
+    return list(dict.fromkeys([*(entity.file_path[: len(source)] for entity in entities), source]))
 
 
 async def move_regular_file(

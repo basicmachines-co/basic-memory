@@ -10,7 +10,7 @@ Key improvements:
 - Simplified caching strategies
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import logfire
 from basic_memory import db
 from basic_memory.file_utils import has_frontmatter
-from basic_memory.index.local_project import scan_local_project_index_files
+from basic_memory.index.local_project import LocalProjectIndexScan, scan_local_project_folders
 from basic_memory.indexing.accepted_note_mutation_runner import AcceptedNoteChecksumRequired
 from basic_memory.models import Project
 from basic_memory.repository.project_repository import ProjectRepository
@@ -1625,15 +1625,12 @@ async def move_entity(
 def _local_directory_scan(
     project_root: pathlib.Path | None,
 ) -> directory_moves.DirectoryFileScan | None:
-    """A scan of one project folder for a directory move; None for object storage."""
+    """A scan of project folders for a directory move; None for object storage."""
     if project_root is None:
         return None
 
-    async def scan_files(directory: str) -> tuple[str, ...]:
-        scan = await asyncio.to_thread(
-            scan_local_project_index_files, project_root, directory=directory
-        )
-        return scan.file_paths
+    async def scan_files(folders: Sequence[str]) -> LocalProjectIndexScan:
+        return await asyncio.to_thread(scan_local_project_folders, project_root, folders)
 
     return scan_files
 
