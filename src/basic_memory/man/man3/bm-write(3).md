@@ -19,7 +19,7 @@ verified: 0.24.1 mcp
 
 ```
 bm_write(content, project, identifier=None, title=None, directory=None,
-         note_type="note", tags=None, metadata=None, overwrite=None,
+         note_type=None, tags=None, metadata=None, overwrite=None,
          expected_checksum=None, replace_frontmatter=False,
          output_format="text")
 ```
@@ -36,7 +36,8 @@ project, so `project="main"` with `main/notes/x.md` creates a nested folder
 prefix, especially in writes.
 
 The title comes from the content's frontmatter `title:`, then the `title`
-argument, then the file name. A `# Heading` in the content does not set it.
+argument, then the file name. A `# Heading` in the content does not set it. On
+overwrite, a note that already has a title keeps it instead of taking the file name.
 
 Without overwrite, an exact match returns `unchanged` and the existing checksum.
 Different Markdown at the same path raises `ALREADY_EXISTS` unless
@@ -49,8 +50,8 @@ written; creating a new note never needs a checksum. Read the note with
 `include_content=false`, reconcile the change, then retry with its checksum.
 
 Overwriting replaces the body and merges the frontmatter. A key the note already
-has is kept unless the new content's frontmatter, `tags`, `note_type` or
-`metadata` sets it. To write the whole document, pass `replace_frontmatter=true`
+has, `title` and `type` included, is kept unless the new content's frontmatter,
+`title`, `tags`, `note_type` or `metadata` sets it. To write the whole document, pass `replace_frontmatter=true`
 with the overwrite: the frontmatter is then exactly what the content, `tags`,
 `note_type` and `metadata` supply, and keys left out are removed. `title`, `type`
 and `permalink` are always written, and the note keeps its permalink. To remove
@@ -69,9 +70,9 @@ observations and relations with bm_context.
 - **content** (string, required) — The note's Markdown; it may start with frontmatter. On overwrite, frontmatter keys the note already has are kept unless this content sets them or `replace_frontmatter` is true.
 - **project** (string, required) — Required project name, 'workspace/project', or project external id. Discover projects with bm_project_list(). When you supply project, give the path within that project. Do not prepend the project name or ID. A leading folder is always a folder, even when it matches a project: with project='main', path='docs/note.md' is the folder docs, while path='main/docs/note.md' is a nested folder named main. A name, 'workspace/project' and a UUID all follow this one rule. A server started with --project and --strict-project refuses a value that is not provably that project: pass the pinned name or external id. To use another project, start the server pinned to it (`bm mcp --project <that project>`) or without `--project`.
 - **identifier** (string | null, optional, default: None) — File path for the note inside `project`, e.g. 'notes/plan.md'; '.md' is added when missing. A leading folder is always a folder, even one named like the project. Use instead of title + directory.
-- **title** (string | null, optional, default: None) — Note title. With `directory`, it also names the file. With `identifier`, it is used when the content has no frontmatter title.
+- **title** (string | null, optional, default: None) — Note title. With `directory`, it also names the file. With `identifier`, it is used when the content has no frontmatter title. Default: the file name for a new note; an overwrite keeps the title the note has.
 - **directory** (string | null, optional, default: None) — Folder for a note addressed by title, e.g. 'meetings'; '/' is the root.
-- **note_type** (string, optional, default: "note") — Frontmatter `type:`. A `type:` in the content wins.
+- **note_type** (string | null, optional, default: None) — Frontmatter `type:`. A `type:` in the content wins. Default: 'note' for a new note; an overwrite keeps the type the note has.
 - **tags** (array | string | null, optional, default: None) — Tags, as a list or 'a,b,c'.
 - **metadata** (object | null, optional, default: None) — Extra frontmatter fields, merged into the note's frontmatter.
 - **overwrite** (boolean | null, optional, default: None) — Replace the body of a note that already exists, keeping frontmatter keys the new content does not set. Default: the write_note_overwrite_default setting (false unless changed).

@@ -13,7 +13,7 @@ folders that already exist, so `plans/` beside an existing `Plans/` writes into
 
 import dataclasses
 from pathlib import PurePosixPath
-from typing import Annotated, Any, assert_never
+from typing import Annotated, Any, Literal, assert_never
 
 from fastmcp import Context
 from fastmcp.exceptions import ToolError
@@ -61,6 +61,8 @@ class NotePlacement:
     directory: str
     file_name: str | None
     title: str
+    # The title is the file's stem because neither the content nor the caller gave one.
+    title_is_default: bool = False
 
 
 @mcp.tool(
@@ -129,7 +131,8 @@ async def bm_write(
             min_length=1,
             description=(
                 "Note title. With `directory`, it also names the file. With `identifier`, it "
-                "is used when the content has no frontmatter title."
+                "is used when the content has no frontmatter title. Default: the file name for "
+                "a new note; an overwrite keeps the title the note has."
             ),
         ),
     ] = None,
@@ -142,8 +145,14 @@ async def bm_write(
     ] = None,
     # NoteType's own validation, so an empty or overlong type is refused as an argument.
     note_type: Annotated[
-        NoteType, Field(description="Frontmatter `type:`. A `type:` in the content wins.")
-    ] = "note",
+        NoteType | None,
+        Field(
+            description=(
+                "Frontmatter `type:`. A `type:` in the content wins. Default: 'note' for a "
+                "new note; an overwrite keeps the type the note has."
+            )
+        ),
+    ] = None,
     tags: Annotated[
         list[str] | str | None, Field(description="Tags, as a list or 'a,b,c'.")
     ] = None,
@@ -241,11 +250,17 @@ async def bm_write(
         tag_list = parse_tags(tags)
         if tag_list:
             entity_metadata["tags"] = tag_list
+        defaulted_fields: set[Literal["title", "note_type"]] = set()
+        if placement.title_is_default:
+            defaulted_fields.add("title")
+        if note_type is None:
+            defaulted_fields.add("note_type")
         note = Entity(
             title=placement.title,
             directory=placement.directory,
             file_name=placement.file_name,
-            note_type=note_type,
+            note_type=note_type or "note",
+            defaulted_fields=frozenset(defaulted_fields),
             content_type="text/markdown",
             content=content,
             entity_metadata=entity_metadata or None,
@@ -410,10 +425,12 @@ def _place_note(
                 output_format=output_format,
             )
         path = path.with_name(path.name + MARKDOWN_SUFFIX)
+    given_title = _frontmatter_title(content) or title
     return NotePlacement(
         directory="" if str(path.parent) == "." else str(path.parent),
         file_name=path.name,
-        title=_frontmatter_title(content) or title or path.stem,
+        title=given_title or path.stem,
+        title_is_default=given_title is None,
     )
 
 

@@ -331,6 +331,19 @@ def _apply_schema_frontmatter_overrides(schema: EntitySchema) -> EntityMarkdown 
     return _build_frontmatter_markdown(schema.title, schema.note_type, content_permalink)
 
 
+def _keep_stored_identity(schema: EntitySchema, existing_metadata: dict[str, object]) -> None:
+    """Prefer the stored title and type over the ones filled in for an absent argument.
+
+    `title` and `type` are always written, so a stand-in ('plan' for plan.md, 'note')
+    would replace a value nobody asked to change. A `type:` in the submitted content is
+    applied after this and still wins.
+    """
+    if "title" in schema.defaulted_fields and existing_metadata.get("title"):
+        schema.title = _coerce_to_string(existing_metadata["title"])
+    if "note_type" in schema.defaulted_fields and existing_metadata.get("type"):
+        schema.note_type = _coerce_to_string(existing_metadata["type"])
+
+
 async def _resolve_schema_permalink(
     dependencies: NotePreparationDependencies,
     schema: EntitySchema,
@@ -489,6 +502,7 @@ async def prepare_update_entity_content(
             # A replacement may repair malformed existing frontmatter. Discard only
             # that invalid merge input; the final accepted Markdown is validated below.
             pass
+    _keep_stored_identity(schema, existing_metadata)
     content_markdown = _apply_schema_frontmatter_overrides(schema)
     update_permalink_on_rename = bool(
         dependencies.app_config and dependencies.app_config.update_permalinks_on_move
