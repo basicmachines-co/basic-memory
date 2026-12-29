@@ -13,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
+from basic_memory.search_plan import SearchPlan, current_search_plan
 from basic_memory.repository.search_scope import ProjectScope
 from basic_memory.repository.semantic_errors import SemanticDependenciesMissingError
 from basic_memory.repository.semantic_vector_index import (
@@ -500,7 +501,11 @@ class PgVectorIndex:
                 admission,
                 chunk_scan=min(chunk_scan, HNSW_MAX_CHUNK_SCAN),
             )
-            result = await session.execute(text(collapse_to_rows_sql(scan.cte)), params)
+            sql = collapse_to_rows_sql(
+                scan.cte,
+                single_chunk=chunks_per_row == 1 and current_search_plan() is SearchPlan.OPTIMIZED,
+            )
+            result = await session.execute(text(sql), params)
         return read_row_search(
             result.mappings().all(),
             similarity=lambda distance: max(0.0, min(1.0, 1.0 - distance)),
@@ -543,16 +548,12 @@ class PgVectorIndex:
             "AND c.embedding_model = :embedding_identity "
             "AND e.source_hash = c.source_hash"
         )
-        admitted = ""
-        if admission is not None:
-            params.update(admission.params)
-            admitted = f" AND {admission.predicate}"
         columns = (
             "c.entity_id, c.chunk_key, c.project_id, c.source_type, c.source_row_id, "
             "e.embedding <=> CAST(:query AS vector) AS distance "
             "FROM search_vector_embeddings e "
             "JOIN search_vector_chunks c ON c.id = e.chunk_id "
-            f"WHERE {manifest}{admitted}"
+            f"WHERE {manifest}"
         )
 
         # --- Choosing the scan for a filtered search (#1746) ---
@@ -571,7 +572,10 @@ class PgVectorIndex:
         # ranking statement runs, so a search that times out still says which plan it
         # took (#3365). Attributes, not a record of their own: Logfire bills per record.
         search_span = trace.get_current_span()
+        plan = current_search_plan()
+        search_span.set_attribute("search.plan", plan.value)
         if admission is not None:
+            params.update(admission.params)
             counted = await session.execute(
                 text(admission_count_sql(chunks_in_scope, admission)),
                 {**params, "exact_cap": EXACT_ADMISSION_CHUNK_LIMIT + 1},
@@ -585,25 +589,39 @@ class PgVectorIndex:
                 # scan: Postgres computes every admitted chunk's distance, and the
                 # caller ranks them.
                 return CandidateScan(
-                    cte=f"candidates AS MATERIALIZED (SELECT {columns})", chunk_limit=None
+                    cte=f"candidates AS MATERIALIZED (SELECT {columns} AND {admission.predicate})",
+                    chunk_limit=None,
                 )
+            # Only the ordered HNSW scan needs a per-candidate lookup. The count
+            # and exact ranking can still join the admitted set once.
+            predicate = admission.predicate
+            if plan is SearchPlan.OPTIMIZED and admission.keyed_predicate is not None:
+                predicate = admission.keyed_predicate
+            columns += f" AND {predicate}"
 
         search_span.set_attribute("scan", "hnsw")
         # Both settings are transaction-local, so they last exactly as long as the
         # caller's scoped session. The scan is sized to the chunks it must read and
         # continues past that until the scope and manifest filters have admitted
         # enough, instead of stopping at the first ef_search candidates.
+        settings = [
+            "set_config('hnsw.ef_search', :ef_search, true)",
+            "set_config('hnsw.iterative_scan', 'relaxed_order', true)",
+        ]
+        if admission is not None:
+            # The only plan without a sort is the ordered HNSW scan. Keep the
+            # planner from picking the exact plan on a misestimated filter.
+            settings.append("set_config('enable_sort', 'off', true)")
+        # No setting depends on another. One statement saves two round trips
+        # for a filtered scan without moving settings outside the transaction.
+        if plan is SearchPlan.OPTIMIZED:
+            settings = [", ".join(settings)]
         await session.execute(
-            text("SELECT set_config('hnsw.ef_search', :ef_search, true)"),
+            text(f"SELECT {settings[0]}"),
             {"ef_search": str(hnsw_ef_search_for(chunk_scan))},
         )
-        await session.execute(
-            text("SELECT set_config('hnsw.iterative_scan', 'relaxed_order', true)")
-        )
-        if admission is not None:
-            # The only plan without a sort is the ordered HNSW scan; disabling sorts
-            # keeps the misestimated filter from choosing the exact plan.
-            await session.execute(text("SELECT set_config('enable_sort', 'off', true)"))
+        for setting in settings[1:]:
+            await session.execute(text(f"SELECT {setting}"))
         # A relaxed iterative scan may hand rows back slightly out of distance order,
         # so the scan takes its chunks by distance alone and the caller sorts them.
         return CandidateScan(
