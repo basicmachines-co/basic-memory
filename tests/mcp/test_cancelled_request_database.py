@@ -57,3 +57,27 @@ async def test_cancelled_requests_release_connections_and_write_lock(tmp_path: P
             other_writer.execute("INSERT INTO t VALUES (2)")
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_caller_starts_no_further_request() -> None:
+    """A tool that resolves a note and then deletes it must stop after the lookup."""
+    app = FastAPI()
+    calls: list[str] = []
+
+    @app.get("/resolve")
+    async def resolve() -> None:
+        await asyncio.sleep(0.05)
+        calls.append("resolve")
+
+    @app.delete("/note")
+    async def delete() -> None:
+        calls.append("delete")
+
+    async with _build_asgi_client(app, Timeout(30)) as client:
+        with anyio.move_on_after(0.01) as scope:
+            await client.get("/resolve")
+            await client.delete("/note")
+
+    assert scope.cancelled_caught
+    assert calls == ["resolve"]

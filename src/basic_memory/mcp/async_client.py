@@ -111,15 +111,22 @@ class _UncancelledASGITransport(ASGITransport):
     The pool then loses the connection with its page cache, and a cancelled write
     keeps SQLite's write lock ("database is locked" for every later writer).
     Outcome: the request ends as it does behind a real HTTP server, which does not
-    stop a handler when its client leaves. The cancellation applies after it.
+    stop a handler when its client leaves. The cancellation applies right after it,
+    so a tool that makes several requests does not start the next one.
     """
 
     @override
     async def handle_async_request(self, request: Request) -> Response:
         import anyio
+        from anyio.lowlevel import checkpoint_if_cancelled
 
+        # The shield hides a pending cancellation, and a buffered ASGI response has
+        # no await of its own that would deliver it.
+        await checkpoint_if_cancelled()
         with anyio.CancelScope(shield=True):
-            return await super().handle_async_request(request)
+            response = await super().handle_async_request(request)
+        await checkpoint_if_cancelled()
+        return response
 
 
 def _build_asgi_client(app: "FastAPI", timeout: Timeout) -> AsyncClient:
