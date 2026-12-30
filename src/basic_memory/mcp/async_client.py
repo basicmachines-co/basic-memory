@@ -5,9 +5,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Annotated, Any, AsyncIterator, Callable, Optional
+from typing import TYPE_CHECKING, Annotated, Any, AsyncIterator, Callable, Optional, override
 
-from httpx import ASGITransport, AsyncClient, Timeout
+from httpx import ASGITransport, AsyncClient, Request, Response, Timeout
 from loguru import logger
 
 import logfire
@@ -103,12 +103,31 @@ def build_discovery_timeout() -> Timeout:
     )
 
 
+class _UncancelledASGITransport(ASGITransport):
+    """Finishes a started API request when its MCP caller is cancelled.
+
+    Trigger: a client aborts or drops a tool call, and the MCP server cancels it.
+    Why: anyio cancels every await in the scope, the database cleanup included.
+    The pool then loses the connection with its page cache, and a cancelled write
+    keeps SQLite's write lock ("database is locked" for every later writer).
+    Outcome: the request ends as it does behind a real HTTP server, which does not
+    stop a handler when its client leaves. The cancellation applies after it.
+    """
+
+    @override
+    async def handle_async_request(self, request: Request) -> Response:
+        import anyio
+
+        with anyio.CancelScope(shield=True):
+            return await super().handle_async_request(request)
+
+
 def _build_asgi_client(app: "FastAPI", timeout: Timeout) -> AsyncClient:
     """Create a local ASGI client for an already-prepared FastAPI app."""
     from basic_memory.workspace_context import workspace_permalink_headers
 
     return LocalASGIClient(
-        transport=ASGITransport(app=app),
+        transport=_UncancelledASGITransport(app=app),
         base_url="http://test",
         timeout=timeout,
         # Local ASGI calls still cross the HTTP boundary, so request handlers need
