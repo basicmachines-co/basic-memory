@@ -133,11 +133,19 @@ class RepositoryVectorSyncEntitySource:
             return {int(row[0]) for row in result.all()}
 
     async def list_deferred_embedding_targets(self) -> tuple[EmbeddingIndexTarget, ...]:
-        """Return indexed notes whose embeddings are not current, in stable order.
+        """Return indexed markdown notes whose embeddings are not current, in stable order.
 
         A deferred shard leaves a marker (#1605), but the server can exit
-        before the background job even starts (#2464). A missing or stale
-        embedded checksum identifies those writes on a no-change pass.
+        before the background job even starts (#2464). Reusing
+        ``ENTITY_EMBEDDING_NOT_CURRENT_PREDICATE`` identifies missing or stale
+        embedded checksums on a no-change pass and narrows the scan to
+        ``content_type = 'text/markdown'`` so it stays on
+        ``ix_entity_project_embedding_not_current``.
+
+        This method assumes a local runtime (``LocalDeferredEmbeddingTargetSource``),
+        where every non-current markdown note should be resumed. Callers with
+        fair-use deferrals (for example, Cloud legacy workspaces) should not
+        wire this directly without scoping back to ``vector_sync_deferred_at``.
 
         An entity without a checksum has not finished file indexing; the pass
         that sets its checksum emits its own vector target, so it is not

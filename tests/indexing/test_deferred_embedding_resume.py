@@ -216,6 +216,65 @@ async def test_unchanged_note_recovers_after_interrupted_write(
 
 
 @pytest.mark.asyncio
+async def test_unchanged_note_recovers_pending_chunks_with_existing_vectors(
+    session_maker: async_sessionmaker[AsyncSession],
+    test_project: Project,
+    app_config: BasicMemoryConfig,
+    entity_repository: EntityRepository,
+    file_service: FileService,
+) -> None:
+    """Recover when a crash left pending chunk rows and vectors without a deferral marker."""
+    repository = await _semantic_repository(session_maker, test_project, app_config)
+    entity = await _oversized_entity(session_maker, entity_repository, repository)
+    await repository.sync_entity_vectors_batch([entity.id])
+    async with db.scoped_session(session_maker) as session:
+        await session.execute(
+            text("""
+                UPDATE entity
+                SET vector_sync_deferred_at = NULL,
+                    embedded_checksum = NULL
+                WHERE id = :id
+            """),
+            {"id": entity.id},
+        )
+        await session.execute(
+            text("""
+                UPDATE search_vector_chunks
+                SET embedding_status = 'pending'
+                WHERE entity_id = :id
+            """),
+            {"id": entity.id},
+        )
+        await session.commit()
+
+    service = SearchService(repository, entity_repository, file_service, session_maker)
+    source = LocalDeferredEmbeddingTargetSource(
+        targets=RepositoryVectorSyncEntitySource(session_maker, test_project.id),
+        semantic_runtime=service,
+    )
+    assert await _deferred_at(session_maker, entity.id) is None
+    assert await _chunk_count(session_maker, entity.id) == OVERSIZED_CHUNK_COUNT
+
+    await sync_project_index_vector_targets(
+        request=_index_request(test_project),
+        batch_results=(),
+        embedding_vector_sync=service,
+        deferred_embedding_targets=source,
+    )
+
+    async with db.scoped_session(session_maker) as session:
+        ready = await session.scalar(
+            text("""
+                SELECT COUNT(*) FROM search_vector_chunks
+                WHERE entity_id = :id AND embedding_status = 'ready'
+            """),
+            {"id": entity.id},
+        )
+    assert ready == OVERSIZED_CHUNK_COUNT
+    assert await source.list_deferred_embedding_targets() == ()
+
+
+@pytest.mark.asyncio
 async def test_unchanged_oversized_entity_finishes_across_index_passes(
     session_maker: async_sessionmaker[AsyncSession],
     test_project: Project,
