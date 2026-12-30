@@ -476,7 +476,12 @@ def _plan_wiki_projection(
         if newest_accepted_at is not None
         and newest_accepted_at - change.accepted_at > STUCK_FILE_WRITE_AFTER
     )
-    pending = tuple(change.partition_position for change in unwritten if change not in stuck)
+    stuck_positions = {change.partition_position for change in stuck}
+    pending = tuple(
+        change.partition_position
+        for change in unwritten
+        if change.partition_position not in stuck_positions
+    )
     if pending:
         warning = (
             "Projection deferred until accepted note positions are materialized: "
