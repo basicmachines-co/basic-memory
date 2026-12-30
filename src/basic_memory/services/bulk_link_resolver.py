@@ -13,7 +13,7 @@ from basic_memory.indexing.models import RelationTargetRequest
 from basic_memory.markdown.note_fragments import split_heading_fragment
 from basic_memory.markdown.path_links import is_path_target, resolve_project_path
 from basic_memory.models import Project
-from basic_memory.repository.entity_repository import EntityRepository
+from basic_memory.repository.entity_repository import EntityRepository, LinkIdentityKeys
 from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.services.link_resolver import normalize_link_text
 from basic_memory.utils import (
@@ -409,6 +409,92 @@ class BulkLinkResolutionSnapshot:
         )
 
 
+# --- Lookup keys ---
+
+
+def _add_strict_keys(
+    keys: LinkIdentityKeys,
+    identifier: str,
+    project: Project,
+    *,
+    include_project_permalinks: bool,
+    workspace_permalink: str | None,
+) -> None:
+    """Add every key `ProjectEntityIdentityIndex.resolve_strict` can look ``identifier`` up by."""
+    keys.permalinks.update(
+        build_permalink_resolution_candidates(
+            identifier,
+            project.permalink,
+            include_project=include_project_permalinks,
+            workspace_permalink=workspace_permalink,
+        )
+    )
+    keys.titles.add(identifier)
+    path = Path(identifier).as_posix()
+    keys.file_path_aliases.update((file_path_alias(path), file_path_alias(f"{path}.md")))
+
+
+def link_identity_keys_by_project(
+    targets: Sequence[RelationTargetReference],
+    *,
+    current_project: Project,
+    projects: ProjectReferenceIndex,
+    include_project_permalinks: bool,
+    workspace_permalink: str | None,
+) -> dict[int, LinkIdentityKeys]:
+    """Return the keys these targets can match, per project they can match in.
+
+    `BulkLinkResolutionSnapshot.resolve` tries these lookups in order and stops at the
+    first match. Which one wins depends on the notes, so this collects all of them. A
+    lookup added there must be added here, or the notes it needs are never read.
+    """
+    keys_by_project = {current_project.id: LinkIdentityKeys()}
+    current_keys = keys_by_project[current_project.id]
+
+    def add_strict(project: Project, identifier: str) -> None:
+        _add_strict_keys(
+            keys_by_project.setdefault(project.id, LinkIdentityKeys()),
+            identifier,
+            project,
+            include_project_permalinks=include_project_permalinks,
+            workspace_permalink=workspace_permalink,
+        )
+
+    for original in targets:
+        for target in (original, original.without_heading_fragment()):
+            if target is None:
+                continue
+            if target.is_path:
+                project_path = resolve_project_path(target.identifier, target.source_path)
+                if project_path:
+                    current_keys.file_path_aliases.add(file_path_alias(project_path[1:]))
+                continue
+
+            try:
+                current_keys.external_ids.add(str(uuid_mod.UUID(target.identifier)))
+            except ValueError:
+                pass
+
+            project_prefix, remainder = target.project_path()
+            referenced_project = (
+                projects.find(project_prefix) if project_prefix is not None else None
+            )
+            if referenced_project is not None:
+                add_strict(referenced_project, remainder)
+            if target.explicitly_qualified:
+                continue
+
+            add_strict(current_project, target.identifier)
+            own_remainder = own_project_remainder(
+                target.identifier,
+                current_project.permalink,
+                workspace_permalink=workspace_permalink,
+            )
+            if own_remainder:
+                add_strict(current_project, own_remainder)
+    return keys_by_project
+
+
 # --- Snapshot loading ---
 
 
@@ -421,11 +507,11 @@ async def load_bulk_link_resolution_snapshot(
     session: AsyncSession,
     only_entities: Sequence[LinkTargetIdentity] | None = None,
 ) -> BulkLinkResolutionSnapshot:
-    """Load every project entity index needed by one target batch.
+    """Load the notes these targets can name, indexed by project.
 
     ``only_entities`` replaces the project's notes with just those notes, and
     leaves other projects empty. Resolving against it answers "could one of these
-    notes be this link's target?" without loading the whole project.
+    notes be this link's target?" without reading any other note.
     """
     current_project_id = entity_repository.project_id
     if current_project_id is None:  # pragma: no cover
@@ -436,17 +522,22 @@ async def load_bulk_link_resolution_snapshot(
     if current_project_id not in project_index.projects_by_id:
         raise RuntimeError(f"Current project {current_project_id} does not exist")
 
-    required_project_ids = {current_project_id}
-    for target in targets:
-        project_prefix, _ = target.project_path()
-        referenced_project = (
-            project_index.find(project_prefix) if project_prefix is not None else None
-        )
-        if referenced_project is not None:
-            required_project_ids.add(referenced_project.id)
+    workspace_context = current_workspace_permalink_context()
+    workspace_permalink = (
+        workspace_context.workspace_slug
+        if workspace_context and workspace_context.should_prefix_permalinks
+        else None
+    )
+    keys_by_project = link_identity_keys_by_project(
+        targets,
+        current_project=project_index.projects_by_id[current_project_id],
+        projects=project_index,
+        include_project_permalinks=app_config.permalinks_include_project,
+        workspace_permalink=workspace_permalink,
+    )
 
     entity_indexes: dict[int, ProjectEntityIdentityIndex] = {}
-    for project_id in sorted(required_project_ids):
+    for project_id, keys in sorted(keys_by_project.items()):
         project = project_index.projects_by_id[project_id]
         if only_entities is not None:
             # A narrowed snapshot never matches another project's notes. Relation
@@ -459,15 +550,9 @@ async def load_bulk_link_resolution_snapshot(
             if project_id == current_project_id
             else EntityRepository(project_id=project_id)
         )
-        identities = await project_entity_repository.find_link_identities(session)
+        identities = await project_entity_repository.find_link_identities(session, keys)
         entity_indexes[project_id] = ProjectEntityIdentityIndex.from_entities(project, identities)
 
-    workspace_context = current_workspace_permalink_context()
-    workspace_permalink = (
-        workspace_context.workspace_slug
-        if workspace_context and workspace_context.should_prefix_permalinks
-        else None
-    )
     return BulkLinkResolutionSnapshot(
         current_project_id=current_project_id,
         projects=project_index,
@@ -494,7 +579,7 @@ class BulkLinkResolver:
         *,
         session: AsyncSession,
     ) -> dict[RelationTargetRequest, LinkTargetIdentity | None]:
-        """Resolve unique relation targets with I/O bounded by referenced projects."""
+        """Resolve unique relation targets, reading only the notes they can name."""
         return await self._resolve(requests, session=session, only_entities=None)
 
     async def resolve_relation_targets_among(

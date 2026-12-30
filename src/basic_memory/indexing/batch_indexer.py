@@ -7,7 +7,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Awaitable, Callable, Mapping, Sequence, TypeVar
+from typing import Awaitable, Callable, Mapping, Protocol, Sequence, TypeVar
 
 from loguru import logger
 from sqlalchemy import delete, select
@@ -149,6 +149,58 @@ class _PersistedMarkdownFile:
     prepared: _PreparedMarkdownFile
     entity: Entity
     needs_observation_seed: bool
+
+
+# --- Permalink claims ---
+
+
+class PermalinkClaims(Protocol):
+    """Who holds each permalink in the project, as one indexing pass sees it."""
+
+    async def owner(self, permalink: str) -> str | None:
+        """Return the path of the note that holds ``permalink``."""
+
+    async def is_reserved(self, permalink: str) -> bool:
+        """Whether a note other than the one being indexed holds ``permalink``."""
+
+    def reserve(self, permalink: str) -> None:
+        """Keep later notes in this pass from taking ``permalink``."""
+
+
+@dataclass(slots=True)
+class LoadedPermalinkClaims:
+    """Claims for a batch, read once and updated in memory as its notes are named."""
+
+    owner_by_permalink: Mapping[str, str]
+    reserved: set[str]
+
+    async def owner(self, permalink: str) -> str | None:
+        return self.owner_by_permalink.get(permalink)
+
+    async def is_reserved(self, permalink: str) -> bool:
+        return permalink in self.reserved
+
+    def reserve(self, permalink: str) -> None:
+        self.reserved.add(permalink)
+
+
+@dataclass(frozen=True, slots=True)
+class StoredPermalinkClaims:
+    """Claims for one file, looked up by index so its cost ignores the project's size."""
+
+    file_path: str
+    entity_repository: EntityRepository
+    session_maker: async_sessionmaker[AsyncSession]
+
+    async def owner(self, permalink: str) -> str | None:
+        async with db.scoped_session(self.session_maker) as session:
+            return await self.entity_repository.get_file_path_for_permalink(session, permalink)
+
+    async def is_reserved(self, permalink: str) -> bool:
+        return await self.owner(permalink) not in (None, self.file_path)
+
+    def reserve(self, permalink: str) -> None:
+        """Nothing to keep: one file is named per pass."""
 
 
 class BatchIndexer:
@@ -324,7 +376,6 @@ class BatchIndexer:
         file: IndexInputFile,
         *,
         new: bool | None = None,
-        existing_permalink_by_path: dict[str, str | None] | None = None,
         index_search: bool = True,
         resolve_relations: bool = True,
     ) -> IndexedEntity:
@@ -336,31 +387,25 @@ class BatchIndexer:
         # which dominated indexing telemetry volume without adding failure visibility.
         with logfire.span("index.markdown_file", path=file.path, is_new=new) as span:
             prepared = await self._prepare_markdown_file(file)
-            if existing_permalink_by_path is None:
-                existing_permalink_by_path = await self._get_file_path_to_permalink_map()
-
-            reserved_permalinks = {
-                permalink
-                for path, permalink in existing_permalink_by_path.items()
-                if path != file.path and permalink
-            }
+            file_path = Path(file.path).as_posix()
+            async with db.scoped_session(self.session_maker) as session:
+                existing_permalink = await self.entity_repository.get_permalink_for_file_path(
+                    session, file_path
+                )
             prepared = await self._normalize_markdown_file(
                 prepared,
-                reserved_permalinks,
-                existing_permalink=existing_permalink_by_path.get(file.path),
-                permalink_owner={
-                    permalink: path
-                    for path, permalink in existing_permalink_by_path.items()
-                    if permalink
-                },
+                StoredPermalinkClaims(
+                    file_path=file_path,
+                    entity_repository=self.entity_repository,
+                    session_maker=self.session_maker,
+                ),
+                existing_permalink=existing_permalink,
             )
-            existing_permalink_by_path[file.path] = prepared.markdown.frontmatter.permalink
 
             persisted = await self._persist_markdown_file(
                 prepared,
                 is_new=new,
             )
-            existing_permalink_by_path[file.path] = persisted.entity.permalink
             span.set_attribute("entity_id", persisted.entity.id)
 
             async with db.scoped_session(self.session_maker) as session:
@@ -457,6 +502,10 @@ class BatchIndexer:
             permalink: path for path, permalink in existing_permalink_by_path.items() if permalink
         }
 
+        claims = LoadedPermalinkClaims(
+            owner_by_permalink=permalink_owner, reserved=reserved_permalinks
+        )
+
         normalized: dict[str, _PreparedMarkdownFile] = {}
         errors: dict[str, str] = {}
 
@@ -464,9 +513,8 @@ class BatchIndexer:
             try:
                 normalized[path] = await self._normalize_markdown_file(
                     prepared_markdown[path],
-                    reserved_permalinks,
+                    claims,
                     existing_permalink=existing_permalink_by_path.get(path),
-                    permalink_owner=permalink_owner,
                 )
                 previous_permalink = existing_permalink_by_path.get(path)
                 new_permalink = normalized[path].markdown.frontmatter.permalink
@@ -484,19 +532,17 @@ class BatchIndexer:
     async def _normalize_markdown_file(
         self,
         prepared: _PreparedMarkdownFile,
-        reserved_permalinks: set[str],
+        claims: PermalinkClaims,
         *,
         existing_permalink: str | None = None,
-        permalink_owner: Mapping[str, str],
     ) -> _PreparedMarkdownFile:
         final_checksum = prepared.final_checksum
         final_content = prepared.content
         sync_checksum = prepared.sync_checksum
         final_permalink = await self._resolve_batch_permalink(
             prepared,
-            reserved_permalinks,
+            claims,
             existing_permalink=existing_permalink,
-            permalink_owner=permalink_owner,
         )
 
         # Trigger: markdown file has no frontmatter and sync enforcement is enabled.
@@ -553,26 +599,25 @@ class BatchIndexer:
     async def _resolve_batch_permalink(
         self,
         prepared: _PreparedMarkdownFile,
-        reserved_permalinks: set[str],
+        claims: PermalinkClaims,
         *,
         existing_permalink: str | None,
-        permalink_owner: Mapping[str, str],
     ) -> str:
         file_path = Path(prepared.file.path).as_posix()
         # Malformed frontmatter cannot carry canonical identity on disk. Preserve the
         # indexed permalink across moves unless the source becomes safely rewriteable.
         if prepared.frontmatter_state == "malformed" and existing_permalink is not None:
-            return self._reserve_batch_permalink(existing_permalink, reserved_permalinks)
+            return await self._reserve_batch_permalink(existing_permalink, claims)
 
         desired_permalink = prepared.markdown.frontmatter.permalink
         if desired_permalink:
-            owner = permalink_owner.get(desired_permalink)
+            owner = await claims.owner(desired_permalink)
             if owner is None or owner == file_path:
-                return self._reserve_batch_permalink(desired_permalink, reserved_permalinks)
+                return await self._reserve_batch_permalink(desired_permalink, claims)
             if existing_permalink:
-                return self._reserve_batch_permalink(existing_permalink, reserved_permalinks)
+                return await self._reserve_batch_permalink(existing_permalink, claims)
         elif existing_permalink:
-            return self._reserve_batch_permalink(existing_permalink, reserved_permalinks)
+            return await self._reserve_batch_permalink(existing_permalink, claims)
 
         if not desired_permalink:
             # Without frontmatter or an indexed permalink the canonical slug depends on
@@ -582,26 +627,26 @@ class BatchIndexer:
                 markdown=None,
                 skip_conflict_check=True,
             )
-            return self._reserve_batch_permalink(resolved, reserved_permalinks)
+            return await self._reserve_batch_permalink(resolved, claims)
 
         permalink = desired_permalink
         suffix = 1
-        while permalink_owner.get(permalink) is not None:
+        while await claims.owner(permalink) is not None:
             permalink = f"{desired_permalink}-{suffix}"
             suffix += 1
-        return self._reserve_batch_permalink(permalink, reserved_permalinks)
+        return await self._reserve_batch_permalink(permalink, claims)
 
-    def _reserve_batch_permalink(
+    async def _reserve_batch_permalink(
         self,
         desired_permalink: str,
-        reserved_permalinks: set[str],
+        claims: PermalinkClaims,
     ) -> str:
         permalink = desired_permalink
         suffix = 1
-        while permalink in reserved_permalinks:
+        while await claims.is_reserved(permalink):
             permalink = f"{desired_permalink}-{suffix}"
             suffix += 1
-        reserved_permalinks.add(permalink)
+        claims.reserve(permalink)
         return permalink
 
     # --- Persistence ---

@@ -802,3 +802,114 @@ async def test_a_project_separator_in_the_heading_does_not_qualify_the_link(
     bulk_result = results[request]
     assert bulk_result is not None
     assert bulk_result.id == bulk_entities[0].id
+
+
+@pytest.mark.asyncio
+async def test_targeted_lookups_answer_like_the_whole_project(
+    entity_repository: EntityRepository,
+    test_project: Project,
+    app_config: BasicMemoryConfig,
+    session_maker,
+    bulk_entities: list[Entity],
+) -> None:
+    """Reading only the notes a link could name never changes which note it resolves to.
+
+    `resolve_relation_targets_among` over every note is the whole-project answer. A lookup
+    key the targeted query misses shows up here as a different note, or a lost ambiguity.
+    """
+    now = datetime.now(timezone.utc)
+    more_notes = [
+        # (title, file path, permalink)
+        ("C# Notes", "lang/C# Notes.md", "lang/c-notes"),
+        ("C", "lang/C.md", "lang/c"),
+        ("Plan", "Plan.md", "plan"),
+        ("Plan Budget", "Plan Budget.md", "plan-budget"),
+        ("Claude", "ai/Claude.md", "ai/claude"),
+        ("Claude AI", "ai/Claude.ai.md", "ai/claude.ai"),
+        ("Hyphen", "alias/alpha-note.md", "alias/hyphen"),
+        ("Underscore", "alias/alpha_note.md", "alias/underscore"),
+        ("Lone Alias", "alias/beta_note.md", "alias/lone"),
+        ("Custom", "docs/Guide.md", "ses_AbCd"),
+        ("Nested", f"{test_project.permalink}/Nested.md", f"{test_project.permalink}/nested"),
+        ("École", "École_note.md", "ecole-note"),
+    ]
+    notes = [
+        Entity(
+            title=title,
+            note_type="note",
+            content_type="text/markdown",
+            file_path=file_path,
+            permalink=note_permalink(test_project, permalink, app_config),
+            created_at=now,
+            updated_at=now,
+            project_id=test_project.id,
+        )
+        for title, file_path, permalink in more_notes
+    ]
+    async with db.scoped_session(session_maker) as session:
+        for note in notes:
+            await entity_repository.add(session, note)
+
+    everything = [*bulk_entities, *notes]
+    spellings = {
+        spelling
+        for note in everything
+        for name in (note.title, note.file_path, note.file_path.removesuffix(".md"), note.permalink)
+        if name is not None
+        for spelling in (
+            name,
+            name.upper(),
+            name.replace("_", "-"),
+            f"{name}#Heading",
+            f"{test_project.permalink}/{name}",
+            f"{test_project.name}::{name}",
+        )
+    }
+    requests = [
+        *(RelationTargetRequest(spelling) for spelling in sorted(spellings)),
+        *(RelationTargetRequest(note.external_id.upper()) for note in everything),
+        RelationTargetRequest("./C.md", source_path="lang/index.md"),
+        RelationTargetRequest("../Plan.md", source_path="lang/index.md"),
+        RelationTargetRequest("/ai/Claude.ai.md", source_path="lang/index.md"),
+        RelationTargetRequest("Nothing Like This"),
+        RelationTargetRequest("/"),
+    ]
+
+    resolver = BulkLinkResolver(entity_repository, app_config)
+    targeted: dict[RelationTargetRequest, str | None] = {}
+    async with db.scoped_session(session_maker) as session:
+        # One link per call: in a shared batch, another link's lookup can read the note
+        # this one needs and hide a key this one is missing.
+        for request in requests:
+            found = (await resolver.resolve_relation_targets([request], session=session))[request]
+            targeted[request] = found.file_path if found else None
+        whole_project = {
+            request: entity.file_path if entity else None
+            for request, entity in (
+                await resolver.resolve_relation_targets_among(requests, everything, session=session)
+            ).items()
+        }
+
+    assert targeted == whole_project
+    # The spellings above cover matches and refusals, not only one of them.
+    assert set(targeted.values()) >= {None, *(note.file_path for note in notes[:6])}
+
+
+@pytest.mark.asyncio
+async def test_a_large_batch_of_targets_is_split_across_statements(
+    entity_repository: EntityRepository,
+    app_config: BasicMemoryConfig,
+    session_maker,
+    bulk_entities: list[Entity],
+) -> None:
+    """A whole-project pass can carry thousands of links, more than one statement can bind."""
+    requests = [RelationTargetRequest(f"Missing {n}") for n in range(40_000)]
+    requests.append(RelationTargetRequest(bulk_entities[0].title))
+
+    async with db.scoped_session(session_maker) as session:
+        results = await BulkLinkResolver(entity_repository, app_config).resolve_relation_targets(
+            requests, session=session
+        )
+
+    found = {request.link_text: entity.id for request, entity in results.items() if entity}
+    assert found == {bulk_entities[0].title: bulk_entities[0].id}
