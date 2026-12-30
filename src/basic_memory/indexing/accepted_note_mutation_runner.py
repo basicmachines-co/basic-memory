@@ -85,7 +85,11 @@ from basic_memory.runtime.storage import (
 )
 from basic_memory.schemas.base import Entity as EntitySchema
 from basic_memory.schemas.request import EditEntityRequest
-from basic_memory.utils import directories_from_file_paths, resolve_directory_casing
+from basic_memory.utils import (
+    directories_from_file_paths,
+    portable_path_key,
+    resolve_directory_casing,
+)
 
 type AcceptedNoteMutationChange = RuntimeAcceptedNoteChange[RuntimeNoteContentResponsePayload]
 type AcceptedNoteMutationUserProfileId = UUID
@@ -260,6 +264,9 @@ class AcceptedNoteCreateMutation:
     actor: AcceptedNoteMutationActor
     source: RuntimeNoteChangeSource
     publish_graph_facts: bool = True
+    # The path of a generated page. Its writer already chose where the page belongs, so
+    # the note is saved exactly here: see `place_note_at_exact_file_path`.
+    exact_file_path: RuntimeFilePath | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +287,8 @@ class AcceptedNoteUpdateMutation:
     # True when data carries the whole document, so frontmatter keys it leaves out are
     # deleted instead of merged back from the current note (#1768).
     replace_frontmatter: bool = False
+    # The path of a generated page, as on AcceptedNoteCreateMutation.
+    exact_file_path: RuntimeFilePath | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -801,6 +810,26 @@ async def resolve_accepted_note_directory(
     return resolve_directory_casing(directory, existing_directories)
 
 
+def place_note_at_exact_file_path(
+    data: EntitySchema,
+    exact_file_path: RuntimeFilePath | None,
+) -> EntitySchema:
+    """Return the schema with its path set to a generated page's own path.
+
+    Trigger: the Wiki Projector saves the index.md or log.md of a folder that exists.
+    Why: EntitySchema drops characters such as `&` and `(` from a directory, which is
+        meant for a folder name an assistant makes up. Applied to `R & D/index.md` it
+        saved the page in a second folder, `R  D`, and every later run was refused
+        because the page it looked for was still missing.
+    Outcome: the directory and file name come from the path, unsanitized. The copy skips
+        EntitySchema's constructor, which is where the sanitizing happens.
+    """
+    if exact_file_path is None:
+        return data
+    directory, _, file_name = exact_file_path.rpartition("/")
+    return data.model_copy(update={"directory": directory, "file_name": file_name})
+
+
 async def resolve_accepted_note_schema_directory(
     session: AsyncSession,
     *,
@@ -1034,6 +1063,9 @@ async def _run_accepted_note_create(
     request: AcceptedNoteCreateMutation,
     dependencies: AcceptedNoteMutationDependencies,
 ) -> AcceptedNoteMutationResult:
+    request = replace(
+        request, data=place_note_at_exact_file_path(request.data, request.exact_file_path)
+    )
     ensure_accepted_note_markdown_entity(request.data)
     ensure_accepted_note_file_path_in_project(request.data)
 
@@ -1066,13 +1098,15 @@ async def _run_accepted_note_create(
         schema_file_paths=None if note_index is None else note_index.schema_file_paths,
     )
 
-    data = await resolve_accepted_note_schema_directory(
-        session,
-        project_id=project.id,
-        data=request.data,
-        dependencies=dependencies,
-        note_index=note_index,
-    )
+    data = request.data
+    if request.exact_file_path is None:
+        data = await resolve_accepted_note_schema_directory(
+            session,
+            project_id=project.id,
+            data=data,
+            dependencies=dependencies,
+            note_index=note_index,
+        )
     entity_repository = dependencies.lookup_repositories.entity_repository(project.id)
     conflicting_entity = await entity_repository.get_by_file_path(
         session,
@@ -1092,6 +1126,7 @@ async def _run_accepted_note_create(
         session=session,
         authorship=NoteAuthorship.for_write(request.actor.author, current_markdown=None),
         schema_coverage=schema_coverage,
+        exact_file_path=request.exact_file_path is not None,
     )
     await reject_unwritable_accepted_note_target(
         preparer, data.file_path, dependencies=dependencies
@@ -1154,6 +1189,9 @@ async def _run_accepted_note_update(
     request: AcceptedNoteUpdateMutation,
     dependencies: AcceptedNoteMutationDependencies,
 ) -> AcceptedNoteMutationResult:
+    request = replace(
+        request, data=place_note_at_exact_file_path(request.data, request.exact_file_path)
+    )
     ensure_accepted_note_markdown_entity(request.data)
     ensure_accepted_note_file_path_in_project(request.data)
 
@@ -1237,7 +1275,7 @@ async def _run_accepted_note_update(
     #     match would resolve to itself anyway because exact match always wins.
     # Outcome: only case-variant or relocating PUTs pay for the directory scan.
     current_directory = existing_file_path.rpartition("/")[0] if existing_file_path else None
-    if current_directory == request.data.directory:
+    if request.exact_file_path is not None or current_directory == request.data.directory:
         data = request.data
     else:
         data = await resolve_accepted_note_schema_directory(
@@ -1288,6 +1326,7 @@ async def _run_accepted_note_update(
             session=session,
             authorship=NoteAuthorship.for_write(request.actor.author, current_markdown=None),
             schema_coverage=schema_coverage,
+            exact_file_path=request.exact_file_path is not None,
         )
         entity = await create_accepted_pending_entity(
             session,
@@ -1958,6 +1997,7 @@ async def prepare_create_or_reject(
     session: AsyncSession,
     authorship: NoteAuthorship | None,
     schema_coverage: ProjectSchemaCoverage,
+    exact_file_path: bool = False,
 ) -> AcceptedPreparedNoteWrite:
     """Prepare a new accepted note or raise a typed mutation rejection."""
     try:
@@ -1968,6 +2008,14 @@ async def prepare_create_or_reject(
                 session=session,
             )
             if runtime_file_path_is_markdown_note(path)
+            # `Team Notes` and `team-notes` generate one permalink, which is a likely
+            # duplicate when an assistant names a note. For a generated page they are two
+            # real folders, and its own frontmatter permalink keeps them apart. Paths one
+            # case-insensitive filesystem would merge still conflict: that is the
+            # projector's own rule for two folders it must not project.
+            and (
+                not exact_file_path or portable_path_key(path) == portable_path_key(data.file_path)
+            )
         ]
         if conflicting_note_paths:
             reject_accepted_note_mutation(
