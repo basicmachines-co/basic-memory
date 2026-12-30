@@ -1,8 +1,9 @@
 """Repository for managing entities in the knowledge graph."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import batched, zip_longest
 from pathlib import Path
 from typing import override, List, Optional, Sequence, Union, Any
 
@@ -72,6 +73,25 @@ class EntityLinkIdentity:
     title: str
     permalink: str | None
     file_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class LinkIdentityKeys:
+    """The values that can name a note, one set per indexed entity column.
+
+    Exact file paths need no set of their own: equal paths have equal aliases.
+    """
+
+    external_ids: set[str] = field(default_factory=set)
+    permalinks: set[str] = field(default_factory=set)
+    titles: set[str] = field(default_factory=set)
+    file_path_aliases: set[str] = field(default_factory=set)
+
+
+# Keys per column in one statement. Large, so a pass over thousands of links stays a few
+# round trips; four columns at this size still fit the bound parameter limits of SQLite
+# (32,766) and asyncpg (32,767).
+LINK_IDENTITY_KEYS_PER_STATEMENT = 5_000
 
 
 class EntityRepository(Repository[Entity]):
@@ -277,30 +297,52 @@ class EntityRepository(Repository[Entity]):
     # Lightweight methods for permalink resolution (no eager loading)
     # -------------------------------------------------------------------------
 
-    async def find_link_identities(self, session: AsyncSession) -> list[EntityLinkIdentity]:
-        """Return every note's link identity columns for one bulk-resolution snapshot.
+    async def find_link_identities(
+        self, session: AsyncSession, keys: LinkIdentityKeys
+    ) -> list[EntityLinkIdentity]:
+        """Return the link identity of every note that one of ``keys`` names.
 
-        Bulk link resolution needs only these five columns. Full rows carry metadata
-        and sync bookkeeping, which made each snapshot several times larger (#2256).
+        Each column has its own index, so the cost follows the number of links being
+        resolved. Reading every note instead made one small file cost the whole project.
         """
-        query = self.select(
-            Entity.id,
-            Entity.external_id,
-            Entity.title,
-            Entity.permalink,
-            Entity.file_path,
+        # Rows written before the alias column existed can still hold ''. They are read
+        # with every alias lookup, as in `get_unique_by_file_path_alias`; the caller
+        # derives their alias from file_path.
+        aliases = keys.file_path_aliases | {""} if keys.file_path_aliases else set()
+        columns = (
+            (Entity.external_id, keys.external_ids),
+            (Entity.permalink, keys.permalinks),
+            (Entity.title, keys.titles),
+            (Entity.file_path_alias, aliases),
         )
-        result = await self.execute_query(session, query, use_query_options=False)
-        return [
-            EntityLinkIdentity(
-                id=entity_id,
-                external_id=external_id,
-                title=title,
-                permalink=permalink,
-                file_path=file_path,
-            )
-            for entity_id, external_id, title, permalink, file_path in result.tuples().all()
+        lookups = [
+            [
+                self.select(
+                    Entity.id,
+                    Entity.external_id,
+                    Entity.title,
+                    Entity.permalink,
+                    Entity.file_path,
+                ).where(column.in_(chunk))
+                for chunk in batched(sorted(values), LINK_IDENTITY_KEYS_PER_STATEMENT)
+            ]
+            for column, values in columns
         ]
+
+        identities: dict[int, EntityLinkIdentity] = {}
+        for statement in zip_longest(*lookups):
+            # UNION, not OR: each half stays a direct lookup on its own index.
+            query = union(*(lookup for lookup in statement if lookup is not None))
+            result = await self.execute_query(session, query, use_query_options=False)
+            for entity_id, external_id, title, permalink, file_path in result.all():
+                identities[entity_id] = EntityLinkIdentity(
+                    id=entity_id,
+                    external_id=external_id,
+                    title=title,
+                    permalink=permalink,
+                    file_path=file_path,
+                )
+        return list(identities.values())
 
     async def permalink_exists(self, session: AsyncSession, permalink: str) -> bool:
         """Check if a permalink exists without loading the full entity.
