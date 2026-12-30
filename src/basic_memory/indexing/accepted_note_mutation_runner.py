@@ -1085,12 +1085,18 @@ async def _run_accepted_note_create(
     #   folder. A root create keeps that budget by asking the schema-only lookup instead.
     # Outcome: a folder create scans once and hands the schema notes it saw to the guard; a
     #   root create reads only the project's schema notes (and their accepted revisions,
-    #   only when the project holds any).
-    note_index = await load_create_note_index(
-        session,
-        project_id=project.id,
-        directory=request.data.directory,
-        dependencies=dependencies,
+    #   only when the project holds any). A generated page keeps its exact path, so it has
+    #   no casing to resolve either: a first Wiki run creates hundreds of pages, and the
+    #   scan read every note's path again for each one.
+    note_index = (
+        await load_create_note_index(
+            session,
+            project_id=project.id,
+            directory=request.data.directory,
+            dependencies=dependencies,
+        )
+        if request.exact_file_path is None
+        else None
     )
     schema_coverage = await load_project_schema_coverage(
         session,
