@@ -62,6 +62,7 @@ from basic_memory.runtime.storage import RuntimeNoteChangeSource
 from basic_memory.schemas.base import Entity as EntitySchema
 from basic_memory.schemas.request import EditEntityRequest
 from basic_memory.services.note_content_writes import accepted_note_transaction
+from statement_traffic import record_traffic
 
 type SessionMaker = async_sessionmaker[AsyncSession]
 
@@ -688,6 +689,27 @@ async def test_generated_pages_of_folders_with_one_slug_are_both_saved(
     # One case-insensitive filesystem would merge these two, so this stays refused.
     with pytest.raises(AcceptedNoteMutationRejected, match="equivalent filename"):
         await create_page(session_maker, dependencies, test_project, "TEAM NOTES/index.md")
+
+
+async def test_saving_a_generated_page_does_not_read_every_note(
+    engine_factory,
+    session_maker: SessionMaker,
+    dependencies: AcceptedNoteMutationDependencies,
+    test_project: Project,
+) -> None:
+    # A first Wiki run creates a page per folder. Each create read every note's path, so 300
+    # pages in a 26,353-note project read 7.9 million rows.
+    unrelated = 60
+    for number in range(unrelated):
+        await add_entity(
+            session_maker, test_project, file_path=f"bulk/{number}.md", title=f"Bulk {number}"
+        )
+
+    engine, _ = engine_factory
+    with record_traffic(engine) as traffic:
+        await create_page(session_maker, dependencies, test_project, "bulk/index.md")
+
+    assert traffic.rows < unrelated, traffic.largest()
 
 
 async def test_create_allows_a_case_equivalent_non_markdown_resource(

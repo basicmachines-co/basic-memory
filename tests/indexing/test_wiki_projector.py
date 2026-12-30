@@ -1,7 +1,7 @@
 """Deterministic Wiki Projector contract and byte-output tests."""
 
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path, PurePosixPath
@@ -34,6 +34,7 @@ from basic_memory.indexing.wiki_projector import (
     is_projector_document,
     plan_wiki_folder_creation,
     plan_wiki_projection,
+    repeats_log_entry,
     wiki_source_path_problem,
 )
 from basic_memory.markdown.entity_parser import EntityParser
@@ -882,6 +883,95 @@ def test_pending_materialization_defers_all_bytes_without_advancing_output() -> 
     assert plan.result.output_watermark == 2
     assert plan.result.pending_materialization == (3,)
     assert plan.result.state == WikiProjectionState.partial
+
+
+UPDATE = WikiSourceChange(
+    partition_position=3,
+    operation=WikiChangeOperation.updated,
+    path="guides/setup.md",
+    permalink="guides/setup",
+    title="Setup",
+    accepted_at=ACCEPTED_AT,
+    materialized=True,
+    source="mcp",
+)
+
+
+@pytest.mark.parametrize(
+    ("age", "waits"), [(timedelta(minutes=59), True), (timedelta(hours=2), False)]
+)
+def test_a_file_that_is_never_written_does_not_hold_the_wiki_back(
+    age: timedelta, waits: bool
+) -> None:
+    # One save whose file write never finished kept a project's Wiki from ever updating,
+    # and each later save started another run that only waited for it.
+    unwritten = replace(
+        UPDATE,
+        partition_position=2,
+        materialized=False,
+        accepted_at=ACCEPTED_AT - age,
+        title="Unwritten",
+    )
+    snapshot = _snapshot(output_watermark=1)
+    snapshot = replace(snapshot, changes=(unwritten, *snapshot.changes))
+
+    plan = plan_wiki_projection(_request(), snapshot)
+
+    if waits:
+        assert plan.result.pending_materialization == (2,)
+        assert plan.writes == ()
+        return
+    assert plan.result.state is WikiProjectionState.current
+    assert plan.result.output_watermark == 3
+    assert plan.result.warnings == (
+        "Wiki left out the updated entry for guides/setup.md: its file has not been written",
+    )
+    log = next(write.content for write in plan.writes if write.path == "guides/log.md")
+    assert b"Unwritten" not in log
+
+
+@pytest.mark.parametrize(
+    ("later", "repeats"),
+    [
+        (UPDATE, True),
+        (replace(UPDATE, title="Renamed"), False),
+        (replace(UPDATE, path="guides/moved.md"), False),
+        (replace(UPDATE, operation=WikiChangeOperation.deleted), False),
+        (replace(UPDATE, accepted_at=ACCEPTED_AT + timedelta(days=1)), False),
+        (replace(UPDATE, materialized=False), False),
+    ],
+)
+def test_a_repeated_entry_needs_the_same_note_state_and_day(
+    later: WikiSourceChange, repeats: bool
+) -> None:
+    assert repeats_log_entry(later, UPDATE) is repeats
+    assert not repeats_log_entry(later, None)
+    assert not repeats_log_entry(later, replace(UPDATE, operation=WikiChangeOperation.created))
+
+
+def test_a_repeated_entry_changes_no_page() -> None:
+    # A host settles a run of repeats without loading the project, so planning the same
+    # change must write nothing.
+    snapshot = replace(_snapshot(output_watermark=0), changes=(UPDATE,))
+    first = plan_wiki_projection(_request(), snapshot)
+    repeat = replace(UPDATE, partition_position=4, accepted_at=ACCEPTED_AT + timedelta(minutes=5))
+
+    replay = plan_wiki_projection(
+        _request(position=4),
+        replace(
+            snapshot,
+            source_partition_position=4,
+            current_output_watermark=3,
+            changes=(UPDATE, repeat),
+            reserved_documents=tuple(
+                _reserved(write.path, write.content) for write in first.writes
+            ),
+        ),
+    )
+
+    assert repeats_log_entry(repeat, UPDATE)
+    assert first.writes != ()
+    assert replay.writes == ()
 
 
 def test_a_users_own_index_is_left_alone_and_every_other_page_projects() -> None:

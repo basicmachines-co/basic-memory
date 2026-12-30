@@ -29,9 +29,10 @@ affected page at most once, not `N` times.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections import defaultdict
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
 from hashlib import sha256
 import json
@@ -61,6 +62,9 @@ OKF_VERSION = "0.2"
 WIKI_PROJECTOR_VERSION = "wiki/1.0.0"
 WIKI_PROJECTOR_SOURCE = NOTE_SOURCE_WIKI_PROJECTOR
 WIKI_LOG_ENTRY_LIMIT = 25
+# A file write normally lands seconds after its save. One still missing this long after,
+# as of the newest accepted change, is stuck, and nothing says when it will land.
+STUCK_FILE_WRITE_AFTER = timedelta(hours=1)
 WINDOWS_RESERVED_NAMES = frozenset(
     {"CON", "PRN", "AUX", "NUL"}
     | {f"COM{number}" for number in range(1, 10)}
@@ -453,10 +457,30 @@ def _plan_wiki_projection(
             key=lambda change: change.partition_position,
         )
     )
-    pending = tuple(
-        change.partition_position
+    unwritten = tuple(
+        change
         for change in changes
         if not change.materialized and change.partition_position > snapshot.current_output_watermark
+    )
+    # Trigger: a save whose file was never written (storage held different bytes, or the
+    #   write was interrupted) stays unmaterialized for good.
+    # Why: waiting for it held the watermark, so the project's Wiki never updated again
+    #   while every later save ran, and paid for, another projection that only waited.
+    # Outcome: the run waits for recent writes only. A stuck save is reported and left out
+    #   of the logs, which are rendered from the whole journal, so it is listed the next
+    #   time its folder's log is written after the file lands.
+    newest_accepted_at = max((change.accepted_at for change in changes), default=None)
+    stuck = tuple(
+        change
+        for change in unwritten
+        if newest_accepted_at is not None
+        and newest_accepted_at - change.accepted_at > STUCK_FILE_WRITE_AFTER
+    )
+    stuck_positions = {change.partition_position for change in stuck}
+    pending = tuple(
+        change.partition_position
+        for change in unwritten
+        if change.partition_position not in stuck_positions
     )
     if pending:
         warning = (
@@ -542,10 +566,10 @@ def _plan_wiki_projection(
         scope
         for document in live_reserved_documents
         if document.projector_owned and PurePosixPath(document.path).name.casefold() == "index.md"
-        for scope in affected_wiki_scopes(document.path)
+        for scope in _ancestor_scopes(document.path)
     }
     scopes = tuple(sorted(set(scopes) | (retained_scope_ancestors - projector_owned_index_scopes)))
-    all_projection_paths: list[str | None] = [note.path for note in notes]
+    all_projection_paths: list[str] = [note.path for note in notes]
     all_projection_paths.extend(document.path for document in snapshot.reserved_documents)
     all_projection_paths.extend(change.path for change in changes)
     all_projection_paths.extend(
@@ -555,7 +579,7 @@ def _plan_wiki_projection(
         portable_path_key(_reserved_path(scope, filename).removesuffix(".md")): _reserved_path(
             scope, filename
         )
-        for scope in affected_wiki_scopes(*all_projection_paths)
+        for scope in _snapshot_scopes(all_projection_paths)
         for filename in RESERVED_WIKI_FILENAMES
     }
     # A current note owns its permalink. Never claim it for a generated page; skip just
@@ -604,7 +628,7 @@ def _plan_wiki_projection(
                 "Wiki projection scope collides with an existing source note path: "
                 f"{scope}, {existing_note.path}"
             )
-    note_scopes = affected_wiki_scopes(*(note.path for note in notes))
+    note_scopes = _snapshot_scopes(note.path for note in notes)
     scope_collisions = _scope_collisions((*note_scopes, *scopes, *retained_scope_ancestors))
     colliding_scopes = {scope for collision in scope_collisions for scope in collision.scopes}
     # Trigger: two folders differ only by case or Unicode normalization
@@ -624,19 +648,29 @@ def _plan_wiki_projection(
         for scope in projected_scopes
         if portable_path_key(_reserved_path(scope, "index.md")) not in skipped_output_paths
     )
-    log_changes = _log_worthy_changes(changes)
+    # Grouped once for the plan: scanning every note and change again for each scope made
+    # planning cost (notes + changes) * scopes.
+    notes_by_scope: defaultdict[str, list[WikiSourceNote]] = defaultdict(list)
+    for note in notes:
+        notes_by_scope[_parent_scope(note.path)].append(note)
+    child_scopes_by_scope: defaultdict[str, list[str]] = defaultdict(list)
+    for projected_scope in projected_scopes:
+        if projected_scope:
+            child_scopes_by_scope[_parent_scope(projected_scope)].append(projected_scope)
+    log_entries = _newest_log_entries(_log_worthy_changes(changes), scopes)
     rendered: dict[str, bytes] = {}
     for scope in scopes:
         rendered[_reserved_path(scope, "index.md")] = _render_index(
             snapshot=snapshot,
-            notes=notes,
+            direct_notes=notes_by_scope[scope],
+            # A folder left out of the plan has no index to link to.
+            child_scopes=child_scopes_by_scope[scope],
             scope=scope,
-            projected_scopes=projected_scopes,
             source_watermark=request.through_partition_position,
         )
         rendered[_reserved_path(scope, "log.md")] = _render_log(
             snapshot=snapshot,
-            changes=log_changes,
+            entries=log_entries[scope],
             scope=scope,
             source_watermark=request.through_partition_position,
         )
@@ -656,6 +690,11 @@ def _plan_wiki_projection(
         + tuple(
             f"Wiki skipped {conflict.path}: {conflict.reason}"
             for conflict in (*identity_collisions, *user_documents)
+        )
+        + tuple(
+            f"Wiki left out the {change.operation.value} entry for {change.path}: "
+            "its file has not been written"
+            for change in stuck
         )
         + _skipped_source_warnings(snapshot)
     )
@@ -777,7 +816,7 @@ def _misplaced_pages(
     suffixed one and differs from its render on every run.
     """
     intended_by_sanitized: dict[str, set[str]] = {}
-    for scope in affected_wiki_scopes(*(note.path for note in notes)):
+    for scope in _snapshot_scopes(note.path for note in notes):
         if (sanitized := sanitize_for_directory(scope)) != scope:
             intended_by_sanitized.setdefault(sanitized, set()).add(scope)
     # Reading a page's permalink parses its frontmatter, so only pages in a folder that
@@ -843,7 +882,7 @@ def _projection_scopes(
 ) -> tuple[str, ...]:
     current_paths = [note.path for note in notes]
     current_paths.extend(document.path for document in reserved_documents)
-    current_scopes = set(affected_wiki_scopes(*current_paths))
+    current_scopes = set(_snapshot_scopes(current_paths))
     if request.is_full_rebuild or repair_complete_projection:
         # Historical changes feed logs, but only current notes and reserved documents prove
         # that a directory still exists. Otherwise a rebuild after a directory delete would
@@ -851,7 +890,7 @@ def _projection_scopes(
         return tuple(sorted(current_scopes))
     paths = [change.path for change in new_changes]
     paths.extend(change.previous_path for change in new_changes if change.previous_path is not None)
-    scopes = set(affected_wiki_scopes(*paths))
+    scopes = set(_snapshot_scopes(paths))
     # A removed folder's parents still list it until they are rendered again, and the
     # delete that removed it may be journaled where `new_changes` cannot see it. The
     # root is already in `scopes`; this adds the folders in between.
@@ -920,13 +959,13 @@ def _without_projection_metadata(content: bytes) -> ProjectionPageMeaning | None
 def _render_index(
     *,
     snapshot: WikiProjectionSnapshot,
-    notes: tuple[WikiSourceNote, ...],
+    direct_notes: Iterable[WikiSourceNote],
+    child_scopes: Iterable[str],
     scope: str,
-    projected_scopes: tuple[str, ...],
     source_watermark: int,
 ) -> bytes:
     direct_notes = sorted(
-        (note for note in notes if _parent_scope(note.path) == scope),
+        direct_notes,
         key=lambda note: (
             note.title.casefold(),
             note.path.casefold(),
@@ -934,19 +973,7 @@ def _render_index(
             note.path,
         ),
     )
-    child_scope_set: set[str] = set()
-    for note in notes:
-        if not _is_descendant(note.path, scope):
-            continue
-        child_scope = _direct_child_scope(scope, note.path)
-        if child_scope is not None:
-            child_scope_set.add(child_scope)
-    for projected_scope in projected_scopes:
-        child_scope = _direct_child_projected_scope(scope, projected_scope)
-        if child_scope is not None:
-            child_scope_set.add(child_scope)
-    # A folder left out of the plan has no index to link to.
-    child_scopes = sorted(child_scope_set.intersection(projected_scopes))
+    child_scopes = sorted(child_scopes)
     title = snapshot.project_name if not scope else _display_name(PurePosixPath(scope).name)
     body: list[str] = [f"# {_escape_generated_markdown_text(title)}", ""]
     if child_scopes:
@@ -981,6 +1008,24 @@ def _render_index(
     )
 
 
+def repeats_log_entry(change: WikiSourceChange, newest: WikiSourceChange | None) -> bool:
+    """Whether a change adds nothing to the Wiki after the note's newest log entry.
+
+    True for a materialized update that follows the note's own "Updated" entry on the same
+    UTC day, with the same path and title. No index or log reads differently for it. A
+    host uses this to settle a run of such changes without loading the project.
+    """
+    return (
+        change.materialized
+        and change.operation is WikiChangeOperation.updated
+        and newest is not None
+        and newest.operation is WikiChangeOperation.updated
+        and newest.path == change.path
+        and newest.title == change.title
+        and _utc_date(newest.accepted_at) == _utc_date(change.accepted_at)
+    )
+
+
 def _log_worthy_changes(changes: tuple[WikiSourceChange, ...]) -> tuple[WikiSourceChange, ...]:
     """Drop updates that would repeat the note's newest log entry for the same UTC day.
 
@@ -997,54 +1042,49 @@ def _log_worthy_changes(changes: tuple[WikiSourceChange, ...]) -> tuple[WikiSour
         if not change.materialized:
             worthy.append(change)
             continue
-        latest = latest_entry_by_permalink.get(change.permalink)
-        if (
-            change.operation is WikiChangeOperation.updated
-            and latest is not None
-            and latest.operation is WikiChangeOperation.updated
-            and latest.path == change.path
-            and latest.title == change.title
-            and _utc_date(latest.accepted_at) == _utc_date(change.accepted_at)
-        ):
+        if repeats_log_entry(change, latest_entry_by_permalink.get(change.permalink)):
             continue
         latest_entry_by_permalink[change.permalink] = change
         worthy.append(change)
     return tuple(worthy)
 
 
+def _newest_log_entries(
+    changes: tuple[WikiSourceChange, ...], scopes: Iterable[str]
+) -> dict[str, list[WikiSourceChange]]:
+    """Return the newest materialized changes in or below each scope, newest first."""
+    entries: dict[str, list[WikiSourceChange]] = {scope: [] for scope in scopes}
+    unfilled = set(entries)
+    for change in sorted(changes, key=lambda change: change.partition_position, reverse=True):
+        if not unfilled:
+            break
+        if not change.materialized:
+            continue
+        touched = {change.path, *_ancestor_scopes(change.path)}
+        if change.previous_path is not None:
+            touched.update((change.previous_path, *_ancestor_scopes(change.previous_path)))
+        for scope in touched & unfilled:
+            entries[scope].append(change)
+            if len(entries[scope]) == WIKI_LOG_ENTRY_LIMIT:
+                unfilled.remove(scope)
+    return entries
+
+
 def _render_log(
     *,
     snapshot: WikiProjectionSnapshot,
-    changes: tuple[WikiSourceChange, ...],
+    entries: list[WikiSourceChange],
     scope: str,
     source_watermark: int,
 ) -> bytes:
-    relevant = tuple(
-        sorted(
-            (
-                change
-                for change in changes
-                if change.materialized
-                and (
-                    _is_descendant(change.path, scope)
-                    or (
-                        change.previous_path is not None
-                        and _is_descendant(change.previous_path, scope)
-                    )
-                )
-            ),
-            key=lambda change: change.partition_position,
-            reverse=True,
-        )[:WIKI_LOG_ENTRY_LIMIT]
-    )
     title = (
         f"{snapshot.project_name} log"
         if not scope
         else f"{_display_name(PurePosixPath(scope).name)} log"
     )
     body: list[str] = [f"# {_escape_generated_markdown_text(title)}", ""]
-    if relevant:
-        body.extend(_render_log_entry(change) for change in relevant)
+    if entries:
+        body.extend(_render_log_entry(change) for change in entries)
         body.append("")
     else:
         body.extend(["No accepted materialized changes have been recorded yet.", ""])
@@ -1284,25 +1324,21 @@ def _is_descendant(path: str, scope: str) -> bool:
     return path == scope or path.startswith(f"{scope}/")
 
 
-def _direct_child_scope(scope: str, note_path: str) -> str | None:
-    note_parent = _parent_scope(note_path)
-    if not note_parent or note_parent == scope:
-        return None
-    prefix = f"{scope}/" if scope else ""
-    child_name = note_parent[len(prefix) :].split("/", maxsplit=1)[0]
-    return f"{scope}/{child_name}" if scope else child_name
+def _ancestor_scopes(path: str) -> Iterator[str]:
+    """Yield the root scope and each folder above ``path``."""
+    yield ""
+    end = path.find("/")
+    while end != -1:
+        yield path[:end]
+        end = path.find("/", end + 1)
 
 
-def _direct_child_projected_scope(scope: str, projected_scope: str) -> str | None:
-    if (
-        not projected_scope
-        or projected_scope == scope
-        or not _is_descendant(projected_scope, scope)
-    ):
-        return None
-    prefix = f"{scope}/" if scope else ""
-    child_name = projected_scope[len(prefix) :].split("/", maxsplit=1)[0]
-    return f"{scope}/{child_name}" if scope else child_name
+def _snapshot_scopes(paths: Iterable[str]) -> tuple[str, ...]:
+    """Return what `affected_wiki_scopes` does, for paths a snapshot already validated.
+
+    Validating them again for each use was most of a large project's planning time.
+    """
+    return tuple(sorted({"", *(scope for path in paths for scope in _ancestor_scopes(path))}))
 
 
 def _display_name(value: str) -> str:
