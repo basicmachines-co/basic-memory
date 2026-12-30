@@ -1710,31 +1710,40 @@ def test_projection_skips_source_permalink_reserved_for_generated_index() -> Non
     assert "[[guides/index|Guides]]" not in plan.writes[0].content.decode()
 
 
-def test_projection_skips_historical_permalink_reserved_for_generated_index() -> None:
+@pytest.mark.parametrize(
+    "operation",
+    [WikiChangeOperation.created, WikiChangeOperation.updated, WikiChangeOperation.moved],
+)
+def test_a_permalink_only_history_mentions_is_free_for_the_generated_index(
+    operation: WikiChangeOperation,
+) -> None:
+    # A folder rename journals its generated pages under the old permalink. Reserving it
+    # for good marked every later run conflicted and left the folder without its page.
     snapshot = WikiProjectionSnapshot(
         project_id="project-88",
         project_name="Project 88",
         source_partition_position=2,
         current_output_watermark=0,
         source_accepted_at=ACCEPTED_AT,
-        notes=(),
+        notes=(
+            WikiSourceNote(
+                path="guides/setup.md",
+                permalink="guides/setup",
+                title="Setup",
+                note_type="Note",
+                checksum="setup",
+            ),
+        ),
         changes=(
             WikiSourceChange(
                 partition_position=1,
-                operation=WikiChangeOperation.created,
-                path="guides/topic.md",
+                operation=operation,
+                path="handbook/index.md",
                 permalink="guides/index",
-                title="Deleted topic",
-                accepted_at=ACCEPTED_AT,
-                materialized=True,
-                source="web",
-            ),
-            WikiSourceChange(
-                partition_position=2,
-                operation=WikiChangeOperation.deleted,
-                path="guides/topic.md",
-                permalink="guides/index",
-                title="Deleted topic",
+                previous_path=(
+                    "guides/index.md" if operation is WikiChangeOperation.moved else None
+                ),
+                title="Guides",
                 accepted_at=ACCEPTED_AT,
                 materialized=True,
                 source="web",
@@ -1742,11 +1751,25 @@ def test_projection_skips_historical_permalink_reserved_for_generated_index() ->
         ),
     )
 
-    plan = plan_wiki_projection(_request(position=2, scopes=()), snapshot)
-    assert {write.path for write in plan.writes} == {"index.md", "log.md"}
-    assert plan.result.identity_collisions[0].path == "guides/index.md"
-    assert plan.result.output_watermark == 2
-    assert plan.result.state is WikiProjectionState.conflicted
+    plan = plan_wiki_projection(_request(position=2, scopes=("guides",)), snapshot)
+
+    assert {"guides/index.md", "guides/log.md"} <= {write.path for write in plan.writes}
+    assert plan.result.identity_collisions == ()
+    assert plan.result.state is WikiProjectionState.current
+
+
+def test_a_users_own_page_keeps_the_permalink_it_states() -> None:
+    # A person's index.md can state another folder's address. History used to be what
+    # reserved it; the current page has to.
+    own_page = _reserved(
+        "handbook/index.md", b"---\npermalink: guides/index\n---\n# Mine\n", owned=False
+    )
+    snapshot = replace(_snapshot(), reserved_documents=(own_page,))
+
+    plan = plan_wiki_projection(_request(), snapshot)
+
+    assert [conflict.path for conflict in plan.result.identity_collisions] == ["guides/index.md"]
+    assert "guides/index.md" not in {write.path for write in plan.writes}
 
 
 def test_projection_escapes_dynamic_markdown_structure() -> None:
@@ -2538,3 +2561,118 @@ def test_the_root_pages_are_never_a_removed_folder() -> None:
 def test_snapshot_rejects_deleted_paths_that_are_not_reserved_pages(path: str) -> None:
     with pytest.raises(ValueError, match="index.md or log.md|project-relative"):
         replace(_snapshot(), deleted_reserved_paths=(path,))
+
+
+# --- Pages saved under a sanitized folder name ---
+# Hosted writes dropped `&` from a folder name, so the pages of `R & D` were saved in a
+# folder `R  D` nobody made, still stating the permalink `R & D/index`.
+
+
+def _note(path: str) -> WikiSourceNote:
+    return WikiSourceNote(
+        path=path,
+        permalink=path.removesuffix(".md").lower(),
+        title=PurePosixPath(path).stem,
+        note_type="Note",
+        checksum=path,
+    )
+
+
+def _settled_snapshot(
+    notes: tuple[WikiSourceNote, ...], documents: dict[str, bytes]
+) -> WikiProjectionSnapshot:
+    """A project with no change newer than its last run."""
+    return WikiProjectionSnapshot(
+        project_id="project-88",
+        project_name="Project 88",
+        source_partition_position=1,
+        current_output_watermark=1,
+        source_accepted_at=ACCEPTED_AT,
+        notes=notes,
+        changes=(),
+        reserved_documents=tuple(_reserved(path, content) for path, content in documents.items()),
+    )
+
+
+def _misplace(documents: dict[str, bytes], real: str, sanitized: str) -> dict[str, bytes]:
+    return {
+        path.replace(f"{real}/", f"{sanitized}/", 1): content for path, content in documents.items()
+    }
+
+
+def _rendered(notes: tuple[WikiSourceNote, ...]) -> dict[str, bytes]:
+    plan = plan_wiki_projection(
+        _request(position=1, reason=WikiProjectionReason.manual_rebuild, scopes=()),
+        _settled_snapshot(notes, {}),
+    )
+    return {write.path: write.content for write in plan.writes}
+
+
+def _apply(documents: dict[str, bytes], plan: WikiProjectionPlan) -> dict[str, bytes]:
+    remaining = dict(documents)
+    for delete in plan.deletes:
+        del remaining[delete.path]
+    return remaining | {write.path: write.content for write in plan.writes}
+
+
+def test_misplaced_pages_move_to_the_folder_they_describe() -> None:
+    notes = (_note("R & D/plan.md"), _note("R & D/sub/deep.md"))
+    documents = _misplace(_rendered(notes), "R & D", "R  D")
+
+    plan = plan_wiki_projection(
+        _request(position=1, scopes=()), _settled_snapshot(notes, documents)
+    )
+
+    assert [delete.path for delete in plan.deletes] == [
+        "R  D/index.md",
+        "R  D/log.md",
+        "R  D/sub/index.md",
+        "R  D/sub/log.md",
+    ]
+    settled = _apply(documents, plan)
+    assert settled.keys() == _rendered(notes).keys()
+    assert b"R  D/index" not in settled["index.md"]
+    replay = plan_wiki_projection(
+        _request(position=1, scopes=()), _settled_snapshot(notes, settled)
+    )
+    assert replay.writes == ()
+    assert replay.deletes == ()
+
+
+def test_a_folder_in_use_is_kept_and_its_misplaced_page_rewritten() -> None:
+    real, kept = _note("R & D/plan.md"), _note("R  D/mine.md")
+    documents = _misplace(_rendered((real,)), "R & D", "R  D")
+
+    plan = plan_wiki_projection(
+        _request(position=1, scopes=()), _settled_snapshot((real, kept), documents)
+    )
+
+    assert plan.deletes == ()
+    written = {write.path: write.content for write in plan.writes}
+    assert {"R & D/index.md", "R  D/index.md"} <= written.keys()
+    assert b"R  D/index" in written["R  D/index.md"].split(b"---")[1]
+
+
+def test_a_folder_a_person_made_with_the_sanitized_name_is_kept() -> None:
+    # An empty `QA` folder beside `Q+A`: its pages state its own permalink.
+    real = _note("Q+A/plan.md")
+    own = {
+        path: body for path, body in _rendered((_note("QA/x.md"),)).items() if path != "index.md"
+    }
+
+    plan = plan_wiki_projection(_request(position=1, scopes=()), _settled_snapshot((real,), own))
+
+    assert plan.deletes == ()
+
+
+def test_a_misplaced_folder_holding_a_persons_page_is_kept() -> None:
+    notes = (_note("R & D/plan.md"),)
+    snapshot = _settled_snapshot(notes, _misplace(_rendered(notes), "R & D", "R  D"))
+    mine = _reserved("R  D/sub/index.md", b"# Mine\n", owned=False)
+
+    plan = plan_wiki_projection(
+        _request(position=1, scopes=()),
+        replace(snapshot, reserved_documents=(*snapshot.reserved_documents, mine)),
+    )
+
+    assert plan.deletes == ()

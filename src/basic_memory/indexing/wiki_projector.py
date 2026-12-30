@@ -42,6 +42,7 @@ import unicodedata
 import frontmatter
 import yaml
 
+from basic_memory.file_utils import sanitize_for_directory
 from basic_memory.utils import portable_path_key
 from basic_memory.yaml_policy import SimpleYamlHandler
 from basic_memory.runtime.note_object_metadata import NOTE_SOURCE_WIKI_PROJECTOR
@@ -199,9 +200,9 @@ class WikiSkippedSource:
     index.md and log.md could not be written on every sync target, so the note (or the
     history entry that mentions it) is left out and reported, like a scope collision.
 
-    Its permalink is still the user's: the planner keeps it reserved so no generated
-    index.md or log.md can take the same identity. A deleted history entry and a
-    reserved document have none.
+    A current note's permalink is still the user's: the planner keeps it reserved so no
+    generated index.md or log.md can take the same identity. A history entry and a
+    generated page have none.
     """
 
     path: str
@@ -510,7 +511,10 @@ def _plan_wiki_projection(
     #   run rewrote the deleted page and deleting the pair one at a time never ended (#2345).
     # Outcome: the folder counts as removed. Its leftover generated pages are deleted,
     #   and its parent index is rendered again without the section.
-    abandoned_scopes = _abandoned_scopes(snapshot, notes, created_scopes=created_scopes)
+    misplaced = _misplaced_pages(snapshot, notes)
+    abandoned_scopes = (
+        _abandoned_scopes(snapshot, notes, created_scopes=created_scopes) | misplaced.removable
+    )
     live_reserved_documents = tuple(
         document
         for document in snapshot.reserved_documents
@@ -525,6 +529,10 @@ def _plan_wiki_projection(
         repair_complete_projection=projector_only_advance,
         abandoned_scopes=abandoned_scopes,
     )
+    # The folder a misplaced page belongs to never got its own pages, and a folder that
+    # is really in use must have its page rewritten to give up the other's identity.
+    # Neither may have a new change to bring it into this run.
+    scopes = tuple(sorted({*scopes, *misplaced.rewrite}))
     projector_owned_index_scopes = {
         _parent_scope(document.path)
         for document in live_reserved_documents
@@ -550,14 +558,16 @@ def _plan_wiki_projection(
         for scope in affected_wiki_scopes(*all_projection_paths)
         for filename in RESERVED_WIKI_FILENAMES
     }
-    # Source identities belong to users, including identities recorded in the
-    # journal before a move or delete. Never claim those identities for generated
-    # pages; skip just those outputs so unrelated scopes can still converge.
+    # A current note owns its permalink. Never claim it for a generated page; skip just
+    # that output so unrelated scopes can still converge. The journal is not asked: a
+    # permalink a note gave up in a move, rename or delete is free, and reserving it
+    # blocked the folder's page, and marked every run conflicted, for good.
     source_permalink_keys = {portable_path_key(note.permalink) for note in notes}
     source_permalink_keys.update(
-        portable_path_key(change.permalink)
-        for change in changes
-        if change.operation is not WikiChangeOperation.deleted
+        portable_path_key(permalink)
+        for document in snapshot.reserved_documents
+        if not document.projector_owned
+        and (permalink := _stated_permalink(document.content)) is not None
     )
     source_permalink_keys.update(
         portable_path_key(source.permalink)
@@ -580,7 +590,7 @@ def _plan_wiki_projection(
     identity_collisions = tuple(
         WikiProjectionConflict(
             path=reserved_paths_by_permalink[key],
-            reason="generated document identity belongs to a source note or accepted change",
+            reason="generated document identity belongs to a source note",
         )
         for key in sorted(source_permalink_keys & reserved_paths_by_permalink.keys())
         # The note stored at the path holds that identity itself. It is reported once,
@@ -742,6 +752,74 @@ def _abandoned_scopes(
             for document in snapshot.reserved_documents
         )
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _MisplacedPages:
+    """Folders involved in generated pages that were saved in the wrong folder."""
+
+    # Folders that hold nothing but misplaced pages.
+    removable: frozenset[str] = frozenset()
+    # Folders whose own pages must be rendered in this run.
+    rewrite: frozenset[str] = frozenset()
+
+
+def _misplaced_pages(
+    snapshot: WikiProjectionSnapshot,
+    notes: tuple[WikiSourceNote, ...],
+) -> _MisplacedPages:
+    """Find generated pages an earlier version saved under a sanitized folder name.
+
+    Hosted writes used to drop characters such as `&` from the folder, so the pages of
+    `R & D` were saved in a folder `R  D` that nobody made. Such a page states the
+    permalink of the folder it was rendered for (`R & D/index`) and sits at that
+    folder's sanitized name. While it keeps that permalink, the real page is given a
+    suffixed one and differs from its render on every run.
+    """
+    intended_by_sanitized: dict[str, set[str]] = {}
+    for scope in affected_wiki_scopes(*(note.path for note in notes)):
+        if (sanitized := sanitize_for_directory(scope)) != scope:
+            intended_by_sanitized.setdefault(sanitized, set()).add(scope)
+    # Reading a page's permalink parses its frontmatter, so only pages in a folder that
+    # is some live folder's sanitized name are read.
+    misplaced: dict[str, set[str]] = {}
+    for document in snapshot.reserved_documents:
+        folder = _parent_scope(document.path)
+        intended = intended_by_sanitized.get(folder)
+        if intended is None or not document.projector_owned:
+            continue
+        permalink = _stated_permalink(document.content)
+        if permalink is not None and _parent_scope(permalink) in intended:
+            misplaced.setdefault(folder, set()).add(_parent_scope(permalink))
+    if not misplaced:
+        return _MisplacedPages()
+
+    occupied_paths = [note.path for note in notes]
+    occupied_paths.extend(source.path for source in snapshot.skipped_sources)
+    removable = frozenset(
+        folder
+        for folder in misplaced
+        if not any(_is_descendant(path, folder) for path in occupied_paths)
+        and all(
+            document.projector_owned and _parent_scope(document.path) in misplaced
+            for document in snapshot.reserved_documents
+            if _is_descendant(document.path, folder)
+        )
+    )
+    intended_folders = {scope for scopes in misplaced.values() for scope in scopes}
+    return _MisplacedPages(
+        removable=removable,
+        rewrite=frozenset(intended_folders | (misplaced.keys() - removable)),
+    )
+
+
+def _stated_permalink(content: bytes) -> str | None:
+    """Return the permalink a page's own frontmatter states, or None without one."""
+    meaning = _without_projection_metadata(content)
+    if meaning is None:
+        return None
+    permalink = meaning[0].get("permalink")
+    return permalink if isinstance(permalink, str) and permalink else None
 
 
 def _scope_and_ancestors(scope: str) -> tuple[str, ...]:

@@ -430,15 +430,9 @@ async def _load_local_wiki_snapshot(
         ) or wiki_source_permalink_problem(change.permalink)
         if problem is not None:
             skipped_sources.append(
-                WikiSkippedSource(
-                    path=change.file_path,
-                    reason=problem,
-                    permalink=(
-                        None
-                        if WikiChangeOperation(change.operation) is WikiChangeOperation.deleted
-                        else change.permalink
-                    ),
-                )
+                # The file scan above reserved the permalink of every note that still
+                # exists; history does not own one.
+                WikiSkippedSource(path=change.file_path, reason=problem)
             )
             continue
         changes.append(

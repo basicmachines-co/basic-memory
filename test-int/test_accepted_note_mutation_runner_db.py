@@ -606,6 +606,90 @@ async def test_create_rejects_a_case_equivalent_markdown_path(
     assert "notes/accepted.md" in str(rejected.value.rejection.detail)
 
 
+async def create_page(
+    session_maker: SessionMaker,
+    dependencies: AcceptedNoteMutationDependencies,
+    project: Project,
+    path: str,
+) -> AcceptedNoteMutationResult:
+    """Save one generated page the way the Wiki Projector does."""
+    async with accepted_note_transaction(session_maker) as session:
+        return await run_accepted_note_create(
+            session,
+            request=AcceptedNoteCreateMutation(
+                project_external_id=project.external_id,
+                data=EntitySchema(
+                    title="Page",
+                    directory=path.rpartition("/")[0],
+                    content=f"---\npermalink: {path.removesuffix('.md')}\n---\n# Page\n",
+                ),
+                actor=ANONYMOUS,
+                source="wiki_projector",
+                exact_file_path=path,
+            ),
+            dependencies=dependencies,
+        )
+
+
+async def test_a_generated_page_keeps_the_folder_name_its_writer_chose(
+    session_maker: SessionMaker,
+    dependencies: AcceptedNoteMutationDependencies,
+    test_project: Project,
+) -> None:
+    path = "R & D (2026)/index.md"
+    await create_page(session_maker, dependencies, test_project, path)
+
+    async with db.scoped_session(session_maker) as session:
+        page = await EntityRepository(project_id=test_project.id).get_by_file_path(session, path)
+    assert page is not None
+    assert page.permalink == "R & D (2026)/index"
+    content = await required_note_content(session_maker, page.id)
+
+    # A later save must not move the page to the sanitized folder either.
+    async with accepted_note_transaction(session_maker) as session:
+        await run_accepted_note_update(
+            session,
+            request=AcceptedNoteUpdateMutation(
+                project_external_id=test_project.external_id,
+                entity_external_id=page.external_id,
+                data=EntitySchema(title="Page", directory="R & D (2026)", content="# Page 2\n"),
+                actor=ANONYMOUS,
+                source="wiki_projector",
+                base_checksum=content.db_checksum,
+                exact_file_path=path,
+            ),
+            dependencies=dependencies,
+        )
+    updated = await load_entity(session_maker, page.external_id)
+    assert updated is not None
+    assert updated.file_path == path
+
+
+async def test_generated_pages_of_folders_with_one_slug_are_both_saved(
+    session_maker: SessionMaker,
+    dependencies: AcceptedNoteMutationDependencies,
+    test_project: Project,
+) -> None:
+    await create_page(session_maker, dependencies, test_project, "Team Notes/index.md")
+    await create_page(session_maker, dependencies, test_project, "team-notes/index.md")
+
+    async with db.scoped_session(session_maker) as session:
+        pages = {
+            entity.file_path: entity.permalink
+            for entity in await session.scalars(
+                select(Entity).where(Entity.project_id == test_project.id)
+            )
+        }
+    assert pages == {
+        "Team Notes/index.md": "Team Notes/index",
+        "team-notes/index.md": "team-notes/index",
+    }
+
+    # One case-insensitive filesystem would merge these two, so this stays refused.
+    with pytest.raises(AcceptedNoteMutationRejected, match="equivalent filename"):
+        await create_page(session_maker, dependencies, test_project, "TEAM NOTES/index.md")
+
+
 async def test_create_allows_a_case_equivalent_non_markdown_resource(
     session_maker: SessionMaker,
     dependencies: AcceptedNoteMutationDependencies,
