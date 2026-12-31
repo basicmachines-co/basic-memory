@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 from basic_memory.repository import semantic_chunking
 from basic_memory.repository.semantic_chunking import (
+    CHARACTER_BUDGET,
     MAX_VECTOR_CHUNK_CHARS,
     VectorChunkRecord,
     build_entity_fingerprint,
@@ -238,8 +239,8 @@ class TestSemanticChunkHelpers:
     """Cover helper preconditions and Markdown list grouping directly."""
 
     def test_empty_helper_inputs_return_no_chunks(self):
-        assert semantic_chunking._split_long_section("") == []
-        assert semantic_chunking._split_by_char_window("   ") == []
+        assert semantic_chunking._split_long_section("", CHARACTER_BUDGET) == []
+        assert CHARACTER_BUDGET.windows("   ") == []
 
 
 class TestBuildVectorChunkRecords:

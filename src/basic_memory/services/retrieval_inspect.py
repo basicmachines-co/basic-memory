@@ -396,7 +396,13 @@ async def inspect_entity_chunks(
     note_content = await _load_note_content_state(repository, entity)
     current_file_checksum = await _read_current_file_checksum(file_service, entity)
 
-    current_records = build_vector_chunk_records(list(search_rows_by_key.values())).records
+    semantic_enabled = await repository.semantic_effectively_enabled()
+    # Chunk with the budget vector sync uses, or a re-split chunk would read as stale.
+    # A disabled provider is never loaded: its stored chunks report as disabled below.
+    token_budget = await repository.load_chunk_token_budget() if semantic_enabled else None
+    current_records = build_vector_chunk_records(
+        list(search_rows_by_key.values()), token_budget
+    ).records
     current_source_hashes = CurrentSourceHashes(
         by_chunk_key={
             record["chunk_key"]: (
@@ -408,7 +414,6 @@ async def inspect_entity_chunks(
         },
         entity_fingerprint=build_entity_fingerprint(current_records),
     )
-    semantic_enabled = await repository.semantic_effectively_enabled()
     configured_identity = ConfiguredVectorIdentity(
         # Trigger: semantic retrieval is disabled by config or runtime fallback.
         # Why: dormant provider settings are not required to form a valid embedding

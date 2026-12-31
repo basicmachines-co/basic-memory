@@ -37,6 +37,7 @@ from basic_memory.repository.sqlite_search_query import SQLiteFts
 from basic_memory.runtime.vector_sync import VectorSyncBatchResult
 from basic_memory.repository.sqlite_search_repository import SQLiteSearchRepository
 from basic_memory.schemas.observations import ObservationQuery
+from basic_memory.repository.token_budget import TokenBudget
 from basic_memory.schemas.search import SearchItemType, SearchRetrievalMode
 from basic_memory.temporal import TemporalFilter
 
@@ -95,6 +96,10 @@ class SearchRepository(Protocol):
 
     async def semantic_effectively_enabled(self) -> bool:
         """Return whether semantic retrieval can actually run right now."""
+        ...
+
+    async def load_chunk_token_budget(self) -> TokenBudget | None:
+        """Return the token budget vector sync chunks with, or None for the default size."""
         ...
 
     async def ranked_observations(self, query: ObservationQuery) -> list[SearchIndexRow]:

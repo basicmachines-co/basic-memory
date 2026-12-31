@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Semantic search reads the end of long chunks with MiniLM
+
+`paraphrase-multilingual-MiniLM-L12-v2` and `all-MiniLM-L6-v2` read fewer tokens than a
+900-character chunk can hold, and the rest was dropped without a warning (#2424). Chunks these
+models would cut are now split again until they fit. Notes already indexed with them are repaired
+by the first local index pass after the upgrade; notes with more than about 12,000 characters wait
+for their next edit or `bm reindex --embeddings`. Other models keep their chunks.
+
 ### Import Claude Code sessions
 
 Claude Code deletes old sessions after 30 days by default. `bm import claude-code

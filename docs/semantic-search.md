@@ -680,10 +680,19 @@ to continue from the chunks already stored; `--full` clears them and starts over
 
 Each entity in the search index is split into semantic chunks before embedding:
 
-- **Headers**: Markdown headers (`#`, `##`, etc.) start new chunks
-- **Bullets**: Each bullet item (`-`, `*`) becomes its own chunk for granular fact retrieval
-- **Prose sections**: Non-bullet text is merged up to ~900 characters per chunk
-- **Long sections**: Oversized content is split with ~120 character overlap to preserve context at boundaries
+- **Headers**: Text is divided at Markdown headers (`#`, `##`, etc.). Short neighboring sections share a chunk of up to 900 characters
+- **Long sections**: Split between lines, so list items and links stay whole
+- **Long lines**: Split into windows that overlap by about 120 characters
+
+Two FastEmbed models read less than 900 characters of most text:
+`paraphrase-multilingual-MiniLM-L12-v2` (128 tokens) and `all-MiniLM-L6-v2` (256 tokens). A chunk
+over the model's limit is split again until the model can read all of it, and each new chunk repeats
+the last line of the one before it when there is room.
+
+Notes indexed with one of these models before chunks followed its limit are repaired by the
+first index pass after the upgrade. Only the chunks that were too long are embedded again, and
+search keeps working meanwhile. Notes with more than about 12,000 characters wait for their next
+edit; to repair those too, run `bm reindex --embeddings`.
 
 Each search index item type (entity, observation, relation) is chunked independently, so observations and relations are embeddable as discrete facts.
 
