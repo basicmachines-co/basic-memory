@@ -68,6 +68,7 @@ from basic_memory.indexing.relation_resolution import (
 )
 from basic_memory.indexing.relation_persistence import RelationGenerationPublisher
 from basic_memory.models import Entity, Project, Relation
+from basic_memory.services.search_service import SearchService
 from basic_memory.repository.entity_repository import NoteVersion
 from basic_memory.repository import (
     EntityRepository,
@@ -682,6 +683,51 @@ async def test_local_project_index_moves_and_deletes_regular_file_entities(
         deleted = await session.get(Entity, original_id)
 
     assert deleted is None
+
+
+async def test_local_project_index_purges_deleted_text_after_delete_pass(
+    test_project: Project,
+    project_config,
+    session_maker: async_sessionmaker[AsyncSession],
+    config_manager,
+    monkeypatch,
+) -> None:
+    """A pass that deleted files ends with one purge of retained deleted text (#2405)."""
+    del config_manager
+    purge_calls = 0
+
+    async def recording_purge(self) -> None:
+        nonlocal purge_calls
+        purge_calls += 1
+
+    monkeypatch.setattr(SearchService, "purge_deleted_text", recording_purge)
+
+    note_path = project_config.home / "notes" / "gone.md"
+    note_path.parent.mkdir(parents=True, exist_ok=True)
+    note_path.write_text("# Gone\n\nThis note will be deleted.\n", encoding="utf-8")
+
+    first = await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+    )
+    assert first.enqueued_files == 1
+    assert purge_calls == 0
+
+    note_path.unlink()
+
+    second = await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+    )
+    assert second.deleted_files == 1
+    assert purge_calls == 1
+
+    third = await run_local_project_index_for_project(
+        test_project,
+        runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10),
+    )
+    assert third.deleted_files == 0
+    assert purge_calls == 1
 
 
 async def test_local_project_index_resolves_regular_file_relations(
@@ -3093,6 +3139,9 @@ class RuntimeFactoryEntityRepository:
 
 class RuntimeFactorySearchIndex:
     async def handle_delete(self, entity: Entity) -> None:
+        return None
+
+    async def purge_deleted_text(self) -> None:
         return None
 
     async def index_entity(self, entity: Entity) -> None:

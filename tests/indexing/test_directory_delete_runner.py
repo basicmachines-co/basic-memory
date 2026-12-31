@@ -334,6 +334,16 @@ async def test_enqueue_directory_file_delete_jobs_maps_runtime_snapshots() -> No
     ]
 
 
+class RecordingDeletedTextPurger:
+    """Counts purge calls made after an accepted directory delete (#2405)."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def purge_deleted_text(self) -> None:
+        self.calls += 1
+
+
 @pytest.mark.asyncio
 async def test_run_directory_delete_accepts_rows_and_queues_cleanup() -> None:
     files = [
@@ -965,6 +975,51 @@ async def _partition_head(session_maker, project_id: int) -> int:
 async def _journal_rows(session_maker, project_id: int) -> list[AcceptedProjectNoteChange]:
     async with db.scoped_session(session_maker) as session:
         return list(await ProjectRepository().list_accepted_note_changes(session, project_id))
+
+
+@pytest.mark.asyncio
+async def test_directory_delete_purges_deleted_search_text(session_maker, test_project) -> None:
+    """A folder delete ends with one purge of retained deleted text (#2405)."""
+    async with db.scoped_session(session_maker) as session:
+        await _seed_directory_entity(session, project_id=test_project.id, file_path="notes/a.md")
+
+    purger = RecordingDeletedTextPurger()
+    service = DirectoryDeleteService(
+        session_maker=session_maker,
+        runtime=DirectoryDeleteRuntime(
+            store=RepositoryDirectoryDeleteAcceptanceStore(),
+            file_delete_enqueuer=FakeDirectoryFileDeleteEnqueuer(),
+            deleted_text_purger=purger,
+        ),
+    )
+    result = await service.delete_directory(
+        project_external_id=test_project.external_id,
+        directory="notes",
+    )
+
+    assert result.deleted_files == ("notes/a.md",)
+    assert purger.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_directory_delete_without_files_skips_purge(session_maker, test_project) -> None:
+    """An empty directory delete has no deleted rows, so it never purges."""
+    purger = RecordingDeletedTextPurger()
+    service = DirectoryDeleteService(
+        session_maker=session_maker,
+        runtime=DirectoryDeleteRuntime(
+            store=FakeDirectoryDeleteStore(project_id=test_project.id, files=[]),
+            file_delete_enqueuer=FakeDirectoryFileDeleteEnqueuer(),
+            deleted_text_purger=purger,
+        ),
+    )
+    result = await service.delete_directory(
+        project_external_id=test_project.external_id,
+        directory="notes",
+    )
+
+    assert result.deleted_files == ()
+    assert purger.calls == 0
 
 
 @pytest.mark.asyncio

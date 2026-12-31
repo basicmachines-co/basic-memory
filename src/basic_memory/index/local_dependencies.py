@@ -50,6 +50,7 @@ from basic_memory.indexing.models import (
     StorageIndexFileWriter,
     SyncedMarkdownFile,
 )
+from basic_memory.indexing.deleted_text_purge import DeletedTextPurger
 from basic_memory.indexing.orphan_cleanup import OrphanEntityRepository, OrphanSearchIndex
 from basic_memory.indexing.relation_resolution import (
     BatchRelationResolutionEntityIndexer,
@@ -192,6 +193,7 @@ class LocalIndexSearchService(
     OrphanSearchIndex[Entity],
     BatchRelationResolutionEntityIndexer,
     RelationResolutionEntityIndexer,
+    DeletedTextPurger,
     Protocol,
 ):
     """Search capabilities needed by local event/project indexing."""

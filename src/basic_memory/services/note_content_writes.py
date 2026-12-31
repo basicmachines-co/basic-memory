@@ -19,6 +19,7 @@ from basic_memory import db
 from basic_memory.config_models import note_write_lock_timeout_seconds_from_environment
 from basic_memory.file_utils import ParseError, has_frontmatter, parse_frontmatter
 
+from basic_memory.indexing.deleted_text_purge import DeletedTextPurger
 from basic_memory.indexing.accepted_note_mutation_runner import (
     ACCEPTED_NOTE_DELETE_SOURCE,
     AcceptedNoteBaseChecksumConflict,
@@ -299,6 +300,7 @@ class NoteContentMutationService:
         read_cache: ReadCacheInvalidator | None = None,
         finish_scheduler: NoteFinishScheduler | None = None,
         lock_timeout_seconds: float | None = None,
+        deleted_text_purger: DeletedTextPurger | None = None,
     ) -> None:
         """``finish_scheduler`` decides when post-commit work runs.
 
@@ -318,6 +320,7 @@ class NoteContentMutationService:
         self.actor_resolver = actor_resolver
         self.read_cache = read_cache
         self.finish_scheduler = finish_scheduler
+        self.deleted_text_purger = deleted_text_purger
         self.lock_timeout_seconds = (
             note_write_lock_timeout_seconds_from_environment()
             if lock_timeout_seconds is None
@@ -1240,4 +1243,11 @@ class NoteContentMutationService:
                 accepted = await self._finish_mutation(result, cache_change)
         except AcceptedNoteMutationRejected as error:
             raise note_content_mutation_error_from_rejection(error.rejection) from error
+
+        # Trigger: the delete committed and removed the note's search rows.
+        # Why: FTS5 keeps the deleted terms in its segment b-trees until a merge.
+        # Outcome: one purge per accepted delete; no-op unless the runtime wires a
+        #          purger and the secure-delete switch is on (#2405).
+        if self.deleted_text_purger is not None:
+            await self.deleted_text_purger.purge_deleted_text()
         return accepted

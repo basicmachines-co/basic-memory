@@ -128,6 +128,33 @@ async def test_delete_route_records_resolved_actor(
 
 
 @pytest.mark.asyncio
+async def test_delete_route_purges_deleted_search_text(
+    client: AsyncClient,
+    v2_project_url: str,
+    app: FastAPI,
+) -> None:
+    """An accepted delete ends with one purge of retained deleted text (#2405)."""
+    purge_calls = 0
+
+    class RecordingPurger:
+        async def purge_deleted_text(self) -> None:
+            nonlocal purge_calls
+            purge_calls += 1
+
+    @functools.wraps(get_note_content_mutation_service)
+    async def service_with_spy(**dependencies: Any) -> NoteContentMutationService:
+        service = await get_note_content_mutation_service(**dependencies)
+        service.deleted_text_purger = RecordingPurger()
+        return service
+
+    app.dependency_overrides[get_note_content_mutation_service] = service_with_spy
+
+    await _create_and_delete(client, v2_project_url)
+
+    assert purge_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_delete_route_without_resolver_leaves_row_unattributed(
     client: AsyncClient,
     v2_project_url: str,

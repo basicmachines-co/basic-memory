@@ -1267,6 +1267,17 @@ class SearchService:
         """Delete an item from the search index."""
         await self.repository.delete_by_entity_id(entity_id)
 
+    async def purge_deleted_text(self) -> None:
+        """Drop deleted note text the full-text index retains after row deletes (#2405).
+
+        Callers invoke this once per delete *batch* (after an interactive delete,
+        a watcher delete event, or an index pass that removed files), never per
+        entity: the SQLite implementation merges all FTS5 segments, which costs
+        about as much as one merge regardless of how many rows were deleted.
+        No-op unless config `sqlite_secure_delete` is on.
+        """
+        await self.repository.purge_deleted_text()
+
     async def handle_delete(self, entity: Entity):
         """Handle complete entity deletion from search and semantic index state.
 

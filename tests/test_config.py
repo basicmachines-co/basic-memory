@@ -121,6 +121,23 @@ class TestLegacySyncChangesMigration:
         )
         assert config.read_only is False
 
+    def test_sqlite_secure_delete_defaults_to_off(self):
+        config = BasicMemoryConfig(
+            env="test",
+            projects={"main": {"path": "/tmp/legacy"}},
+            default_project="main",
+        )
+        assert config.sqlite_secure_delete is False
+
+    def test_sqlite_secure_delete_env_turns_it_on(self, monkeypatch):
+        monkeypatch.setenv("BASIC_MEMORY_SQLITE_SECURE_DELETE", "true")
+        config = BasicMemoryConfig(
+            env="test",
+            projects={"main": {"path": "/tmp/legacy"}},
+            default_project="main",
+        )
+        assert config.sqlite_secure_delete is True
+
     def test_read_only_env_turns_it_on(self, monkeypatch):
         monkeypatch.setenv("BASIC_MEMORY_READ_ONLY", "true")
         config = BasicMemoryConfig(

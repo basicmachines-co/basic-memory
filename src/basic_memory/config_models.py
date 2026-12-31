@@ -604,6 +604,15 @@ class BasicMemoryConfig(BaseSettings):
         ge=512,
         le=65536,
     )
+    sqlite_secure_delete: bool = Field(
+        default=False,
+        description="Zero deleted note text out of the local SQLite index file "
+        "(#2405). When True, every connection runs `PRAGMA secure_delete=ON` and "
+        "each batch of note deletions is followed by one FTS5 'optimize' merge "
+        "plus a TRUNCATE WAL checkpoint, so deleted text does not stay readable "
+        "in the memory.db/-wal bytes. Text deleted before enabling stays in the "
+        "file until `bm reset --reindex` rebuilds it.",
+    )
 
     # Watch service configuration
     index_delay: int = Field(
