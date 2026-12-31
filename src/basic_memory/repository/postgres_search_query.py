@@ -22,6 +22,7 @@ from basic_memory.repository.script_ngrams import (
     ScriptExpression,
     ScriptExpressionOperator,
     ScriptPhrase,
+    WordOperand,
     analyze_script_query,
 )
 from basic_memory.repository.search_filters import (
@@ -510,7 +511,9 @@ def _word_candidate_from_clause(scope: ProjectScope, params: dict[str, Any]) -> 
     """
 
 
-def _script_candidate_from_clause(scope: ProjectScope, params: dict[str, Any]) -> str:
+def _script_candidate_from_clause(
+    scope: ProjectScope, params: dict[str, Any], *, word_operand_candidates: bool = False
+) -> str:
     """Join search rows to the GIN-indexed candidates for the script channel.
 
     Trigger: a query contains script grams, with or without word terms.
@@ -518,9 +521,34 @@ def _script_candidate_from_clause(scope: ProjectScope, params: dict[str, Any]) -
     clause can reduce to an empty tsquery after dictionary processing.
     Outcome: start from the parent and child script GIN indexes, then apply every
     word and script predicate.
+
+    ``word_operand_candidates`` also admits rows holding any word operand of a parsed
+    expression (``:text`` is their OR). Its NOT is binary, so every matching row holds at
+    least one positive operand from one of the two channels.
     """
     parent_scope = scope.predicate("script_parent.project_id", params)
     chunk_scope = scope.predicate("script_candidate.project_id", params)
+    word_candidates = ""
+    if word_operand_candidates:
+        word_parent_scope = scope.predicate("word_parent.project_id", params)
+        word_chunk_scope = scope.predicate("word_candidate.project_id", params)
+        word_candidates = f"""
+            UNION
+            SELECT
+                word_parent.project_id,
+                word_parent.id,
+                word_parent.type
+            FROM search_index AS word_parent
+            WHERE {word_parent_scope}
+              AND word_parent.textsearchable_index_col @@ to_tsquery('english', :text)
+            UNION
+            SELECT
+                word_candidate.project_id,
+                word_candidate.search_index_id AS id,
+                word_candidate.search_index_type AS type
+            FROM search_index_fts_chunks AS word_candidate
+            WHERE {word_chunk_scope}
+              AND word_candidate.textsearchable_index_col @@ to_tsquery('english', :text)"""
     return f"""
         search_index JOIN (
             SELECT
@@ -539,7 +567,7 @@ def _script_candidate_from_clause(scope: ProjectScope, params: dict[str, Any]) -
             FROM search_index_fts_chunks AS script_candidate
             WHERE {chunk_scope}
               AND script_candidate.script_ngrams_index_col
-                  @@ to_tsquery('simple', :script_candidate_text)
+                  @@ to_tsquery('simple', :script_candidate_text){word_candidates}
         ) AS fts_candidate
           ON fts_candidate.project_id = search_index.project_id
          AND fts_candidate.id = search_index.id
@@ -560,11 +588,11 @@ _SCRIPT_EXPRESSION_SQL_TOKENS: dict[ScriptExpressionOperator, str] = {
 
 
 def _script_expression_condition(
-    expression: ScriptExpression, condition_by_phrase: dict[ScriptPhrase, str]
+    expression: ScriptExpression, condition_by_operand: dict[ScriptPhrase | WordOperand, str]
 ) -> str:
     """Combine the per-operand presence conditions into one Boolean predicate.
 
-    Trigger: the whole query parsed as script operands joined by operators.
+    Trigger: the whole query parsed as script and word operands joined by operators.
     Why: each operand is tested against the note's parent and chunk indexes, so a
       negation applies to the whole note. One tsquery tested against a single row would
       read an excluded run that only lives in a later chunk as absent.
@@ -573,7 +601,7 @@ def _script_expression_condition(
     return " ".join(
         _SCRIPT_EXPRESSION_SQL_TOKENS[part]
         if isinstance(part, ScriptExpressionOperator)
-        else condition_by_phrase[part]
+        else condition_by_operand[part]
         for part in expression
     )
 
@@ -612,6 +640,35 @@ def compile_fts_filter(
     # Wildcard-only and blank text add no text condition: every row matches.
     if search_text and search_text.strip() not in ("", "*"):
         script_query = analyze_script_query(search_text.strip())
+        word_operands = (
+            tuple(
+                dict.fromkeys(
+                    part for part in script_query.expression if isinstance(part, WordOperand)
+                )
+            )
+            if script_query.expression is not None
+            else ()
+        )
+        condition_by_word: dict[WordOperand, str] = {}
+        if word_operands:
+            # Trigger: a parsed expression names Latin words next to script operands.
+            # Why: each word operand needs its own document-wide presence test, so OR and
+            #   NOT combine it with the script operands instead of with one word clause.
+            # Outcome: ``:text`` is the OR of the word operands, which builds the
+            #   query-sized document vector and ranks the word channel; the expression
+            #   below tests each operand against that vector.
+            word_tsqueries = [prepare_boolean_query(operand.text) for operand in word_operands]
+            processed_text = " | ".join(f"({tsquery})" for tsquery in word_tsqueries)
+            params["text"] = processed_text
+            params["text_exact"] = exact_tsquery_text(processed_text)
+            document_vector = document_fts_vector_sql([processed_text], params)
+            for index, (operand, tsquery) in enumerate(
+                zip(word_operands, word_tsqueries, strict=True)
+            ):
+                params[f"word_text_{index}"] = tsquery
+                condition_by_word[operand] = (
+                    f"({document_vector} @@ to_tsquery('english', :word_text_{index}))"
+                )
         if script_query.word_text:
             processed_text = prepare_search_term(script_query.word_text)
             params["text"] = processed_text
@@ -670,7 +727,9 @@ def compile_fts_filter(
             params["script_candidate_text"] = " | ".join(
                 f"({script_tsquery})" for script_tsquery in script_tsqueries
             )
-            from_clause = _script_candidate_from_clause(scope, params)
+            from_clause = _script_candidate_from_clause(
+                scope, params, word_operand_candidates=bool(word_operands)
+            )
             script_conditions = [
                 "(search_index.script_ngrams_index_col "
                 f"@@ to_tsquery('simple', :script_text_{index}) OR EXISTS ("
@@ -700,13 +759,18 @@ def compile_fts_filter(
                     f"({' OR '.join(f'({condition})' for condition in group_conditions)})"
                 )
             elif script_query.expression is not None:
-                # Trigger: the whole query parsed as script operands joined by operators.
+                # Trigger: the whole query parsed as script and word operands joined by
+                #   operators.
                 # Why: the token-group AND would require every operand, so an OR or NOT
                 #   would silently narrow to the wrong row set.
                 # Outcome: the expression keeps its own structure over per-operand
                 #   presence tests; ranking still reads each phrase's ``script_text_i``.
+                condition_by_operand: dict[ScriptPhrase | WordOperand, str] = {
+                    **condition_by_phrase,
+                    **condition_by_word,
+                }
                 conditions.append(
-                    f"({_script_expression_condition(script_query.expression, condition_by_phrase)})"
+                    f"({_script_expression_condition(script_query.expression, condition_by_operand)})"
                 )
             else:
                 conditions.extend(script_conditions)

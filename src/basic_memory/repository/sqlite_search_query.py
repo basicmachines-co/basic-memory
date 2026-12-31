@@ -20,6 +20,7 @@ from basic_memory.repository.metadata_filters import build_sqlite_json_path, par
 from basic_memory.repository.script_ngrams import (
     ScriptExpression,
     ScriptExpressionOperator,
+    WordOperand,
     analyze_script_query,
 )
 from basic_memory.repository.search_filters import (
@@ -271,18 +272,23 @@ _SCRIPT_EXPRESSION_TOKENS: dict[ScriptExpressionOperator, str] = {
 
 
 def _script_expression_fts(expression: ScriptExpression) -> str:
-    """Render a parsed all-script expression as an FTS5 Boolean query.
+    """Render a parsed script expression as one table-level FTS5 Boolean query.
 
-    Each operand is one phrase of its ordered grams, so it matches only contiguous index
-    terms. Nothing but those grams and the fixed operator tokens is emitted, so user text
-    never becomes FTS5 syntax.
+    Each script operand is one phrase of its ordered grams on ``script_ngrams``, so it
+    matches only contiguous index terms. Each word operand is prepared the way a word-only
+    Boolean query prepares it and filtered to the word columns. Only those operands and the
+    fixed operator tokens are emitted, so user text never becomes FTS5 syntax. Keeping
+    every operand inside one MATCH applies NOT to the whole row, across both channels.
     """
-    return " ".join(
-        _SCRIPT_EXPRESSION_TOKENS[part]
-        if isinstance(part, ScriptExpressionOperator)
-        else f'"{" ".join(part)}"'
-        for part in expression
-    )
+    rendered: list[str] = []
+    for part in expression:
+        if isinstance(part, ScriptExpressionOperator):
+            rendered.append(_SCRIPT_EXPRESSION_TOKENS[part])
+        elif isinstance(part, WordOperand):
+            rendered.append(f"({SQLITE_WORD_COLUMNS} : ({prepare_boolean_query(part.text)}))")
+        else:
+            rendered.append(f'(script_ngrams : ("{" ".join(part)}"))')
+    return " ".join(rendered)
 
 
 def _relaxed_fts_term(word: str) -> str:
@@ -385,20 +391,24 @@ def compile_fts_filter(
                     f"content_stems: ({prepared_text}) OR "
                     f"content_snippet: ({prepared_text}))"
                 )
-            # Trigger: the whole query parsed as script operands joined by operators.
-            # Why: a quoted or explicit Boolean operand has to keep the script channel's
-            #      substring semantics instead of whole-token word matching.
-            # Outcome: the expression renders its own AND/OR/NOT structure; every other
-            #      query keeps the AND across its ordered phrases.
-            script_phrases = (
-                _script_expression_fts(script_query.expression)
-                if script_query.expression is not None
-                else " AND ".join(f'"{" ".join(phrase)}"' for phrase in script_query.gram_phrases)
-            )
-            script_clause = f"script_ngrams: ({script_phrases})"
-            params["script_text"] = (
-                f" AND ({script_clause})" if script_query.word_text else script_clause
-            )
+            # Trigger: the whole query parsed as script and word operands joined by
+            #      operators.
+            # Why: a quoted or explicit Boolean script operand has to keep the script
+            #      channel's substring semantics instead of whole-token word matching,
+            #      including when the expression also names Latin words.
+            # Outcome: the expression renders its own AND/OR/NOT structure with a column
+            #      filter per operand; every other query keeps the AND across its ordered
+            #      phrases.
+            if script_query.expression is not None:
+                params["script_text"] = _script_expression_fts(script_query.expression)
+            else:
+                script_phrases = " AND ".join(
+                    f'"{" ".join(phrase)}"' for phrase in script_query.gram_phrases
+                )
+                script_clause = f"script_ngrams: ({script_phrases})"
+                params["script_text"] = (
+                    f" AND ({script_clause})" if script_query.word_text else script_clause
+                )
             match_conditions.append("search_index MATCH (:text || :script_text)")
         else:
             word_text = (
