@@ -1363,8 +1363,9 @@ async def test_script_grouped_expression_applies_parentheses(search_repository) 
 async def _index_mixed_corpus(search_repository) -> None:
     """One note per cell of a word operand crossed with a script operand.
 
-    The script-only note holds 適者 inside the longer run 演化適者生存理論, so only
-    substring matching finds it: the word channel never tokenizes it as 適者.
+    Two notes hold 適者 inside the longer run 演化適者生存理論, so only substring
+    matching finds it: the word channel never tokenizes it as 適者. One of them also
+    holds OpenAI, so AND and NOT — not just OR — fail without the substring channel.
     """
     now = datetime.now(timezone.utc)
     rows = [
@@ -1404,6 +1405,18 @@ async def _index_mixed_corpus(search_repository) -> None:
             created_at=now,
             updated_at=now,
         ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1362,
+            type="entity",
+            file_path="notes/mixed-both-mid-run.md",
+            title="Mixed both mid run",
+            content_stems="OpenAI 演化適者生存理論",
+            content_snippet="OpenAI 演化適者生存理論",
+            permalink="notes/mixed-both-mid-run",
+            created_at=now,
+            updated_at=now,
+        ),
     ]
     await search_repository.bulk_index_items(rows)
 
@@ -1416,7 +1429,8 @@ async def test_mixed_and_expression_requires_the_word_and_script_operands(
 
     results = await search_repository.search("OpenAI AND 適者")
 
-    assert [result.id for result in results] == [1353]
+    # 1362 holds 適者 only mid-run, so the word channel alone never selects it.
+    assert {result.id for result in results} == {1353, 1362}
 
 
 @pytest.mark.asyncio
@@ -1425,13 +1439,14 @@ async def test_mixed_or_expression_matches_either_channel(search_repository) -> 
 
     results = await search_repository.search("OpenAI OR 適者")
 
-    assert {result.id for result in results} == {1353, 1354, 1355}
+    assert {result.id for result in results} == {1353, 1354, 1355, 1362}
 
 
 @pytest.mark.asyncio
 async def test_mixed_not_expression_excludes_the_script_operand(search_repository) -> None:
-    # The script-only note only holds 適者 mid-run, so this exclusion is exactly the
-    # substring matching the word channel could not express before #2436.
+    # The mid-run note holds OpenAI and 適者 only inside the longer run, so excluding
+    # it is exactly the substring matching the word channel could not express before
+    # #2436.
     await _index_mixed_corpus(search_repository)
 
     results = await search_repository.search("OpenAI NOT 適者")
