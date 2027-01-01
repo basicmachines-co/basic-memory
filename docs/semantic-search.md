@@ -240,7 +240,10 @@ word channel and each script operand as a substring, and the operators combine t
 channels. Quoting is limited to one unspaced run: a quoted phrase with a space or punctuation
 inside it keeps whole-word semantics, as does an expression that starts with a lone `NOT`,
 joins Latin and script text in one operand, or quotes a Latin word. A wildcard on a script
-operand and adjacent operands with no operator between them also keep the word path.
+operand and adjacent operands with no operator between them also keep the word path. A
+wildcard on a Latin operand, as in `Open* AND 適者`, stays a word operand and follows each
+backend's own Boolean behavior for it: SQLite FTS5 reads a trailing `*` as a prefix match,
+while Postgres does not rewrite it to its `:*` prefix form.
 
 There is no language, tokenizer, or embedding setting to enable. New and edited notes are indexed
 automatically. After upgrading an existing local project, run `bm reindex --full --search` once
