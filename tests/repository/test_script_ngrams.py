@@ -1497,6 +1497,90 @@ async def test_mixed_expression_matches_simplified_chinese_substrings(search_rep
 
 
 @pytest.mark.asyncio
+async def test_mixed_expression_eliminates_stopword_operands_on_postgres(search_repository) -> None:
+    """A stopword word operand vanishes the way to_tsquery eliminates it.
+
+    The per-operand split tests each word on its own, where 'the' becomes an empty
+    tsquery that matches nothing. Without elimination the always-false predicate
+    suppresses the script match instead of dropping out of the Boolean structure.
+    """
+    if not isinstance(search_repository, PostgresSearchRepository):
+        pytest.skip("SQLite FTS5 keeps stopwords as ordinary terms")
+
+    now = datetime.now(timezone.utc)
+    rows = [
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1359,
+            type="entity",
+            file_path="notes/stopword-script.md",
+            title="Stopword script",
+            content_stems="適者生存指南",
+            content_snippet="適者生存指南",
+            permalink="notes/stopword-script",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1360,
+            type="entity",
+            file_path="notes/stopword-word.md",
+            title="Stopword word",
+            content_stems="the survival guide",
+            content_snippet="the survival guide",
+            permalink="notes/stopword-word",
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+    await search_repository.bulk_index_items(rows)
+
+    results = await search_repository.search("the AND 適者生存")
+    assert [result.id for result in results] == [1359]
+
+    results = await search_repository.search("適者生存 NOT the")
+    assert [result.id for result in results] == [1359]
+
+    # A vanished left operand of NOT leaves the negation: 'the NOT x' reads as '!x'.
+    results = await search_repository.search("the NOT 適者生存")
+    assert [result.id for result in results] == [1360]
+
+
+@pytest.mark.asyncio
+async def test_mixed_or_expression_matches_a_word_conjunction_spanning_chunks(
+    search_repository,
+) -> None:
+    """A word operand's conjunction is document-wide even across chunk boundaries.
+
+    The candidate scan must admit any row holding one lexeme of an operand; requiring
+    the whole conjunction in a single parent or chunk vector drops the row before the
+    document-wide predicate can establish the match.
+    """
+    if not isinstance(search_repository, PostgresSearchRepository):
+        pytest.skip("SQLite reads ``foo:bar`` as the adjacent phrase, not a conjunction")
+
+    now = datetime.now(timezone.utc)
+    row = SearchIndexRow(
+        project_id=search_repository.project_id,
+        id=1361,
+        type="entity",
+        file_path="notes/mixed-spanning-chunks.md",
+        title="Mixed spanning chunks",
+        content_stems="foo",
+        content_snippet=f"{'x' * 9_000} bar",
+        permalink="notes/mixed-spanning-chunks",
+        created_at=now,
+        updated_at=now,
+    )
+    await search_repository.index_item(row)
+
+    results = await search_repository.search("foo:bar OR 適者")
+
+    assert [result.id for result in results] == [1361]
+
+
+@pytest.mark.asyncio
 async def test_quoted_script_operands_keep_substring_semantics_in_an_expression(
     search_repository,
 ) -> None:
