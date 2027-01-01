@@ -16,7 +16,11 @@ import pytest
 import basic_memory.repository.search_repository_base as search_repository_base_module
 from basic_memory.config import BasicMemoryConfig, DatabaseBackend
 from basic_memory.repository.pgvector_index import PgVectorIndex
-from basic_memory.repository.postgres_search_query import prepare_search_term
+from basic_memory.repository.postgres_search_query import (
+    _tsquery_vanishes,
+    prepare_boolean_query,
+    prepare_search_term,
+)
 from basic_memory.repository.postgres_search_repository import PostgresSearchRepository
 from basic_memory.repository.search_repository_base import (
     VectorChunkState,
@@ -780,3 +784,21 @@ def test_postgres_many_quoted_groups_restore_atomically() -> None:
     expected = " | ".join(f"(term{index} & word{index})" for index in range(11))
 
     assert prepare_search_term(query) == expected
+
+
+@pytest.mark.parametrize(
+    "term",
+    ["the", "the.", "the,", "the?", "the;", "the!", ".the"],
+)
+def test_tsquery_vanishes_recognizes_stopwords_with_edge_punctuation(term: str) -> None:
+    """to_tsquery('english', ...) lexes "the." as the stopword "the" and eliminates it."""
+    assert _tsquery_vanishes(prepare_boolean_query(term))
+
+
+@pytest.mark.parametrize(
+    "term",
+    ["the-of", "the/of", "survival", "the. survival"],
+)
+def test_tsquery_vanishes_keeps_compounds_and_content_words(term: str) -> None:
+    """Edge stripping must not hollow out interior punctuation or real lexemes."""
+    assert not _tsquery_vanishes(prepare_boolean_query(term))

@@ -1563,6 +1563,55 @@ async def test_mixed_expression_eliminates_stopword_operands_on_postgres(search_
 
 
 @pytest.mark.asyncio
+async def test_mixed_expression_eliminates_punctuated_stopword_operands_on_postgres(
+    search_repository,
+) -> None:
+    """A stopword carrying sentence punctuation vanishes like the bare stopword.
+
+    to_tsquery('english', ...) lexes "the." as the stopword "the" and eliminates it,
+    so the operand must drop out of the expression. Keeping it tests an empty tsquery
+    per operand and suppresses the script match.
+    """
+    if not isinstance(search_repository, PostgresSearchRepository):
+        pytest.skip("SQLite FTS5 keeps stopwords as ordinary terms")
+
+    now = datetime.now(timezone.utc)
+    rows = [
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1363,
+            type="entity",
+            file_path="notes/punctuated-stopword-script.md",
+            title="Punctuated stopword script",
+            content_stems="適者生存指南",
+            content_snippet="適者生存指南",
+            permalink="notes/punctuated-stopword-script",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1364,
+            type="entity",
+            file_path="notes/punctuated-stopword-word.md",
+            title="Punctuated stopword word",
+            content_stems="the survival guide",
+            content_snippet="the survival guide",
+            permalink="notes/punctuated-stopword-word",
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+    await search_repository.bulk_index_items(rows)
+
+    results = await search_repository.search("the. AND 適者生存")
+    assert [result.id for result in results] == [1363]
+
+    results = await search_repository.search("the, NOT 適者生存")
+    assert [result.id for result in results] == [1364]
+
+
+@pytest.mark.asyncio
 async def test_mixed_or_expression_matches_a_word_conjunction_spanning_chunks(
     search_repository,
 ) -> None:

@@ -111,8 +111,14 @@ def _tsquery_vanishes(tsquery: str) -> bool:
     the database, because compilation only builds SQL text.
     """
     operands = _tsquery_operands(tsquery)
+    # to_tsquery lexes "the." as the stopword "the" and eliminates it, but the
+    # representative keeps the sentence punctuation and would miss the stop list.
+    # Strip edge punctuation the way prepare_single_term does so the check sees the
+    # same lexeme; an interior-punctuation compound such as "the-of" keeps its own
+    # lexemes and never vanishes.
     return bool(operands) and all(
-        representative.lower() in _ENGLISH_STOPWORDS for _operand, representative in operands
+        representative.strip("?!.,;").lower() in _ENGLISH_STOPWORDS
+        for _operand, representative in operands
     )
 
 
