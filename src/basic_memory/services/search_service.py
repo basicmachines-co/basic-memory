@@ -347,6 +347,11 @@ class SearchService:
         # Outcome: sibling projects keep serving search while this one rebuilds.
         await self.init_search_index()
         await self.repository.delete_project_search_rows()
+        # Trigger: the project-scoped DELETE above cleared this project's FTS5 rows.
+        # Why: FTS5 keeps the deleted terms in its segment b-trees until a merge.
+        # Outcome: one purge per rebuild; no-op unless the secure-delete switch is
+        #   on (#2405).
+        await self.repository.purge_deleted_text()
 
         # Reindex all entities
         logger.debug("Indexing entities")
@@ -1058,6 +1063,12 @@ class SearchService:
     async def _purge_stale_search_rows(self) -> None:
         purged = await self.repository.purge_stale_search_rows()
         await self.repository.delete_stale_vector_rows()
+        # Trigger: the sweep deleted FTS5 rows whose backing row is gone.
+        # Why: FTS5 keeps the deleted terms in its segment b-trees until a merge.
+        # Outcome: one purge per sweep that removed rows; no-op unless the
+        #   secure-delete switch is on (#2405).
+        if purged:
+            await self.repository.purge_deleted_text()
         logger.info(
             "Purged stale search rows", project_id=self.repository.project_id, purged=purged
         )

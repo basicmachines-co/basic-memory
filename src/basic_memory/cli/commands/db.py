@@ -377,6 +377,7 @@ async def _reindex(
     from basic_memory.repository.search_repository import create_search_repository
     from basic_memory.indexing.models import IndexFileJobStatus
     from basic_memory.repository.search_repository_base import purge_stale_search_index_rows
+    from basic_memory.repository.sqlite_search_repository import purge_deleted_search_text
     from basic_memory.repository.semantic_errors import VectorDimensionsMismatchError
     from basic_memory.services.initialization import (
         reconcile_projects_with_config,
@@ -493,6 +494,16 @@ async def _reindex(
                     )
                 purged = await purge_stale_search_index_rows(session_maker, proj.id)
                 console.print(f"  [dim]{purged} stale search rows purged[/dim]")
+                # Trigger: the sweep deleted stale FTS5 rows for this project.
+                # Why: FTS5 keeps the deleted terms in its segment b-trees until a
+                #   merge, same as the other delete hooks.
+                # Outcome: one purge per rebuilt project that had stale rows;
+                #   no-op unless the secure-delete switch is on (#2405).
+                if purged:
+                    await purge_deleted_search_text(
+                        session_maker,
+                        secure_delete_enabled=app_config.sqlite_secure_delete,
+                    )
 
                 if failed_files:
                     failed_file_projects.append(proj.name)

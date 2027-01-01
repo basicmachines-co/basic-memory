@@ -186,6 +186,32 @@ async def test_purge_skips_non_sqlite_session_factory() -> None:
     )
 
 
+async def test_purge_skips_merge_when_search_index_missing(tmp_path: Path) -> None:
+    """An uninitialized database has no search_index to optimize (#2405).
+
+    search_index is created at runtime by init_search_index(), not by an Alembic
+    migration, so a purge that reaches such a database (e.g. removing a project
+    that was never indexed) must skip the merge instead of raising
+    OperationalError, while the WAL checkpoint still runs.
+    """
+    db_path = tmp_path / "memory.db"
+    config = _config(tmp_path, secure_delete=True)
+    async with db.engine_session_factory(db_path, DatabaseType.FILESYSTEM, config=config) as (
+        engine,
+        session_maker,
+    ):
+        # Deliberately no schema restore: search_index does not exist.
+        await purge_deleted_search_text(session_maker, secure_delete_enabled=True)
+
+        async with db.scoped_session(session_maker) as session:
+            result = await session.execute(
+                text(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'search_index'"
+                )
+            )
+            assert result.scalar() is None
+
+
 async def test_sqlite_deleted_text_purger_delegates(tmp_path: Path) -> None:
     """The composition adapter forwards the config flag to the purge function."""
     purger = SQLiteDeletedTextPurger(

@@ -839,7 +839,12 @@ async def test_note_content_mutation_service_resolves_delete_actor(monkeypatch) 
         return AcceptedNoteMutationResult(
             change=cast(
                 Any,
-                SimpleNamespace(project_change=None, status_code=200, payload={"deleted": True}),
+                SimpleNamespace(
+                    project_change=None,
+                    status_code=200,
+                    payload={"deleted": True},
+                    file_delete=None,
+                ),
             )
         )
 
@@ -907,7 +912,9 @@ async def test_note_content_mutation_service_delegates_remaining_methods_to_core
         content="# New",
         expected_replacements=1,
     )
-    returned = SimpleNamespace(project_change=None, status_code=200, payload={"ok": True})
+    returned = SimpleNamespace(
+        project_change=None, status_code=200, payload={"ok": True}, file_delete=None
+    )
     mutation_result = AcceptedNoteMutationResult(change=cast(Any, returned))
     calls: list[tuple[str, AsyncSession, object, object]] = []
 

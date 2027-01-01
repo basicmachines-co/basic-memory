@@ -1244,10 +1244,14 @@ class NoteContentMutationService:
         except AcceptedNoteMutationRejected as error:
             raise note_content_mutation_error_from_rejection(error.rejection) from error
 
-        # Trigger: the delete committed and removed the note's search rows.
-        # Why: FTS5 keeps the deleted terms in its segment b-trees until a merge.
-        # Outcome: one purge per accepted delete; no-op unless the runtime wires a
-        #          purger and the secure-delete switch is on (#2405).
-        if self.deleted_text_purger is not None:
+        # Trigger: the delete committed and removed the note's search rows
+        #   (file_delete is set). An idempotent delete of an already-missing note
+        #   removed nothing and carries file_delete=None.
+        # Why: FTS5 keeps the deleted terms in its segment b-trees until a merge,
+        #   but a no-op delete must not pay a full-index merge and WAL checkpoint.
+        # Outcome: one purge per accepted delete that actually removed a note;
+        #          no-op unless the runtime wires a purger and the secure-delete
+        #          switch is on (#2405).
+        if accepted.file_delete is not None and self.deleted_text_purger is not None:
             await self.deleted_text_purger.purge_deleted_text()
         return accepted

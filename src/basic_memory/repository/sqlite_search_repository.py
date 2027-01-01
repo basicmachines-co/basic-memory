@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from typing import override, List
 
 from loguru import logger
-from sqlalchemy import text
+from sqlalchemy import inspect as sa_inspect, text
 from sqlalchemy.exc import OperationalError as SAOperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -60,7 +60,8 @@ async def purge_deleted_search_text(
     Outcome: one segment merge per delete batch; the freed segment pages are zeroed
       by PRAGMA secure_delete=ON, and the WAL is truncated unless a concurrent
       reader blocks it (retried by the next purge). No-op unless the switch is on
-      and the session factory is bound to SQLite.
+      and the session factory is bound to SQLite. A database whose search_index
+      was never created skips the merge but still checkpoints the WAL.
     """
     if not secure_delete_enabled:
         return
@@ -69,7 +70,18 @@ async def purge_deleted_search_text(
     if engine.dialect.name != "sqlite":
         return
     async with db.scoped_session(session_maker) as session:
-        await session.execute(text("INSERT INTO search_index(search_index) VALUES('optimize')"))
+        # Trigger: the database never initialized its search index. search_index is
+        #   created at runtime by init_search_index(), not by an Alembic migration,
+        #   so a purge can reach a database that has no such table (e.g.
+        #   ProjectService.remove_project() on a project that was never indexed).
+        # Why: an unconditional 'optimize' raises OperationalError: no such table.
+        # Outcome: the merge is skipped when the table is absent; the WAL
+        #   checkpoint below still runs either way.
+        existing_tables = await session.run_sync(
+            lambda sync_session: set(sa_inspect(sync_session.connection()).get_table_names())
+        )
+        if "search_index" in existing_tables:
+            await session.execute(text("INSERT INTO search_index(search_index) VALUES('optimize')"))
     # wal_checkpoint cannot run inside a transaction, so use an autocommit
     # connection instead of the scoped session above.
     async with engine.connect() as conn:

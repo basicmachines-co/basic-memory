@@ -611,7 +611,8 @@ class BasicMemoryConfig(BaseSettings):
         "each batch of note deletions is followed by one FTS5 'optimize' merge "
         "plus a TRUNCATE WAL checkpoint, so deleted text does not stay readable "
         "in the memory.db/-wal bytes. Text deleted before enabling stays in the "
-        "file until `bm reset --reindex` rebuilds it.",
+        "file until `bm reset --reindex` rebuilds it. Text removed by editing a "
+        "note stays in the file until the next delete or `bm reset --reindex`.",
     )
 
     # Watch service configuration

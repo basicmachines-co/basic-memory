@@ -690,6 +690,73 @@ async def test_reindex_search_wires_stale_row_purge(
 
 
 @pytest.mark.asyncio
+async def test_reindex_search_purges_deleted_text_after_stale_row_sweep(
+    monkeypatch,
+    session_maker,
+    app_config,
+    test_project,
+):
+    """reindex --search follows a non-empty stale-row sweep with a deleted-text purge (#2405)."""
+    printed_lines: list[str] = []
+
+    class StubProjectRepository:
+        async def get_active_projects(self, session):
+            return [test_project]
+
+    project_index = AsyncMock(
+        return_value=ProjectIndexCoordinatorResult(
+            total_files=0,
+            enqueued_files=0,
+            enqueued_batches=0,
+            deleted_files=0,
+        )
+    )
+    purge_stale_rows = AsyncMock(return_value=1)
+    purge_deleted_text = AsyncMock()
+    monkeypatch.setattr(
+        "basic_memory.services.initialization.reconcile_projects_with_config", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "basic_memory.services.initialization.recover_project_materializations", AsyncMock()
+    )
+    monkeypatch.setattr(
+        "basic_memory.db.get_or_create_db",
+        AsyncMock(return_value=(None, session_maker)),
+    )
+    monkeypatch.setattr("basic_memory.db.shutdown_db", AsyncMock())
+    monkeypatch.setattr("basic_memory.repository.ProjectRepository", StubProjectRepository)
+    monkeypatch.setattr(
+        "basic_memory.index.local_project.run_local_project_index_for_project",
+        project_index,
+    )
+    monkeypatch.setattr(
+        "basic_memory.repository.search_repository_base.purge_stale_search_index_rows",
+        purge_stale_rows,
+    )
+    monkeypatch.setattr(
+        "basic_memory.repository.sqlite_search_repository.purge_deleted_search_text",
+        purge_deleted_text,
+    )
+    monkeypatch.setattr(
+        db_cmd.console,
+        "print",
+        lambda message="", *args, **kwargs: printed_lines.append(str(message)),
+    )
+
+    await db_cmd._reindex(
+        app_config,
+        search=True,
+        embeddings=False,
+        full=False,
+        project=test_project.name,
+    )
+
+    purge_deleted_text.assert_awaited_once_with(
+        session_maker, secure_delete_enabled=app_config.sqlite_secure_delete
+    )
+
+
+@pytest.mark.asyncio
 async def test_reindex_full_does_not_double_embed(monkeypatch, session_maker):
     """A full reindex (search + embeddings) must embed once: the FTS rebuild runs
     with embeddings=False so only the explicit vector phase calls the provider."""
