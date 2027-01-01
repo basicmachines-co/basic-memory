@@ -30,7 +30,6 @@ __pycache__/
 # Virtual environments (uv creates these during build)
 .venv/
 venv/
-.env
 
 # CI/CD files
 .github/
@@ -58,3 +57,8 @@ tmp/
 temp/
 *.tmp
 *.log
+
+# Keep local configuration and credentials out of remote builds at every depth.
+**/.env
+**/.env.*
+**/.envrc
