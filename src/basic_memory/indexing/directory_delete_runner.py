@@ -21,6 +21,7 @@ from basic_memory.repository.project_repository import ProjectRepository
 from basic_memory.repository.relation_repository import (
     lock_note_content_before_entity_mutation,
 )
+from basic_memory.repository.sqlite_fts_maintenance import delete_removed_rows, optimize_fts_index
 from basic_memory.runtime.cleanup import (
     RuntimeDeleteStatus,
     RuntimeDirectoryFileSnapshot,
@@ -378,7 +379,7 @@ class RepositoryDirectoryDeleteAcceptanceStore:
             if target_id in deleted_entity_ids
         )
 
-        await session.execute(
+        result = await session.execute(
             text(
                 """
                 DELETE FROM search_index
@@ -387,6 +388,10 @@ class RepositoryDirectoryDeleteAcceptanceStore:
             ).bindparams(bindparam("entity_ids", expanding=True)),
             {"project_id": project_id, "entity_ids": ordered_deleted_entity_ids},
         )
+        # Directory delete bypasses the search repository, so purge the FTS5 segments
+        # of the rows just removed here too (#2405).
+        if session.get_bind().dialect.name == "sqlite" and delete_removed_rows(result):
+            await optimize_fts_index(session)
         if self.external_vector_cleaner is None:
             await delete_project_index_vector_rows(
                 session,

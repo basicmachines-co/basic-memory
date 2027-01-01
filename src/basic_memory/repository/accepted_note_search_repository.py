@@ -22,6 +22,7 @@ from basic_memory.repository.postgres_fts_chunks import (
     reconcile_fts_chunks,
 )
 from basic_memory.repository.script_ngrams import build_script_ngrams, script_ngram_inputs
+from basic_memory.repository.sqlite_fts_maintenance import delete_removed_rows, optimize_fts_index
 
 type SearchIndexSqlValue = str | int | datetime | None
 type SearchIndexSqlParams = dict[str, SearchIndexSqlValue]
@@ -153,7 +154,7 @@ class AcceptedNoteSearchRepository:
         is_sqlite = session.get_bind().dialect.name == "sqlite"
         documents = [SearchDocument(row.id, row.item_type, row.permalink, row.content_snippet)]
         if is_sqlite:
-            await self.delete_entity(session, row.entity_id)
+            await self._delete_entity_rows(session, row.entity_id)
         else:
             await prune_search_rows(session, self.project_id, row.entity_id, documents)
         # Script n-grams scale with note size and are pure CPU work. Building them in a
@@ -167,16 +168,27 @@ class AcceptedNoteSearchRepository:
         if not is_sqlite:
             await reconcile_fts_chunks(session, self.project_id, documents)
 
+    async def _delete_entity_rows(
+        self,
+        session: AsyncSession,
+        entity_id: int,
+    ):
+        return await session.execute(
+            DELETE_ACCEPTED_NOTE_SEARCH_SQL,
+            {"entity_id": entity_id, "project_id": self.project_id},
+        )
+
     async def delete_entity(
         self,
         session: AsyncSession,
         entity_id: int,
     ) -> None:
         """Delete all accepted-note search rows for one entity."""
-        await session.execute(
-            DELETE_ACCEPTED_NOTE_SEARCH_SQL,
-            {"entity_id": entity_id, "project_id": self.project_id},
-        )
+        result = await self._delete_entity_rows(session, entity_id)
+        if not delete_removed_rows(result):
+            return
+        if session.get_bind().dialect.name == "sqlite":
+            await optimize_fts_index(session)
 
     async def delete_entity_vectors(
         self,

@@ -281,6 +281,11 @@ def _configure_sqlite_connection(
         cursor.execute(f"PRAGMA synchronous={sync}")
         cursor.execute("PRAGMA cache_size=-64000")  # 64MB cache
         cursor.execute("PRAGMA temp_store=MEMORY")
+        # Overwrite deleted rows with zeros instead of leaving them in free pages:
+        # notes are deleted because their text should be gone, not recoverable with
+        # `strings` from the local index database (#2405). Full, not FAST: FAST skips
+        # overflow pages, which note bodies and observations spill onto.
+        cursor.execute("PRAGMA secure_delete=ON")
         # mmap_size: memory-map the DB for faster reads, including the lookups
         # inside writes (link/permalink resolution, FTS).
         if mmap_size:
