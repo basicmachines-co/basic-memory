@@ -146,14 +146,15 @@ async def test_delete_by_entity_id_removes_deleted_tokens_from_the_fts_index(tmp
 
 
 @pytest.mark.asyncio
-async def test_optimize_failure_does_not_fail_the_delete():
-    """The delete already happened; a failed merge is logged, never raised."""
+async def test_optimize_failure_propagates_so_the_delete_transaction_fails():
+    """A failed merge (e.g. SQLITE_FULL rolls the transaction back) must not be hidden."""
 
     class _FailingSession:
         async def execute(self, statement):
-            raise RuntimeError("fts5: optimize failed")
+            raise RuntimeError("database or disk is full")
 
-    await optimize_fts_index(cast(AsyncSession, _FailingSession()))  # must not raise
+    with pytest.raises(RuntimeError, match="disk is full"):
+        await optimize_fts_index(cast(AsyncSession, _FailingSession()))
 
 
 def test_delete_removed_rows_reads_rowcount():

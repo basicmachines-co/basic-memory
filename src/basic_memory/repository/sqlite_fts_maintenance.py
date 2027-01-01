@@ -7,13 +7,17 @@ segments are merged. Merging them with FTS5's ``optimize`` command removes the
 deleted tokens from the database file.
 
 ``optimize`` is safe on every SQLite version: the index-corruption bug in SQLite
-3.42-3.54 only affects the FTS5 ``secure-delete`` option, which this does not use.
+before 3.55.0 only affects the FTS5 ``secure-delete`` option, which this does not use
+(https://sqlite.org/bugs/info/e86d30379622da2333367779d33459bd6a625688997b50d9c47a1dd6dadf571b).
 It keeps the on-disk format version unchanged and the index stays searchable while it
-runs. Its cost grows with the index size, so callers run it only when a statement
-actually deleted rows.
+runs. Its cost grows with the index size, so callers run it only on deletion paths
+and only when a statement actually deleted rows.
+
+Failures propagate: an error such as ``SQLITE_FULL`` makes SQLite roll back the
+whole transaction, so swallowing it would leave the caller believing rows were
+deleted that the rollback restored.
 """
 
-from loguru import logger
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,9 +27,7 @@ FTS5_OPTIMIZE_SQL = "INSERT INTO search_index(search_index) VALUES('optimize')"
 
 def is_sqlite_session(session: AsyncSession) -> bool:
     """Whether *session* talks to SQLite (where the ``search_index`` table is FTS5)."""
-    bind = session.get_bind()
-    dialect = getattr(bind, "dialect", None)
-    return getattr(dialect, "name", None) == "sqlite"
+    return session.get_bind().dialect.name == "sqlite"
 
 
 def delete_removed_rows(result: object) -> bool:
@@ -42,10 +44,9 @@ def delete_removed_rows(result: object) -> bool:
 async def optimize_fts_index(session: AsyncSession) -> None:
     """Merge the FTS5 segments so tokens deleted in this transaction leave the file.
 
-    Runs inside the caller's transaction. A failure is logged and never raised: the
-    delete has already happened, and a skipped merge only leaves old tokens behind.
+    Runs inside the caller's transaction and lets errors propagate: SQLite can roll
+    back the whole transaction on a failed ``optimize`` (for example ``SQLITE_FULL``),
+    so the owner of the transaction must see the failure rather than commit a delete
+    that was undone.
     """
-    try:
-        await session.execute(text(FTS5_OPTIMIZE_SQL))
-    except Exception as exc:  # pragma: no cover - FTS5 is always present on SQLite
-        logger.debug(f"FTS5 optimize after delete failed: {exc}")
+    await session.execute(text(FTS5_OPTIMIZE_SQL))
