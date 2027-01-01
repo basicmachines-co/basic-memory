@@ -73,9 +73,10 @@ from basic_memory.repository.semantic_vector_sync import (
     VectorChunkState,
 )
 from basic_memory.repository.sqlite_fts_maintenance import (
+    commit_with_fts_purge,
     delete_removed_rows,
     is_sqlite_session,
-    optimize_fts_index,
+    schedule_fts_purge,
 )
 from basic_memory.repository.vector_chunk_locks import lock_entity_vector_chunks
 from basic_memory.runtime.vector_sync import VectorSyncBatchResult
@@ -191,19 +192,24 @@ class ChunkManifestRow:
 
 
 async def _purge_deleted_fts_tokens(session: AsyncSession, result: Any) -> None:
-    """Merge the FTS5 index after a DELETE removed rows (#2405).
+    """Schedule the FTS5 merge and WAL checkpoint after a delete commits (#2405).
 
     ``PRAGMA secure_delete=ON`` zeroes freed pages, but FTS5 keeps deleted tokens in
-    its segments until a merge. Only SQLite stores ``search_index`` as an FTS5 table,
-    and only an actual delete needs the merge, so other backends and no-op deletes
-    skip it. Runs only on deletion paths: the merge cost grows with the index size,
-    so the per-write indexing path does not pay for it.
+    its segments until a merge, and the WAL keeps the rows' original frames until a
+    TRUNCATE checkpoint. Only SQLite stores ``search_index`` as an FTS5 table, and
+    only an actual delete needs the purge, so other backends and no-op deletes skip
+    it. The purge runs post-commit (``db.scoped_session`` / the caller that commits),
+    never inside the delete transaction, so the delete's transaction does not hold
+    SQLite's write lock for the whole index-wide merge and checkpoint; those still
+    write, but only in their own brief post-commit transaction. Runs only on deletion
+    paths: the merge cost grows with the index size, so the per-write indexing path
+    does not pay for it.
     """
     if not is_sqlite_session(session):
         return
     if result is not None and not delete_removed_rows(result):
         return
-    await optimize_fts_index(session)
+    schedule_fts_purge(session)
 
 
 async def purge_stale_search_index_rows(
@@ -1259,7 +1265,7 @@ class SearchRepositoryBase(ABC):
                 },
             )
             await _purge_deleted_fts_tokens(session, result)
-            await session.commit()
+            await commit_with_fts_purge(session)
 
     async def delete_project_search_rows(self) -> None:
         """Delete every full-text search row owned by this repository's project.
@@ -1275,7 +1281,7 @@ class SearchRepositoryBase(ABC):
                 {"project_id": self.project_id},
             )
             await _purge_deleted_fts_tokens(session, result)
-            await session.commit()
+            await commit_with_fts_purge(session)
 
     async def execute_query(
         self,

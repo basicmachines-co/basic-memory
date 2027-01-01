@@ -22,7 +22,7 @@ from basic_memory.repository.postgres_fts_chunks import (
     reconcile_fts_chunks,
 )
 from basic_memory.repository.script_ngrams import build_script_ngrams, script_ngram_inputs
-from basic_memory.repository.sqlite_fts_maintenance import delete_removed_rows, optimize_fts_index
+from basic_memory.repository.sqlite_fts_maintenance import delete_removed_rows, schedule_fts_purge
 
 type SearchIndexSqlValue = str | int | datetime | None
 type SearchIndexSqlParams = dict[str, SearchIndexSqlValue]
@@ -188,7 +188,9 @@ class AcceptedNoteSearchRepository:
         if not delete_removed_rows(result):
             return
         if session.get_bind().dialect.name == "sqlite":
-            await optimize_fts_index(session)
+            # Post-commit: the owner of the transaction runs the merge and checkpoint
+            # once it commits (accepted_note_transaction / db.scoped_session, #2405).
+            schedule_fts_purge(session)
 
     async def delete_entity_vectors(
         self,

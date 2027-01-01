@@ -31,7 +31,7 @@ from basic_memory.repository.accepted_note_vector_cleanup import (
 from basic_memory.repository.relation_repository import (
     lock_note_content_before_entity_mutation,
 )
-from basic_memory.repository.sqlite_fts_maintenance import delete_removed_rows, optimize_fts_index
+from basic_memory.repository.sqlite_fts_maintenance import delete_removed_rows, schedule_fts_purge
 from basic_memory.read_cache import ReadCacheInvalidator, invalidate_cache
 from basic_memory.runtime.project_partition import RuntimeProjectNoteOperation
 from basic_memory.runtime.storage import ProjectExternalId, ProjectId
@@ -549,9 +549,10 @@ async def delete_project_index_entities(
         "relation_row_type": "relation",
     }
     result = await session.execute(DELETE_PROJECT_INDEX_SEARCH_ROWS_SQL, delete_params)
-    # These rows bypass the search repository, so purge their FTS5 segments here (#2405).
+    # These rows bypass the search repository, so schedule the FTS5 merge and WAL
+    # checkpoint here; it runs after this batch's transaction commits (#2405).
     if session.get_bind().dialect.name == "sqlite" and delete_removed_rows(result):
-        await optimize_fts_index(session)
+        schedule_fts_purge(session)
     if external_vector_cleaner is None:
         await delete_project_index_vector_rows(
             session,

@@ -191,6 +191,11 @@ async def scoped_session(
 
         yield owned_session
         await owned_session.commit()
+        # A committed delete of SQLite search rows runs the FTS5 merge and the WAL
+        # checkpoint here, after the commit and outside the delete transaction (#2405).
+        from basic_memory.repository.sqlite_fts_maintenance import run_pending_fts_purge
+
+        await run_pending_fts_purge(owned_session)
     except Exception:
         await owned_session.rollback()
         raise

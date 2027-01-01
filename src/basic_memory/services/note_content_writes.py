@@ -284,6 +284,11 @@ async def accepted_note_transaction(
         async with _TimedCommit(session.begin()):
             await set_note_write_lock_timeout(session, lock_timeout_seconds)
             yield session
+        # A committed accepted-note delete of SQLite search rows merges the FTS5
+        # segments and truncates the WAL here, after the commit (#2405).
+        from basic_memory.repository.sqlite_fts_maintenance import run_pending_fts_purge
+
+        await run_pending_fts_purge(session)
 
 
 class NoteContentMutationService:
