@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+from dataclasses import replace
 from typing import Any
 
 from basic_memory.repository.embedding_provider import (
     EmbeddingProvider,
     embedding_provider_identity,
 )
+from basic_memory.repository.token_budget import TokenBudget, TokenBudgetProvider
 
 
 def normalize_embedding_prefix(value: str | None) -> str | None:
@@ -62,6 +64,15 @@ class PrefixingEmbeddingProvider:
     @property
     def dimensions(self) -> int:
         return self.provider.dimensions
+
+    async def chunk_token_budget(self) -> TokenBudget | None:
+        """Return the wrapped model's budget with the document prefix charged to it."""
+        if not isinstance(self.provider, TokenBudgetProvider):
+            return None
+        budget = await self.provider.chunk_token_budget()
+        if budget is None or self.document_prefix is None:
+            return budget
+        return replace(budget, document_prefix=self.document_prefix)
 
     async def embed_query(self, text: str) -> list[float]:
         if self.query_prefix is not None:

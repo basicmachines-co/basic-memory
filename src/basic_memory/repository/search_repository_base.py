@@ -72,6 +72,7 @@ from basic_memory.repository.semantic_vector_sync import (
     StagedVectorDeletion as _StagedVectorDeletion,
     VectorChunkState,
 )
+from basic_memory.repository.token_budget import TokenBudget, TokenBudgetProvider
 from basic_memory.repository.vector_chunk_locks import lock_entity_vector_chunks
 from basic_memory.runtime.vector_sync import VectorSyncBatchResult
 from basic_memory.schemas.observations import ObservationQuery
@@ -273,6 +274,7 @@ class SearchRepositoryBase(ABC):
     _semantic_vector_k: int
     _semantic_min_similarity: float
     _embedding_provider: Optional[EmbeddingProvider]
+    _chunk_token_budget: TokenBudget | None = None
     # Class-level defaults: a repo with no reranker configured (or a lightweight
     # test double that bypasses __init__) safely skips reranking.
     _rerank_provider: Optional[RerankProvider] = None
@@ -1724,8 +1726,18 @@ class SearchRepositoryBase(ABC):
                 "(pip install -U basic-memory)."
             )
 
+    async def load_chunk_token_budget(self) -> TokenBudget | None:
+        """Resolve the embedding model's chunk budget before any chunks are planned.
+
+        Loading a tokenizer is async and planning is not, so vector sync awaits this once
+        per prepare window, outside its transactions.
+        """
+        if isinstance(self._embedding_provider, TokenBudgetProvider):
+            self._chunk_token_budget = await self._embedding_provider.chunk_token_budget()
+        return self._chunk_token_budget
+
     def _build_chunk_records(self, rows: Iterable[SemanticSourceRow]) -> list[VectorChunkRecord]:
-        chunk_build = build_vector_chunk_records(rows)
+        chunk_build = build_vector_chunk_records(rows, self._chunk_token_budget)
         if chunk_build.duplicate_chunk_keys:
             logger.warning(
                 "Collapsed duplicate vector chunk keys before embedding sync: "
@@ -1778,7 +1790,7 @@ class SearchRepositoryBase(ABC):
     # --- Text splitting ---
 
     def _split_text_into_chunks(self, text_value: str) -> list[str]:
-        return split_text_into_chunks(text_value)
+        return split_text_into_chunks(text_value, self._chunk_token_budget)
 
     # ------------------------------------------------------------------
     # Shared semantic search: sync_entity_vectors orchestration

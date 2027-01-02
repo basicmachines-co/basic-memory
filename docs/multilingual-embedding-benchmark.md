@@ -112,6 +112,28 @@ without introducing a negative-query false positive; the Japanese same-language 
 queries remain below the cutoff. A model switch therefore needs an explicit similarity-threshold
 decision and long-document validation rather than inheriting 0.55 without measurement.
 
+### Chunks sized to the model's token limit
+
+The results above were measured when every model received chunks of up to 900 characters.
+MiniLM reads 128 tokens, so it never saw the end of a longer chunk
+([#2424](https://github.com/basicmachines-co/basic-memory/issues/2424)). Chunks over the limit
+are now split again. Same corpus, SQLite, cutoff 0.55, FastEmbed 0.9.1, Python 3.14.9, Linux
+x86_64:
+
+| Slice | Metric | Vector before | Vector after | Hybrid before | Hybrid after |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Overall | recall@5 | 0.8947 | 1.0000 | 0.8947 | 1.0000 |
+| Overall | MRR@10 | 0.8684 | 0.9737 | 0.7895 | 0.8684 |
+| Overall | wrong top | 0.1579 | 0.0526 | 0.3158 | 0.2632 |
+| Overall | accepted empty | 0.2632 | 0.1579 | 0.1053 | 0.1053 |
+| Chunk boundary | recall@5 | 0.0000 | 1.0000 | 0.0000 | 1.0000 |
+| Chunk boundary | MRR@10 | 0.0000 | 1.0000 | 0.0000 | 0.7500 |
+| Negative queries | false positive | 0.0000 | 0.0000 | 0.0000 | 0.0000 |
+
+The gain comes from the two chunk-boundary queries; no other query changes rank. There are more
+chunks to embed, so indexing the 17 notes takes 2.0 s instead of 1.5 s, and peak memory rises
+from 900 MB to 913 MB. BGE's chunks do not change.
+
 ### Directional local runtime measurements
 
 | Backend | Model | Cold load | Index 17 notes | Notes/sec | Model RSS delta | Cache bytes | Vector storage |

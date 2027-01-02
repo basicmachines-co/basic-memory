@@ -785,6 +785,7 @@ async def prepare_entity_vector_jobs_window(
         return []
 
     try:
+        await repository.load_chunk_token_budget()
         async with db.scoped_session(repository.session_maker) as session:
             await repository._prepare_vector_session(session)
             source_rows_by_entity = await repository._fetch_prepare_window_source_rows(

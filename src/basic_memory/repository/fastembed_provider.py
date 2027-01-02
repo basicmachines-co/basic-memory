@@ -11,6 +11,7 @@ from loguru import logger
 
 from basic_memory.repository.embedding_provider import unit_normalized
 from basic_memory.repository.semantic_errors import SemanticDependenciesMissingError
+from basic_memory.repository.token_budget import TokenBudget, token_budget_from_truncating
 
 if TYPE_CHECKING:
     from fastembed import TextEmbedding  # pragma: no cover
@@ -31,6 +32,19 @@ _MISSING_ARTIFACT_ERROR_MARKERS = (
     "model_optimized.onnx",
     "file doesn't exist",
     "no such file",
+)
+
+
+# Text retrieval models that cannot read 900 characters of ordinary English: 128 tokens for
+# the multilingual MiniLM and 256 for the English one. Models that read 512 keep their chunks,
+# although dense scripts such as Chinese can still exceed that. FastEmbed does not expose the
+# limit without loading the model, and naming them here keeps every other model, the default
+# included, from being loaded just to plan chunks.
+_SHORT_WINDOW_MODELS = frozenset(
+    {
+        "sentence-transformers/paraphrase-multilingual-minilm-l12-v2",
+        "sentence-transformers/all-minilm-l6-v2",
+    }
 )
 
 
@@ -275,6 +289,20 @@ class FastEmbedEmbeddingProvider:
                 effective_parallel=self._effective_parallel(),
             )
             return self._model
+
+    async def chunk_token_budget(self) -> TokenBudget | None:
+        """Return the token budget of a short-window model, or None for every other model."""
+        # FastEmbed matches model names case-insensitively.
+        if self._resolved_model_name().lower() not in _SHORT_WINDOW_MODELS:
+            return None
+        # Constraint: the multilingual tokenizer alone takes about 300 MB, so the budget
+        # shares the loaded model's tokenizer instead of loading or copying another one.
+        model = (await self._load_model()).model
+        from fastembed.text.onnx_text_model import OnnxTextModel
+
+        if not isinstance(model, OnnxTextModel) or model.tokenizer is None:
+            raise RuntimeError(f"FastEmbed loaded no tokenizer for {self.model_name}.")
+        return token_budget_from_truncating(model.tokenizer)
 
     async def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if not texts:
