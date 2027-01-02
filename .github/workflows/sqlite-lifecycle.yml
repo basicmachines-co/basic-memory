@@ -30,8 +30,8 @@ jobs:
       UV_PYTHON: '3.12'
       FASTEMBED_CACHE_PATH: ${{ github.workspace }}/.cache/fastembed
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
       - run: pip install uv
@@ -60,7 +60,7 @@ jobs:
           -v -s --no-cov --timeout=120 --timeout-method=thread
           -o faulthandler_timeout=60 --junitxml=sqlite-mcp.xml
           2>&1 | tee sqlite-mcp.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: sqlite-lifecycle-${{ matrix.os }}-${{ matrix.repetition }}
