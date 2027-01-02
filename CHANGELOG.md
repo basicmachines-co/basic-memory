@@ -10,6 +10,13 @@ the person and the assistant wrote is saved. Importing a session again updates i
 Messages shared by resumed or forked sessions are saved once when those sessions are imported
 together.
 
+### Overwriting a note keeps its title and type
+
+`bm_write(identifier="notes/plan.md", content="...", overwrite=True)` reset the note's `title` to
+the file name and its `type` to `note` when the call set neither, although overwrite promises to
+keep the frontmatter it is not given (#2470). Both are now kept. A new note still gets the file
+name and `note`, and `replace_frontmatter=True` still writes those defaults.
+
 ### insert_after_section inserts after the section
 
 `bm_edit(command="insert_after_section")` used to splice the new content directly under the

@@ -12,6 +12,10 @@ import pytest
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
+from basic_memory.index.local_project import (
+    LocalProjectIndexRuntimeFactory,
+    run_local_project_index_for_project,
+)
 from basic_memory.mcp.clients import KnowledgeClient
 from basic_memory.mcp.server import mcp
 from basic_memory.mcp.similar_notes import SimilarNote, similar_notes_query
@@ -253,6 +257,96 @@ async def test_overwrite_replaces_the_body_and_keeps_frontmatter_it_does_not_set
     )
     edited = frontmatter.loads((Path(test_project.path) / "notes/a.md").read_text())
     assert "owner" not in edited.metadata
+
+
+async def _write_titled_spec(project: str) -> None:
+    await write_json(
+        identifier="notes/plan.md",
+        content="---\ntitle: Q4 Architecture Plan\ntype: spec\n---\n\nOld body",
+        project=project,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arguments, title, note_type",
+    [
+        # Neither the content nor the arguments set them: the note keeps its own.
+        ({"content": "New body"}, "Q4 Architecture Plan", "spec"),
+        ({"content": "---\nstatus: final\n---\n\nNew body"}, "Q4 Architecture Plan", "spec"),
+        # Each one that is set replaces only itself.
+        ({"content": "New body", "title": "Q1 Plan"}, "Q1 Plan", "spec"),
+        ({"content": "New body", "note_type": "note"}, "Q4 Architecture Plan", "note"),
+        ({"content": "---\ntitle: Q1 Plan\n---\n\nNew body"}, "Q1 Plan", "spec"),
+        ({"content": "---\ntype: note\n---\n\nNew body"}, "Q4 Architecture Plan", "note"),
+        # Opting out of the merge drops the stored values with every other key.
+        ({"content": "New body", "replace_frontmatter": True}, "plan", "note"),
+    ],
+)
+async def test_overwrite_keeps_the_title_and_type_it_is_not_given(
+    client, test_project, arguments, title, note_type
+):
+    await _write_titled_spec(test_project.name)
+
+    written = await write_json(
+        identifier="notes/plan.md", overwrite=True, project=test_project.name, **arguments
+    )
+
+    note = frontmatter.loads((Path(test_project.path) / "notes/plan.md").read_text())
+    assert note.content == "New body"
+    assert (note["title"], note["type"]) == (title, note_type)
+    assert written["title"] == title
+
+
+@pytest.mark.asyncio
+async def test_overwrite_of_a_titled_note_keeps_its_type(client, test_project):
+    await write_json(
+        title="Launch",
+        directory="notes",
+        note_type="spec",
+        content="Old body",
+        project=test_project.name,
+    )
+
+    await write_json(
+        title="Launch",
+        directory="notes",
+        content="New body",
+        overwrite=True,
+        project=test_project.name,
+    )
+
+    note = frontmatter.loads((Path(test_project.path) / "notes/Launch.md").read_text())
+    assert (note["title"], note["type"]) == ("Launch", "spec")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored, title, note_type",
+    [
+        # YAML reads these as an integer and a boolean, both falsy.
+        ("title: 0\ntype: false", "0", "False"),
+        # Blank values name nothing, so the defaults apply as for a new note.
+        ("title: ''\ntype:", "plan", "note"),
+    ],
+)
+async def test_overwrite_of_an_indexed_file_with_unusual_title_and_type(
+    client, test_project, stored, title, note_type
+):
+    path = Path(test_project.path) / "notes/plan.md"
+    path.parent.mkdir(parents=True)
+    path.write_text(f"---\n{stored}\n---\n\nOld body")
+    await run_local_project_index_for_project(
+        test_project, runtime_factory=LocalProjectIndexRuntimeFactory(batch_size=10)
+    )
+
+    await write_json(
+        identifier="notes/plan.md", content="New body", overwrite=True, project=test_project.name
+    )
+
+    note = frontmatter.loads(path.read_text())
+    assert note.content == "New body"
+    assert (str(note["title"]), str(note["type"])) == (title, note_type)
 
 
 @pytest.mark.asyncio

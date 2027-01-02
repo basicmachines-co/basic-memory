@@ -15,7 +15,7 @@ import mimetypes
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import List, Optional, Annotated, Dict
+from typing import List, Literal, Optional, Annotated, Dict
 
 from annotated_types import MinLen, MaxLen
 
@@ -295,6 +295,9 @@ class Entity(BaseModel):
     # The file name to use as-is, e.g. "plan.md". None derives it from the title.
     file_name: Optional[str] = None
     note_type: NoteType = "note"
+    # Which of `title` and `note_type` the caller left out, so their values here are
+    # stand-ins for a new note. A merging overwrite keeps the stored note's value instead.
+    defaulted_fields: frozenset[Literal["title", "note_type"]] = frozenset()
     entity_metadata: Optional[Dict] = Field(default=None, description="Optional metadata")
     content_type: ContentType = Field(
         description="MIME type of the content (e.g. text/markdown, image/jpeg)",
