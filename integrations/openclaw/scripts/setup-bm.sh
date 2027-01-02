@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the latest released basic-memory CLI via uv.
+# Install the latest eligible basic-memory CLI via uv.
 # Idempotent — safe to re-run. Fails gracefully when uv is absent.
 set -euo pipefail
 
@@ -19,11 +19,12 @@ fi
 if [[ -n "${BM_REF}" ]]; then
   echo "Installing basic-memory from ${BM_REPO}@${BM_REF} ..."
   uv tool install \
+    --exclude-newer 3d \
     "basic-memory @ git+${BM_REPO}@${BM_REF}" \
     --force
 else
-  echo "Installing latest basic-memory from PyPI ..."
-  uv tool install basic-memory --force
+  echo "Installing basic-memory from PyPI with a three-day cooldown ..."
+  uv tool install --exclude-newer 3d basic-memory --force
 fi
 
 # ── verify ────────────────────────────────────────────────────────
