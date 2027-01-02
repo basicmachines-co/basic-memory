@@ -17,6 +17,7 @@ from basic_memory.indexing.progress import (
     apply_vector_sync_batch_result,
     initialize_vector_sync_progress,
 )
+from basic_memory.models.knowledge import ENTITY_EMBEDDING_NOT_CURRENT_PREDICATE
 from basic_memory.runtime.storage import ProjectId
 from basic_memory.runtime.vector_sync import EntityVectorSync, VectorSyncBatchResult
 
@@ -132,13 +133,19 @@ class RepositoryVectorSyncEntitySource:
             return {int(row[0]) for row in result.all()}
 
     async def list_deferred_embedding_targets(self) -> tuple[EmbeddingIndexTarget, ...]:
-        """Return entities whose last vector sync pass did not finish, in stable order.
+        """Return indexed markdown notes whose embeddings are not current, in stable order.
 
-        `vector_sync_deferred_at` marks an entity with shards still owed (or a
-        pass that failed part-way). Each sync call embeds at most one shard, so
-        the entity only completes if a later pass picks it up again; an
-        unchanged note produces no file-index target and would otherwise stay
-        partly embedded forever (#1605).
+        A deferred shard leaves a marker (#1605), but the server can exit
+        before the background job even starts (#2464). Reusing
+        ``ENTITY_EMBEDDING_NOT_CURRENT_PREDICATE`` identifies missing or stale
+        embedded checksums on a no-change pass and narrows the scan to
+        ``content_type = 'text/markdown'`` so it stays on
+        ``ix_entity_project_embedding_not_current``.
+
+        This method assumes a local runtime (``LocalDeferredEmbeddingTargetSource``),
+        where every non-current markdown note should be resumed. Callers with
+        fair-use deferrals (for example, Cloud legacy workspaces) should not
+        wire this directly without scoping back to ``vector_sync_deferred_at``.
 
         An entity without a checksum has not finished file indexing; the pass
         that sets its checksum emits its own vector target, so it is not
@@ -146,11 +153,11 @@ class RepositoryVectorSyncEntitySource:
         """
         async with self.session_maker() as session:
             result = await session.execute(
-                text("""
+                text(f"""
                     SELECT id, checksum
                     FROM entity
                     WHERE project_id = :project_id
-                      AND vector_sync_deferred_at IS NOT NULL
+                      AND {ENTITY_EMBEDDING_NOT_CURRENT_PREDICATE}
                       AND checksum IS NOT NULL
                     ORDER BY id
                 """),
