@@ -2,9 +2,7 @@ name: Docker Image CI
 
 on:
   push:
-    tags:
-      - 'v*'  # Trigger on version tags like v1.0.0, v0.13.0, etc.
-  workflow_dispatch:  # Allow manual triggering for testing
+    branches: [core-ghcr-smoke-only]
 
 env:
   REGISTRY: ghcr.io
@@ -13,31 +11,28 @@ env:
 
 jobs:
   docker:
-    runs-on: depot-ubuntu-24.04
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
-      id-token: write
-      packages: write
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Set up Depot
-        uses: depot/setup-action@v1
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
+      - name: Enable arm64 builds on the x64 runner
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          platforms: arm64
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - name: Extract metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
@@ -47,13 +42,14 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable={{is_default_branch}}
 
-      - name: Build and push Docker image
-        uses: depot/build-push-action@v1
+      - name: Build without publishing Docker image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
-          project: ${{ vars.DEPOT_BASIC_MEMORY_PROJECT_ID || vars.DEPOT_PROJECT_ID }}
           context: .
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64
-          push: true
+          push: false
+          cache-from: type=gha,scope=core-image
+          cache-to: type=gha,scope=core-image,mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
