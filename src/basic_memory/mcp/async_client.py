@@ -5,9 +5,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Annotated, Any, AsyncIterator, Callable, Optional
+from typing import TYPE_CHECKING, Annotated, Any, AsyncIterator, Callable, Optional, override
 
-from httpx import ASGITransport, AsyncClient, Timeout
+from httpx import ASGITransport, AsyncClient, Request, Response, Timeout
 from loguru import logger
 
 import logfire
@@ -103,12 +103,38 @@ def build_discovery_timeout() -> Timeout:
     )
 
 
+class _UncancelledASGITransport(ASGITransport):
+    """Finishes a started API request when its MCP caller is cancelled.
+
+    Trigger: a client aborts or drops a tool call, and the MCP server cancels it.
+    Why: anyio cancels every await in the scope, the database cleanup included.
+    The pool then loses the connection with its page cache, and a cancelled write
+    keeps SQLite's write lock ("database is locked" for every later writer).
+    Outcome: the request ends as it does behind a real HTTP server, which does not
+    stop a handler when its client leaves. The cancellation applies right after it,
+    so a tool that makes several requests does not start the next one.
+    """
+
+    @override
+    async def handle_async_request(self, request: Request) -> Response:
+        import anyio
+        from anyio.lowlevel import checkpoint_if_cancelled
+
+        # The shield hides a pending cancellation, and a buffered ASGI response has
+        # no await of its own that would deliver it.
+        await checkpoint_if_cancelled()
+        with anyio.CancelScope(shield=True):
+            response = await super().handle_async_request(request)
+        await checkpoint_if_cancelled()
+        return response
+
+
 def _build_asgi_client(app: "FastAPI", timeout: Timeout) -> AsyncClient:
     """Create a local ASGI client for an already-prepared FastAPI app."""
     from basic_memory.workspace_context import workspace_permalink_headers
 
     return LocalASGIClient(
-        transport=ASGITransport(app=app),
+        transport=_UncancelledASGITransport(app=app),
         base_url="http://test",
         timeout=timeout,
         # Local ASGI calls still cross the HTTP boundary, so request handlers need
