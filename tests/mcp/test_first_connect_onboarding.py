@@ -33,6 +33,7 @@ def test_server_sets_first_connect_instructions():
     assert "bm_write" in instructions
     assert "bm_find" in instructions
     assert "bm_man(" in instructions
+    assert "remove the leading project prefix before passing project" in instructions
     assert "https://docs.basicmemory.com/llms.txt" not in instructions
     assert "leave out sensitive details" not in instructions.lower()
     assert "unprompted" not in instructions

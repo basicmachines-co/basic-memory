@@ -369,6 +369,16 @@ async def test_search_and_context_descriptions_flag_non_assertion_observations()
             assert category in description, (name, category)
 
 
+@pytest.mark.asyncio
+async def test_bm_search_description_explains_multi_project_prefix():
+    """Clients that hide server instructions still learn to strip multi-project prefixes (#2435)."""
+    tools_by_name = {tool.name: tool for tool in await mcp.list_tools()}
+    description = tools_by_name["bm_search"].description or ""
+    assert "Multi-project hits prefix `file_path`" in description
+    assert "(or workspace/project for Cloud projects)" in description
+    assert "remove that prefix when passing `project`" in description
+
+
 # --- Model-facing schema prose ---
 
 # The JSON results bm_read returns, which its description names instead of a schema.

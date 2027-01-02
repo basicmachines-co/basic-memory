@@ -17,6 +17,7 @@ from typing import Annotated, Any, assert_never
 
 from fastmcp import Context
 from fastmcp.exceptions import ToolError
+from httpx import HTTPStatusError
 from loguru import logger
 from pydantic import AliasChoices, BeforeValidator, Field
 from sqlalchemy.exc import SQLAlchemyError
@@ -36,6 +37,7 @@ from basic_memory.mcp.similar_notes import (
     probe_declined_by_server,
 )
 from basic_memory.mcp.tool_params import OutputFormat, ProjectParam
+from basic_memory.mcp.workspace_project_index import get_cached_active_workspace
 from basic_memory.runtime.storage import RUNTIME_MARKDOWN_FILE_SUFFIXES
 from basic_memory.schemas.base import Entity, NoteType
 from basic_memory.schemas.memory import memory_url_path
@@ -49,7 +51,14 @@ from basic_memory.schemas.v2.note_write import (
     NoteUpdated,
     NoteUnchanged,
 )
-from basic_memory.utils import coerce_dict, nfc_path, parse_tags, validate_project_path
+from basic_memory.utils import (
+    coerce_dict,
+    nfc_path,
+    own_project_remainder,
+    parse_tags,
+    validate_project_path,
+)
+from basic_memory.workspace_context import current_workspace_permalink_context
 
 MARKDOWN_SUFFIX = ".md"
 
@@ -88,7 +97,9 @@ class NotePlacement:
         "person in the Basic Memory web app first, in a save that changes nothing else; the "
         "repair cannot ride along with the unlock. "
         "`output_format='json'` returns action, title, permalink, file_path and checksum, "
-        "and for a new note the similar_notes it found."
+        "for a new note the similar_notes it found, and existing_unprefixed_path when a "
+        "new note under a folder named like the project matches an existing note without "
+        "that prefix."
     ),
     tags={"notes", WRITES_TAG},
     annotations={
@@ -334,6 +345,11 @@ async def bm_write(
                 else []
             )
         ]
+        existing_unprefixed_path = (
+            await _existing_unprefixed_path(target, knowledge_client, written, context)
+            if action == "created"
+            else None
+        )
 
     # Trigger: the API wrote into an existing folder's spelling.
     # Why: the caller should learn the real path rather than keep using its guess.
@@ -345,11 +361,14 @@ async def bm_write(
         requested_file_path=_requested_path(placement),
     )
     if output_format == "json":
-        return {
+        result = {
             **change.as_json(),
             "similar_notes": [dataclasses.asdict(similar) for similar in similar_notes],
         }
-    return _format_text(change, similar_notes)
+        if existing_unprefixed_path is not None:
+            result["existing_unprefixed_path"] = existing_unprefixed_path
+        return result
+    return _format_text(change, similar_notes, existing_unprefixed_path)
 
 
 def _place_note(
@@ -481,9 +500,69 @@ async def _similar_notes(
         return []
 
 
-def _format_text(change: NoteChange, similar_notes: list[SimilarNote]) -> str:
+async def _existing_unprefixed_path(
+    target: ProjectTarget,
+    knowledge_client: KnowledgeClient,
+    written: EntityResponseV2,
+    context: Context | None = None,
+) -> str | None:
+    """Name an existing note without the leading project prefix, if one exists.
+
+    Multi-project bm_search results prefix `file_path` with the project permalink (or
+    `<workspace>/<project>` for Cloud projects). Passing that path back to bm_write
+    with `project` creates `<project>/<rest>` (or `<workspace>/<project>/<rest>`)
+    beside `<rest>` (#2435); surfacing the existing note flags the duplicate without
+    refusing intentional folders named like the project.
+    """
+    cached_workspace = await get_cached_active_workspace(context)
+    workspace_slug = cached_workspace.slug if cached_workspace is not None else None
+    if workspace_slug is None:
+        workspace_context = current_workspace_permalink_context()
+        workspace_slug = workspace_context.workspace_slug if workspace_context else None
+    remainder = own_project_remainder(
+        written.file_path,
+        target.project.permalink,
+        workspace_permalink=workspace_slug,
+    )
+    if remainder is None:
+        return None
+    try:
+        existing = await knowledge_client.resolve_entity_response(
+            remainder, strict=True, literal_path=True
+        )
+    except ToolError as lookup_error:
+        cause = lookup_error.__cause__
+        if isinstance(cause, HTTPStatusError) and cause.response.status_code == 404:
+            return None
+        logger.warning(
+            f"bm_write unprefixed-note check failed for {written.file_path}: {lookup_error}"
+        )
+        return None
+    except SQLAlchemyError as lookup_error:
+        logger.opt(exception=lookup_error).warning(
+            f"bm_write unprefixed-note check failed for {written.file_path}: "
+            f"{type(lookup_error).__name__}: {lookup_error}"
+        )
+        return None
+    if existing.file_path == written.file_path:
+        return None
+    return target.paths.path(existing.file_path)
+
+
+def _format_text(
+    change: NoteChange,
+    similar_notes: list[SimilarNote],
+    existing_unprefixed_path: str | None = None,
+) -> str:
     """The text result: what was written, where, and the checksum to pass back."""
     lines = change.text_lines()
+    if existing_unprefixed_path is not None:
+        lines.append(
+            f"\nWarning: '{existing_unprefixed_path}' already exists without the leading "
+            "project prefix. Paths passed with `project` are already relative to that "
+            "project; ask the user whether to update that note instead and whether to "
+            "keep this copy."
+        )
     if similar_notes:
         lines.append(
             format_similar_notes_section(
