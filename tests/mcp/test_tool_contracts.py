@@ -22,6 +22,7 @@ EXPECTED_TOOL_SIGNATURES: dict[str, list[str]] = {
         "since",
         "all_time",
         "max_related",
+        "relation_types",
         "compact",
         "include_summaries",
         "page",

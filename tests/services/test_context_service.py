@@ -1327,3 +1327,59 @@ async def test_context_graph_read_is_one_index_served_statement(
             plan = "\n".join(str(row[-1]) for row in plan_rows.all())
             assert "SCAN r" not in plan, plan
             assert "SEARCH r USING INDEX" in plan, plan
+
+
+@pytest.mark.asyncio
+async def test_find_related_relation_type_filter(context_service, test_graph):
+    """relation_types limits traversal to matching edges only.
+
+    Graph: Root -connects_to-> Connected1 -connected_to-> Connected2
+    With relation_types=["connects_to"], only the connects_to edge is followed;
+    Connected2 (reachable only via connected_to) must not appear.
+    """
+    type_id_pairs = [("entity", test_graph["root"].id)]
+
+    # Without filter: all edges traversed, Connected2 reachable via depth 2+
+    all_results = await context_service.find_related(type_id_pairs, max_depth=5, max_results=100)
+    all_entity_ids = {r.id for r in all_results if r.type == "entity"}
+    assert test_graph["connected1"].id in all_entity_ids
+    assert test_graph["connected2"].id in all_entity_ids
+
+    # With filter: only connects_to edges followed; connected_to edge is excluded
+    filtered = await context_service.find_related_and_pending(
+        type_id_pairs,
+        max_depth=5,
+        max_results=100,
+        relation_types=["connects_to"],
+    )
+    filtered_entity_ids = {r.id for r in filtered.results if r.type == "entity"}
+    assert test_graph["connected1"].id in filtered_entity_ids
+    assert test_graph["connected2"].id not in filtered_entity_ids
+
+
+@pytest.mark.asyncio
+async def test_find_related_relation_type_filter_no_match(context_service, test_graph):
+    """relation_types that matches no edge returns empty results."""
+    type_id_pairs = [("entity", test_graph["root"].id)]
+
+    result = await context_service.find_related_and_pending(
+        type_id_pairs,
+        max_depth=5,
+        max_results=100,
+        relation_types=["nonexistent_relation"],
+    )
+    entity_ids = {r.id for r in result.results if r.type == "entity"}
+    assert len(entity_ids) == 0
+
+
+@pytest.mark.asyncio
+async def test_find_related_relation_type_filter_none_follows_all(context_service, test_graph):
+    """relation_types=None (default) follows all edges — backward compatible."""
+    type_id_pairs = [("entity", test_graph["root"].id)]
+
+    result = await context_service.find_related_and_pending(
+        type_id_pairs, max_depth=5, max_results=100, relation_types=None
+    )
+    entity_ids = {r.id for r in result.results if r.type == "entity"}
+    assert test_graph["connected1"].id in entity_ids
+    assert test_graph["connected2"].id in entity_ids

@@ -569,6 +569,9 @@ def context(
         bool, typer.Option("--all-time", help="Include relations of any age")
     ] = False,
     max_related: Annotated[Optional[int], typer.Option(help="Most related results")] = None,
+    relation_types: Annotated[
+        Optional[list[str]], typer.Option(help="Relation type to follow (repeatable)")
+    ] = None,
     compact: Annotated[bool, typer.Option("--compact", help="Omit bodies")] = False,
     include_summaries: Annotated[
         bool, typer.Option("--include-summaries", help="Add notes' frontmatter summaries")
@@ -585,6 +588,7 @@ def context(
     Examples:
 
     bm tool context specs/search
+    bm tool context specs/search --relation-types depends_on --relation-types blocked_by
     bm tool context memory://specs/* --depth 2 --since 30d
     """
     from basic_memory.mcp.tools import bm_context
@@ -596,6 +600,7 @@ def context(
         since=since,
         all_time=all_time,
         max_related=max_related,
+        relation_types=relation_types or None,
         compact=compact,
         include_summaries=include_summaries,
         page=page,
