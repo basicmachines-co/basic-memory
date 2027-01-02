@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 # FastMCP 4 uses system trust. Require Debian's October 2026 CA fix before
 # downloading Python or dependencies; an older cached base image is insufficient.
