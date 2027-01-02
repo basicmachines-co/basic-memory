@@ -234,10 +234,16 @@ not. Mixed queries such as `OpenAI 适者生存` require both the word and scrip
 Quoted script phrases and script Boolean expressions use that same channel, so every operand
 matches as a contiguous substring. `"適者生存"` finds the phrase mid-run and at the end of a run,
 and `適者 OR 天擇`, `適者 AND 生存`, `適者 NOT 天擇`, and `(適者 OR 天擇) AND 生存` combine
-operands the way the operators read. Quoting is limited to one unspaced run: a quoted phrase
-with a space or punctuation inside it keeps whole-word semantics, as does any expression that
-mixes Latin and script text or starts with a lone `NOT`. Wildcards and adjacent operands with
-no operator between them also keep the word path.
+operands the way the operators read. An expression may also mix Latin words with script
+operands, as in `OpenAI AND 適者` or `OpenAI NOT 学习`: each Latin word matches through the
+word channel and each script operand as a substring, and the operators combine the two
+channels. Quoting is limited to one unspaced run: a quoted phrase with a space or punctuation
+inside it keeps whole-word semantics, as does an expression that starts with a lone `NOT`,
+joins Latin and script text in one operand, or quotes a Latin word. A wildcard on a script
+operand and adjacent operands with no operator between them also keep the word path. A
+wildcard on a Latin operand, as in `Open* AND 適者`, stays a word operand and follows each
+backend's own Boolean behavior for it: SQLite FTS5 reads a trailing `*` as a prefix match,
+while Postgres does not rewrite it to its `:*` prefix form.
 
 There is no language, tokenizer, or embedding setting to enable. New and edited notes are indexed
 automatically. After upgrading an existing local project, run `bm reindex --full --search` once

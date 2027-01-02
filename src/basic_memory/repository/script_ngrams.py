@@ -16,7 +16,7 @@ type ScriptTokenGroup = tuple[ScriptPhrase, ...]
 
 
 class ScriptExpressionOperator(StrEnum):
-    """One operator of a parsed all-script Boolean query."""
+    """One operator of a parsed script Boolean query."""
 
     AND = "AND"
     OR = "OR"
@@ -25,9 +25,21 @@ class ScriptExpressionOperator(StrEnum):
     RPAREN = ")"
 
 
-# A parsed all-script expression in source order: operand phrases and the operators that
-# join them. Both backends read NOT above AND above OR, so the order carries the grouping.
-type ScriptExpressionPart = ScriptPhrase | ScriptExpressionOperator
+@dataclass(frozen=True, slots=True)
+class WordOperand:
+    """One operand of a script Boolean query that holds no script text, such as ``OpenAI``.
+
+    The backends match it with their own word syntax, the way a Boolean query of only such
+    words already matches it.
+    """
+
+    text: str
+
+
+# A parsed script expression in source order: operand phrases, word operands, and the
+# operators that join them. Both backends read NOT above AND above OR, so the order carries
+# the grouping.
+type ScriptExpressionPart = ScriptPhrase | WordOperand | ScriptExpressionOperator
 type ScriptExpression = tuple[ScriptExpressionPart, ...]
 
 
@@ -37,7 +49,8 @@ class ScriptQuery:
 
     word_text: str | None
     gram_phrases: tuple[ScriptPhrase, ...]
-    # Set only when the whole query parsed as script operands joined by Boolean operators.
+    # Set only when the whole query parsed as script and word operands joined by Boolean
+    # operators, with at least one script operand.
     expression: ScriptExpression | None = None
 
 
@@ -255,14 +268,18 @@ def _expression_tokens(text: str) -> list[str]:
     return tokens
 
 
-def _expression_operand(token: str) -> ScriptPhrase | None:
-    """The ordered grams of an operand that is exactly one script run, or None.
+def _expression_operand(token: str) -> ScriptPhrase | WordOperand | None:
+    """The ordered grams of a one-run script operand, a word operand, or None.
 
     Quoting exists to keep a script phrase on the substring path, so it must wrap one
-    unspaced run. Anything else keeps the established word path: mixed Latin and script
-    text, punctuation-split runs, wildcards, and operands carrying join controls, whose
-    normalized form is not the text the index stores.
+    unspaced run. An unquoted operand with no script text and at least one letter or digit
+    is a word operand. Anything else keeps the established word path for the whole query:
+    a token holding both Latin and script text, punctuation-split runs, wildcards on script
+    text, quoted word text, and operands carrying join controls, whose normalized form is
+    not the text the index stores.
     """
+    if '"' not in token and not _SCRIPT_CHARACTER.search(unicodedata.normalize("NFKC", token)):
+        return WordOperand(token) if any(character.isalnum() for character in token) else None
     if '"' in token:
         if token.count('"') != 2 or not token.startswith('"') or not token.endswith('"'):
             return None
@@ -279,20 +296,20 @@ def _expression_operand(token: str) -> ScriptPhrase | None:
 
 
 def _expression_phrases(expression: ScriptExpression) -> tuple[ScriptPhrase, ...]:
-    """The distinct operand phrases of an expression, in source order."""
-    return tuple(
-        dict.fromkeys(part for part in expression if not isinstance(part, ScriptExpressionOperator))
-    )
+    """The distinct script operand phrases of an expression, in source order."""
+    return tuple(dict.fromkeys(part for part in expression if isinstance(part, tuple)))
 
 
 def parse_script_expression(text: str) -> ScriptExpression | None:
-    """Parse a wholly script Boolean expression, or None when it is not unambiguous.
+    """Parse a script Boolean expression, or None when it is not unambiguous.
 
-    Accepted: whitespace-delimited ``AND``, ``OR``, binary ``NOT``, parentheses, and
-    operands that are exactly one script run, optionally quoted. Everything else stays
-    on the existing word path, where the backend's own Boolean parser owns it: mixed
-    Latin and script text, adjacent operands without an operator, unary or trailing
-    operators, unbalanced grouping, and operands spanning more than one unspaced run.
+    Accepted: whitespace-delimited ``AND``, ``OR``, binary ``NOT``, parentheses, operands
+    that are exactly one script run, optionally quoted, and word operands such as
+    ``OpenAI``, as long as at least one operand is script text. Everything else stays on
+    the existing word path, where the backend's own Boolean parser owns it: expressions
+    of only word operands, tokens holding both Latin and script text, adjacent operands
+    without an operator, unary or trailing operators, unbalanced grouping, and operands
+    spanning more than one unspaced run.
     """
     parts: list[ScriptExpressionPart] = []
     depth = 0
@@ -301,7 +318,7 @@ def parse_script_expression(text: str) -> ScriptExpression | None:
         if token in _EXPRESSION_OPERATORS:
             operator = _EXPRESSION_OPERATORS[token]
             # Trigger: an operator where an operand belongs.
-            # Why: a parsed expression is always all-script AND/OR/binary-NOT, and FTS5
+            # Why: a parsed expression is always AND/OR/binary-NOT, and FTS5
             #   rejects its binary "AND NOT" spelling as a syntax error.
             # Outcome: "A AND NOT B" becomes the binary "A NOT B"; a leading NOT or any
             #   other misplaced operator rejects the expression.
@@ -337,6 +354,12 @@ def parse_script_expression(text: str) -> ScriptExpression | None:
         expects_operand = False
     if expects_operand or depth:
         return None
+    # Trigger: every operand is a word operand.
+    # Why: a word-only Boolean query has no script channel to add, and the backend's own
+    #   Boolean parser already owns it.
+    # Outcome: the query keeps the established word path unchanged.
+    if not any(isinstance(part, tuple) for part in parts):
+        return None
     return tuple(parts)
 
 
@@ -344,8 +367,9 @@ def analyze_script_query(text: str) -> ScriptQuery:
     """Split a natural-language query into word text and ordered script grams."""
     normalized = unicodedata.normalize("NFKC", text)
     # Explicit Boolean expressions keep the existing backend parser unless every operand
-    # is one unspaced script run. Splitting one operand into a second SQL channel would
-    # otherwise change the query's OR/NOT semantics.
+    # is one unspaced script run or a word operand, with at least one script run. The
+    # backends then render each operand against its own channel inside one expression, so
+    # OR and NOT keep their meaning across the two channels.
     # Compatibility forms are natural-language text because neither backend parses
     # their normalized equivalents as operators.
     padded_text = f" {text} "

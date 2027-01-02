@@ -21,7 +21,9 @@ from basic_memory.repository.metadata_filters import parse_metadata_filters
 from basic_memory.repository.script_ngrams import (
     ScriptExpression,
     ScriptExpressionOperator,
+    ScriptExpressionPart,
     ScriptPhrase,
+    WordOperand,
     analyze_script_query,
 )
 from basic_memory.repository.search_filters import (
@@ -82,6 +84,42 @@ def _result_columns(text_columns: str) -> str:
 
 
 # --- Term preparation ---
+
+
+# to_tsquery('english', ...) eliminates the stopwords of PostgreSQL's compiled-in Snowball
+# english stop list. The per-operand split of a mixed script expression needs the same list
+# to predict which word operands vanish. Mirrored from tsearch_data/english.stop.
+_ENGLISH_STOPWORDS: frozenset[str] = frozenset(
+    (
+        "i me my myself we our ours ourselves you your yours yourself yourselves "
+        "he him his himself she her hers herself it its itself they them their theirs "
+        "themselves what which who whom this that these those am is are was were be been "
+        "being have has had having do does did doing a an the and but if or because as "
+        "until while of at by for with about against between into through during before "
+        "after above below to from up down in out on off over under again further then "
+        "once here there when where why how all any both each few more most other some "
+        "such no nor not only own same so than too very s t can will just don should now"
+    ).split()
+)
+
+
+def _tsquery_vanishes(tsquery: str) -> bool:
+    """True when to_tsquery('english', tsquery) eliminates every lexeme.
+
+    An operand whose lexemes are all stopwords reduces to an empty tsquery, which @@
+    never matches. Detection mirrors the fixed english stop list rather than probing
+    the database, because compilation only builds SQL text.
+    """
+    operands = _tsquery_operands(tsquery)
+    # to_tsquery lexes "the." as the stopword "the" and eliminates it, but the
+    # representative keeps the sentence punctuation and would miss the stop list.
+    # Strip edge punctuation the way prepare_single_term does so the check sees the
+    # same lexeme; an interior-punctuation compound such as "the-of" keeps its own
+    # lexemes and never vanishes.
+    return bool(operands) and all(
+        representative.strip("?!.,;").lower() in _ENGLISH_STOPWORDS
+        for _operand, representative in operands
+    )
 
 
 def _tsquery_operands(processed_text: str) -> list[tuple[str, str]]:
@@ -510,7 +548,13 @@ def _word_candidate_from_clause(scope: ProjectScope, params: dict[str, Any]) -> 
     """
 
 
-def _script_candidate_from_clause(scope: ProjectScope, params: dict[str, Any]) -> str:
+def _script_candidate_from_clause(
+    scope: ProjectScope,
+    params: dict[str, Any],
+    *,
+    word_operand_candidates: bool = False,
+    unindexable_negation: bool = False,
+) -> str:
     """Join search rows to the GIN-indexed candidates for the script channel.
 
     Trigger: a query contains script grams, with or without word terms.
@@ -518,9 +562,55 @@ def _script_candidate_from_clause(scope: ProjectScope, params: dict[str, Any]) -
     clause can reduce to an empty tsquery after dictionary processing.
     Outcome: start from the parent and child script GIN indexes, then apply every
     word and script predicate.
+
+    ``word_operand_candidates`` also admits rows holding any lexeme of any word operand
+    of a parsed expression (``:word_candidate_text`` is their OR). Its NOT is binary, so
+    every matching row holds at least one positive operand from one of the two channels.
+    The candidates scan lexemes individually because an operand's conjunction can span
+    chunks: requiring it whole in one parent or chunk vector would drop the row before
+    the document-wide predicate can establish the match.
+
+    ``unindexable_negation`` additionally admits every scoped row: a negation left
+    without a positive operand by stopword elimination matches rows holding none of
+    the operands, which no GIN scan can enumerate (the ordinary word path reads the
+    same shape from ``querytree``).
     """
     parent_scope = scope.predicate("script_parent.project_id", params)
     chunk_scope = scope.predicate("script_candidate.project_id", params)
+    word_candidates = ""
+    if word_operand_candidates:
+        word_parent_scope = scope.predicate("word_parent.project_id", params)
+        word_chunk_scope = scope.predicate("word_candidate.project_id", params)
+        word_candidates = f"""
+            UNION
+            SELECT
+                word_parent.project_id,
+                word_parent.id,
+                word_parent.type
+            FROM search_index AS word_parent
+            WHERE {word_parent_scope}
+              AND word_parent.textsearchable_index_col
+                  @@ to_tsquery('english', :word_candidate_text)
+            UNION
+            SELECT
+                word_candidate.project_id,
+                word_candidate.search_index_id AS id,
+                word_candidate.search_index_type AS type
+            FROM search_index_fts_chunks AS word_candidate
+            WHERE {word_chunk_scope}
+              AND word_candidate.textsearchable_index_col
+                  @@ to_tsquery('english', :word_candidate_text)"""
+    negation_candidates = ""
+    if unindexable_negation:
+        all_scope = scope.predicate("negation_all.project_id", params)
+        negation_candidates = f"""
+            UNION
+            SELECT
+                negation_all.project_id,
+                negation_all.id,
+                negation_all.type
+            FROM search_index AS negation_all
+            WHERE {all_scope}"""
     return f"""
         search_index JOIN (
             SELECT
@@ -539,7 +629,7 @@ def _script_candidate_from_clause(scope: ProjectScope, params: dict[str, Any]) -
             FROM search_index_fts_chunks AS script_candidate
             WHERE {chunk_scope}
               AND script_candidate.script_ngrams_index_col
-                  @@ to_tsquery('simple', :script_candidate_text)
+                  @@ to_tsquery('simple', :script_candidate_text){word_candidates}{negation_candidates}
         ) AS fts_candidate
           ON fts_candidate.project_id = search_index.project_id
          AND fts_candidate.id = search_index.id
@@ -559,23 +649,147 @@ _SCRIPT_EXPRESSION_SQL_TOKENS: dict[ScriptExpressionOperator, str] = {
 }
 
 
+def _has_unary_not(expression: ScriptExpression) -> bool:
+    """True when stopword elimination left a NOT without a left operand.
+
+    A unary NOT matches rows holding no positive operand, which no GIN candidate scan
+    can enumerate, so the candidate set must admit every scoped row.
+    """
+    follows_operand = False
+    for part in expression:
+        if isinstance(part, ScriptExpressionOperator):
+            if part is ScriptExpressionOperator.NOT and not follows_operand:
+                return True
+            follows_operand = part is ScriptExpressionOperator.RPAREN
+        else:
+            follows_operand = True
+    return False
+
+
+def _drop_vanished_word_operands(
+    expression: ScriptExpression, vanished: set[WordOperand]
+) -> ScriptExpression:
+    """Drop word operands whose tsquery eliminates to nothing.
+
+    to_tsquery removes a stopword operand from the Boolean structure: ``fat & the``
+    parses as ``fat``, ``the | fat`` as ``fat``, and ``the NOT fat`` as ``!fat``.
+    Mirror that elimination before the per-operand conditions are composed, or the
+    operand's always-false empty tsquery would suppress the whole expression.
+    """
+    return tuple(_simplify_level(list(expression), vanished))
+
+
+def _simplify_level(
+    tokens: list[ScriptExpressionPart], vanished: set[WordOperand]
+) -> list[ScriptExpressionPart]:
+    # Resolve nested groups first; an empty group acts as a vanished operand.
+    units: list[ScriptExpressionPart | list[ScriptExpressionPart] | None] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token is ScriptExpressionOperator.LPAREN:
+            depth = 1
+            end = index + 1
+            while depth:
+                if tokens[end] is ScriptExpressionOperator.LPAREN:
+                    depth += 1
+                elif tokens[end] is ScriptExpressionOperator.RPAREN:
+                    depth -= 1
+                end += 1
+            group = _simplify_level(tokens[index + 1 : end - 1], vanished)
+            if not group:
+                units.append(None)
+            elif len(group) == 1:
+                units.append(group[0])
+            else:
+                units.append(group)
+            index = end
+        elif isinstance(token, ScriptExpressionOperator):
+            units.append(token)
+            index += 1
+        else:
+            units.append(None if token in vanished else token)
+            index += 1
+    # Split into OR clauses and simplify each chain on its own: to_tsquery binds &
+    # tighter than |, so elimination never crosses an OR.
+    clauses: list[list[ScriptExpressionPart | list[ScriptExpressionPart] | None]] = [[]]
+    for unit in units:
+        if unit is ScriptExpressionOperator.OR:
+            clauses.append([])
+        else:
+            clauses[-1].append(unit)
+    result: list[ScriptExpressionPart] = []
+    for clause in clauses:
+        simplified = _simplify_clause(clause)
+        if not simplified:
+            continue
+        if result:
+            result.append(ScriptExpressionOperator.OR)
+        for unit in simplified:
+            if isinstance(unit, list):
+                result.append(ScriptExpressionOperator.LPAREN)
+                result.extend(unit)
+                result.append(ScriptExpressionOperator.RPAREN)
+            else:
+                result.append(unit)
+    return result
+
+
+def _simplify_clause(
+    clause: list[ScriptExpressionPart | list[ScriptExpressionPart] | None],
+) -> list[ScriptExpressionPart | list[ScriptExpressionPart]]:
+    """Drop vanished operands from one AND/NOT chain.
+
+    A vanished operand takes its operator with it, except as the leftmost operand of
+    NOT: ``the NOT x`` keeps the negation on x, matching to_tsquery's ``!x``.
+    """
+    head_index = next(
+        (index for index in range(0, len(clause), 2) if clause[index] is not None), None
+    )
+    if head_index is None:
+        return []
+    head = clause[head_index]
+    assert head is not None
+    result: list[ScriptExpressionPart | list[ScriptExpressionPart]] = []
+    if head_index and clause[head_index - 1] is ScriptExpressionOperator.NOT:
+        result.append(ScriptExpressionOperator.NOT)
+    result.append(head)
+    index = head_index + 1
+    while index < len(clause):
+        operator, operand = clause[index], clause[index + 1]
+        if operand is not None:
+            assert operator is not None
+            result.extend((operator, operand))
+        index += 2
+    return result
+
+
 def _script_expression_condition(
-    expression: ScriptExpression, condition_by_phrase: dict[ScriptPhrase, str]
+    expression: ScriptExpression, condition_by_operand: dict[ScriptPhrase | WordOperand, str]
 ) -> str:
     """Combine the per-operand presence conditions into one Boolean predicate.
 
-    Trigger: the whole query parsed as script operands joined by operators.
+    Trigger: the whole query parsed as script and word operands joined by operators.
     Why: each operand is tested against the note's parent and chunk indexes, so a
       negation applies to the whole note. One tsquery tested against a single row would
       read an excluded run that only lives in a later chunk as absent.
     Outcome: SQL AND/OR/NOT over the same presence tests the plain script path uses.
+      A NOT left without a left operand by stopword elimination renders as SQL's
+      unary NOT, which binds tighter than AND just like the binary spelling.
     """
-    return " ".join(
-        _SCRIPT_EXPRESSION_SQL_TOKENS[part]
-        if isinstance(part, ScriptExpressionOperator)
-        else condition_by_phrase[part]
-        for part in expression
-    )
+    rendered: list[str] = []
+    follows_operand = False
+    for part in expression:
+        if isinstance(part, ScriptExpressionOperator):
+            if part is ScriptExpressionOperator.NOT and not follows_operand:
+                rendered.append("NOT")
+            else:
+                rendered.append(_SCRIPT_EXPRESSION_SQL_TOKENS[part])
+            follows_operand = part is ScriptExpressionOperator.RPAREN
+        else:
+            rendered.append(condition_by_operand[part])
+            follows_operand = True
+    return " ".join(rendered)
 
 
 def compile_fts_filter(
@@ -612,6 +826,56 @@ def compile_fts_filter(
     # Wildcard-only and blank text add no text condition: every row matches.
     if search_text and search_text.strip() not in ("", "*"):
         script_query = analyze_script_query(search_text.strip())
+        word_operands = (
+            tuple(
+                dict.fromkeys(
+                    part for part in script_query.expression if isinstance(part, WordOperand)
+                )
+            )
+            if script_query.expression is not None
+            else ()
+        )
+        condition_by_word: dict[WordOperand, str] = {}
+        vanished_words: set[WordOperand] = set()
+        if word_operands:
+            # Trigger: a parsed expression names Latin words next to script operands.
+            # Why: each word operand needs its own document-wide presence test, so OR and
+            #   NOT combine it with the script operands instead of with one word clause.
+            # Outcome: ``:text`` is the OR of the word operands, which builds the
+            #   query-sized document vector and ranks the word channel; the expression
+            #   below tests each operand against that vector.
+            word_tsqueries = [prepare_boolean_query(operand.text) for operand in word_operands]
+            processed_text = " | ".join(f"({tsquery})" for tsquery in word_tsqueries)
+            params["text"] = processed_text
+            params["text_exact"] = exact_tsquery_text(processed_text)
+            document_vector = document_fts_vector_sql([processed_text], params)
+            for index, (operand, tsquery) in enumerate(
+                zip(word_operands, word_tsqueries, strict=True)
+            ):
+                params[f"word_text_{index}"] = tsquery
+                condition_by_word[operand] = (
+                    f"({document_vector} @@ to_tsquery('english', :word_text_{index}))"
+                )
+            # Trigger: an operand is all stopwords, so to_tsquery eliminates it.
+            # Why: tested on its own, its empty tsquery is always false and would
+            #   suppress the whole expression; to_tsquery drops it from the structure.
+            # Outcome: the expression condition skips the operand like one tsquery
+            #   would; candidates still admit rows holding any remaining lexeme.
+            vanished_words = {
+                operand
+                for operand, tsquery in zip(word_operands, word_tsqueries, strict=True)
+                if _tsquery_vanishes(tsquery)
+            }
+            # Candidates scan lexemes individually, the way the word-only path builds
+            # its superset: an operand's conjunction can span chunks, so requiring it
+            # whole in one vector would drop rows the document-wide predicate matches.
+            params["word_candidate_text"] = " | ".join(
+                dict.fromkeys(
+                    candidate
+                    for tsquery in word_tsqueries
+                    for candidate, _representative in _tsquery_operands(tsquery)
+                )
+            )
         if script_query.word_text:
             processed_text = prepare_search_term(script_query.word_text)
             params["text"] = processed_text
@@ -670,7 +934,15 @@ def compile_fts_filter(
             params["script_candidate_text"] = " | ".join(
                 f"({script_tsquery})" for script_tsquery in script_tsqueries
             )
-            from_clause = _script_candidate_from_clause(scope, params)
+            expression = script_query.expression
+            if expression is not None and vanished_words:
+                expression = _drop_vanished_word_operands(expression, vanished_words)
+            from_clause = _script_candidate_from_clause(
+                scope,
+                params,
+                word_operand_candidates=bool(word_operands),
+                unindexable_negation=expression is not None and _has_unary_not(expression),
+            )
             script_conditions = [
                 "(search_index.script_ngrams_index_col "
                 f"@@ to_tsquery('simple', :script_text_{index}) OR EXISTS ("
@@ -699,14 +971,19 @@ def compile_fts_filter(
                 conditions.append(
                     f"({' OR '.join(f'({condition})' for condition in group_conditions)})"
                 )
-            elif script_query.expression is not None:
-                # Trigger: the whole query parsed as script operands joined by operators.
+            elif expression is not None:
+                # Trigger: the whole query parsed as script and word operands joined by
+                #   operators.
                 # Why: the token-group AND would require every operand, so an OR or NOT
                 #   would silently narrow to the wrong row set.
                 # Outcome: the expression keeps its own structure over per-operand
                 #   presence tests; ranking still reads each phrase's ``script_text_i``.
+                condition_by_operand: dict[ScriptPhrase | WordOperand, str] = {
+                    **condition_by_phrase,
+                    **condition_by_word,
+                }
                 conditions.append(
-                    f"({_script_expression_condition(script_query.expression, condition_by_phrase)})"
+                    f"({_script_expression_condition(expression, condition_by_operand)})"
                 )
             else:
                 conditions.extend(script_conditions)

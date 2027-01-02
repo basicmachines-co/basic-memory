@@ -8,6 +8,7 @@ from basic_memory import db
 from basic_memory.models import Entity
 from basic_memory.repository.script_ngrams import (
     ScriptExpressionOperator,
+    WordOperand,
     analyze_script_query,
     build_script_ngrams,
     contains_non_latin_text,
@@ -129,11 +130,32 @@ def test_analyze_script_query_retains_trailing_word_in_word_channel() -> None:
     assert query.gram_phrases == (("適者",),)
 
 
-def test_analyze_script_query_preserves_explicit_boolean_semantics() -> None:
+def test_analyze_script_query_parses_a_mixed_word_and_script_expression() -> None:
     query = analyze_script_query("OpenAI OR 适者生存")
 
-    assert query.word_text == "OpenAI OR 适者生存"
+    assert query.word_text is None
+    assert query.gram_phrases == (("适者", "者生", "生存"),)
+    assert query.expression == (
+        WordOperand(text="OpenAI"),
+        ScriptExpressionOperator.OR,
+        ("适者", "者生", "生存"),
+    )
+
+
+def test_analyze_script_query_keeps_a_word_only_expression_on_the_word_path() -> None:
+    query = analyze_script_query("OpenAI OR Claude")
+
+    assert query.word_text == "OpenAI OR Claude"
     assert query.gram_phrases == ()
+    assert query.expression is None
+
+
+def test_analyze_script_query_keeps_a_quoted_word_operand_on_the_word_path() -> None:
+    query = analyze_script_query('"OpenAI" OR 適者')
+
+    assert query.word_text == '"OpenAI" OR 適者'
+    assert query.gram_phrases == ()
+    assert query.expression is None
 
 
 @pytest.mark.parametrize("text", ["NOT 生存", "生存 OR"])
@@ -257,7 +279,7 @@ def test_analyze_script_query_keeps_one_phrase_per_expression_operand() -> None:
     assert query.expression == (("適者",), ScriptExpressionOperator.OR, ("適者",))
 
 
-@pytest.mark.parametrize("text", ["適者 OR OpenAI", "適者 OR 天擇*", "NOT 適者"])
+@pytest.mark.parametrize("text", ["適者 OR 天擇*", "NOT 適者"])
 def test_analyze_script_query_keeps_unsupported_expressions_on_the_word_path(
     text: str,
 ) -> None:
@@ -1336,6 +1358,290 @@ async def test_script_grouped_expression_applies_parentheses(search_repository) 
     results = await search_repository.search("(適者 OR 天擇) AND 生存")
 
     assert {result.id for result in results} == {1346, 1347}
+
+
+async def _index_mixed_corpus(search_repository) -> None:
+    """One note per cell of a word operand crossed with a script operand.
+
+    Two notes hold 適者 inside the longer run 演化適者生存理論, so only substring
+    matching finds it: the word channel never tokenizes it as 適者. One of them also
+    holds OpenAI, so AND and NOT — not just OR — fail without the substring channel.
+    """
+    now = datetime.now(timezone.utc)
+    rows = [
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1353,
+            type="entity",
+            file_path="notes/mixed-both.md",
+            title="Mixed both",
+            content_stems="OpenAI 適者 筆記",
+            content_snippet="OpenAI 適者 筆記",
+            permalink="notes/mixed-both",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1354,
+            type="entity",
+            file_path="notes/mixed-word-only.md",
+            title="Mixed word only",
+            content_stems="OpenAI release notes",
+            content_snippet="OpenAI release notes",
+            permalink="notes/mixed-word-only",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1355,
+            type="entity",
+            file_path="notes/mixed-script-only.md",
+            title="Mixed script only",
+            content_stems="演化適者生存理論",
+            content_snippet="演化適者生存理論",
+            permalink="notes/mixed-script-only",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1362,
+            type="entity",
+            file_path="notes/mixed-both-mid-run.md",
+            title="Mixed both mid run",
+            content_stems="OpenAI 演化適者生存理論",
+            content_snippet="OpenAI 演化適者生存理論",
+            permalink="notes/mixed-both-mid-run",
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+    await search_repository.bulk_index_items(rows)
+
+
+@pytest.mark.asyncio
+async def test_mixed_and_expression_requires_the_word_and_script_operands(
+    search_repository,
+) -> None:
+    await _index_mixed_corpus(search_repository)
+
+    results = await search_repository.search("OpenAI AND 適者")
+
+    # 1362 holds 適者 only mid-run, so the word channel alone never selects it.
+    assert {result.id for result in results} == {1353, 1362}
+
+
+@pytest.mark.asyncio
+async def test_mixed_or_expression_matches_either_channel(search_repository) -> None:
+    await _index_mixed_corpus(search_repository)
+
+    results = await search_repository.search("OpenAI OR 適者")
+
+    assert {result.id for result in results} == {1353, 1354, 1355, 1362}
+
+
+@pytest.mark.asyncio
+async def test_mixed_not_expression_excludes_the_script_operand(search_repository) -> None:
+    # The mid-run note holds OpenAI and 適者 only inside the longer run, so excluding
+    # it is exactly the substring matching the word channel could not express before
+    # #2436.
+    await _index_mixed_corpus(search_repository)
+
+    results = await search_repository.search("OpenAI NOT 適者")
+
+    assert [result.id for result in results] == [1354]
+
+
+@pytest.mark.asyncio
+async def test_mixed_expression_matches_simplified_chinese_substrings(search_repository) -> None:
+    now = datetime.now(timezone.utc)
+    rows = [
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1356,
+            type="entity",
+            file_path="notes/mixed-simplified-both.md",
+            title="Mixed simplified both",
+            content_stems="OpenAI 深度学习框架对比",
+            content_snippet="OpenAI 深度学习框架对比",
+            permalink="notes/mixed-simplified-both",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1357,
+            type="entity",
+            file_path="notes/mixed-simplified-word-only.md",
+            title="Mixed simplified word only",
+            content_stems="OpenAI release notes",
+            content_snippet="OpenAI release notes",
+            permalink="notes/mixed-simplified-word-only",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1358,
+            type="entity",
+            file_path="notes/mixed-simplified-script-only.md",
+            title="Mixed simplified script only",
+            content_stems="深度学习入门",
+            content_snippet="深度学习入门",
+            permalink="notes/mixed-simplified-script-only",
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+    await search_repository.bulk_index_items(rows)
+
+    # 学习 matches inside the longer run 深度学习.
+    results = await search_repository.search("OpenAI AND 学习")
+    assert [result.id for result in results] == [1356]
+
+    results = await search_repository.search("OpenAI OR 学习")
+    assert {result.id for result in results} == {1356, 1357, 1358}
+
+    results = await search_repository.search("OpenAI NOT 学习")
+    assert [result.id for result in results] == [1357]
+
+    results = await search_repository.search('OpenAI AND "深度学习"')
+    assert [result.id for result in results] == [1356]
+
+
+@pytest.mark.asyncio
+async def test_mixed_expression_eliminates_stopword_operands_on_postgres(search_repository) -> None:
+    """A stopword word operand vanishes the way to_tsquery eliminates it.
+
+    The per-operand split tests each word on its own, where 'the' becomes an empty
+    tsquery that matches nothing. Without elimination the always-false predicate
+    suppresses the script match instead of dropping out of the Boolean structure.
+    """
+    if not isinstance(search_repository, PostgresSearchRepository):
+        pytest.skip("SQLite FTS5 keeps stopwords as ordinary terms")
+
+    now = datetime.now(timezone.utc)
+    rows = [
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1359,
+            type="entity",
+            file_path="notes/stopword-script.md",
+            title="Stopword script",
+            content_stems="適者生存指南",
+            content_snippet="適者生存指南",
+            permalink="notes/stopword-script",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1360,
+            type="entity",
+            file_path="notes/stopword-word.md",
+            title="Stopword word",
+            content_stems="the survival guide",
+            content_snippet="the survival guide",
+            permalink="notes/stopword-word",
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+    await search_repository.bulk_index_items(rows)
+
+    results = await search_repository.search("the AND 適者生存")
+    assert [result.id for result in results] == [1359]
+
+    results = await search_repository.search("適者生存 NOT the")
+    assert [result.id for result in results] == [1359]
+
+    # A vanished left operand of NOT leaves the negation: 'the NOT x' reads as '!x'.
+    results = await search_repository.search("the NOT 適者生存")
+    assert [result.id for result in results] == [1360]
+
+
+@pytest.mark.asyncio
+async def test_mixed_expression_eliminates_punctuated_stopword_operands_on_postgres(
+    search_repository,
+) -> None:
+    """A stopword carrying sentence punctuation vanishes like the bare stopword.
+
+    to_tsquery('english', ...) lexes "the." as the stopword "the" and eliminates it,
+    so the operand must drop out of the expression. Keeping it tests an empty tsquery
+    per operand and suppresses the script match.
+    """
+    if not isinstance(search_repository, PostgresSearchRepository):
+        pytest.skip("SQLite FTS5 keeps stopwords as ordinary terms")
+
+    now = datetime.now(timezone.utc)
+    rows = [
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1363,
+            type="entity",
+            file_path="notes/punctuated-stopword-script.md",
+            title="Punctuated stopword script",
+            content_stems="適者生存指南",
+            content_snippet="適者生存指南",
+            permalink="notes/punctuated-stopword-script",
+            created_at=now,
+            updated_at=now,
+        ),
+        SearchIndexRow(
+            project_id=search_repository.project_id,
+            id=1364,
+            type="entity",
+            file_path="notes/punctuated-stopword-word.md",
+            title="Punctuated stopword word",
+            content_stems="the survival guide",
+            content_snippet="the survival guide",
+            permalink="notes/punctuated-stopword-word",
+            created_at=now,
+            updated_at=now,
+        ),
+    ]
+    await search_repository.bulk_index_items(rows)
+
+    results = await search_repository.search("the. AND 適者生存")
+    assert [result.id for result in results] == [1363]
+
+    results = await search_repository.search("the, NOT 適者生存")
+    assert [result.id for result in results] == [1364]
+
+
+@pytest.mark.asyncio
+async def test_mixed_or_expression_matches_a_word_conjunction_spanning_chunks(
+    search_repository,
+) -> None:
+    """A word operand's conjunction is document-wide even across chunk boundaries.
+
+    The candidate scan must admit any row holding one lexeme of an operand; requiring
+    the whole conjunction in a single parent or chunk vector drops the row before the
+    document-wide predicate can establish the match.
+    """
+    if not isinstance(search_repository, PostgresSearchRepository):
+        pytest.skip("SQLite reads ``foo:bar`` as the adjacent phrase, not a conjunction")
+
+    now = datetime.now(timezone.utc)
+    row = SearchIndexRow(
+        project_id=search_repository.project_id,
+        id=1361,
+        type="entity",
+        file_path="notes/mixed-spanning-chunks.md",
+        title="Mixed spanning chunks",
+        content_stems="foo",
+        content_snippet=f"{'x' * 9_000} bar",
+        permalink="notes/mixed-spanning-chunks",
+        created_at=now,
+        updated_at=now,
+    )
+    await search_repository.index_item(row)
+
+    results = await search_repository.search("foo:bar OR 適者")
+
+    assert [result.id for result in results] == [1361]
 
 
 @pytest.mark.asyncio
