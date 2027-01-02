@@ -13,6 +13,7 @@ from sqlalchemy.orm import aliased
 
 from basic_memory.models.project import AcceptedProjectNoteChange, Project
 from basic_memory.repository.repository import Repository
+from basic_memory.repository.sqlite_fts_maintenance import delete_removed_rows, schedule_fts_purge
 from basic_memory.runtime.note_change_feed import stash_note_changes
 from basic_memory.runtime.project_partition import (
     RuntimeAcceptedProjectNoteChange,
@@ -578,10 +579,14 @@ class ProjectRepository(Repository[Project]):
         # search_index: SQLite has no FK on the FTS5 virtual table; Postgres
         # cascades from the project FK, so the explicit DELETE is redundant.
         if is_sqlite and "search_index" in existing_tables:
-            await session.execute(
+            result = await session.execute(
                 text("DELETE FROM search_index WHERE project_id = :project_id"),
                 {"project_id": entity_id},
             )
+            if delete_removed_rows(result):
+                # Post-commit: the transaction owner merges the FTS5 segments and
+                # truncates the WAL once the project delete commits (#2405).
+                schedule_fts_purge(session)
 
         # search_vector_chunks: no FK to project on either backend, so both
         # backends need this. SQLite must purge vec0 embeddings first

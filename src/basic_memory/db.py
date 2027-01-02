@@ -191,6 +191,11 @@ async def scoped_session(
 
         yield owned_session
         await owned_session.commit()
+        # A committed delete of SQLite search rows runs the FTS5 merge and the WAL
+        # checkpoint here, after the commit and outside the delete transaction (#2405).
+        from basic_memory.repository.sqlite_fts_maintenance import run_pending_fts_purge
+
+        await run_pending_fts_purge(owned_session)
     except Exception:
         await owned_session.rollback()
         raise
@@ -281,6 +286,11 @@ def _configure_sqlite_connection(
         cursor.execute(f"PRAGMA synchronous={sync}")
         cursor.execute("PRAGMA cache_size=-64000")  # 64MB cache
         cursor.execute("PRAGMA temp_store=MEMORY")
+        # Overwrite deleted rows with zeros instead of leaving them in free pages:
+        # notes are deleted because their text should be gone, not recoverable with
+        # `strings` from the local index database (#2405). Full, not FAST: FAST skips
+        # overflow pages, which note bodies and observations spill onto.
+        cursor.execute("PRAGMA secure_delete=ON")
         # mmap_size: memory-map the DB for faster reads, including the lookups
         # inside writes (link/permalink resolution, FTS).
         if mmap_size:

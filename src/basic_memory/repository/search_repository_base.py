@@ -72,6 +72,12 @@ from basic_memory.repository.semantic_vector_sync import (
     StagedVectorDeletion as _StagedVectorDeletion,
     VectorChunkState,
 )
+from basic_memory.repository.sqlite_fts_maintenance import (
+    commit_with_fts_purge,
+    delete_removed_rows,
+    is_sqlite_session,
+    schedule_fts_purge,
+)
 from basic_memory.repository.vector_chunk_locks import lock_entity_vector_chunks
 from basic_memory.runtime.vector_sync import VectorSyncBatchResult
 from basic_memory.schemas.observations import ObservationQuery
@@ -185,6 +191,27 @@ class ChunkManifestRow:
         object.__setattr__(self, "updated_at", ensure_timezone_aware(updated_at))
 
 
+async def _purge_deleted_fts_tokens(session: AsyncSession, result: Any) -> None:
+    """Schedule the FTS5 merge and WAL checkpoint after a delete commits (#2405).
+
+    ``PRAGMA secure_delete=ON`` zeroes freed pages, but FTS5 keeps deleted tokens in
+    its segments until a merge, and the WAL keeps the rows' original frames until a
+    TRUNCATE checkpoint. Only SQLite stores ``search_index`` as an FTS5 table, and
+    only an actual delete needs the purge, so other backends and no-op deletes skip
+    it. The purge runs post-commit (``db.scoped_session`` / the caller that commits),
+    never inside the delete transaction, so the delete's transaction does not hold
+    SQLite's write lock for the whole index-wide merge and checkpoint; those still
+    write, but only in their own brief post-commit transaction. Runs only on deletion
+    paths: the merge cost grows with the index size, so the per-write indexing path
+    does not pay for it.
+    """
+    if not is_sqlite_session(session):
+        return
+    if result is not None and not delete_removed_rows(result):
+        return
+    schedule_fts_purge(session)
+
+
 async def purge_stale_search_index_rows(
     session_maker: async_sessionmaker[AsyncSession],
     project_id: int,
@@ -214,6 +241,8 @@ async def purge_stale_search_index_rows(
                 await session.execute(text(statement), {"project_id": project_id}),
             )
             purged += max(result.rowcount or 0, 0)
+        if purged:
+            await _purge_deleted_fts_tokens(session, None)
     logger.info("Purged stale search index rows", project_id=project_id, purged=purged)
     return purged
 
@@ -1195,8 +1224,9 @@ class SearchRepositoryBase(ABC):
         This implementation is shared across backends as it uses standard SQL DELETE.
         A caller-owned ``session`` keeps the delete inside the caller's transaction.
         """
+        standalone_delete = session is None
         async with db.scoped_session(self.session_maker, session) as session:
-            await session.execute(
+            result = await session.execute(
                 text(
                     "DELETE FROM search_index "
                     "WHERE project_id = :project_id AND ("
@@ -1207,6 +1237,13 @@ class SearchRepositoryBase(ABC):
                 ),
                 {"entity_id": entity_id, "project_id": self.project_id},
             )
+            # Only a standalone delete (no caller-owned session) merges the FTS5
+            # segments: that is a note being removed for good. A caller-owned session
+            # comes from replace_entity_rows()/the refresh path, where the old rows
+            # are immediately replaced and an index-wide merge per edit would hold
+            # the write lock for seconds on a large index (#2405).
+            if standalone_delete:
+                await _purge_deleted_fts_tokens(session, result)
 
     async def delete_by_permalink(self, permalink: str, search_item_type: SearchItemType) -> None:
         """Delete the one search row an address owns for the given row kind.
@@ -1219,7 +1256,7 @@ class SearchRepositoryBase(ABC):
         source row still exists -- the orphan sweep only removes, it never rebuilds.
         """
         async with db.scoped_session(self.session_maker) as session:
-            await session.execute(
+            result = await session.execute(
                 text(f"DELETE FROM search_index WHERE {SEARCH_INDEX_ROW_KEY_PREDICATE}"),
                 {
                     "permalink": permalink,
@@ -1227,7 +1264,8 @@ class SearchRepositoryBase(ABC):
                     "project_id": self.project_id,
                 },
             )
-            await session.commit()
+            await _purge_deleted_fts_tokens(session, result)
+            await commit_with_fts_purge(session)
 
     async def delete_project_search_rows(self) -> None:
         """Delete every full-text search row owned by this repository's project.
@@ -1238,11 +1276,12 @@ class SearchRepositoryBase(ABC):
         via their ON DELETE CASCADE foreign key.
         """
         async with db.scoped_session(self.session_maker) as session:
-            await session.execute(
+            result = await session.execute(
                 text("DELETE FROM search_index WHERE project_id = :project_id"),
                 {"project_id": self.project_id},
             )
-            await session.commit()
+            await _purge_deleted_fts_tokens(session, result)
+            await commit_with_fts_purge(session)
 
     async def execute_query(
         self,
