@@ -57,7 +57,6 @@ _SPACE_OR_SPECIAL_CHARS = frozenset(" .:;,<>?/-")
 _WORD_QUOTING_CHARS = _PROBLEMATIC_CHARS | _SPACE_OR_SPECIAL_CHARS
 _BOOLEAN_OPERATOR_RE = re.compile(r"(?<![^\s()])(?:AND|OR|NOT)(?![^\s()])")
 _QUOTED_PHRASE_RE = re.compile(r'"[^"]*"')
-_QUOTED_OR_BOOLEAN_RE = re.compile(r'("[^"]*"|(?<![^\s()])(?:AND|OR|NOT)(?![^\s()]))')
 
 
 def _has_unquoted_boolean_operator(term: str) -> bool:
@@ -68,18 +67,16 @@ def _has_unquoted_boolean_operator(term: str) -> bool:
 
 def _split_boolean_parts(query: str) -> list[str]:
     """Split a Boolean query on unquoted AND/OR/NOT, keeping quoted phrases intact."""
+    masked = _QUOTED_PHRASE_RE.sub(lambda m: " " * len(m.group(0)), query)
     parts: list[str] = []
-    buf: list[str] = []
-    for token in _QUOTED_OR_BOOLEAN_RE.split(query):
-        if token in ("AND", "OR", "NOT"):
-            chunk = "".join(buf).strip()
-            if chunk:
-                parts.append(chunk)
-            buf = []
-            parts.append(token)
-        else:
-            buf.append(token)
-    tail = "".join(buf).strip()
+    pos = 0
+    for match in _BOOLEAN_OPERATOR_RE.finditer(masked):
+        chunk = query[pos : match.start()].strip()
+        if chunk:
+            parts.append(chunk)
+        parts.append(match.group(0))
+        pos = match.end()
+    tail = query[pos:].strip()
     if tail:
         parts.append(tail)
     return parts
