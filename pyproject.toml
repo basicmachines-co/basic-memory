@@ -260,3 +260,6 @@ omit = [
     "*/sync/sync_service.py",      # Heavy filesystem/db integration; covered by integration suite, not enforced in unit coverage
     "*/services/migration_service.py", # Complex migration scenarios
 ]
+
+[tool.uv]
+exclude-newer = "3d"

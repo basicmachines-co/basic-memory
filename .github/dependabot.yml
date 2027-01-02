@@ -1,12 +1,64 @@
-# To get started with Dependabot version updates, you'll need to specify which
-# package ecosystems to update and where the package manifests are located.
-# Please see the documentation for all configuration options:
-# https://docs.github.com/code-security/dependabot/dependabot-version-updates/configuration-options-for-the-dependabot.yml-file
-
+# Security updates are outside the routine version cooldown. Review separately.
 version: 2
 updates:
-  - package-ecosystem: "" # See documentation for possible values
-    directory: "/" # Location of package manifests
+  - package-ecosystem: github-actions
+    directory: /
     schedule:
-      interval: "weekly"
-      
+      interval: weekly
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 2
+    groups:
+      github-actions-routine:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  - package-ecosystem: uv
+    directories:
+      - /
+      - /benchmarks
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 2
+    groups:
+      uv-routine:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  - package-ecosystem: bun
+    directory: /integrations/openclaw
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 2
+    groups:
+      bun-routine:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /integrations/pi
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 2
+    groups:
+      npm-routine:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 3
+    open-pull-requests-limit: 2
+    groups:
+      docker-routine:
+        applies-to: version-updates
+        update-types: [minor, patch]
