@@ -1,5 +1,6 @@
 """Directory moves accept each note's move and move regular files' stored bytes."""
 
+import os
 from hashlib import sha256
 from pathlib import Path
 
@@ -217,3 +218,151 @@ async def test_directory_move_treats_sql_wildcards_as_literal_path_characters(
         )
         assert sibling_note is not None
         assert (sibling_note.file_path, sibling_note.db_version) == (f"{sibling}/Untouched.md", 1)
+
+
+async def test_directory_move_reports_files_the_index_does_not_know(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    """An unindexed file stays behind, so the move must not be reported as complete."""
+    base = f"/v2/projects/{test_project.external_id}/knowledge"
+    created = await client.post(
+        f"{base}/write",
+        json={"note": {"title": "Plan", "directory": "drafts", "content": "Plan"}},
+    )
+    assert created.json()["kind"] == "created", created.text
+    home = Path(test_project.path)
+    (home / "drafts/sub").mkdir()
+    for file_path in ("drafts/new.md", "drafts/sub/notes.txt", "drafts/.DS_Store", "other.md"):
+        (home / file_path).write_text("unindexed")
+
+    # The destination is inside the source: a moved note must not look left behind.
+    response = await client.post(
+        f"{base}/move-directory",
+        json={"source_directory": "drafts", "destination_directory": "drafts/2025"},
+    )
+
+    result = response.json()
+    assert result["moved_files"] == ["drafts/2025/Plan.md"], result
+    assert [error["path"] for error in result["errors"]] == [
+        "drafts/new.md",
+        "drafts/sub/notes.txt",
+    ]
+    assert all("not indexed yet" in error["error"] for error in result["errors"])
+    counts = (result["total_files"], result["successful_moves"], result["failed_moves"])
+    assert counts == (3, 1, 2)
+    assert (home / "drafts/new.md").read_text() == "unindexed"
+
+
+async def test_directory_move_reports_a_folder_with_only_unindexed_files(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    home = Path(test_project.path)
+    (home / "drafts").mkdir()
+    (home / "drafts/new.md").write_text("unindexed")
+
+    response = await client.post(
+        f"/v2/projects/{test_project.external_id}/knowledge/move-directory",
+        json={"source_directory": "drafts", "destination_directory": "archive"},
+    )
+
+    result = response.json()
+    assert (result["total_files"], result["failed_moves"]) == (1, 1), result
+    assert not (home / "archive").exists()
+
+
+async def test_directory_move_does_not_scan_outside_the_project(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    outside = Path(test_project.path).parent / "outside"
+    outside.mkdir()
+    (outside / "secret.md").write_text("not in the project")
+    (Path(test_project.path) / "link").symlink_to(outside, target_is_directory=True)
+
+    for source in ("../outside", "link"):
+        response = await client.post(
+            f"/v2/projects/{test_project.external_id}/knowledge/move-directory",
+            json={"source_directory": source, "destination_directory": "archive"},
+        )
+        assert "secret.md" not in response.text
+
+
+async def test_directory_move_scans_the_source_as_the_index_spells_it(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    """The caller's casing can name no folder at all, or a second one, or the same one."""
+    base = f"/v2/projects/{test_project.external_id}/knowledge"
+    created = await client.post(
+        f"{base}/write",
+        json={"note": {"title": "Plan", "directory": "Drafts", "content": "Plan"}},
+    )
+    assert created.json()["kind"] == "created", created.text
+    home = Path(test_project.path)
+    (home / "Drafts/new.md").write_text("unindexed")
+
+    response = await client.post(
+        f"{base}/move-directory",
+        json={"source_directory": "drafts", "destination_directory": "archive"},
+    )
+
+    result = response.json()
+    # Postgres matches the source only in its own casing, so there nothing moves.
+    if result["moved_files"]:
+        assert [error["path"] for error in result["errors"]] == ["Drafts/new.md"], result
+
+
+async def test_directory_move_reports_a_file_that_differs_only_in_case(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    base = f"/v2/projects/{test_project.external_id}/knowledge"
+    created = await client.post(
+        f"{base}/write",
+        json={"note": {"title": "Plan", "directory": "drafts", "content": "Plan"}},
+    )
+    assert created.json()["kind"] == "created", created.text
+    home = Path(test_project.path)
+    if (home / "drafts/plan.md").exists():
+        # One file with a stale casing in the index: it moves, so nothing is left behind.
+        (home / "drafts/Plan.md").rename(home / "drafts/plan.md")
+        left_behind = []
+    else:
+        (home / "drafts/plan.md").write_text("unindexed")
+        left_behind = ["drafts/plan.md"]
+
+    response = await client.post(
+        f"{base}/move-directory",
+        json={"source_directory": "drafts", "destination_directory": "archive"},
+    )
+
+    result = response.json()
+    assert result["successful_moves"] == 1, result
+    assert [error["path"] for error in result["errors"]] == left_behind, result
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or os.geteuid() == 0, reason="needs a folder the test user can't read"
+)
+async def test_directory_move_reports_a_folder_it_cannot_read(
+    client: AsyncClient,
+    test_project: Project,
+) -> None:
+    locked = Path(test_project.path) / "drafts/locked"
+    locked.mkdir(parents=True)
+    (locked / "new.md").write_text("unindexed")
+    locked.chmod(0)
+    try:
+        response = await client.post(
+            f"/v2/projects/{test_project.external_id}/knowledge/move-directory",
+            json={"source_directory": "drafts", "destination_directory": "archive"},
+        )
+    finally:
+        locked.chmod(0o700)
+
+    result = response.json()
+    assert (result["total_files"], result["failed_moves"]) == (1, 1), result
+    assert result["errors"][0]["path"] == "drafts/locked"
+    assert "could not be read" in result["errors"][0]["error"]

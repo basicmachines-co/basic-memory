@@ -237,9 +237,25 @@ def scan_local_project_index_files(
     *,
     ignore_patterns: LocalProjectIndexIgnorePatterns | None = None,
     strict: bool = False,
+    directory: str = "",
 ) -> LocalProjectIndexScan:
-    """Walk one local project and report eligible files plus unreadable subtrees."""
+    """Walk one local project and report eligible files plus unreadable subtrees.
+
+    ``directory`` limits the walk to one folder of the project.
+    """
     project_root = project_root.expanduser().resolve()
+    scan_root = project_root / directory
+    # Trigger: the folder is missing, leaves the project ('../other') or is reached
+    #     through a symlink.
+    # Why: a scan reads only the project's own files and follows no directory symlink,
+    #     but os.walk follows the one it starts at.
+    # Outcome: such a folder has no eligible files.
+    if directory and (
+        not scan_root.is_dir()
+        or os.path.normcase(scan_root.resolve()) != os.path.normcase(scan_root)
+        or not scan_root.is_relative_to(project_root)
+    ):
+        return LocalProjectIndexScan(file_paths=(), unreadable_directories=())
     active_ignore_patterns = (
         ignore_patterns if ignore_patterns is not None else load_gitignore_patterns(project_root)
     )
@@ -258,7 +274,7 @@ def scan_local_project_index_files(
             unreadable_directories=unreadable_directories,
         )
 
-    walker = os.walk(project_root, followlinks=False, onerror=_scan_error)
+    walker = os.walk(scan_root, followlinks=False, onerror=_scan_error)
     while True:
         try:
             dirpath, dirnames, filenames = next(walker)
@@ -304,6 +320,25 @@ def scan_local_project_index_files(
 
     return LocalProjectIndexScan(
         file_paths=tuple(sorted(file_paths)),
+        unreadable_directories=tuple(unreadable_directories),
+    )
+
+
+def scan_local_project_folders(project_root: Path, folders: Sequence[str]) -> LocalProjectIndexScan:
+    """Scan several folders of a project, counting two spellings of one folder once."""
+    scanned: list[Path] = []
+    file_paths: list[str] = []
+    unreadable_directories: list[str] = []
+    for folder in folders:
+        path = project_root / folder
+        if not path.is_dir() or any(path.samefile(other) for other in scanned):
+            continue
+        scanned.append(path)
+        scan = scan_local_project_index_files(project_root, directory=folder)
+        file_paths.extend(scan.file_paths)
+        unreadable_directories.extend(scan.unreadable_directories)
+    return LocalProjectIndexScan(
+        file_paths=tuple(file_paths),
         unreadable_directories=tuple(unreadable_directories),
     )
 
