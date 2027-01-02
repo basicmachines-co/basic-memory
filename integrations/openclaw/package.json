@@ -85,6 +85,6 @@
     "@biomejs/biome": "^2.4.6",
     "@types/node": "^20.0.0",
     "openclaw": "^2026.10.6",
-    "typescript": "^5.9.3"
+    "typescript": "^7.1.2"
   }
 }
