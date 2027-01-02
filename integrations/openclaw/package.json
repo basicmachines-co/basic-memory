@@ -44,7 +44,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.26.0",
-    "@sinclair/typebox": "0.34.47"
+    "@sinclair/typebox": "0.34.52"
   },
   "peerDependencies": {
     "openclaw": ">=2026.5.2"
