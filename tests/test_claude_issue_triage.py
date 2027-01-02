@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -375,7 +376,7 @@ def test_triage_workflow_defines_one_semantic_mutation() -> None:
         "group": "claude-issue-triage-${{ github.event.issue.number }}",
         "cancel-in-progress": False,
     }
-    assert action_step["uses"] == "anthropics/claude-code-action@v1"
+    assert re.fullmatch(r"anthropics/claude-code-action@[0-9a-f]{40}", action_step["uses"])
     assert "call the triage helper exactly once" in prompt
     assert "--type TYPE --component COMPONENT" in prompt
     assert "Do not probe labels" in prompt
