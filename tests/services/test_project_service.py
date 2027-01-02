@@ -1901,3 +1901,30 @@ async def test_synchronize_projects_treats_a_relative_local_sync_path_as_no_loca
     await project_service.synchronize_projects()
 
     assert await _get_project(project_service, "research-rel") is None
+
+
+@pytest.mark.asyncio
+async def test_remove_project_purges_deleted_text(project_service: ProjectService, monkeypatch):
+    """Removing a project deletes its search rows and ends with a deleted-text purge (#2405)."""
+    purge_calls = 0
+
+    class _RecordingSearchRepository:
+        async def delete_project_vector_rows(self, **kwargs: Any) -> None:
+            return None
+
+        async def purge_deleted_text(self) -> None:
+            nonlocal purge_calls
+            purge_calls += 1
+
+    monkeypatch.setattr(
+        project_service,
+        "_project_search_repository",
+        lambda project_id: _RecordingSearchRepository(),
+    )
+
+    test_project_name = f"test-purge-project-{os.urandom(4).hex()}"
+    with tempfile.TemporaryDirectory() as temp_dir:
+        await project_service.add_project(test_project_name, temp_dir)
+        assert await project_service.remove_project(test_project_name) == "skipped"
+
+    assert purge_calls == 1

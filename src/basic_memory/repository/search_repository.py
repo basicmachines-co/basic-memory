@@ -173,6 +173,10 @@ class SearchRepository(Protocol):
         """Delete full-text rows whose backing database row no longer exists."""
         ...
 
+    async def purge_deleted_text(self) -> None:
+        """Drop deleted text that the full-text index still keeps after row deletes."""
+        ...
+
     async def sync_entity_vectors(self, entity_id: int) -> VectorSyncBatchResult:
         """Sync semantic vector chunks for an entity."""
         ...

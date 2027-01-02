@@ -644,6 +644,13 @@ class EntityService(BaseService[EntityModel]):
                 deleted = await self.repository.delete(session, entity.id)
             if not deleted:
                 logger.info("Entity already removed from DB", entity_id=permalink_or_id)
+
+            # Trigger: this delete removed the entity's search rows above.
+            # Why: FTS5 keeps the deleted terms in its segment b-trees until a merge.
+            # Outcome: one purge per interactive delete; no-op unless the local
+            #          secure-delete switch is on (#2405).
+            if self.search_service:
+                await self.search_service.purge_deleted_text()
             return True
 
         except EntityNotFoundError:

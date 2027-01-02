@@ -85,7 +85,9 @@ async def test_remove_project_cleans_external_vectors_before_database_delete(
 ):
     """Project removal must clean adapter storage before deleting SQL ownership."""
     project_name = f"external-vector-project-{os.urandom(4).hex()}"
-    search_repository = SimpleNamespace(delete_project_vector_rows=AsyncMock())
+    search_repository = SimpleNamespace(
+        delete_project_vector_rows=AsyncMock(), purge_deleted_text=AsyncMock()
+    )
     search_repository_factory = Mock(return_value=search_repository)
     service = ProjectService(
         repository=project_service.repository,
@@ -175,7 +177,9 @@ async def test_remove_project_composes_vector_cleanup_without_injected_factory(
 ):
     """Legacy service construction must still preserve external vector ownership."""
     project_name = f"fallback-vector-project-{os.urandom(4).hex()}"
-    search_repository = SimpleNamespace(delete_project_vector_rows=AsyncMock())
+    search_repository = SimpleNamespace(
+        delete_project_vector_rows=AsyncMock(), purge_deleted_text=AsyncMock()
+    )
     create_search_repository = Mock(return_value=search_repository)
     monkeypatch.setattr(
         project_service_module,

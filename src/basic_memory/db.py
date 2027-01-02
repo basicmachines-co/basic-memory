@@ -251,6 +251,7 @@ def _configure_sqlite_connection(
     mmap_size: int = 0,
     wal_autocheckpoint: int = 1000,
     page_size: int = 0,
+    secure_delete: bool = False,
 ) -> None:
     """Configure a SQLite connection with WAL mode and tunable performance PRAGMAs.
 
@@ -261,6 +262,8 @@ def _configure_sqlite_connection(
         mmap_size: PRAGMA mmap_size bytes (0 = disabled)
         wal_autocheckpoint: PRAGMA wal_autocheckpoint pages (0 = disabled; WAL only)
         page_size: PRAGMA page_size bytes (0 = leave default; only affects new DBs)
+        secure_delete: PRAGMA secure_delete (ON zeroes freed pages so deleted note
+            text does not stay readable in the DB file, #2405)
     """
     cursor = dbapi_conn.cursor()
     try:
@@ -281,6 +284,10 @@ def _configure_sqlite_connection(
         cursor.execute(f"PRAGMA synchronous={sync}")
         cursor.execute("PRAGMA cache_size=-64000")  # 64MB cache
         cursor.execute("PRAGMA temp_store=MEMORY")
+        # secure_delete=ON zeroes freed pages so deleted note text does not stay
+        # readable in the DB file (#2405). Set it explicitly either way so a
+        # connection never inherits a build- or user-level default.
+        cursor.execute(f"PRAGMA secure_delete={'ON' if secure_delete else 'OFF'}")
         # mmap_size: memory-map the DB for faster reads, including the lookups
         # inside writes (link/permalink resolution, FTS).
         if mmap_size:
@@ -362,6 +369,7 @@ def _create_sqlite_engine(
     mmap_size = config.sqlite_mmap_size if config else 0
     wal_autocheckpoint = config.sqlite_wal_autocheckpoint if config else 1000
     page_size = config.sqlite_page_size if config else 0
+    secure_delete = config.sqlite_secure_delete if config else False
 
     @event.listens_for(engine.sync_engine, "connect")
     def enable_wal_mode(dbapi_conn, connection_record):
@@ -373,6 +381,7 @@ def _create_sqlite_engine(
             mmap_size=mmap_size,
             wal_autocheckpoint=wal_autocheckpoint,
             page_size=page_size,
+            secure_delete=secure_delete,
         )
 
     return engine

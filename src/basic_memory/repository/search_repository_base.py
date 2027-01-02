@@ -1244,6 +1244,14 @@ class SearchRepositoryBase(ABC):
             )
             await session.commit()
 
+    async def purge_deleted_text(self) -> None:
+        """Drop deleted text that the full-text index still keeps after row deletes.
+
+        The default is a no-op: this matters only for backends whose index lives
+        in a user-readable local file (SQLite, #2405). Postgres rows are deleted
+        on the server, so there is no local file residue to purge.
+        """
+
     async def execute_query(
         self,
         query: Executable,

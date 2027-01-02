@@ -82,6 +82,7 @@ from basic_memory.indexing.accepted_note_mutation_runner import (
     NoteChecksumPolicy,
 )
 from basic_memory.indexing.batch_indexer import BatchIndexer
+from basic_memory.indexing.deleted_text_purge import SQLiteDeletedTextPurger
 from basic_memory.indexing.directory_delete_runner import (
     DirectoryDeleteRuntime,
     RepositoryDirectoryDeleteAcceptanceStore,
@@ -197,6 +198,7 @@ async def get_directory_delete_service(
                 entity_repository=entity_repository,
                 search_service=search_service,
             ),
+            deleted_text_purger=search_service,
         ),
     )
 
@@ -381,6 +383,10 @@ async def get_note_content_mutation_service(
             inline=app_config.is_test_env,
         ),
         lock_timeout_seconds=app_config.note_write_lock_timeout_seconds,
+        deleted_text_purger=SQLiteDeletedTextPurger(
+            session_maker=session_maker,
+            app_config=app_config,
+        ),
     )
 
 

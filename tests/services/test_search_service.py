@@ -1664,6 +1664,97 @@ async def test_purge_stale_search_rows_removes_db_orphaned_rows(
 
 
 @pytest.mark.asyncio
+async def test_purge_stale_search_rows_purges_deleted_text_when_rows_removed(
+    search_service, monkeypatch
+):
+    """A sweep that deleted stale FTS rows ends with a deleted-text purge (#2405)."""
+    calls: list[str] = []
+
+    async def _purge_stale_search_rows() -> int:
+        calls.append("sweep")
+        return 3
+
+    async def _delete_stale_vector_rows() -> None:
+        return None
+
+    async def _purge_deleted_text() -> None:
+        calls.append("purge")
+
+    monkeypatch.setattr(
+        search_service.repository, "purge_stale_search_rows", _purge_stale_search_rows
+    )
+    # raising=False: delete_stale_vector_rows is SQLite-only; on Postgres this
+    # just attaches an unused attribute (same pattern as test_reindex_vectors).
+    monkeypatch.setattr(
+        search_service.repository,
+        "delete_stale_vector_rows",
+        _delete_stale_vector_rows,
+        raising=False,
+    )
+    monkeypatch.setattr(search_service.repository, "purge_deleted_text", _purge_deleted_text)
+
+    await search_service._purge_stale_search_rows()
+
+    assert calls == ["sweep", "purge"]
+
+
+@pytest.mark.asyncio
+async def test_purge_stale_search_rows_skips_purge_when_nothing_removed(
+    search_service, monkeypatch
+):
+    """A sweep that removed no rows skips the full-index merge (#2405)."""
+    calls: list[str] = []
+
+    async def _purge_stale_search_rows() -> int:
+        calls.append("sweep")
+        return 0
+
+    async def _delete_stale_vector_rows() -> None:
+        return None
+
+    async def _purge_deleted_text() -> None:
+        calls.append("purge")
+
+    monkeypatch.setattr(
+        search_service.repository, "purge_stale_search_rows", _purge_stale_search_rows
+    )
+    monkeypatch.setattr(
+        search_service.repository,
+        "delete_stale_vector_rows",
+        _delete_stale_vector_rows,
+        raising=False,
+    )
+    monkeypatch.setattr(search_service.repository, "purge_deleted_text", _purge_deleted_text)
+
+    await search_service._purge_stale_search_rows()
+
+    assert calls == ["sweep"]
+
+
+@pytest.mark.asyncio
+async def test_reindex_all_purges_deleted_text_after_clearing_project_rows(
+    search_service, monkeypatch
+):
+    """A full rebuild purges deleted text after deleting the project's FTS rows (#2405)."""
+    calls: list[str] = []
+
+    async def _delete_project_search_rows() -> None:
+        calls.append("delete")
+
+    async def _purge_deleted_text() -> None:
+        calls.append("purge")
+
+    monkeypatch.setattr(
+        search_service.repository, "delete_project_search_rows", _delete_project_search_rows
+    )
+    monkeypatch.setattr(search_service.repository, "purge_deleted_text", _purge_deleted_text)
+
+    await search_service.reindex_all()
+
+    assert calls == ["delete", "purge"]
+
+
+@pytest.mark.asyncio
 async def test_reindex_vectors(search_service, session_maker, test_project, monkeypatch):
     """Test that reindex_vectors processes all entities and reports stats."""
     from basic_memory.repository import EntityRepository

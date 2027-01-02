@@ -7,9 +7,9 @@ from contextlib import asynccontextmanager
 from typing import override, List
 
 from loguru import logger
-from sqlalchemy import text
+from sqlalchemy import inspect as sa_inspect, text
 from sqlalchemy.exc import OperationalError as SAOperationalError
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory import db
 from basic_memory.config import BasicMemoryConfig, ConfigManager
@@ -40,6 +40,58 @@ from basic_memory.repository.semantic_vector_index import SemanticVectorIndex
 from basic_memory.repository.semantic_vector_sync import StagedVectorDeletion
 from basic_memory.repository.semantic_vector_index_factory import build_vector_index_scope
 from basic_memory.repository.sqlite_vec_index import SQLiteVecIndex, StoredVectorStorage
+
+
+async def purge_deleted_search_text(
+    session_maker: async_sessionmaker[AsyncSession],
+    *,
+    secure_delete_enabled: bool,
+) -> None:
+    """Merge deleted text out of the FTS5 index and truncate the WAL (#2405).
+
+    Trigger: a batch of note deletions has finished and the caller asks the index
+      to drop the deleted text (config sqlite_secure_delete).
+    Why: FTS5 keeps deleted terms inside *live* segment b-tree rows until segments
+      merge, and the WAL keeps old page images until a TRUNCATE checkpoint — page
+      zeroing alone cannot touch either. FTS5's own 'secure-delete' option would
+      clear segments in place, but it corrupts the index on SQLite builds without
+      the 2026-11 upstream fix and bumps the FTS5 format version, breaking readers
+      on SQLite < 3.42.
+    Outcome: one segment merge per delete batch; the freed segment pages are zeroed
+      by PRAGMA secure_delete=ON, and the WAL is truncated unless a concurrent
+      reader blocks it (retried by the next purge). No-op unless the switch is on
+      and the session factory is bound to SQLite. A database whose search_index
+      was never created skips the merge but still checkpoints the WAL.
+    """
+    if not secure_delete_enabled:
+        return
+    engine = session_maker.kw["bind"]
+    # Postgres keeps its data on the server; there is no local index file to purge.
+    if engine.dialect.name != "sqlite":
+        return
+    async with db.scoped_session(session_maker) as session:
+        # Trigger: the database never initialized its search index. search_index is
+        #   created at runtime by init_search_index(), not by an Alembic migration,
+        #   so a purge can reach a database that has no such table (e.g.
+        #   ProjectService.remove_project() on a project that was never indexed).
+        # Why: an unconditional 'optimize' raises OperationalError: no such table.
+        # Outcome: the merge is skipped when the table is absent; the WAL
+        #   checkpoint below still runs either way.
+        existing_tables = await session.run_sync(
+            lambda sync_session: set(sa_inspect(sync_session.connection()).get_table_names())
+        )
+        if "search_index" in existing_tables:
+            await session.execute(text("INSERT INTO search_index(search_index) VALUES('optimize')"))
+    # wal_checkpoint cannot run inside a transaction, so use an autocommit
+    # connection instead of the scoped session above.
+    async with engine.connect() as conn:
+        conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        busy, _, _ = (await conn.exec_driver_sql("PRAGMA wal_checkpoint(TRUNCATE)")).one()
+    if busy:
+        logger.debug(
+            "wal_checkpoint(TRUNCATE) blocked by a concurrent reader; "
+            "deleted frames retry on the next purge"
+        )
 
 
 async def _upgrade_legacy_chunk_manifest(session: AsyncSession) -> None:
@@ -113,6 +165,13 @@ class SQLiteSearchRepository(SearchRepositoryBase):
                 session_maker,
                 build_vector_index_scope(self._app_config, self._embedding_provider),
             )
+
+    @override
+    async def purge_deleted_text(self) -> None:
+        await purge_deleted_search_text(
+            self.session_maker,
+            secure_delete_enabled=self._app_config.sqlite_secure_delete,
+        )
 
     @override
     async def init_search_index(self):

@@ -424,6 +424,28 @@ async def test_delete_entity_removes_search_and_vector_state(
 
 
 @pytest.mark.asyncio
+async def test_delete_entity_purges_deleted_search_text(
+    entity_service_with_search: EntityService,
+    search_service: SearchService,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A successful delete asks the search service to purge retained deleted text (#2405)."""
+    purge_calls = 0
+
+    async def recording_purge() -> None:
+        nonlocal purge_calls
+        purge_calls += 1
+
+    monkeypatch.setattr(search_service, "purge_deleted_text", recording_purge)
+    entity = await entity_service_with_search.create_entity(
+        EntitySchema(title="Purge Target", directory="test", note_type="test")
+    )
+
+    assert await entity_service_with_search.delete_entity(entity.id) is True
+    assert purge_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_get_entity_by_permalink_not_found(entity_service: EntityService):
     """Test handling of non-existent entity retrieval."""
     with pytest.raises(EntityNotFoundError):

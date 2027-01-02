@@ -289,6 +289,9 @@ class LocalInlineStorageEventResultRecorder:
                     "Local external file delete returned an incomplete entity result"
                 )
             await self.search_service.handle_delete(result.deleted_entity)
+            # One purge per delete event: FTS5 keeps the deleted terms in its
+            # segment b-trees until a merge; no-op unless secure-delete is on (#2405).
+            await self.search_service.purge_deleted_text()
             await self.relation_cleanup_search_refresher.refresh_moved_entities(
                 tuple(sorted(result.relation_cleanup_entity_ids)),
             )

@@ -7,7 +7,7 @@ API has no resolver, so its deletes must keep writing unattributed rows.
 import functools
 from dataclasses import dataclass, field
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
@@ -69,6 +69,28 @@ def actor_resolver(app: FastAPI) -> RecordingActorResolver:
     return resolver
 
 
+@dataclass
+class RecordingPurger:
+    """Stand-in deleted-text purger that counts its invocations (#2405)."""
+
+    calls: int = 0
+
+    async def purge_deleted_text(self) -> None:
+        self.calls += 1
+
+
+def install_purge_recorder(app: FastAPI, purger: RecordingPurger) -> None:
+    # FastAPI reads the override's parameters through __wrapped__, so the real
+    # dependency's wiring still builds the service this override decorates.
+    @functools.wraps(get_note_content_mutation_service)
+    async def service_with_spy(**dependencies: Any) -> NoteContentMutationService:
+        service = await get_note_content_mutation_service(**dependencies)
+        service.deleted_text_purger = purger
+        return service
+
+    app.dependency_overrides[get_note_content_mutation_service] = service_with_spy
+
+
 async def deleted_journal_rows(engine_factory, project: Project) -> list[AcceptedProjectNoteChange]:
     _, session_maker = engine_factory
     async with db.scoped_session(session_maker) as session:
@@ -125,6 +147,38 @@ async def test_delete_route_records_resolved_actor(
     assert row.actor_kind == "user"
     assert row.actor_name == "Ada"
     assert row.source == "delete_note"
+
+
+@pytest.mark.asyncio
+async def test_delete_route_purges_deleted_search_text(
+    client: AsyncClient,
+    v2_project_url: str,
+    app: FastAPI,
+) -> None:
+    """An accepted delete ends with one purge of retained deleted text (#2405)."""
+    purger = RecordingPurger()
+    install_purge_recorder(app, purger)
+
+    await _create_and_delete(client, v2_project_url)
+
+    assert purger.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_delete_route_missing_note_skips_purge(
+    client: AsyncClient,
+    v2_project_url: str,
+    app: FastAPI,
+) -> None:
+    """An idempotent delete of an already-missing note removes nothing, so no purge runs (#2405)."""
+    purger = RecordingPurger()
+    install_purge_recorder(app, purger)
+
+    deleted = await client.delete(f"{v2_project_url}/knowledge/entities/{uuid4()}")
+
+    assert deleted.status_code == 202, deleted.text
+    assert deleted.json()["deleted"] is False
+    assert purger.calls == 0
 
 
 @pytest.mark.asyncio

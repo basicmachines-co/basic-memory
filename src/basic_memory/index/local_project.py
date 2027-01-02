@@ -35,6 +35,7 @@ from basic_memory.index.project_indexing import (
     ProjectIndexScheduler,
 )
 from basic_memory.indexing.change_detector import ChangeDetector
+from basic_memory.indexing.deleted_text_purge import DeletedTextPurger
 from basic_memory.indexing.embedding_index_planning import (
     DeferredEmbeddingTargetSource,
     EmbeddingBatchVectorSync,
@@ -563,6 +564,7 @@ class LocalProjectIndexRuntime:
     deferred_embedding_targets: DeferredEmbeddingTargetSource | None = None
     search_row_repairer: ProjectIndexSearchRowRepairer | None = None
     index_completion_recorder: ProjectIndexCompletionRecorder | None = None
+    deleted_text_purger: DeletedTextPurger | None = None
     batch_size: int = 100
     batch_max_bytes: int | None = None
     coordinator_job_id: RuntimeJobId | None = None
@@ -865,6 +867,7 @@ class LocalProjectIndexRuntimeFactory:
             search_row_repairer=LocalSearchRowRepairer(
                 dependencies.search_service, batch_size=self.batch_size
             ),
+            deleted_text_purger=dependencies.search_service,
             index_completion_recorder=RepositoryProjectIndexCompletionRecorder(
                 session_maker=dependencies.session_maker,
                 project_id=dependencies.project_id,
@@ -1040,4 +1043,10 @@ async def run_local_project_index(
     # which is the honest answer for a pass that never finished.
     if runtime.index_completion_recorder is not None:
         await runtime.index_completion_recorder.record_index_completion()
+    # Trigger: this pass bulk-deleted entities whose files disappeared.
+    # Why: FTS5 keeps the deleted terms in its segment b-trees until a merge.
+    # Outcome: one purge per pass, no matter how many files were deleted;
+    #          no-op unless the secure-delete switch is on (#2405).
+    if result.deleted_files and runtime.deleted_text_purger is not None:
+        await runtime.deleted_text_purger.purge_deleted_text()
     return result

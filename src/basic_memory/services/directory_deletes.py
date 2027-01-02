@@ -129,6 +129,13 @@ class DirectoryDeleteService:
                     sorted(accepted.relation_cleanup_entity_ids)
                 )
 
+            # Trigger: the acceptance bulk-deleted this directory's search rows.
+            # Why: FTS5 keeps the deleted terms in its segment b-trees until a merge.
+            # Outcome: one purge per directory delete, no matter how many notes it
+            #          held; no-op unless the secure-delete switch is on (#2405).
+            if accepted.files and self.runtime.deleted_text_purger is not None:
+                await self.runtime.deleted_text_purger.purge_deleted_text()
+
             return result
         finally:
             if accepted.files and read_cache is not None:

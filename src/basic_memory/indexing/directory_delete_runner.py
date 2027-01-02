@@ -12,6 +12,7 @@ from sqlalchemy import bindparam, delete, exists, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from basic_memory.models import Entity, NoteContent, Project, Relation
+from basic_memory.indexing.deleted_text_purge import DeletedTextPurger
 from basic_memory.markdown.note_lock import LOCKED_NOTE_MESSAGE, note_is_locked
 from basic_memory.repository.accepted_note_vector_cleanup import (
     ProjectIndexExternalVectorCleaner,
@@ -184,6 +185,9 @@ class DirectoryDeleteRuntime:
     # are still surfaced on the accepted result for deferred (queued) consumers.
     relation_cleanup_refresher: DirectoryDeleteRelationCleanupRefresher | None = None
     check_file_locks: DirectoryFileLockCheck | None = None
+    # None means this runtime never purges deleted text from the full-text index
+    # after a directory delete; the local runtime wires its search service (#2405).
+    deleted_text_purger: DeletedTextPurger | None = None
 
 
 @dataclass(frozen=True, slots=True)

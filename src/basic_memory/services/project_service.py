@@ -449,6 +449,13 @@ class ProjectService:
             # Remove from database
             await self.repository.delete(session, project_id)
 
+        # Trigger: the project delete committed and removed its search rows.
+        # Why: FTS5 keeps the deleted terms in its segment b-trees until a merge.
+        # Outcome: one purge per removed project; no-op unless the secure-delete
+        #   switch is on (#2405). A database whose search_index was never created
+        #   skips the merge and still checkpoints the WAL.
+        await search_repository.purge_deleted_text()
+
         # Remove from config if it exists there (may not exist in cloud mode).
         # Trigger: the database delete committed above.
         # Why: the local entry is the source of truth for reconciliation, so

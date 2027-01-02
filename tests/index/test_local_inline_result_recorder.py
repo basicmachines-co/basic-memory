@@ -10,9 +10,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from basic_memory.index.local_dependencies import LocalIndexSearchService
 from basic_memory.index.local_runtime import LocalInlineStorageEventResultRecorder
+from basic_memory.indexing.external_file_delete_runner import ExternalFileDeleteResult
 from basic_memory.indexing.models import IndexFileJobResult, IndexFileJobStatus
 from basic_memory.indexing.project_index_maintenance import ProjectIndexMovedEntitySearchRefresher
 from basic_memory.indexing.relation_resolution import RelationResolutionRuntime
+from basic_memory.models import Entity
+from basic_memory.runtime.cleanup import RuntimeExternalFileDeletePlan
 from basic_memory.runtime.projects import ProjectRuntimeReference
 from basic_memory.runtime.vector_sync import VectorSyncBatchResult
 from basic_memory.runtime.storage import (
@@ -56,6 +59,8 @@ class StubSearchService:
 
     def __init__(self) -> None:
         self.batches: list[list[int]] = []
+        self.deleted_entities: list[int] = []
+        self.purge_calls = 0
 
     async def sync_entity_vectors_batch(self, entity_ids, progress_callback=None):
         self.batches.append(list(entity_ids))
@@ -64,6 +69,22 @@ class StubSearchService:
             entities_synced=len(entity_ids),
             entities_failed=0,
         )
+
+    async def handle_delete(self, entity) -> None:
+        self.deleted_entities.append(entity.id)
+
+    async def purge_deleted_text(self) -> None:
+        self.purge_calls += 1
+
+
+class StubMovedEntitySearchRefresher:
+    """Records relation-cleanup refreshes after a delete event."""
+
+    def __init__(self) -> None:
+        self.refreshed: list[tuple[int, ...]] = []
+
+    async def refresh_moved_entities(self, entity_ids) -> None:
+        self.refreshed.append(tuple(entity_ids))
 
 
 class StubRelationRuntime:
@@ -194,3 +215,55 @@ async def test_unchanged_file_runs_no_followups(
 
     assert search.batches == []
     assert relations.resolve_calls == 0
+
+
+async def test_deleted_file_purges_deleted_search_text(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A watcher delete event ends with one purge of retained deleted text (#2405)."""
+    search = StubSearchService()
+    relations = StubRelationRuntime()
+    refresher = StubMovedEntitySearchRefresher()
+    recorder = LocalInlineStorageEventResultRecorder(
+        project=_project(),
+        search_service=cast(LocalIndexSearchService, search),
+        relation_cleanup_search_refresher=cast(ProjectIndexMovedEntitySearchRefresher, refresher),
+        relation_runtime=cast(RelationResolutionRuntime, relations),
+        session_maker=session_maker,
+        index_embeddings=False,
+    )
+    deleted_entity = Entity(id=42, project_id=101, file_path="notes/a.md")
+    result = ExternalFileDeleteResult(
+        plan=RuntimeExternalFileDeletePlan.from_existing_entity(
+            deleted_entity,
+            file_path="notes/a.md",
+            object_exists=False,
+        ),
+        entity_deleted=True,
+        deleted_entity=deleted_entity,
+        relation_cleanup_entity_ids=frozenset({7}),
+    )
+
+    await recorder.delete_file_completed(_operation(), result)
+
+    assert search.deleted_entities == [42]
+    assert search.purge_calls == 1
+    assert refresher.refreshed == [(7,)]
+
+
+async def test_non_deleted_file_runs_no_purge(
+    session_maker: async_sessionmaker[AsyncSession],
+) -> None:
+    """A stale delete event (entity kept) does not purge."""
+    search = StubSearchService()
+    relations = StubRelationRuntime()
+    recorder = _recorder(search, relations, index_embeddings=False, session_maker=session_maker)
+    result = ExternalFileDeleteResult(
+        plan=RuntimeExternalFileDeletePlan.missing_entity(file_path="notes/a.md"),
+        entity_deleted=False,
+    )
+
+    await recorder.delete_file_completed(_operation(), result)
+
+    assert search.deleted_entities == []
+    assert search.purge_calls == 0
